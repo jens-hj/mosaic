@@ -43,7 +43,7 @@ typedef struct GlyphInstanceGpu {
 #define MOSAIC_BLUR_LEVELS 4
 #define MOSAIC_MAX_LAYERS 8
 #define MOSAIC_ATLAS_DIM 2048
-#define MOSAIC_ATLAS_HASH_CAP 8192
+#define MOSAIC_ATLAS_HASH_CAP 16384
 #define MOSAIC_IMAGE_CAP 256
 #define MOSAIC_DYN_BACKDROP_CAP 64
 
@@ -348,20 +348,34 @@ static void atlas_insert(
 
     uint32_t x = ctx->atlas_cursor_x;
     uint32_t y = ctx->atlas_cursor_y;
-    ctx->atlas_cursor_x += w + 1;
-    if (h > ctx->atlas_row_h) ctx->atlas_row_h = h;
+    ctx->atlas_cursor_x += w + 2;
+    if (h + 1 > ctx->atlas_row_h) ctx->atlas_row_h = h + 1;
 
-    WGPUTexelCopyTextureInfo dst = {0};
-    dst.texture = ctx->atlas_tex;
-    dst.origin.x = x;
-    dst.origin.y = y;
-    dst.aspect = WGPUTextureAspect_All;
+    /* Upload with a guaranteed 1px zero gutter around the glyph bitmap so linear filtering
+     * can never bleed stale or neighboring atlas texels even after an atlas wrap-around. */
+    uint32_t pw = w + 2;
+    uint32_t ph = h + 2;
+    uint8_t stack_pad[4096];
+    size_t pad_bytes = (size_t)pw * (size_t)ph;
+    uint8_t *padded = (pad_bytes <= sizeof(stack_pad)) ? stack_pad : (uint8_t *)malloc(pad_bytes);
+    if (padded) {
+        memset(padded, 0, pad_bytes);
+        for (uint32_t row = 0; row < h; row++) {
+            memcpy(padded + (size_t)(row + 1) * (size_t)pw + 1, pixels + (size_t)row * (size_t)w, w);
+        }
+        WGPUTexelCopyTextureInfo dst = {0};
+        dst.texture = ctx->atlas_tex;
+        dst.origin.x = x - 1;
+        dst.origin.y = y - 1;
+        dst.aspect = WGPUTextureAspect_All;
 
-    WGPUTexelCopyBufferLayout layout = {0};
-    layout.bytesPerRow = w;
-    layout.rowsPerImage = h;
-    WGPUExtent3D ext = { w, h, 1 };
-    wgpuQueueWriteTexture(ctx->queue, &dst, pixels, (size_t)w * (size_t)h, &layout, &ext);
+        WGPUTexelCopyBufferLayout layout = {0};
+        layout.bytesPerRow = pw;
+        layout.rowsPerImage = ph;
+        WGPUExtent3D ext = { pw, ph, 1 };
+        wgpuQueueWriteTexture(ctx->queue, &dst, padded, pad_bytes, &layout, &ext);
+        if (padded != stack_pad) free(padded);
+    }
 
     uint32_t mask = MOSAIC_ATLAS_HASH_CAP - 1;
     uint32_t idx = hash_u64(key) & mask;

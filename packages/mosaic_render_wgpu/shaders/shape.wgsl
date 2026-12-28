@@ -430,7 +430,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Derivative builtins must run in uniform control flow, so this stays
     // above every branch below.
     let grad_d = vec2<f32>(dpdx(d), dpdy(d));
-    let aa = max(length(grad_d), 1e-5);
+    // `d` is already a unit-gradient logical-pixel distance field, so exact `1 / u.scale`
+    // avoids 2x2-quad finite-difference jitter on tight rounded strokes and squircle corners.
+    let aa = 1.0 / max(u.scale, 1e-4);
     let mode = in.rot_misc.z;
 
     var cov: f32;

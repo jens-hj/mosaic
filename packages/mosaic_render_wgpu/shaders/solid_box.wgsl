@@ -6,7 +6,9 @@ fn box_distance(p: vec2<f32>, half_size: vec2<f32>) -> f32 {
 }
 
 fn box_coverage(in: VsOut, d: f32, square: bool) -> f32 {
-    let aa = max(length(vec2<f32>(dpdx(d), dpdy(d))), 1e-5);
+    // `d` is already a normalized logical-pixel signed distance (`|∇d| == 1`), so exact
+    // 1-physical-pixel AA avoids 2x2-quad `dpdx/dpdy` fluctuation around tight rounded corners.
+    let aa = 1.0 / max(u.scale, 1e-4);
     var coverage = clamp(0.5 - d / aa, 0.0, 1.0);
     if (!square && in.rot_misc.z > 1.5) {
         coverage = 1.0 - smoothstep(0.0, max(in.params.x, 1e-3), d - in.params.y);

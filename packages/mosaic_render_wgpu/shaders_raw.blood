@@ -844,7 +844,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Derivative builtins must run in uniform control flow, so this stays
     // above every branch below.
     let grad_d = vec2<f32>(dpdx(d), dpdy(d));
-    let aa = max(length(grad_d), 1e-5);
+    // `d` is already a unit-gradient logical-pixel distance field, so exact `1 / u.scale`
+    // avoids 2x2-quad finite-difference jitter on tight rounded strokes and squircle corners.
+    let aa = 1.0 / max(u.scale, 1e-4);
     let mode = in.rot_misc.z;
 
     var cov: f32;
@@ -1044,7 +1046,9 @@ fn box_distance(p: vec2<f32>, half_size: vec2<f32>) -> f32 {
 }
 
 fn box_coverage(in: VsOut, d: f32, square: bool) -> f32 {
-    let aa = max(length(vec2<f32>(dpdx(d), dpdy(d))), 1e-5);
+    // `d` is already a normalized logical-pixel signed distance (`|∇d| == 1`), so exact
+    // 1-physical-pixel AA avoids 2x2-quad `dpdx/dpdy` fluctuation around tight rounded corners.
+    let aa = 1.0 / max(u.scale, 1e-4);
     var coverage = clamp(0.5 - d / aa, 0.0, 1.0);
     if (!square && in.rot_misc.z > 1.5) {
         coverage = 1.0 - smoothstep(0.0, max(in.params.x, 1e-3), d - in.params.y);
@@ -1477,7 +1481,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let csi = in.clip_rot.y;
         let rel = in.world - cc;
         let cl = vec2<f32>(cco * rel.x + csi * rel.y, -csi * rel.x + cco * rel.y);
-        let cd = signed_distance(sd_shape(cl, ch, in.clip_radii, in.clip_exps));
+        let cd_raw = signed_distance(sd_shape(cl, ch, in.clip_radii, in.clip_exps));
+        let cd = select(cd_raw, -cd_raw, in.clip_rot.z > 1.5);
         color = color * clamp(0.5 - cd * u.scale, 0.0, 1.0);
     }
 

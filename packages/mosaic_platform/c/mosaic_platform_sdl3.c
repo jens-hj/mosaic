@@ -385,6 +385,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
             return 1;
 
         case SDL_EVENT_WINDOW_FOCUS_LOST:
+            SDL_CaptureMouse(false);
             out->kind = MOSAIC_EVENT_FOCUS_CHANGED;
             out->window_id = (uint32_t)ev->window.windowID;
             out->u0 = 0;
@@ -404,6 +405,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
             return 1;
 
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            SDL_CaptureMouse(true);
             out->kind = MOSAIC_EVENT_POINTER_DOWN;
             out->window_id = (uint32_t)ev->button.windowID;
             out->a = ev->button.x;
@@ -412,6 +414,9 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
             return 1;
 
         case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (SDL_GetMouseState(NULL, NULL) == 0) {
+                SDL_CaptureMouse(false);
+            }
             out->kind = MOSAIC_EVENT_POINTER_UP;
             out->window_id = (uint32_t)ev->button.windowID;
             out->a = ev->button.x;
