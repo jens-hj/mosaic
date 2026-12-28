@@ -1,0 +1,558 @@
+/// Floating liquid-glass navigation dock and circular search orb.
+///
+/// Mirrors Rust Mosaic's `examples/liquid-glass/src/dock.rs`:
+/// - Coupled `travel` / `lift` / `jelly` springs (`FLIGHT`, `INFLATE`, `JELLY`, `TRACK`)
+/// - Pointer-following vessel expansion and tilt (`EXPAND`, `RETURN`, `FOLLOW`)
+/// - Rubber-band edge dragging past tab 0 or tab 3
+/// - Radial touch light pool glowing under the pointer
+/// - Resting `2.75px`-inset selection pill morphing into a lifted `71px` Cove chromatic glass lens
+///   with magnified accent tab faces clipped cleanly inside the moving capsule
+/// - Matching circular Search orb with inward rim displacement and press-reactive glass refraction
+namespace liquid_glass
+
+pub const TAB_COUNT: u64 = 4
+pub const TAB_LAST: f32 = 3.0
+pub const TAB_INSET: f32 = 5.0
+pub const REST_INSET: f32 = 2.75
+pub const BAR_HEIGHT: f32 = 60.0
+pub const REST_SCALE: f32 = 351.0 / 361.0
+pub const LIFT_WIDTH_GAIN: f32 = 26.0
+pub const LIFT_HEIGHT: f32 = 71.0
+
+pub fn spring_flight() -> mosaic_core.Spring { mosaic_core.Spring.with(0.34, 0.74) }
+pub fn spring_inflate() -> mosaic_core.Spring { mosaic_core.Spring.with(0.15, 0.80) }
+pub fn spring_jelly() -> mosaic_core.Spring { mosaic_core.Spring.with(0.23, 0.43) }
+pub fn spring_track() -> mosaic_core.Spring { mosaic_core.Spring.with(0.12, 0.92) }
+pub fn spring_expand() -> mosaic_core.Spring { mosaic_core.Spring.with(0.14, 0.68) }
+pub fn spring_return() -> mosaic_core.Spring { mosaic_core.Spring.with(0.14, 0.88) }
+pub fn spring_follow() -> mosaic_core.Spring { mosaic_core.Spring.with(0.10, 1.0) }
+
+pub fn tab_name(idx: u64) -> str {
+    match idx {
+        0 => "Today",
+        1 => "Create",
+        2 => "Library",
+        _ => "Play",
+    }
+}
+
+pub fn slot_width(bar_width: f32) -> f32 {
+    std.f32.max((bar_width - 2.0 * TAB_INSET) / TAB_COUNT.to_f32(), 1.0)
+}
+
+pub fn tab_pos_from_x(local_x: f32, slot_w: f32) -> f32 {
+    (local_x - TAB_INSET) / slot_w - 0.5
+}
+
+pub fn nearest_tab(pos: f32) -> u64 {
+    std.f32.clamp(std.f32.round(pos), 0.0, TAB_LAST).to_u64()
+}
+
+pub fn rubber_band(pos: f32) -> f32 {
+    let edge = std.f32.clamp(pos, 0.0, TAB_LAST)
+    let excess = pos - edge
+    edge + 0.18 * excess / (0.45 + std.f32.abs(excess))
+}
+
+priv fn approx_tanh(x: f32) -> f32 {
+    let e2 = std.f32.exp(2.0 * std.f32.clamp(x, -6.0, 6.0))
+    (e2 - 1.0) / (e2 + 1.0)
+}
+
+/// Velocity-coupled stretch for LiquidSlider and LiquidToggle thumbs.
+@derive(Copy, Eq)
+pub struct Stretch {
+    pub extra: f32
+    pub bias: f32
+}
+
+pub fn stretch_from_delta(delta: f32, gain: f32, cap: f32) -> Stretch {
+    let extra = std.f32.min(std.f32.abs(delta) * gain, cap)
+    let sign = if delta > 0.0 { 1.0 } else if delta < 0.0 { -1.0 } else { 0.0 }
+    Stretch { extra, bias: sign * extra * 0.5 }
+}
+
+/// Computed moving pill / lifted lens geometry relative to the dock center.
+@derive(Copy, Eq)
+pub struct PillPose {
+    pub offset_x: f32
+    pub offset_y: f32
+    pub width: f32
+    pub height: f32
+    pub lift: f32
+}
+
+/// Pointer interaction state driving `DockMotion.step`.
+@derive(Copy, Eq)
+pub enum DockInputMode {
+    Idle
+    Held
+    Dragging
+}
+
+/// Coupled travel + lift + jelly spring state for the floating dock lens.
+@derive(Copy, Eq)
+pub struct DockMotion {
+    pub travel: mosaic_core.SpringMotion
+    pub lift: mosaic_core.SpringMotion
+    pub jelly: mosaic_core.SpringMotion
+    pub tracking: bool
+}
+
+pub fn DockMotion.at(tab_idx: u64) -> DockMotion {
+    DockMotion {
+        travel: mosaic_core.SpringMotion.at(tab_idx.to_f32()),
+        lift: mosaic_core.SpringMotion.at(0.0),
+        jelly: mosaic_core.SpringMotion.at(0.0),
+        tracking: false,
+    }
+}
+
+pub fn DockMotion.step(mut m: DockMotion, target: f32, mode: DockInputMode, dt_raw: f32) {
+    let held = !(mode is .Idle)
+    let dragging = mode is .Dragging
+    let dt = std.f32.min(std.f32.max(dt_raw, 0.001), 0.1)
+    let fl = spring_flight()
+    let tr = spring_track()
+    if m.tracking && !dragging {
+        m.travel.velocity = m.travel.velocity * (tr.response() / fl.response())
+    }
+    m.tracking = dragging
+    let sp = if dragging { tr } else { fl }
+    let inf = spring_inflate()
+    let jel = spring_jelly()
+    let steps = std.f32.clamp(std.f32.ceil(dt * 240.0), 1.0, 256.0).to_u32()
+    let h = dt / steps.to_f32()
+    for _ in 0..steps {
+        let distance = m.travel.value - target
+        let speed = m.travel.velocity * sp.response() / std.f32.TAU
+        let energy = std.f32.sqrt(distance * distance + speed * speed)
+        let raised = held || energy > 0.065
+        m.lift.step(inf, if raised { 1.0 } else { 0.0 }, h)
+
+        let before = std.f32.min(std.f32.abs(m.travel.velocity) * 0.013, 0.25)
+        m.travel.step(sp, target, h)
+        let after = std.f32.min(std.f32.abs(m.travel.velocity) * 0.013, 0.25)
+        let braking = std.f32.max(before - after, 0.0) / h
+        m.jelly.step(jel, after - 0.033 * braking, h)
+    }
+}
+
+pub fn DockMotion.pill_between(m: DockMotion, slot_w: f32, rest: mosaic_core.Size, raised: mosaic_core.Size) -> PillPose {
+    let lift = std.f32.clamp(m.lift.value, 0.0, 1.0)
+    let s = std.f32.clamp(m.jelly.value, -0.07, 0.32)
+    let base_w = std.f32.lerp(rest.width, raised.width, lift)
+    let base_h = std.f32.lerp(rest.height, raised.height, lift)
+    let width = base_w * (1.0 + s)
+    let height = base_h / (1.0 + 0.72 * s)
+    let pull = slot_w * std.f32.max(s, 0.0) * 0.35 * std.f32.clamp(m.travel.velocity / 12.0, -1.0, 1.0)
+    let x = (m.travel.value - TAB_LAST * 0.5) * slot_w + pull
+    let limit = std.f32.max(TAB_LAST * 0.5 * slot_w + 18.0 - (width - slot_w) * 0.5, 0.0)
+    PillPose {
+        offset_x: std.f32.clamp(x, -limit, limit),
+        offset_y: 0.0,
+        width,
+        height,
+        lift,
+    }
+}
+
+/// Complete interactive state for the floating navigation dock and search orb.
+pub struct DockController {
+    pub selected: u64
+    pub bar_width: f32
+    pub motion: DockMotion
+    pub press_active: bool
+    pub press_start_x: f32
+    pub press_x: f32
+    pub press_y: f32
+    pub dragging: bool
+    pub bar_expansion: mosaic_core.SpringMotion
+    pub bar_off_x: mosaic_core.SpringMotion
+    pub bar_off_y: mosaic_core.SpringMotion
+    pub search_pressed: bool
+    pub search_x: f32
+    pub search_y: f32
+    pub search_expansion: mosaic_core.SpringMotion
+    pub search_off_x: mosaic_core.SpringMotion
+    pub search_off_y: mosaic_core.SpringMotion
+}
+
+pub fn DockController.new(initial_tab: u64) -> DockController {
+    DockController {
+        selected: initial_tab,
+        bar_width: 390.0,
+        motion: DockMotion.at(initial_tab),
+        press_active: false,
+        press_start_x: 0.0,
+        press_x: 0.0,
+        press_y: BAR_HEIGHT * 0.5,
+        dragging: false,
+        bar_expansion: mosaic_core.SpringMotion.at(0.0),
+        bar_off_x: mosaic_core.SpringMotion.at(0.0),
+        bar_off_y: mosaic_core.SpringMotion.at(0.0),
+        search_pressed: false,
+        search_x: BAR_HEIGHT * 0.5,
+        search_y: BAR_HEIGHT * 0.5,
+        search_expansion: mosaic_core.SpringMotion.at(0.0),
+        search_off_x: mosaic_core.SpringMotion.at(0.0),
+        search_off_y: mosaic_core.SpringMotion.at(0.0),
+    }
+}
+
+pub fn DockController.target_pos(d: DockController) -> f32 {
+    if d.press_active {
+        rubber_band(tab_pos_from_x(d.press_x, slot_width(d.bar_width)))
+    } else {
+        d.selected.to_f32()
+    }
+}
+
+pub fn DockController.pointer_down_bar(mut d: DockController, local_x: f32, local_y: f32) {
+    d.press_active = true
+    d.press_start_x = local_x
+    d.press_x = local_x
+    d.press_y = local_y
+    d.dragging = false
+}
+
+pub fn DockController.pointer_move_bar(mut d: DockController, local_x: f32, local_y: f32) {
+    if !d.press_active { return }
+    d.press_x = local_x
+    d.press_y = local_y
+    if std.f32.abs(local_x - d.press_start_x) >= 4.0 {
+        d.dragging = true
+    }
+}
+
+pub fn DockController.pointer_up_bar(mut d: DockController, local_x: f32) -> bool {
+    if !d.press_active { return false }
+    d.press_active = false
+    d.dragging = false
+    let next = nearest_tab(tab_pos_from_x(local_x, slot_width(d.bar_width)))
+    let changed = next != d.selected
+    d.selected = next
+    changed
+}
+
+pub fn DockController.pointer_down_search(mut d: DockController, local_x: f32, local_y: f32) {
+    d.search_pressed = true
+    d.search_x = local_x
+    d.search_y = local_y
+}
+
+pub fn DockController.pointer_move_search(mut d: DockController, local_x: f32, local_y: f32) {
+    if !d.search_pressed { return }
+    d.search_x = local_x
+    d.search_y = local_y
+}
+
+pub fn DockController.pointer_up_search(mut d: DockController) {
+    d.search_pressed = false
+}
+
+pub fn DockController.step(mut d: DockController, bar_width: f32, dt: f32) {
+    d.bar_width = std.f32.max(bar_width, 160.0)
+    let target = d.target_pos()
+    let mode: DockInputMode = if d.dragging {
+        .Dragging
+    } else if d.press_active {
+        .Held
+    } else {
+        .Idle
+    }
+    d.motion.step(target, mode, dt)
+
+    let in_flight = std.f32.abs(d.motion.travel.value - target) > 0.08
+    let want_exp: f32 = if d.press_active || in_flight { 1.0 } else { 0.0 }
+    let half = d.bar_width * 0.5
+    let goal_ox = if d.press_active { 3.0 * std.f32.clamp((d.press_x - half) / half, -1.0, 1.0) } else { 0.0 }
+    let goal_oy = if d.press_active { 2.0 * approx_tanh((d.press_y - BAR_HEIGHT * 0.5) / 32.0) } else { 0.0 }
+    d.bar_expansion.step(if want_exp > 0.0 { spring_expand() } else { spring_return() }, want_exp, dt)
+    d.bar_off_x.step(spring_follow(), goal_ox, dt)
+    d.bar_off_y.step(spring_follow(), goal_oy, dt)
+
+    let s_exp: f32 = if d.search_pressed { 1.0 } else { 0.0 }
+    let shalf = BAR_HEIGHT * 0.5
+    let s_ox = if d.search_pressed { 3.5 * approx_tanh((d.search_x - shalf) / shalf) } else { 0.0 }
+    let s_oy = if d.search_pressed { 3.0 * approx_tanh((d.search_y - shalf) / shalf) } else { 0.0 }
+    d.search_expansion.step(if s_exp > 0.0 { spring_expand() } else { spring_return() }, s_exp, dt)
+    d.search_off_x.step(spring_follow(), s_ox, dt)
+    d.search_off_y.step(spring_follow(), s_oy, dt)
+}
+
+/// Paints the entire floating navigation dock + search orb into `scene`.
+pub fn DockController.paint(
+    d: DockController,
+    bar_rect: mosaic_core.Rect,
+    search_rect: mosaic_core.Rect,
+    pal: LiquidPalette,
+    dark_t: f32,
+    lens_bezel: f32,
+    lens_thickness: f32,
+    mut text_eng: mosaic_text.TextEngine,
+    scale: f32,
+    mut scene: mosaic_render.Scene,
+) needs { mosaic_text.TextSys } {
+    let bar_exp = std.f32.clamp(d.bar_expansion.value, 0.0, 1.0)
+    let bar_scale = REST_SCALE + bar_exp * (1.0 - REST_SCALE)
+    let span_w = bar_rect.width * bar_scale
+    let span_h = BAR_HEIGHT * bar_scale
+    let bar_cx = bar_rect.x + bar_rect.width * 0.5 + d.bar_off_x.value
+    let bar_cy = bar_rect.y + bar_rect.height * 0.5 + d.bar_off_y.value
+    let vessel_rect = mosaic_core.Rect.from_center_half(
+        mosaic_core.Point.new(bar_cx, bar_cy),
+        span_w * 0.5,
+        span_h * 0.5,
+    )
+    let vessel_radii = mosaic_render.CornerRadii.all(span_h * 0.5)
+    let vessel_exps = mosaic_render.CornerExponents.all(2.1)
+
+    // 1. Glass vessel drop shadow + refractive inward-rim backdrop + grazing lights.
+    scene.push_shape(mosaic_render.Shape {
+        rect: vessel_rect,
+        radii: vessel_radii,
+        exps: vessel_exps,
+        shadows: [
+            mosaic_render.Shadow {
+                color: pal.shadow,
+                offset: mosaic_core.Vec2.new(0.0, 10.0),
+                blur: 24.0,
+            },
+        ],
+    })
+    scene.push_backdrop(mosaic_render.BackdropFilter {
+        rect: vessel_rect,
+        radii: vessel_radii,
+        exps: vessel_exps,
+        blur_sigma: 0.55,
+        displacement: .Some(mosaic_render.Displacement {
+            kind: .Inward,
+            amplitude: 21.33,
+            width: 16.67,
+            power: 2.8,
+        }),
+        refraction: .Some(mosaic_render.Refraction {
+            profile: .Dome,
+            bezel: 12.0,
+            thickness: 3.0,
+            index: 1.0001,
+            dispersion: 0.0,
+        }),
+        gloss: 0.0,
+        lights: grazing_lights(dark_t),
+        tint: .Some(pal.glass_chrome),
+    })
+
+    // Subtle blue-grey sheen + radial touch pool under the active touch/pill.
+    let cool_a = std.f32.lerp(0.03 + 0.02 * bar_exp, 0.062 + 0.025 * bar_exp, dark_t)
+    scene.push_shape(mosaic_render.Shape {
+        rect: vessel_rect,
+        radii: vessel_radii,
+        exps: vessel_exps,
+        fill: .Some(.Solid(mosaic_core.Color.from_hex(0x8899b0).with_alpha(cool_a))),
+    })
+
+    let base_slot = slot_width(bar_rect.width)
+    let stride = slot_width(span_w)
+    let rest_sz = mosaic_core.Size.new(stride + 2.0 * (TAB_INSET - REST_INSET), span_h - 2.0 * REST_INSET)
+    let raised_sz = mosaic_core.Size.new(base_slot + LIFT_WIDTH_GAIN, LIFT_HEIGHT)
+    let pill = d.motion.pill_between(stride, rest_sz, raised_sz)
+    let limit = std.f32.max(bar_rect.width * 0.5 + 14.0 - pill.width * 0.5, 0.0)
+    let pill_cx = bar_rect.x + bar_rect.width * 0.5 + std.f32.clamp(pill.offset_x + d.bar_off_x.value, -limit, limit)
+    let pill_cy = bar_rect.y + bar_rect.height * 0.5 + d.bar_off_y.value
+    let pill_rect = mosaic_core.Rect.from_center_half(
+        mosaic_core.Point.new(pill_cx, pill_cy),
+        pill.width * 0.5,
+        pill.height * 0.5,
+    )
+    let pill_radii = mosaic_render.CornerRadii.all(pill.height * 0.5)
+
+    if bar_exp > 0.01 {
+        let glow_x = if d.press_active { bar_rect.x + d.press_x } else { pill_cx }
+        let peak = std.f32.lerp(0.042, 0.024, dark_t) * bar_exp
+        scene.push_shape(mosaic_render.Shape {
+            rect: vessel_rect,
+            radii: vessel_radii,
+            exps: vessel_exps,
+            fill: .Some(.RadialGradient {
+                center: mosaic_core.Point.new(glow_x, bar_cy),
+                radius: mosaic_core.Vec2.new(std.f32.max(span_w, 320.0) * 0.65, 110.0),
+                stops: [
+                    mosaic_render.ColorStop.new(0.0, mosaic_core.Color.from_hex(0xf5f8ff).with_alpha(peak)),
+                    mosaic_render.ColorStop.new(1.0, mosaic_core.COLOR_TRANSPARENT),
+                ],
+            }),
+        })
+    }
+
+    // 2. Resting selection pill (fades out as lens lifts).
+    let lift = pill.lift
+    if lift < 0.995 {
+        scene.push_shape(mosaic_render.Shape {
+            rect: pill_rect,
+            radii: pill_radii,
+            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            fill: .Some(.Solid(pal.glass_selection.with_alpha(pal.glass_selection.a * (1.0 - lift)))),
+        })
+    }
+
+    // 3. Base neutral/active tab icons + labels.
+    let preview = nearest_tab(d.target_pos())
+    let lifted = lift > 0.01
+    for i in 0..TAB_COUNT {
+        let tx = bar_cx + (i.to_f32() - TAB_LAST * 0.5) * stride
+        let ty = bar_cy
+        let col = if !lifted && preview == i { pal.accent } else { pal.text_muted }
+        paint_tab_icon(i, mosaic_core.Point.new(tx, ty - 7.0), 21.0, col, mut scene)
+        let lbl = tab_name(i)
+        let sz = text_eng.measure(lbl, mosaic_text.FontSpec.sans(9.5, 800), scale, 0.0)
+        let _ = text_eng.draw_text(
+            mut scene,
+            lbl,
+            mosaic_core.Point.new(tx - sz.width * 0.5, ty + 8.0),
+            mosaic_text.FontSpec.sans(9.5, 800),
+            .Solid(col),
+            scale,
+            0.0,
+        )
+    }
+
+    // 4. Lifted chromatic refractive Cove glass lens + magnified accent tab faces inside lens!
+    if lifted {
+        scene.push_shape(mosaic_render.Shape {
+            rect: pill_rect,
+            radii: pill_radii,
+            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            shadows: [
+                mosaic_render.Shadow {
+                    color: mosaic_core.COLOR_BLACK.with_alpha(0.30 * lift),
+                    offset: mosaic_core.Vec2.new(0.0, 6.0),
+                    blur: 16.0,
+                },
+            ],
+        })
+        scene.push_backdrop(mosaic_render.BackdropFilter {
+            rect: pill_rect,
+            radii: pill_radii,
+            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            scale: 1.0 + 0.0045 * lens_thickness * lift,
+            blur_sigma: 0.30,
+            displacement: .Some(mosaic_render.Displacement {
+                kind: .Inward,
+                amplitude: 8.0 * lift,
+                width: std.f32.max(lens_bezel * 0.7 * lift, 2.0),
+                power: 2.4,
+            }),
+            refraction: .Some(mosaic_render.Refraction {
+                profile: .Cove,
+                bezel: lens_bezel * lift,
+                thickness: lens_thickness * lift,
+                index: 1.001 + 0.479 * lift,
+                dispersion: 0.78 * lift,
+            }),
+            spectral_aberration: 0.85 * lift,
+            gloss: 0.16 * lift,
+            lights: grazing_lights(dark_t),
+            tint: .Some(pal.glass_lens),
+            border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.36 * lift), 1.0)),
+        })
+
+        // Accent-colored tab faces clipped cleanly inside the moving glass capsule.
+        scene.push_clip(mosaic_render.ClipShape {
+            rect: pill_rect,
+            radii: pill_radii,
+            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+        })
+        for i in 0..TAB_COUNT {
+            let tx = bar_cx + (i.to_f32() - TAB_LAST * 0.5) * stride
+            let ty = bar_cy
+            paint_tab_icon(i, mosaic_core.Point.new(tx, ty - 7.0), 22.0, pal.accent, mut scene)
+            let lbl = tab_name(i)
+            let sz = text_eng.measure(lbl, mosaic_text.FontSpec.sans(10.0, 800), scale, 0.0)
+            let _ = text_eng.draw_text(
+                mut scene,
+                lbl,
+                mosaic_core.Point.new(tx - sz.width * 0.5, ty + 8.0),
+                mosaic_text.FontSpec.sans(10.0, 800),
+                .Solid(pal.accent),
+                scale,
+                0.0,
+            )
+        }
+        scene.pop_clip()
+    }
+
+    // 5. Circular Search glass orb (`60x60` expanding on press).
+    let s_energy = std.f32.clamp(d.search_expansion.value, 0.0, 1.0)
+    let s_scale = REST_SCALE + s_energy * 0.14
+    let s_diam = BAR_HEIGHT * s_scale
+    let s_cx = search_rect.x + search_rect.width * 0.5 + d.search_off_x.value
+    let s_cy = search_rect.y + search_rect.height * 0.5 + d.search_off_y.value
+    let orb_rect = mosaic_core.Rect.from_center_half(
+        mosaic_core.Point.new(s_cx, s_cy),
+        s_diam * 0.5,
+        s_diam * 0.5,
+    )
+    let orb_radii = mosaic_render.CornerRadii.all(s_diam * 0.5)
+    let orb_exps = mosaic_render.CornerExponents.all(2.1)
+
+    scene.push_shape(mosaic_render.Shape {
+        rect: orb_rect,
+        radii: orb_radii,
+        exps: orb_exps,
+        shadows: [
+            mosaic_render.Shadow {
+                color: pal.shadow,
+                offset: mosaic_core.Vec2.new(0.0, 10.0),
+                blur: 24.0,
+            },
+        ],
+    })
+    scene.push_backdrop(mosaic_render.BackdropFilter {
+        rect: orb_rect,
+        radii: orb_radii,
+        exps: orb_exps,
+        blur_sigma: 0.55,
+        displacement: .Some(mosaic_render.Displacement {
+            kind: .Inward,
+            amplitude: 18.0,
+            width: 14.0,
+            power: 2.6,
+        }),
+        refraction: .Some(mosaic_render.Refraction {
+            profile: .Dome,
+            bezel: 12.0 + 3.0 * s_energy,
+            thickness: 3.0 + 5.0 * s_energy,
+            index: 1.0001 + 0.38 * s_energy,
+            dispersion: 0.35 * s_energy,
+        }),
+        gloss: 0.08 * s_energy,
+        lights: grazing_lights(dark_t),
+        tint: .Some(pal.glass_chrome),
+    })
+    let orb_cool = std.f32.lerp(0.03 + 0.02 * s_energy, 0.062 + 0.025 * s_energy, dark_t)
+    scene.push_shape(mosaic_render.Shape {
+        rect: orb_rect,
+        radii: orb_radii,
+        exps: orb_exps,
+        fill: .Some(.Solid(mosaic_core.Color.from_hex(0x8899b0).with_alpha(orb_cool))),
+    })
+    if s_energy > 0.01 {
+        let peak = std.f32.lerp(0.052, 0.032, dark_t) * s_energy
+        scene.push_shape(mosaic_render.Shape {
+            rect: orb_rect,
+            radii: orb_radii,
+            exps: orb_exps,
+            fill: .Some(.RadialGradient {
+                center: mosaic_core.Point.new(search_rect.x + d.search_x, search_rect.y + d.search_y),
+                radius: mosaic_core.Vec2.new(s_diam * 0.9, s_diam * 0.9),
+                stops: [
+                    mosaic_render.ColorStop.new(0.0, mosaic_core.Color.from_hex(0xf5f8ff).with_alpha(peak)),
+                    mosaic_render.ColorStop.new(1.0, mosaic_core.COLOR_TRANSPARENT),
+                ],
+            }),
+        })
+    }
+    paint_icon_search(mosaic_core.Point.new(s_cx, s_cy), 24.0 * s_scale, pal.text_primary, mut scene)
+}

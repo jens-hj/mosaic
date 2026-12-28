@@ -1,0 +1,95 @@
+/// Headless unit tests mirroring Rust Mosaic's `examples/liquid-glass` test suite.
+namespace liquid_glass
+
+test "stretch is directional and clamped" {
+    let right = stretch_from_delta(20.0, 1.4, 18.0)
+    let left = stretch_from_delta(-20.0, 1.4, 18.0)
+    assert std.f32.abs(right.extra - 18.0) < 1e-4
+    assert std.f32.abs(left.extra - 18.0) < 1e-4
+    assert right.bias > 0.0
+    assert left.bias < 0.0
+}
+
+test "dock rubber band, coupled springs, and tab dragging converge cleanly" {
+    // Rubber-band resists dragging beyond tab 0 and tab 3.
+    assert rubber_band(-1.0) < 0.0 && rubber_band(-1.0) > -0.25
+    assert rubber_band(4.0) > 3.0 && rubber_band(4.0) < 3.25
+    assert nearest_tab(2.6) == 3
+
+    let dock = DockController.new(0)
+    dock.pointer_down_bar(50.0, 30.0)
+    dock.pointer_move_bar(320.0, 30.0)
+    assert dock.dragging
+    for _ in 0..10 {
+        dock.step(390.0, 1.0 / 60.0)
+    }
+    assert dock.motion.lift.value > 0.5
+    let changed = dock.pointer_up_bar(320.0)
+    assert changed
+    assert dock.selected == 3
+    for _ in 0..120 {
+        dock.step(390.0, 1.0 / 60.0)
+    }
+    assert std.f32.abs(dock.motion.travel.value - 3.0) < 0.05
+    assert dock.motion.lift.value < 0.05
+}
+
+test "liquid toggle taps, drags past midpoint, cancels, and activates from keyboard" {
+    let t1 = LiquidToggleState.new(false)
+    t1.pointer_down(12.0)
+    t1.pointer_up()
+    assert t1.on
+
+    let t2 = LiquidToggleState.new(false)
+    t2.pointer_down(6.0)
+    t2.pointer_move(50.0)
+    t2.pointer_up()
+    assert t2.on
+
+    let t3 = LiquidToggleState.new(false)
+    t3.pointer_down(6.0)
+    t3.pointer_move(14.0)
+    t3.pointer_up()
+    assert !t3.on
+
+    let t4 = LiquidToggleState.new(false)
+    t4.pointer_down(6.0)
+    t4.pointer_move(50.0)
+    t4.cancel()
+    assert !t4.on
+
+    t4.toggle_key()
+    assert t4.on
+}
+
+test "desktop and mobile layouts position cards, theme switch, and dock cleanly and emit lit glass vessels" {
+    let desk = compute_stage_rects(mosaic_core.Size.new(1120.0, 760.0), mosaic_core.EDGES_ZERO)
+    assert desk.wide
+    assert desk.optics_card.x > desk.switch_card.max_x()
+    let dock_w = desk.search_orb.max_x() - desk.dock_bar.x
+    let dock_c = (desk.dock_bar.x + desk.search_orb.max_x()) * 0.5
+    assert dock_w >= 380.0 && dock_w <= 462.0
+    assert std.f32.abs(dock_c - 560.0) < 4.0
+    assert desk.theme_switch.x > 800.0 && desk.theme_switch.max_y() < 120.0
+
+    let mob = compute_stage_rects(mosaic_core.Size.new(390.0, 844.0), mosaic_core.EDGES_ZERO)
+    assert !mob.wide
+    assert mob.optics_card.max_y() < mob.switch_card.y
+    assert mob.dock_bar.x >= 10.0 && mob.search_orb.max_x() <= 382.0 && mob.search_orb.y > 750.0
+
+    // Verify painted glass panels use native bezel lights & backdrop passes.
+    let scene = mosaic_render.Scene.new(dark_palette().clear)
+    paint_ambient_stage(mosaic_core.Size.new(1120.0, 760.0), desk, dark_palette(), mut scene)
+    paint_glass_panel(desk.hero_card, dark_palette(), 1.0, mut scene)
+    paint_glass_panel(desk.optics_card, dark_palette(), 1.0, mut scene)
+    paint_glass_panel(desk.switch_card, dark_palette(), 1.0, mut scene)
+    paint_glass_panel(desk.spec_card, dark_palette(), 1.0, mut scene)
+
+    let lit_vessels: u64 = 0
+    for cmd in scene.commands {
+        if cmd is .Backdrop(bd) && bd.lights.len() >= 2 {
+            lit_vessels = lit_vessels + 1
+        }
+    }
+    assert lit_vessels == 4
+}

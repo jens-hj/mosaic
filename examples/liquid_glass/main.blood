@@ -1,0 +1,903 @@
+/// Apple-inspired Liquid Glass showcase mirroring Rust Mosaic's `examples/liquid-glass`:
+/// - Exact Light & Dark `LiquidPalette` with smooth 320ms Oklab transition + Sun/Moon glass switch
+/// - Viewport-responsive ambient blobs + geometric backdrop strips under the floating dock
+/// - Desktop 2-column bento (`>= 760px`) / Mobile single-column stack (`< 760px`)
+/// - `HeroCard` with dynamic tab copy & live `SpecPill` readouts (`BEZEL`, `THICKNESS`, `IOR 1.48`)
+/// - `OpticsCard` with 2 morphing refractive `LiquidSlider` controls (velocity stretch + Cove lens)
+/// - `SwitchCard` with interactive tap/drag/keyboard `LiquidToggle` (bouncy morphing glass thumb)
+/// - `SurfaceSpecCard` showing live pipeline specs
+/// - Floating coupled-spring `AppBar` navigation dock + circular `Search` glass orb
+namespace liquid_glass
+
+const WIDE_BREAKPOINT: f32 = 760.0
+
+/// Interactive morphing liquid-glass slider (`LiquidSlider` from Rust Mosaic).
+@derive(Copy, Eq)
+pub struct LiquidSliderState {
+    pub value: f32
+    pub pressed: bool
+    pub last_x: f32
+    pub signed_stretch: f32
+    pub active_spring: mosaic_core.SpringMotion
+    pub stretch_spring: mosaic_core.SpringMotion
+}
+
+pub fn LiquidSliderState.new(initial: f32) -> LiquidSliderState {
+    LiquidSliderState {
+        value: std.f32.clamp(initial, 0.0, 1.0),
+        pressed: false,
+        last_x: 0.0,
+        signed_stretch: 0.0,
+        active_spring: mosaic_core.SpringMotion.at(0.0),
+        stretch_spring: mosaic_core.SpringMotion.at(0.0),
+    }
+}
+
+pub fn LiquidSliderState.pointer_down(mut s: LiquidSliderState, rect: mosaic_core.Rect, x: f32) {
+    s.pressed = true
+    s.last_x = x
+    s.signed_stretch = 0.0
+    s.set_from_x(rect, x)
+}
+
+pub fn LiquidSliderState.pointer_move(mut s: LiquidSliderState, rect: mosaic_core.Rect, x: f32) {
+    if !s.pressed { return }
+    let delta = x - s.last_x
+    let st = stretch_from_delta(delta, 1.4, 18.0)
+    let sign = if st.bias >= 0.0 { 1.0 } else { -1.0 }
+    s.signed_stretch = sign * st.extra
+    s.last_x = x
+    s.set_from_x(rect, x)
+}
+
+pub fn LiquidSliderState.pointer_up(mut s: LiquidSliderState) {
+    s.pressed = false
+    s.signed_stretch = 0.0
+}
+
+pub fn LiquidSliderState.set_from_x(mut s: LiquidSliderState, rect: mosaic_core.Rect, x: f32) {
+    let pad = 12.0
+    let usable = std.f32.max(rect.width - pad * 2.0, 1.0)
+    s.value = std.f32.clamp((x - (rect.x + pad)) / usable, 0.0, 1.0)
+}
+
+pub fn LiquidSliderState.step(mut s: LiquidSliderState, dt: f32) {
+    let sp = mosaic_core.Spring.bouncy()
+    s.active_spring.step(sp, if s.pressed { 1.0 } else { 0.0 }, dt)
+    s.stretch_spring.step(sp, s.signed_stretch, dt)
+    if s.pressed {
+        s.signed_stretch = s.signed_stretch * 0.82
+    }
+}
+
+pub fn LiquidSliderState.paint(
+    s: LiquidSliderState,
+    rect: mosaic_core.Rect,
+    pal: LiquidPalette,
+    lens_bezel: f32,
+    lens_thickness: f32,
+    mut scene: mosaic_render.Scene,
+) {
+    let pad = 12.0
+    let cy = rect.y + rect.height * 0.5
+    let track_x = rect.x + pad
+    let track_w = std.f32.max(rect.width - pad * 2.0, 8.0)
+    let track_h = 5.0
+
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(track_x, cy - track_h * 0.5, track_w, track_h),
+        radii: mosaic_render.CornerRadii.all(2.5),
+        fill: .Some(.Solid(pal.track_off)),
+    })
+    let fill_w = std.f32.max(track_w * s.value, 5.0)
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(track_x, cy - track_h * 0.5, fill_w, track_h),
+        radii: mosaic_render.CornerRadii.all(2.5),
+        fill: .Some(.Solid(pal.accent)),
+    })
+
+    let a = std.f32.clamp(s.active_spring.value, 0.0, 1.0)
+    let stretch = std.f32.min(std.f32.abs(s.stretch_spring.value), 18.0)
+    let w = std.f32.lerp(24.0, 44.0 + stretch, a)
+    let h = std.f32.lerp(24.0, 36.0, a)
+    let thumb_cx = track_x + track_w * s.value
+    let thumb_rect = mosaic_core.Rect.from_center_half(mosaic_core.Point.new(thumb_cx, cy), w * 0.5, h * 0.5)
+    let radii = mosaic_render.CornerRadii.all(h * 0.5)
+
+    // Thumb shadow (lifts as thumb inflates).
+    scene.push_shape(mosaic_render.Shape {
+        rect: thumb_rect,
+        radii,
+        shadows: [
+            mosaic_render.Shadow {
+                color: pal.shadow,
+                offset: mosaic_core.Vec2.new(0.0, std.f32.lerp(3.0, 8.0, a)),
+                blur: std.f32.lerp(8.0, 18.0, a),
+            },
+        ],
+    })
+
+    // Morph between crisp opaque thumb at rest and refractive chromatic Cove glass lens when dragged!
+    if a > 0.02 {
+        let bz = std.f32.clamp(lens_bezel * 0.55, 4.0, 17.0) * a
+        let th = std.f32.clamp(lens_thickness * 0.75, 4.0, 22.0) * a
+        scene.push_backdrop(mosaic_render.BackdropFilter {
+            rect: thumb_rect,
+            radii,
+            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            blur_sigma: 0.25,
+            refraction: .Some(mosaic_render.Refraction {
+                profile: .Cove,
+                bezel: bz,
+                thickness: th,
+                index: std.f32.lerp(1.001, 1.48, a),
+                dispersion: 0.65 * a,
+            }),
+            spectral_aberration: 0.75 * a,
+            gloss: 0.14 * a,
+            tint: .Some(mosaic_core.Color.mix_linear(pal.glass_thumb, pal.glass_lens, a)),
+            border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.42 * a), 1.0)),
+        })
+    } else {
+        scene.push_shape(mosaic_render.Shape {
+            rect: thumb_rect,
+            radii,
+            fill: .Some(.Solid(pal.glass_thumb)),
+        })
+    }
+}
+
+/// Interactive tap + horizontal-drag + keyboard morphing `LiquidToggle`.
+@derive(Copy, Eq)
+pub struct LiquidToggleState {
+    pub on: bool
+    pub pressed: bool
+    pub dragged: bool
+    pub start_x: f32
+    pub start_frac: f32
+    pub last_x: f32
+    pub signed_stretch: f32
+    pub pos: mosaic_core.SpringMotion
+    pub active_spring: mosaic_core.SpringMotion
+    pub stretch_spring: mosaic_core.SpringMotion
+}
+
+pub fn LiquidToggleState.new(initial: bool) -> LiquidToggleState {
+    let v = if initial { 1.0 } else { 0.0 }
+    LiquidToggleState {
+        on: initial,
+        pressed: false,
+        dragged: false,
+        start_x: 0.0,
+        start_frac: v,
+        last_x: 0.0,
+        signed_stretch: 0.0,
+        pos: mosaic_core.SpringMotion.at(v),
+        active_spring: mosaic_core.SpringMotion.at(0.0),
+        stretch_spring: mosaic_core.SpringMotion.at(0.0),
+    }
+}
+
+pub fn LiquidToggleState.pointer_down(mut t: LiquidToggleState, local_x: f32) {
+    t.pressed = true
+    t.dragged = false
+    t.start_x = local_x
+    t.start_frac = t.pos.value
+    t.last_x = local_x
+    t.signed_stretch = 0.0
+}
+
+pub fn LiquidToggleState.pointer_move(mut t: LiquidToggleState, local_x: f32) {
+    if !t.pressed { return }
+    let total = local_x - t.start_x
+    if std.f32.abs(total) >= 4.0 {
+        t.dragged = true
+    }
+    if t.dragged {
+        let travel = 24.0
+        t.pos.value = std.f32.clamp(t.start_frac + total / travel, 0.0, 1.0)
+        t.pos.velocity = 0.0
+        let st = stretch_from_delta(local_x - t.last_x, 1.25, 12.0)
+        let sign = if st.bias >= 0.0 { 1.0 } else { -1.0 }
+        t.signed_stretch = sign * st.extra
+    }
+    t.last_x = local_x
+}
+
+pub fn LiquidToggleState.pointer_up(mut t: LiquidToggleState) {
+    if !t.pressed { return }
+    let next = if t.dragged { t.pos.value >= 0.5 } else { !t.on }
+    t.on = next
+    t.pressed = false
+    t.dragged = false
+    t.signed_stretch = 0.0
+}
+
+pub fn LiquidToggleState.cancel(mut t: LiquidToggleState) {
+    t.pressed = false
+    t.dragged = false
+    t.signed_stretch = 0.0
+}
+
+pub fn LiquidToggleState.toggle_key(mut t: LiquidToggleState) {
+    t.on = !t.on
+}
+
+pub fn LiquidToggleState.step(mut t: LiquidToggleState, dt: f32) {
+    let target = if t.on { 1.0 } else { 0.0 }
+    if !t.dragged {
+        t.pos.step(mosaic_core.Spring.bouncy(), target, dt)
+    }
+    let in_flight = std.f32.abs(t.pos.value - target) > 0.004
+    let want_active = if t.pressed || in_flight { 1.0 } else { 0.0 }
+    let sp = mosaic_core.Spring.bouncy()
+    t.active_spring.step(sp, want_active, dt)
+    t.stretch_spring.step(sp, t.signed_stretch, dt)
+    if t.pressed {
+        t.signed_stretch = t.signed_stretch * 0.80
+    }
+}
+
+pub fn LiquidToggleState.paint(
+    t: LiquidToggleState,
+    rect: mosaic_core.Rect,
+    pal: LiquidPalette,
+    mut scene: mosaic_render.Scene,
+) {
+    let p = std.f32.clamp(t.pos.value, 0.0, 1.0)
+    let track_col = mosaic_core.Color.mix_oklab(pal.track_off, pal.accent, p)
+    scene.push_shape(mosaic_render.Shape {
+        rect,
+        radii: mosaic_render.CornerRadii.all(16.0),
+        fill: .Some(.Solid(track_col)),
+    })
+
+    let a = std.f32.clamp(t.active_spring.value, 0.0, 1.0)
+    let extra = std.f32.min(std.f32.abs(t.stretch_spring.value), 12.0)
+    let sign = if t.stretch_spring.value > 0.0 { 1.0 } else if t.stretch_spring.value < 0.0 { -1.0 } else { 0.0 }
+    let w = std.f32.lerp(26.0, 38.0 + extra, a)
+    let h = std.f32.lerp(26.0, 34.0, a)
+    let cx = rect.x + 3.0 + 13.0 + p * 24.0 + sign * extra * 0.5 * a
+    let cy = rect.y + rect.height * 0.5
+    let thumb_rect = mosaic_core.Rect.from_center_half(mosaic_core.Point.new(cx, cy), w * 0.5, h * 0.5)
+    let radii = mosaic_render.CornerRadii.all(h * 0.5)
+
+    scene.push_shape(mosaic_render.Shape {
+        rect: thumb_rect,
+        radii,
+        shadows: [
+            mosaic_render.Shadow {
+                color: pal.shadow,
+                offset: mosaic_core.Vec2.new(0.0, std.f32.lerp(3.0, 8.0, a)),
+                blur: std.f32.lerp(8.0, 18.0, a),
+            },
+        ],
+    })
+
+    if a > 0.02 {
+        scene.push_backdrop(mosaic_render.BackdropFilter {
+            rect: thumb_rect,
+            radii,
+            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            blur_sigma: 0.25,
+            refraction: .Some(mosaic_render.Refraction {
+                profile: .Cove,
+                bezel: 10.5 * a,
+                thickness: 12.0 * a,
+                index: std.f32.lerp(1.001, 1.48, a),
+                dispersion: 0.60 * a,
+            }),
+            spectral_aberration: 0.65 * a,
+            gloss: 0.14 * a,
+            tint: .Some(mosaic_core.Color.mix_linear(pal.glass_thumb, pal.glass_lens, a)),
+            border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.42 * a), 1.0)),
+        })
+    } else {
+        scene.push_shape(mosaic_render.Shape {
+            rect: thumb_rect,
+            radii,
+            fill: .Some(.Solid(pal.glass_thumb)),
+        })
+    }
+}
+
+/// Computed interactive hit rectangles for the current viewport layout (desktop bento or mobile stack).
+@derive(Eq)
+pub struct StageRects {
+    pub wide: bool
+    pub theme_switch: mosaic_core.Rect
+    pub hero_card: mosaic_core.Rect
+    pub optics_card: mosaic_core.Rect
+    pub bezel_slider: mosaic_core.Rect
+    pub thick_slider: mosaic_core.Rect
+    pub switch_card: mosaic_core.Rect
+    pub toggle_rect: mosaic_core.Rect
+    pub spec_card: mosaic_core.Rect
+    pub strip_a: mosaic_core.Rect
+    pub strip_b: mosaic_core.Rect
+    pub dock_bar: mosaic_core.Rect
+    pub search_orb: mosaic_core.Rect
+}
+
+/// Computes exact responsive layout rects matching Rust Mosaic's `examples/liquid-glass` geometry.
+pub fn compute_stage_rects(vp: mosaic_core.Size, safe: mosaic_core.Edges) -> StageRects {
+    let wide = vp.width >= WIDE_BREAKPOINT
+    let pad_h = if wide { 36.0 } else { 20.0 }
+    let pad_t = (if wide { 32.0 } else { 18.0 }) + safe.top
+    let pad_b = (if wide { 22.0 } else { 14.0 }) + safe.bottom
+    let content_w = std.f32.min(std.f32.max(vp.width - pad_h * 2.0 - safe.left - safe.right, 260.0), 980.0)
+    let content_x = (vp.width - content_w) * 0.5
+
+    // Header top-right theme switch (`86x48`).
+    let header_h = if wide { 76.0 } else { 58.0 }
+    let theme_switch = mosaic_core.Rect.new(
+        content_x + content_w - 86.0,
+        pad_t + (header_h - 48.0) * 0.5,
+        86.0,
+        48.0,
+    )
+
+    let cards_y = pad_t + header_h + (if wide { 22.0 } else { 14.0 })
+    let gap = if wide { 20.0 } else { 14.0 }
+
+    let (hero_card, switch_card, optics_card, spec_card) = if wide {
+        let col_w = (content_w - gap) * 0.5
+        let hero = mosaic_core.Rect.new(content_x, cards_y, col_w, 178.0)
+        let sw = mosaic_core.Rect.new(content_x, hero.max_y() + gap, col_w, 124.0)
+        let opt = mosaic_core.Rect.new(content_x + col_w + gap, cards_y, col_w, 186.0)
+        let sp = mosaic_core.Rect.new(content_x + col_w + gap, opt.max_y() + gap, col_w, 168.0)
+        (hero, sw, opt, sp)
+    } else {
+        let hero = mosaic_core.Rect.new(content_x, cards_y, content_w, 134.0)
+        let opt = mosaic_core.Rect.new(content_x, hero.max_y() + gap, content_w, 182.0)
+        let sw = mosaic_core.Rect.new(content_x, opt.max_y() + gap, content_w, 118.0)
+        (hero, sw, opt, mosaic_core.RECT_ZERO)
+    }
+
+    let bezel_slider = mosaic_core.Rect.new(optics_card.x + 20.0, optics_card.y + 42.0, optics_card.width - 40.0, 44.0)
+    let thick_slider = mosaic_core.Rect.new(optics_card.x + 20.0, optics_card.y + 124.0, optics_card.width - 40.0, 44.0)
+    let toggle_rect = mosaic_core.Rect.new(switch_card.max_x() - 20.0 - 56.0, switch_card.y + 24.0, 56.0, 32.0)
+
+    // Bottom backdrop strips behind the floating dock.
+    let (strip_a, strip_b) = if wide {
+        let sw = (content_w - 16.0) * 0.5
+        let sy = vp.height - pad_b - 64.0
+        (
+            mosaic_core.Rect.new(content_x, sy, sw, 64.0),
+            mosaic_core.Rect.new(content_x + sw + 16.0, sy, sw, 64.0),
+        )
+    } else {
+        let sy_b = vp.height - pad_b - 64.0
+        let sy_a = sy_b - 10.0 - 64.0
+        (
+            mosaic_core.Rect.new(content_x, sy_a, content_w, 64.0),
+            mosaic_core.Rect.new(content_x, sy_b, content_w, 64.0),
+        )
+    }
+
+    // Floating dock overlay (`max-width: 460px` centered on desktop, full width on mobile).
+    let dock_pad_h = if wide { 24.0 } else { 14.0 }
+    let dock_total_w = std.f32.min(vp.width - dock_pad_h * 2.0, 460.0)
+    let dock_x = (vp.width - dock_total_w) * 0.5
+    let dock_y = vp.height - pad_b - BAR_HEIGHT
+    let bar_w = std.f32.max(dock_total_w - BAR_HEIGHT - 10.0, 180.0)
+    let dock_bar = mosaic_core.Rect.new(dock_x, dock_y, bar_w, BAR_HEIGHT)
+    let search_orb = mosaic_core.Rect.new(dock_bar.max_x() + 10.0, dock_y, BAR_HEIGHT, BAR_HEIGHT)
+
+    StageRects {
+        wide,
+        theme_switch,
+        hero_card,
+        optics_card,
+        bezel_slider,
+        thick_slider,
+        switch_card,
+        toggle_rect,
+        spec_card,
+        strip_a,
+        strip_b,
+        dock_bar,
+        search_orb,
+    }
+}
+
+priv fn fmt_tenth(v: f32) -> str {
+    let t = std.f32.round(v * 10.0).to_i64()
+    "${t / 10}.${t % 10}"
+}
+
+priv fn hero_kicker(tab: u64) -> str {
+    match tab {
+        0 => "OPTICAL OVERVIEW",
+        1 => "STUDIO CONTROLS",
+        2 => "SURFACE PRESETS",
+        _ => "LIVE MOTION",
+    }
+}
+
+priv fn hero_title(tab: u64) -> str {
+    match tab {
+        0 => "Diffused Rim Glass",
+        1 => "Tactile Chromatic Lenses",
+        2 => "Dual Grazing Specular",
+        _ => "Coupled Spring Optics",
+    }
+}
+
+/// Paints the 4 ambient viewport-responsive blobs + bottom geometric backdrop strips.
+pub fn paint_ambient_stage(
+    vp: mosaic_core.Size,
+    rects: StageRects,
+    pal: LiquidPalette,
+    mut scene: mosaic_render.Scene,
+) {
+    let w = std.f32.max(vp.width, 390.0)
+    let h = std.f32.max(vp.height, 660.0)
+    let wide = rects.wide
+
+    // Blob 1: upper-left warm
+    let b1w = if wide { 460.0 } else { 260.0 }
+    let b1h = if wide { 420.0 } else { 260.0 }
+    let b1x = if wide { -0.05 * w } else { -0.18 * w }
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(b1x, 0.08 * h, b1w, b1h),
+        radii: mosaic_render.CornerRadii.all(if wide { 210.0 } else { 130.0 }),
+        fill: .Some(.Solid(pal.blob_warm)),
+    })
+
+    // Blob 2: upper-right rotated pink
+    let b2w = if wide { 520.0 } else { 290.0 }
+    let b2h = if wide { 380.0 } else { 220.0 }
+    let b2x = if wide { 0.62 * w } else { 0.58 * w }
+    let b2y = if wide { 0.16 * h } else { 0.34 * h }
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(b2x, b2y, b2w, b2h),
+        radii: mosaic_render.CornerRadii.all(if wide { 128.0 } else { 74.0 }),
+        rotation: -0.26,
+        fill: .Some(.Solid(pal.blob_pink)),
+    })
+
+    // Blob 3: lower-left rotated blue
+    let b3w = if wide { 540.0 } else { 280.0 }
+    let b3h = if wide { 360.0 } else { 220.0 }
+    let b3x = if wide { 0.04 * w } else { -0.08 * w }
+    let b3y = if wide { 0.56 * h } else { 0.68 * h }
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(b3x, b3y, b3w, b3h),
+        radii: mosaic_render.CornerRadii.all(if wide { 136.0 } else { 88.0 }),
+        rotation: 0.22,
+        fill: .Some(.Solid(pal.blob_blue)),
+    })
+
+    // Blob 4: lower-right warm
+    let b4w = if wide { 420.0 } else { 220.0 }
+    let b4h = if wide { 320.0 } else { 190.0 }
+    let b4x = if wide { 0.58 * w } else { 0.54 * w }
+    let b4y = if wide { 0.60 * h } else { 0.72 * h }
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(b4x, b4y, b4w, b4h),
+        radii: mosaic_render.CornerRadii.all(if wide { 160.0 } else { 95.0 }),
+        fill: .Some(.Solid(pal.blob_warm)),
+    })
+
+    // Geometric backdrop strips beneath the dock for clear lens warping.
+    paint_backdrop_strip_a(rects.strip_a, pal, mut scene)
+    paint_backdrop_strip_b(rects.strip_b, pal, mut scene)
+}
+
+/// Paints the top-right Sun/Moon Liquid Glass `ThemeSwitch`.
+priv fn paint_theme_switch(
+    rect: mosaic_core.Rect,
+    pal: LiquidPalette,
+    dark_t: f32,
+    press_t: f32,
+    thumb_t: f32,
+    mut scene: mosaic_render.Scene,
+) {
+    let w = std.f32.lerp(78.0, 84.0, press_t)
+    let h = std.f32.lerp(40.0, 48.0, press_t)
+    let cx = rect.x + rect.width * 0.5
+    let cy = rect.y + rect.height * 0.5
+    let pill = mosaic_core.Rect.from_center_half(mosaic_core.Point.new(cx, cy), w * 0.5, h * 0.5)
+    let radii = mosaic_render.CornerRadii.all(h * 0.5)
+    let exps = mosaic_render.CornerExponents.all(2.1)
+
+    scene.push_shape(mosaic_render.Shape {
+        rect: pill,
+        radii,
+        exps,
+        shadows: [
+            mosaic_render.Shadow {
+                color: pal.shadow,
+                offset: mosaic_core.Vec2.new(0.0, 6.0),
+                blur: 16.0,
+            },
+        ],
+    })
+    scene.push_backdrop(mosaic_render.BackdropFilter {
+        rect: pill,
+        radii,
+        exps,
+        blur_sigma: std.f32.lerp(0.6, 0.4, press_t),
+        displacement: .Some(mosaic_render.Displacement {
+            kind: .Inward,
+            amplitude: 14.0,
+            width: 12.0,
+            power: 2.5,
+        }),
+        refraction: .Some(mosaic_render.Refraction {
+            profile: .Dome,
+            bezel: std.f32.lerp(10.0, 12.0, press_t),
+            thickness: std.f32.lerp(2.8, 6.0, press_t),
+            index: std.f32.lerp(1.0001, 1.28, press_t),
+            dispersion: 0.20 * press_t,
+        }),
+        gloss: 0.08 * press_t,
+        lights: grazing_lights(dark_t),
+        tint: .Some(pal.glass_chrome),
+    })
+
+    let inner_x = cx - 39.0
+    let inner_y = cy - 20.0
+    let sel_x = inner_x + std.f32.lerp(2.75, 40.75, std.f32.clamp(thumb_t, 0.0, 1.0))
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(sel_x, inner_y + 2.75, 34.5, 34.5),
+        radii: mosaic_render.CornerRadii.all(17.25),
+        fill: .Some(.Solid(pal.glass_selection)),
+    })
+
+    let is_dark = dark_t >= 0.5
+    paint_icon_sun(mosaic_core.Point.new(inner_x + 20.0, cy), 18.0, if is_dark { pal.text_muted } else { pal.accent }, mut scene)
+    paint_icon_moon(mosaic_core.Point.new(inner_x + 58.0, cy), 18.0, if is_dark { pal.accent } else { pal.text_muted }, mut scene)
+}
+
+priv fn paint_spec_pill(
+    x: f32,
+    y: f32,
+    label: str,
+    val: str,
+    pal: LiquidPalette,
+    mut text_eng: mosaic_text.TextEngine,
+    scale: f32,
+    mut scene: mosaic_render.Scene,
+) -> f32 needs { mosaic_text.TextSys } {
+    let lsz = text_eng.measure(label, mosaic_text.FontSpec.sans(10.0, 800), scale, 0.0)
+    let vsz = text_eng.measure(val, mosaic_text.FontSpec.sans(11.0, 800), scale, 0.0)
+    let pw = lsz.width + vsz.width + 26.0
+    let ph = 26.0
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(x, y, pw, ph),
+        radii: mosaic_render.CornerRadii.all(12.0),
+        fill: .Some(.Solid(pal.backdrop_card)),
+    })
+    let _ = text_eng.draw_text(mut scene, label, mosaic_core.Point.new(x + 10.0, y + 7.0), mosaic_text.FontSpec.sans(10.0, 800), .Solid(pal.text_muted), scale, 0.0)
+    let _ = text_eng.draw_text(mut scene, val, mosaic_core.Point.new(x + 16.0 + lsz.width, y + 6.0), mosaic_text.FontSpec.sans(11.0, 800), .Solid(pal.text_primary), scale, 0.0)
+    pw
+}
+
+priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
+    let args = std.os.args()
+    let n = args.len()
+    for i in 0..n {
+        if args[i] == "--frames" && i + 1 < n {
+            return std.num.parse_u64(args[i + 1]) ?? 0
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        run_liquid_glass()
+    }
+}
+
+priv fn run_liquid_glass() -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+    mosaic_text.TextSys,
+} {
+    let max_frames = parse_max_frames()
+    let rt = try {
+        mosaic_runtime.Runtime.open(
+            c"Mosaic — liquid glass",
+            mosaic_platform.WindowConfig { width: 1120, height: 760, resizable: true },
+        )?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("liquid_glass: failed to start runtime: $e")
+            return 1
+        }
+    }
+
+    let dark = rt.dark_mode
+    let manual_theme = false
+    let dark_anim = mosaic_core.AnimatedF32.at(if dark { 1.0 } else { 0.0 })
+    let theme_pressed = false
+    let theme_press_spring = mosaic_core.SpringMotion.at(0.0)
+    let theme_thumb_spring = mosaic_core.SpringMotion.at(if dark { 1.0 } else { 0.0 })
+
+    let bezel_slider = LiquidSliderState.new(19.0 / 29.0)
+    let thick_slider = LiquidSliderState.new(0.25)
+    let toggle = LiquidToggleState.new(true)
+    let dock = DockController.new(0)
+
+    let active_capture: i32 = 0 // 0=none, 1=theme, 2=bezel, 3=thick, 4=toggle, 5=dock, 6=search
+
+    loop () {
+        if !rt.running { break }
+        if max_frames > 0 && rt.clock.frame_count >= max_frames { break }
+
+        let rects = compute_stage_rects(rt.metrics.logical_size(), rt.metrics.safe_area())
+
+        loop () {
+            let .Some(ev) = rt.poll_event() else { break }
+            match ev {
+                .ThemeChanged { theme } => {
+                    if !manual_theme {
+                        let next_dark = match theme {
+                            .Light => false,
+                            _ => true,
+                        }
+                        if next_dark != dark {
+                            dark = next_dark
+                            dark_anim.set_target(if dark { 1.0 } else { 0.0 }, mosaic_core.Transition.timed(0.32, .EaseInOut))
+                        }
+                    }
+                }
+                .PointerMove { pos } => {
+                    if active_capture == 2 {
+                        bezel_slider.pointer_move(rects.bezel_slider, pos.x)
+                    } else if active_capture == 3 {
+                        thick_slider.pointer_move(rects.thick_slider, pos.x)
+                    } else if active_capture == 4 {
+                        toggle.pointer_move(pos.x - rects.toggle_rect.x)
+                    } else if active_capture == 5 {
+                        dock.pointer_move_bar(pos.x - rects.dock_bar.x, pos.y - rects.dock_bar.y)
+                    } else if active_capture == 6 {
+                        dock.pointer_move_search(pos.x - rects.search_orb.x, pos.y - rects.search_orb.y)
+                    } else {
+                        let over_interactive = rects.theme_switch.contains(pos)
+                            || rects.bezel_slider.contains(pos)
+                            || rects.thick_slider.contains(pos)
+                            || rects.toggle_rect.contains(pos)
+                            || rects.dock_bar.contains(pos)
+                            || rects.search_orb.contains(pos)
+                        rt.set_cursor(if over_interactive { .Pointer } else { .Default })
+                    }
+                }
+                .PointerDown { pos, button } => {
+                    if button == 1 {
+                        if rects.theme_switch.contains(pos) {
+                            active_capture = 1
+                            theme_pressed = true
+                        } else if rects.bezel_slider.contains(pos) {
+                            active_capture = 2
+                            bezel_slider.pointer_down(rects.bezel_slider, pos.x)
+                        } else if rects.thick_slider.contains(pos) {
+                            active_capture = 3
+                            thick_slider.pointer_down(rects.thick_slider, pos.x)
+                        } else if rects.toggle_rect.contains(pos) {
+                            active_capture = 4
+                            toggle.pointer_down(pos.x - rects.toggle_rect.x)
+                        } else if rects.dock_bar.contains(pos) {
+                            active_capture = 5
+                            dock.pointer_down_bar(pos.x - rects.dock_bar.x, pos.y - rects.dock_bar.y)
+                        } else if rects.search_orb.contains(pos) {
+                            active_capture = 6
+                            dock.pointer_down_search(pos.x - rects.search_orb.x, pos.y - rects.search_orb.y)
+                        }
+                    }
+                }
+                .PointerUp { pos, button } => {
+                    if button == 1 {
+                        if active_capture == 1 {
+                            theme_pressed = false
+                            if rects.theme_switch.contains(pos) {
+                                manual_theme = true
+                                dark = !dark
+                                dark_anim.set_target(if dark { 1.0 } else { 0.0 }, mosaic_core.Transition.timed(0.32, .EaseInOut))
+                            }
+                        } else if active_capture == 2 {
+                            bezel_slider.pointer_up()
+                        } else if active_capture == 3 {
+                            thick_slider.pointer_up()
+                        } else if active_capture == 4 {
+                            toggle.pointer_up()
+                        } else if active_capture == 5 {
+                            let _ = dock.pointer_up_bar(pos.x - rects.dock_bar.x)
+                        } else if active_capture == 6 {
+                            dock.pointer_up_search()
+                        }
+                        active_capture = 0
+                    }
+                }
+                .FocusChanged { focused } => {
+                    if !focused {
+                        theme_pressed = false
+                        bezel_slider.pointer_up()
+                        thick_slider.pointer_up()
+                        toggle.cancel()
+                        dock.press_active = false
+                        dock.dragging = false
+                        dock.pointer_up_search()
+                        active_capture = 0
+                    }
+                }
+                .KeyDown { keycode, scancode: _, mods: _, repeat } => {
+                    if keycode == 27 {
+                        rt.running = false
+                    } else if !repeat && (keycode == 32 || keycode == 13) {
+                        toggle.toggle_key()
+                    } else if !repeat && keycode == 116 {
+                        manual_theme = true
+                        dark = !dark
+                        dark_anim.set_target(if dark { 1.0 } else { 0.0 }, mosaic_core.Transition.timed(0.32, .EaseInOut))
+                    } else if !repeat && keycode >= 49 && keycode <= 52 {
+                        dock.selected = (keycode - 49).to_u64()
+                    }
+                }
+                _ => {}
+            }
+            continue()
+        }
+
+        if !rt.running { break }
+
+        let dt = rt.begin_frame()
+        let _ = dark_anim.step(dt)
+        let dark_t = std.f32.clamp(dark_anim.current, 0.0, 1.0)
+        theme_press_spring.step(mosaic_core.Spring.bouncy(), if theme_pressed { 1.0 } else { 0.0 }, dt)
+        theme_thumb_spring.step(mosaic_core.Spring.bouncy(), if dark { 1.0 } else { 0.0 }, dt)
+        bezel_slider.step(dt)
+        thick_slider.step(dt)
+        toggle.step(dt)
+        dock.step(rects.dock_bar.width, dt)
+
+        let pal = mix_palette(light_palette(), dark_palette(), dark_t)
+        let lens_bezel = 6.0 + bezel_slider.value * 29.0
+        let lens_thickness = 4.0 + thick_slider.value * 32.0
+        let scale = rt.metrics.scale
+        let vp = rt.metrics.logical_size()
+
+        let scene = mosaic_render.Scene.new(pal.clear)
+
+        // 1. Ambient blobs + lower backdrop strips.
+        paint_ambient_stage(vp, rects, pal, mut scene)
+
+        // 2. Header (`MOSAIC LAB`, active tab title, subtitle, and Sun/Moon ThemeSwitch).
+        let hdr_x = rects.hero_card.x
+        let hdr_y = rects.theme_switch.y - (if rects.wide { 12.0 } else { 4.0 })
+        let _ = rt.text.draw_text(mut scene, "MOSAIC LAB", mosaic_core.Point.new(hdr_x, hdr_y), mosaic_text.FontSpec.sans(12.0, 800), .Solid(pal.text_muted), scale, 0.0)
+        let _ = rt.text.draw_text(
+            mut scene,
+            tab_name(dock.selected),
+            mosaic_core.Point.new(hdr_x, hdr_y + 18.0),
+            mosaic_text.FontSpec.sans(if rects.wide { 32.0 } else { 28.0 }, 900),
+            .Solid(pal.text_primary),
+            scale,
+            0.0,
+        )
+        if rects.wide {
+            let _ = rt.text.draw_text(
+                mut scene,
+                "Optical refraction, grazing bezel lights, and spring-coupled glass",
+                mosaic_core.Point.new(hdr_x, hdr_y + 58.0),
+                mosaic_text.FontSpec.sans(13.0, 500),
+                .Solid(pal.text_muted),
+                scale,
+                0.0,
+            )
+        }
+        paint_theme_switch(rects.theme_switch, pal, dark_t, std.f32.clamp(theme_press_spring.value, 0.0, 1.0), theme_thumb_spring.value, mut scene)
+
+        // 3. HeroCard (frosted glass vessel + dynamic tab copy + 3 SpecPills on wide).
+        paint_glass_panel(rects.hero_card, pal, dark_t, mut scene)
+        let hc = rects.hero_card
+        let _ = rt.text.draw_text(mut scene, hero_kicker(dock.selected), mosaic_core.Point.new(hc.x + 20.0, hc.y + 18.0), mosaic_text.FontSpec.sans(11.0, 800), .Solid(pal.accent), scale, 0.0)
+        let qsz = rt.text.measure("QUARTIC BEZEL", mosaic_text.FontSpec.sans(11.0, 700), scale, 0.0)
+        let _ = rt.text.draw_text(mut scene, "QUARTIC BEZEL", mosaic_core.Point.new(hc.max_x() - 20.0 - qsz.width, hc.y + 18.0), mosaic_text.FontSpec.sans(11.0, 700), .Solid(pal.text_muted), scale, 0.0)
+        let _ = rt.text.draw_text(
+            mut scene,
+            hero_title(dock.selected),
+            mosaic_core.Point.new(hc.x + 20.0, hc.y + 44.0),
+            mosaic_text.FontSpec.sans(if rects.wide { 24.0 } else { 21.0 }, 900),
+            .Solid(pal.text_primary),
+            scale,
+            hc.width - 40.0,
+        )
+        let _ = rt.text.draw_text(
+            mut scene,
+            "Tune bezel & thickness, then drag the floating dock lens.",
+            mosaic_core.Point.new(hc.x + 20.0, hc.y + 80.0),
+            mosaic_text.FontSpec.sans(13.0, 500),
+            .Solid(pal.text_muted),
+            scale,
+            hc.width - 40.0,
+        )
+        if rects.wide {
+            let px0 = hc.x + 20.0
+            let py = hc.max_y() - 44.0
+            let w1 = paint_spec_pill(px0, py, "BEZEL", "${fmt_tenth(lens_bezel)} px", pal, mut rt.text, scale, mut scene)
+            let w2 = paint_spec_pill(px0 + w1 + 8.0, py, "THICKNESS", "${fmt_tenth(lens_thickness)} px", pal, mut rt.text, scale, mut scene)
+            let _ = paint_spec_pill(px0 + w1 + 8.0 + w2 + 8.0, py, "IOR", "1.48", pal, mut rt.text, scale, mut scene)
+        }
+
+        // 4. OpticsCard (`Lens bezel` & `Lens thickness` morphing LiquidSliders).
+        paint_glass_panel(rects.optics_card, pal, dark_t, mut scene)
+        let oc = rects.optics_card
+        let bz_val_str = "${fmt_tenth(lens_bezel)} px"
+        let th_val_str = "${fmt_tenth(lens_thickness)} px"
+        let _ = rt.text.draw_text(mut scene, "Lens bezel", mosaic_core.Point.new(oc.x + 20.0, oc.y + 18.0), mosaic_text.FontSpec.sans(16.0, 900), .Solid(pal.text_primary), scale, 0.0)
+        let bsz = rt.text.measure(bz_val_str, mosaic_text.FontSpec.sans(15.0, 900), scale, 0.0)
+        let _ = rt.text.draw_text(mut scene, bz_val_str, mosaic_core.Point.new(oc.max_x() - 20.0 - bsz.width, oc.y + 18.0), mosaic_text.FontSpec.sans(15.0, 900), .Solid(pal.accent), scale, 0.0)
+        bezel_slider.paint(rects.bezel_slider, pal, lens_bezel, lens_thickness, mut scene)
+
+        let _ = rt.text.draw_text(mut scene, "Lens thickness", mosaic_core.Point.new(oc.x + 20.0, oc.y + 100.0), mosaic_text.FontSpec.sans(16.0, 900), .Solid(pal.text_primary), scale, 0.0)
+        let tsz = rt.text.measure(th_val_str, mosaic_text.FontSpec.sans(15.0, 900), scale, 0.0)
+        let _ = rt.text.draw_text(mut scene, th_val_str, mosaic_core.Point.new(oc.max_x() - 20.0 - tsz.width, oc.y + 100.0), mosaic_text.FontSpec.sans(15.0, 900), .Solid(pal.accent), scale, 0.0)
+        thick_slider.paint(rects.thick_slider, pal, lens_bezel, lens_thickness, mut scene)
+
+        // 5. SwitchCard (`Liquid switch` + interactive morphing `LiquidToggle`).
+        paint_glass_panel(rects.switch_card, pal, dark_t, mut scene)
+        let sc = rects.switch_card
+        let _ = rt.text.draw_text(mut scene, "Liquid switch", mosaic_core.Point.new(sc.x + 20.0, sc.y + 18.0), mosaic_text.FontSpec.sans(20.0, 900), .Solid(pal.text_primary), scale, 0.0)
+        let _ = rt.text.draw_text(mut scene, "Tap or drag across the track", mosaic_core.Point.new(sc.x + 20.0, sc.y + 48.0), mosaic_text.FontSpec.sans(12.0, 500), .Solid(pal.text_muted), scale, 0.0)
+        let _ = rt.text.draw_text(
+            mut scene,
+            if toggle.on { "FOCUS MODE ON" } else { "FOCUS MODE OFF" },
+            mosaic_core.Point.new(sc.x + 20.0, sc.max_y() - 32.0),
+            mosaic_text.FontSpec.sans(12.0, 800),
+            .Solid(pal.accent),
+            scale,
+            0.0,
+        )
+        toggle.paint(rects.toggle_rect, pal, mut scene)
+
+        // 6. SurfaceSpecCard (desktop wide layout).
+        if rects.wide {
+            paint_glass_panel(rects.spec_card, pal, dark_t, mut scene)
+            let sp = rects.spec_card
+            let _ = rt.text.draw_text(mut scene, "OPTICAL PIPELINE", mosaic_core.Point.new(sp.x + 20.0, sp.y + 18.0), mosaic_text.FontSpec.sans(11.0, 800), .Solid(pal.accent), scale, 0.0)
+            let mode_lbl = if dark { "DARK GLASS" } else { "LIGHT GLASS" }
+            let msz = rt.text.measure(mode_lbl, mosaic_text.FontSpec.sans(11.0, 700), scale, 0.0)
+            let _ = rt.text.draw_text(mut scene, mode_lbl, mosaic_core.Point.new(sp.max_x() - 20.0 - msz.width, sp.y + 18.0), mosaic_text.FontSpec.sans(11.0, 700), .Solid(pal.text_muted), scale, 0.0)
+
+            let row_names = ["Vessel rim", "Edge lighting", "Active lens", "Dispersion"]
+            let active_detail = "${fmt_tenth(lens_bezel)} px bezel · ${fmt_tenth(lens_thickness)} px thickness"
+            let row_vals = [
+                "Quartic dome · inward displacement",
+                "90° / 270° grazing surface lights",
+                active_detail,
+                "Chromatic cove + foreground dome",
+            ]
+            for i in 0..4 {
+                let ry = sp.y + 48.0 + i.to_f32() * 28.0
+                let _ = rt.text.draw_text(mut scene, row_names[i], mosaic_core.Point.new(sp.x + 20.0, ry), mosaic_text.FontSpec.sans(12.0, 800), .Solid(pal.text_muted), scale, 0.0)
+                let dsz = rt.text.measure(row_vals[i], mosaic_text.FontSpec.sans(12.0, 700), scale, 0.0)
+                let _ = rt.text.draw_text(mut scene, row_vals[i], mosaic_core.Point.new(sp.max_x() - 20.0 - dsz.width, ry), mosaic_text.FontSpec.sans(12.0, 700), .Solid(pal.text_primary), scale, 0.0)
+            }
+        }
+
+        // 7. Floating Liquid Glass Navigation Dock + circular Search orb.
+        dock.paint(
+            rects.dock_bar,
+            rects.search_orb,
+            pal,
+            dark_t,
+            lens_bezel,
+            lens_thickness,
+            mut rt.text,
+            scale,
+            mut scene,
+        )
+
+        rt.present(mut scene)
+        continue()
+    }
+
+    mosaic_runtime.Runtime.close(move rt)
+    0
+}

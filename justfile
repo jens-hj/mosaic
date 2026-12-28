@@ -9,6 +9,10 @@ check:
     blood check --all-errors
     blood lint
 
+# Run the Apple-inspired Liquid Glass mirror of Rust Mosaic's `examples/liquid-glass`
+run-liquid-glass *ARGS:
+    blood run liquid_glass.main -- {{ARGS}}
+
 # Run the Liquid Glass Optics Playground demo
 run *ARGS:
     blood run glass_demo.main -- {{ARGS}}
@@ -21,6 +25,7 @@ run-chat *ARGS:
 build:
     mkdir -p build
     blood build glass_demo.main -o build/glass_demo
+    blood build liquid_glass.main -o build/liquid_glass
     blood build chat_demo.main -o build/chat_demo
     blood build mosaic_compile.main -o build/mosaic_compile
 
