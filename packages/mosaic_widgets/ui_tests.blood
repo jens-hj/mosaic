@@ -302,3 +302,43 @@ test "select dropdown, tooltip delay, split pane, reorder list springs, and mult
     eb.select_word_at(13)
     assert eb.selected_str() == "second"
 }
+
+test "UiTree tick syncs animated translate with hit_test and VirtualList Fenwick O(log N)" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style { width: .Px(400.0), height: .Px(200.0) })
+    ui.set_hit_testable(root, true)
+    let box = ui.button(
+        mosaic_layout.Style { width: .Px(60.0), height: .Px(40.0) },
+        Visual {
+            fill: .Some(.Solid(mosaic_core.COLOR_WHITE)),
+        },
+    )
+    ui.set_transition(box, ElementTransition.all(mosaic_core.Transition.timed(0.10, .Linear)))
+    ui.set_children(root, [box])
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 200.0))
+    assert ui.hit_test(root, mosaic_core.Point.new(20.0, 20.0)) == .Some(box)
+
+    // Animate translate by +120px on X; once settled, hit_test must match the new painted position!
+    ui.set_style(box, mosaic_layout.Style {
+        width: .Px(60.0),
+        height: .Px(40.0),
+        translate: mosaic_core.Vec2.new(120.0, 0.0),
+    })
+    for _ in 0..10 {
+        let _ = ui.tick(0.02)
+    }
+    assert ui.hit_test(root, mosaic_core.Point.new(20.0, 20.0)) == .Some(root)
+    assert ui.hit_test(root, mosaic_core.Point.new(140.0, 20.0)) == .Some(box)
+
+    // Fenwick-indexed VirtualList exact variable-height sums across 10,000 rows.
+    let vl = VirtualList.new(10000, 30.0, 0.0)
+    vl.set_measured_height(3, 80.0)    // +50
+    vl.set_measured_height(500, 10.0)  // -20
+    vl.set_measured_height(9999, 90.0) // +60
+    assert std.f32.abs(vl.row_y(3) - 90.0) < 1e-3
+    assert std.f32.abs(vl.row_y(4) - 170.0) < 1e-3
+    assert std.f32.abs(vl.row_y(501) - (501.0 * 30.0 + 30.0)) < 1e-2
+    assert std.f32.abs(vl.total_height() - (10000.0 * 30.0 + 90.0)) < 1e-1
+    let (vstart, vend) = vl.visible_range(15030.0, 300.0, 4)
+    assert vstart <= 501 && vend > 505
+}

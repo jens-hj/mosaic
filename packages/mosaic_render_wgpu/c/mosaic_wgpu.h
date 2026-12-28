@@ -79,6 +79,17 @@ typedef struct MosaicTextureUploadHeaderGpu {
     uint32_t pad;
 } MosaicTextureUploadHeaderGpu;
 
+typedef struct MosaicMaskOpGpu {
+    float bounds[4];
+    float uv[4];
+    float mask_bounds[4];
+    float params[4];
+    float color[4];
+    uint64_t image_key;
+    uint32_t composite; /* 0=Add, 1=Subtract, 2=Intersect */
+    uint32_t flags;     /* bit 0 = inverted */
+} MosaicMaskOpGpu;
+
 typedef struct MosaicLayerCompositeGpu {
     float opacity_min[4];
     float max_origin[4];
@@ -89,6 +100,7 @@ typedef struct MosaicLayerCompositeGpu {
     float mask_bounds[4];
     float mask_params[4];
     float mask_color[4];
+    uint32_t mask_range[4]; /* (mask_op_start, mask_op_count, 0, 0) */
 } MosaicLayerCompositeGpu;
 
 typedef struct MosaicFrameTimings {
@@ -179,6 +191,9 @@ typedef struct MosaicFrameDesc {
     const MosaicLayerCompositeGpu *layers;
     uint32_t layer_count;
 
+    const MosaicMaskOpGpu *mask_ops;
+    uint32_t mask_op_count;
+
     const MosaicPaintLayerGpu *paint_layers;
     uint32_t paint_layer_count;
 
@@ -206,6 +221,10 @@ uint64_t mosaic_wgpu_create_for_surface(
     const char *backdrop_adjacent_wgsl,
     const char *layer_wgsl,
     const char *analytic_layer_wgsl,
+    const char *mask_paint_wgsl,
+    const char *mask_image_wgsl,
+    const char *mask_combine_wgsl,
+    const char *masked_layer_wgsl,
     const char *blit_wgsl
 );
 
@@ -223,6 +242,10 @@ uint64_t mosaic_wgpu_create_from_device(
     const char *backdrop_adjacent_wgsl,
     const char *layer_wgsl,
     const char *analytic_layer_wgsl,
+    const char *mask_paint_wgsl,
+    const char *mask_image_wgsl,
+    const char *mask_combine_wgsl,
+    const char *masked_layer_wgsl,
     const char *blit_wgsl
 );
 
@@ -260,6 +283,8 @@ int32_t mosaic_wgpu_render_surface(
     uint32_t image_upload_pixel_len,
     const MosaicLayerCompositeGpu *layers,
     uint32_t layer_count,
+    const MosaicMaskOpGpu *mask_ops,
+    uint32_t mask_op_count,
     const MosaicPaintLayerGpu *paint_layers,
     uint32_t paint_layer_count,
     const MosaicPaintStopGpu *paint_stops,
@@ -301,6 +326,8 @@ int32_t mosaic_wgpu_encode_into(
     uint32_t image_upload_pixel_len,
     const MosaicLayerCompositeGpu *layers,
     uint32_t layer_count,
+    const MosaicMaskOpGpu *mask_ops,
+    uint32_t mask_op_count,
     const MosaicPaintLayerGpu *paint_layers,
     uint32_t paint_layer_count,
     const MosaicPaintStopGpu *paint_stops,

@@ -300,18 +300,28 @@ pub fn TextEngine.shape(
     }
 
     let decs: Vec<mosaic_core.Rect> = []
-    if !(spec.decoration is .None) && metrics.width > 0.0 {
+    if !(spec.decoration is .None) && !glyphs.is_empty() {
         let thickness = std.f32.max(spec.size * 0.075, 1.0)
         let lines = std.num.max(metrics.line_count, 1)
         let step = if metrics.line_step > 0.0 { metrics.line_step } else { spec.size * spec.line_height }
         let asc = if metrics.ascent > 0.0 { metrics.ascent } else { spec.size * 0.8 }
-        for li in 0..lines {
+        let min_x: Vec<f32> = Vec.filled(lines.to_u64(), 1e9)
+        let max_x: Vec<f32> = Vec.filled(lines.to_u64(), -1e9)
+        for pg in glyphs {
+            let cy = pg.rect.y + pg.rect.height * 0.5
+            let li = std.f32.clamp(std.f32.floor(cy / std.f32.max(step, 1.0)), 0.0, (lines - 1).to_f32()).to_u64()
+            if pg.rect.x < min_x[li] { min_x[li] = pg.rect.x }
+            if pg.rect.max_x() > max_x[li] { max_x[li] = pg.rect.max_x() }
+        }
+        for li in 0..lines.to_u64() {
+            if max_x[li] <= min_x[li] { continue }
+            let lw = max_x[li] - min_x[li]
             let base_y = li.to_f32() * step + asc
             if spec.decoration is .Underline || spec.decoration is .Both {
-                decs.push(mosaic_core.Rect.new(0.0, base_y + thickness * 1.4, metrics.width, thickness))
+                decs.push(mosaic_core.Rect.new(min_x[li], base_y + thickness * 1.4, lw, thickness))
             }
             if spec.decoration is .Strikethrough || spec.decoration is .Both {
-                decs.push(mosaic_core.Rect.new(0.0, base_y - asc * 0.34, metrics.width, thickness))
+                decs.push(mosaic_core.Rect.new(min_x[li], base_y - asc * 0.34, lw, thickness))
             }
         }
     }
@@ -420,7 +430,17 @@ pub fn TextEngine.draw_rich_text(
     t.draw_rich_text_wrapped(mut scene, spans, origin, scale, 0.0, .Left)
 }
 
-/// Shapes and wraps multi-span rich text paragraphs within `max_width` (`<= 0` for single line).
+priv struct PlacedRichChunk {
+    line_idx: u64
+    x: f32
+    y: f32
+    paint: mosaic_render.Paint
+    glyphs: Vec<mosaic_render.PositionedGlyph>
+    decs: Vec<mosaic_core.Rect>
+}
+
+/// Shapes and wraps multi-span rich text paragraphs within `max_width` (`<= 0` for single line),
+/// respecting explicit `'\n'` breaks, per-span decorations, and `TextAlign`.
 pub fn TextEngine.draw_rich_text_wrapped(
     mut t: TextEngine,
     mut scene: mosaic_render.Scene,
@@ -430,50 +450,95 @@ pub fn TextEngine.draw_rich_text_wrapped(
     max_width: f32,
     align: TextAlign,
 ) -> mosaic_core.Size needs { TextSys } {
+    let placed: Vec<PlacedRichChunk> = []
+    let line_widths: Vec<f32> = [0.0]
+    let line_heights: Vec<f32> = [0.0]
+    let cur_line: u64 = 0
     let cursor_x: f32 = 0.0
     let cursor_y: f32 = 0.0
     let line_h: f32 = 0.0
-    let max_line_w: f32 = 0.0
 
     for sp in spans {
-        let words = sp.text.split(" ")
-        let nw = words.len()
-        for wi in 0..nw {
-            let chunk = words[wi].clone()
-            if wi + 1 < nw {
-                chunk.push(" ")
-            }
-            if chunk.is_empty() {
-                continue
-            }
-            let shaped = t.shape(chunk, sp.spec, scale, 0.0)
-            t.flush_uploads(mut scene)
-            if max_width > 0.0 && cursor_x > 0.0 && cursor_x + shaped.size.width > max_width {
-                max_line_w = std.f32.max(max_line_w, cursor_x)
+        let hard_lines = sp.text.split("\n")
+        let nh = hard_lines.len()
+        for hi in 0..nh {
+            if hi > 0 {
+                line_widths[cur_line] = cursor_x
+                let adv = std.f32.max(line_h, sp.spec.size * sp.spec.line_height)
+                line_heights[cur_line] = adv
                 cursor_x = 0.0
-                cursor_y = cursor_y + std.f32.max(line_h, sp.spec.size * sp.spec.line_height)
+                cursor_y = cursor_y + adv
                 line_h = 0.0
+                cur_line = cur_line + 1
+                line_widths.push(0.0)
+                line_heights.push(0.0)
             }
-            let ox = origin.x + cursor_x
-            let oy = origin.y + cursor_y
-            for dr in shaped.decoration_rects {
-                scene.push_shape(mosaic_render.Shape {
-                    rect: mosaic_core.Rect.new(ox + dr.x, oy + dr.y, dr.width, dr.height),
-                    fill: .Some(sp.paint.clone()),
+            let seg = hard_lines[hi]
+            if seg.is_empty() { continue }
+            let words = seg.split(" ")
+            let nw = words.len()
+            for wi in 0..nw {
+                let chunk = words[wi].clone()
+                if wi + 1 < nw { chunk.push(" ") }
+                if chunk.is_empty() { continue }
+                let shaped = t.shape(chunk, sp.spec, scale, 0.0)
+                t.flush_uploads(mut scene)
+                if max_width > 0.0 && cursor_x > 0.0 && cursor_x + shaped.size.width > max_width {
+                    line_widths[cur_line] = cursor_x
+                    let adv = std.f32.max(line_h, sp.spec.size * sp.spec.line_height)
+                    line_heights[cur_line] = adv
+                    cursor_x = 0.0
+                    cursor_y = cursor_y + adv
+                    line_h = 0.0
+                    cur_line = cur_line + 1
+                    line_widths.push(0.0)
+                    line_heights.push(0.0)
+                }
+                placed.push(PlacedRichChunk {
+                    line_idx: cur_line,
+                    x: cursor_x,
+                    y: cursor_y,
+                    paint: sp.paint.clone(),
+                    glyphs: move shaped.glyphs,
+                    decs: move shaped.decoration_rects,
                 })
+                cursor_x = cursor_x + shaped.size.width
+                line_h = std.f32.max(line_h, shaped.size.height)
             }
-            scene.push_text(mosaic_render.TextRun {
-                origin: mosaic_core.Point.new(ox, oy),
-                paint: sp.paint.clone(),
-                rotation: 0.0,
-                glyphs: move shaped.glyphs,
-            })
-            cursor_x = cursor_x + shaped.size.width
-            line_h = std.f32.max(line_h, shaped.size.height)
         }
     }
-    max_line_w = std.f32.max(max_line_w, cursor_x)
-    let _ = align
+    line_widths[cur_line] = cursor_x
+    line_heights[cur_line] = line_h
+
+    let max_line_w: f32 = 0.0
+    for lw in line_widths {
+        if lw > max_line_w { max_line_w = lw }
+    }
+    let box_w = if max_width > 0.0 { max_width } else { max_line_w }
+
+    for ch in move placed {
+        let lw = line_widths[ch.line_idx]
+        let dx: f32 = match align {
+            .Left => 0.0,
+            .Center => std.f32.max((box_w - lw) * 0.5, 0.0),
+            .Right => std.f32.max(box_w - lw, 0.0),
+        }
+        let ox = origin.x + ch.x + dx
+        let oy = origin.y + ch.y
+        for dr in ch.decs {
+            scene.push_shape(mosaic_render.Shape {
+                rect: mosaic_core.Rect.new(ox + dr.x, oy + dr.y, dr.width, dr.height),
+                fill: .Some(ch.paint.clone()),
+            })
+        }
+        scene.push_text(mosaic_render.TextRun {
+            origin: mosaic_core.Point.new(ox, oy),
+            paint: move ch.paint,
+            rotation: 0.0,
+            glyphs: move ch.glyphs,
+        })
+    }
+
     mosaic_core.Size.new(max_line_w, cursor_y + line_h)
 }
 

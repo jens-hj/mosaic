@@ -63,6 +63,32 @@ test "shapes and measures system sans font with glyph uploads cached" {
         assert ell.line_count == 1
         assert ell.size.width <= 92.0
 
+        // Per-line decoration_rects must match actual glyph bounds, not full max_width.
+        let ul_short = eng.shape(
+            "Hi",
+            FontSpec { size: 16.0, decoration: .Underline },
+            1.0,
+            400.0,
+        )
+        assert ul_short.decoration_rects.len() == 1
+        assert ul_short.decoration_rects[0].width < 60.0
+
+        // Rich text wrapping honors explicit `\n` and `TextAlign.Right`.
+        let rscene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        let spans: Vec<RichSpan> = [
+            RichSpan { text: "Line1\nHi", spec: FontSpec { size: 16.0, align: .Right }, paint: .Solid(mosaic_core.COLOR_WHITE) },
+        ]
+        let rsz = eng.draw_rich_text_wrapped(mut rscene, spans, mosaic_core.Point.new(0.0, 0.0), 1.0, 300.0, .Right)
+        assert rsz.height >= 30.0
+        assert rscene.commands.len() >= 2
+        if rscene.commands[0] is .Text(run0) && rscene.commands[1] is .Text(run1) {
+            assert run0.origin.x > 200.0
+            assert run1.origin.x > 220.0
+            assert run1.origin.y > run0.origin.y + 12.0
+        } else {
+            assert false
+        }
+
         TextEngine.close(move eng)
     }
 }

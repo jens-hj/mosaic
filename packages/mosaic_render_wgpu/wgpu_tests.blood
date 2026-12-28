@@ -308,3 +308,62 @@ test "dynamic WGSL synthesis, analytic mask layer, and dynamic backdrop requests
     assert flat.dynamic_backdrops[0].backdrop_idx == 0
     assert flat.dynamic_backdrops[0].key_hash != 0
 }
+
+test "all 15 WGSL shaders wired: solid_box fast paths and multi-mask + image-mask ops" {
+    let sh = shape_shader_source()
+    assert sh.contains("fn fs_solid_box")
+    assert sh.contains("fn fs_box")
+
+    let mp = mask_paint_shader_source()
+    assert mp.contains("@group(1) @binding(0)") && !mp.contains("PAINT_GROUP")
+    assert mask_image_shader_source().contains("var image_tex")
+    assert mask_combine_shader_source().contains("var source_tex")
+    assert masked_layer_shader_source().contains("var mask_tex")
+
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    // Sharp solid box -> variant 1 (fs_solid_box)
+    scene.push_shape(mosaic_render.Shape.rect_solid(
+        mosaic_core.Rect.new(0.0, 0.0, 40.0, 40.0),
+        mosaic_core.COLOR_WHITE,
+    ))
+    // Rounded box -> variant 2 (fs_box)
+    scene.push_shape(mosaic_render.Shape.squircle(
+        mosaic_core.Rect.new(50.0, 0.0, 40.0, 40.0),
+        10.0,
+        .Solid(mosaic_core.COLOR_WHITE),
+    ))
+    // Ellipse -> variant 0 (fs_main)
+    scene.push_shape(mosaic_render.Shape.ellipse(
+        mosaic_core.Rect.new(100.0, 0.0, 40.0, 40.0),
+        .Solid(mosaic_core.COLOR_WHITE),
+    ))
+    // Multi-mask layer (paint Add + image Subtract) -> mask_ops & mask_range
+    scene.push_layer(mosaic_render.LayerDesc {
+        opacity: 0.9,
+        bounds: .Some(mosaic_core.Rect.new(0.0, 0.0, 200.0, 200.0)),
+        masks: [
+            mosaic_render.MaskSpec {
+                paint: .Solid(mosaic_core.COLOR_WHITE),
+                bounds: mosaic_core.Rect.new(0.0, 0.0, 200.0, 200.0),
+                composite: .Add,
+            },
+            mosaic_render.MaskSpec {
+                bounds: mosaic_core.Rect.new(50.0, 50.0, 80.0, 80.0),
+                image_key: 77,
+                composite: .Subtract,
+            },
+        ],
+    })
+    scene.pop_layer()
+
+    let flat = FlattenedScene.new()
+    flat.flatten(scene)
+    assert flat.batches[0].kind == 0 && flat.batches[0].pad == 1
+    assert flat.batches[1].kind == 0 && flat.batches[1].pad == 2
+    assert flat.batches[2].kind == 0 && flat.batches[2].pad == 0
+    assert flat.layers.len() == 1
+    assert flat.layers[0].mask_range[0] == 0 && flat.layers[0].mask_range[1] == 2
+    assert flat.mask_ops.len() == 2
+    assert flat.mask_ops[0].image_key == 0 && flat.mask_ops[0].composite == 0
+    assert flat.mask_ops[1].image_key == 77 && flat.mask_ops[1].composite == 1
+}

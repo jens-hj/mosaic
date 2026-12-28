@@ -600,23 +600,29 @@ pub enum MaskComposite {
     Intersect
 }
 
-/// One paint mask applied to an isolated layer (`analytic_layer.wgsl` / `mask_paint.wgsl`).
+/// One paint or image mask applied to an isolated layer (`analytic_layer.wgsl` or `mask_paint`/`mask_image` + `mask_combine` + `masked_layer`).
 @derive(Eq)
 pub struct MaskSpec {
-    pub paint: Paint
+    pub paint: Paint = .Solid(mosaic_core.COLOR_WHITE)
     pub bounds: mosaic_core.Rect
+    /// Nonzero cached image texture key switches this mask from paint sampling to `mask_image.wgsl`.
+    pub image_key: u64 = 0
+    /// Normalized UV sub-rect when `image_key != 0`.
+    pub image_uv: mosaic_core.Rect = mosaic_core.Rect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
     pub mode: MaskMode = .Alpha
     pub composite: MaskComposite = .Add
     pub opacity: f32 = 1.0
     pub inverted: bool = false
 }
 
-/// Offscreen isolation group composited back onto its parent at `opacity` with optional masks.
+/// Offscreen isolation group composited back onto its parent at `opacity` with optional single or stacked masks.
 @derive(Eq)
 pub struct LayerDesc {
     pub opacity: f32 = 1.0
     pub bounds: Option<mosaic_core.Rect> = .None
     pub mask: Option<MaskSpec> = .None
+    /// Stacked multi-mask list composited via `mask_paint`/`mask_image` + `mask_combine` + `masked_layer`.
+    pub masks: Vec<MaskSpec> = []
 }
 
 /// Retained draw command in painter order.

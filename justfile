@@ -4,8 +4,9 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 test:
     blood test
 
-# Typecheck and lint the entire workspace
+# Typecheck, lint, and verify WGSL shader sync across the entire workspace
 check:
+    python3 scripts/sync-shaders.py --check
     blood check --all-errors
     blood lint
 

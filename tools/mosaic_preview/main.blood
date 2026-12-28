@@ -77,12 +77,32 @@ priv fn run_preview() -> u8 needs {
     }
 
     let poll_accum = 0.0
+    let first_frame = true
     loop () {
         if !rt.running { break }
-        let ev_opt = rt.poll_event()
+        let ev_opt = if first_frame || rt.needs_redraw || rt.ui.is_dirty() {
+            first_frame = false
+            rt.poll_event()
+        } else {
+            let waited = mosaic_platform.wait_event(200)
+            if waited is .Some(e) {
+                if e is .Quit { rt.running = false }
+            }
+            waited
+        }
         loop () {
             let .Some(ev) = ev_opt else { break }
             match ev {
+                .Quit => { rt.running = false }
+                .Resized { logical, physical_width, physical_height, scale } => {
+                    rt.metrics.logical_width = logical.width
+                    rt.metrics.logical_height = logical.height
+                    rt.metrics.physical_width = physical_width
+                    rt.metrics.physical_height = physical_height
+                    rt.metrics.scale = scale
+                    rt.renderer.resize(physical_width, physical_height)
+                    rt.needs_redraw = true
+                }
                 .PointerMove { pos } => {
                     let _ = rt.ui.dispatch_pointer_move(preview_root, pos)
                     rt.sync_cursor_from_ui()
@@ -104,15 +124,17 @@ priv fn run_preview() -> u8 needs {
         }
         if !rt.running { break }
 
-        let (dt, _) = rt.tick_frame()
+        let (dt, anim_active) = rt.tick_frame()
         poll_accum = poll_accum + dt
-        if poll_accum >= 0.25 {
+        let reloaded = false
+        if poll_accum >= 0.20 {
             poll_accum = 0.0
             if watcher.poll_changed() {
                 if watch_path is .Some(p) {
                     if (try std.sys.Fs.read_text(p)).ok() is .Some(next_src) {
                         source = next_src
                         reload_count = reload_count + 1
+                        reloaded = true
                         rt.ui.remove_element(preview_root)
                         match try mosaic_syntax.parse(source) {
                             .Ok(doc) => {
@@ -132,6 +154,9 @@ priv fn run_preview() -> u8 needs {
                     }
                 }
             }
+        }
+        if !reloaded && !anim_active && !rt.needs_redraw && !rt.ui.is_dirty() && rt.clock.frame_count >= 2 {
+            continue()
         }
 
         let vp = rt.metrics.logical_size()

@@ -35,6 +35,10 @@ pub extern service WgpuSys {
         backdrop_adjacent_wgsl: std.ffi.CStr,
         layer_wgsl: std.ffi.CStr,
         analytic_layer_wgsl: std.ffi.CStr,
+        mask_paint_wgsl: std.ffi.CStr,
+        mask_image_wgsl: std.ffi.CStr,
+        mask_combine_wgsl: std.ffi.CStr,
+        masked_layer_wgsl: std.ffi.CStr,
         blit_wgsl: std.ffi.CStr,
     ) -> u64 = "mosaic_wgpu_create_for_surface"
 
@@ -52,6 +56,10 @@ pub extern service WgpuSys {
         backdrop_adjacent_wgsl: std.ffi.CStr,
         layer_wgsl: std.ffi.CStr,
         analytic_layer_wgsl: std.ffi.CStr,
+        mask_paint_wgsl: std.ffi.CStr,
+        mask_image_wgsl: std.ffi.CStr,
+        mask_combine_wgsl: std.ffi.CStr,
+        masked_layer_wgsl: std.ffi.CStr,
         blit_wgsl: std.ffi.CStr,
     ) -> u64 = "mosaic_wgpu_create_from_device"
 
@@ -88,6 +96,8 @@ pub extern service WgpuSys {
         image_upload_pixel_len: u32,
         @ptr layers: Option<[LayerCompositeGpu]>,
         layer_count: u32,
+        @ptr mask_ops: Option<[MaskOpGpu]>,
+        mask_op_count: u32,
         @ptr paint_layers: Option<[PaintLayerGpu]>,
         paint_layer_count: u32,
         @ptr paint_stops: Option<[PaintStopGpu]>,
@@ -129,6 +139,8 @@ pub extern service WgpuSys {
         image_upload_pixel_len: u32,
         @ptr layers: Option<[LayerCompositeGpu]>,
         layer_count: u32,
+        @ptr mask_ops: Option<[MaskOpGpu]>,
+        mask_op_count: u32,
         @ptr paint_layers: Option<[PaintLayerGpu]>,
         paint_layer_count: u32,
         @ptr paint_stops: Option<[PaintStopGpu]>,
@@ -183,6 +195,18 @@ pub fn WgpuRenderer.for_surface(
         let s_analytic = try { std.ffi.CStr.from_str(analytic_layer_shader_source())? } catch {
             std.Malformed { .. } => fail .InvalidShaderSource
         }
+        let s_mask_paint = try { std.ffi.CStr.from_str(mask_paint_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
+        let s_mask_image = try { std.ffi.CStr.from_str(mask_image_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
+        let s_mask_combine = try { std.ffi.CStr.from_str(mask_combine_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
+        let s_masked_layer = try { std.ffi.CStr.from_str(masked_layer_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
         let s_blit = try { std.ffi.CStr.from_str(blit_shader_source())? } catch {
             std.Malformed { .. } => fail .InvalidShaderSource
         }
@@ -200,6 +224,10 @@ pub fn WgpuRenderer.for_surface(
             s_adjacent,
             s_layer,
             s_analytic,
+            s_mask_paint,
+            s_mask_image,
+            s_mask_combine,
+            s_masked_layer,
             s_blit,
         )
     }
@@ -246,6 +274,18 @@ pub fn WgpuRenderer.from_device(
         let s_analytic = try { std.ffi.CStr.from_str(analytic_layer_shader_source())? } catch {
             std.Malformed { .. } => fail .InvalidShaderSource
         }
+        let s_mask_paint = try { std.ffi.CStr.from_str(mask_paint_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
+        let s_mask_image = try { std.ffi.CStr.from_str(mask_image_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
+        let s_mask_combine = try { std.ffi.CStr.from_str(mask_combine_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
+        let s_masked_layer = try { std.ffi.CStr.from_str(masked_layer_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
         let s_blit = try { std.ffi.CStr.from_str(blit_shader_source())? } catch {
             std.Malformed { .. } => fail .InvalidShaderSource
         }
@@ -263,6 +303,10 @@ pub fn WgpuRenderer.from_device(
             s_adjacent,
             s_layer,
             s_analytic,
+            s_mask_paint,
+            s_mask_image,
+            s_mask_combine,
+            s_masked_layer,
             s_blit,
         )
     }
@@ -346,6 +390,8 @@ pub fn WgpuRenderer.render_surface(
         r.scratch.image_upload_pixels.len().to_u32(),
         if r.scratch.layers.is_empty() { .None } else { .Some(r.scratch.layers.view_of()) },
         r.scratch.layers.len().to_u32(),
+        if r.scratch.mask_ops.is_empty() { .None } else { .Some(r.scratch.mask_ops.view_of()) },
+        r.scratch.mask_ops.len().to_u32(),
         if r.scratch.paint_layers.is_empty() { .None } else { .Some(r.scratch.paint_layers.view_of()) },
         r.scratch.paint_layers.len().to_u32(),
         if r.scratch.paint_stops.is_empty() { .None } else { .Some(r.scratch.paint_stops.view_of()) },
@@ -404,6 +450,8 @@ pub fn WgpuRenderer.encode_into(
         r.scratch.image_upload_pixels.len().to_u32(),
         if r.scratch.layers.is_empty() { .None } else { .Some(r.scratch.layers.view_of()) },
         r.scratch.layers.len().to_u32(),
+        if r.scratch.mask_ops.is_empty() { .None } else { .Some(r.scratch.mask_ops.view_of()) },
+        r.scratch.mask_ops.len().to_u32(),
         if r.scratch.paint_layers.is_empty() { .None } else { .Some(r.scratch.paint_layers.view_of()) },
         r.scratch.paint_layers.len().to_u32(),
         if r.scratch.paint_stops.is_empty() { .None } else { .Some(r.scratch.paint_stops.view_of()) },

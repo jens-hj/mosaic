@@ -75,13 +75,14 @@ pub fn Reconciler.reconcile(
     ordered
 }
 
-/// High-scale virtualized list (`O(visible)` rendering for 100,000+ rows).
-/// Supports uniform default row height plus optional per-row measured height overrides.
+/// High-scale virtualized list (`O(log N)` prefix queries & `O(visible)` rendering for 100,000+ rows).
+/// Uses a sparse Binary Indexed Tree (Fenwick tree) over per-row height deltas.
 pub struct VirtualList {
     pub item_count: u64 = 0
     pub default_row_height: f32 = 44.0
     pub gap: f32 = 0.0
     priv overrides: Map<u64, f32>
+    priv fenwick: Map<u64, f32>
     priv override_delta_sum: f32 = 0.0
 }
 
@@ -91,6 +92,7 @@ pub fn VirtualList.new(item_count: u64, default_row_height: f32, gap: f32) -> Vi
         default_row_height: std.f32.max(default_row_height, 1.0),
         gap: std.f32.max(gap, 0.0),
         overrides: Map.new(),
+        fenwick: Map.new(),
         override_delta_sum: 0.0,
     }
 }
@@ -106,14 +108,44 @@ pub fn VirtualList.row_height(vl: VirtualList, index: u64) -> f32 {
     }
 }
 
+priv fn lowbit(x: u64) -> u64 {
+    x & (0u64.wrapping_sub(x))
+}
+
+priv fn VirtualList.fenwick_add(mut vl: VirtualList, idx_zero: u64, delta: f32) {
+    let limit = std.num.max(vl.item_count, idx_zero + 1)
+    let i = idx_zero + 1
+    loop () {
+        if i > limit { break }
+        let prev = vl.fenwick.lookup(i) ?? 0.0
+        vl.fenwick.insert(i, prev + delta)
+        i = i + lowbit(i)
+        continue()
+    }
+}
+
+priv fn VirtualList.fenwick_prefix(vl: VirtualList, count: u64) -> f32 {
+    let sum: f32 = 0.0
+    let i = count
+    loop () {
+        if i == 0 { break }
+        sum = sum + (vl.fenwick.lookup(i) ?? 0.0)
+        i = i - lowbit(i)
+        continue()
+    }
+    sum
+}
+
 pub fn VirtualList.set_measured_height(mut vl: VirtualList, index: u64, height: f32) {
     let clamped = std.f32.max(height, 1.0)
     let prev = vl.row_height(index)
-    if std.f32.abs(clamped - prev) <= 0.1 {
+    let diff = clamped - prev
+    if std.f32.abs(diff) <= 0.1 {
         return
     }
-    vl.override_delta_sum = vl.override_delta_sum + (clamped - prev)
+    vl.override_delta_sum = vl.override_delta_sum + diff
     vl.overrides.insert(index, clamped)
+    vl.fenwick_add(index, diff)
 }
 
 pub fn VirtualList.total_height(vl: VirtualList) -> f32 {
@@ -125,20 +157,14 @@ pub fn VirtualList.total_height(vl: VirtualList) -> f32 {
     std.f32.max(base + vl.override_delta_sum, 0.0)
 }
 
-/// Returns the y-offset of row `index` in `O(1)` when uniform, or `O(#overrides)` when sparse overrides exist.
+/// Returns the y-offset of row `index` in `O(1)` when uniform or `O(log N)` via Fenwick prefix sum.
 pub fn VirtualList.row_y(vl: VirtualList, index: u64) -> f32 {
     let stride = vl.default_row_height + vl.gap
     let base = index.to_f32() * stride
     if vl.overrides.len() == 0 {
         return base
     }
-    let delta = 0.0
-    for k in vl.overrides.keys_view() {
-        if k < index {
-            let h = vl.overrides.lookup(k) ?? vl.default_row_height
-            delta = delta + (h - vl.default_row_height)
-        }
-    }
+    let delta = vl.fenwick_prefix(index)
     std.f32.max(base + delta, 0.0)
 }
 

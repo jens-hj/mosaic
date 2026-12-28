@@ -375,6 +375,36 @@ pub fn LayoutTree.set_intrinsic_size(mut t: LayoutTree, id: LayoutNodeId, size: 
     t.mark_dirty(id)
 }
 
+priv fn LayoutTree.shift_subtree_rect(mut t: LayoutTree, id: LayoutNodeId, dx: f32, dy: f32) {
+    if !t.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    if t.nodes[idx].has_layout {
+        t.nodes[idx].last_rect.x = t.nodes[idx].last_rect.x + dx
+        t.nodes[idx].last_rect.y = t.nodes[idx].last_rect.y + dy
+    }
+    let kids = t.nodes[idx].children.clone()
+    for c in kids {
+        t.shift_subtree_rect(c, dx, dy)
+    }
+}
+
+/// Updates only the visual `translate` offset on `id`, shifting cached subtree rects immediately
+/// so `layout_rect`, `hit_test`, and `paint` stay 100% synced even before the next layout pass.
+pub fn LayoutTree.set_translate(mut t: LayoutTree, id: LayoutNodeId, translate: mosaic_core.Vec2) {
+    if !t.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    let prev = t.nodes[idx].style.translate
+    if prev == translate {
+        return
+    }
+    t.nodes[idx].style.translate = translate
+    t.shift_subtree_rect(id, translate.x - prev.x, translate.y - prev.y)
+}
+
 pub fn LayoutTree.append_child(mut t: LayoutTree, parent: LayoutNodeId, child: LayoutNodeId) {
     if !t.alive(parent) || !t.alive(child) {
         return
