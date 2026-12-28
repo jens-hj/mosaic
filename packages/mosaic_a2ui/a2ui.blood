@@ -564,6 +564,22 @@ pub fn A2uiHost.take_actions(mut host: A2uiHost) -> Vec<A2uiActionEvent> {
     std.mem.take(mut host.actions)
 }
 
+/// Live bidirectional binding map between an A2UI surface and its mounted `UiTree` elements.
+pub struct MountedA2uiSurface {
+    pub surface_id: str
+    pub root: mosaic_widgets.ElementId
+    pub element_to_comp: Map<u32, str>
+    pub comp_to_element: Map<str, mosaic_widgets.ElementId>
+}
+
+pub fn MountedA2uiSurface.component_id(m: MountedA2uiSurface, el: mosaic_widgets.ElementId) -> Option<str> {
+    m.element_to_comp.lookup(el.index)
+}
+
+pub fn MountedA2uiSurface.element_id(m: MountedA2uiSurface, comp_id: str) -> Option<mosaic_widgets.ElementId> {
+    m.comp_to_element.lookup(comp_id)
+}
+
 priv fn mount_a2ui_node(
     host: A2uiHost,
     surface_id: str,
@@ -571,43 +587,99 @@ priv fn mount_a2ui_node(
     mut ui: mosaic_widgets.UiTree,
     pal: mosaic_core.Palette,
     depth: u32,
+    mut elem_to_comp: Map<u32, str>,
+    mut comp_to_elem: Map<str, mosaic_widgets.ElementId>,
 ) -> Option<mosaic_widgets.ElementId> {
     if depth > 32 { return .None }
     let .Some(surf) = host.surfaces.get_view(surface_id) else { return .None }
     let .Some(comp) = surf.components.get_view(comp_id) else { return .None }
     let text = host.resolve_text(surface_id, comp_id)
     let el = match comp.kind {
-        .Column => ui.container(mosaic_layout.Style { direction: .Col, gap: 10.0, width: .Fill, height: .Auto }),
-        .Row => ui.container(mosaic_layout.Style { direction: .Row, gap: 10.0, width: .Fill, height: .Auto }),
+        .Column => ui.container(mosaic_layout.Style { direction: .Col, gap: 12.0, width: .Fill, height: .Auto }),
+        .Row => ui.container(mosaic_layout.Style { direction: .Row, gap: 12.0, width: .Fill, height: .Auto }),
         .Card => ui.add_element(
-            mosaic_layout.Style { direction: .Col, gap: 10.0, padding: mosaic_core.Edges.all(16.0), width: .Fill, height: .Auto },
+            mosaic_layout.Style { direction: .Col, gap: 12.0, padding: mosaic_core.Edges.all(22.0), width: .Fill, height: .Auto },
             mosaic_widgets.Visual {
                 fill: .Some(.Solid(pal.surface0)),
-                radii: mosaic_render.CornerRadii.all(14.0),
+                radii: mosaic_render.CornerRadii.all(18.0),
                 strokes: [mosaic_render.Stroke.inset(pal.border_strong, 1.0)],
             },
             mosaic_widgets.INTERACTION_NONE,
         ),
         .Button => {
-            let b = ui.button(
-                mosaic_layout.Style { width: .Px(160.0), height: .Px(38.0) },
+            let b = ui.mount_button(
+                text,
+                mosaic_layout.Style { width: .Auto, height: .Px(42.0) },
                 mosaic_widgets.Visual {
                     fill: .Some(.Solid(pal.accent)),
                     hover_fill: .Some(.Solid(pal.accent_secondary)),
-                    radii: mosaic_render.CornerRadii.all(10.0),
+                    radii: mosaic_render.CornerRadii.all(12.0),
+                    text_padding: mosaic_core.Edges.xy(20.0, 11.0),
+                },
+                mosaic_widgets.InheritedTextStyle {
+                    font_size: .Some(14.0),
+                    font_weight: .Some(800),
+                    font_color: .Some(pal.crust),
                 },
             )
-            ui.set_accessibility(b, .Button, text)
             b
         }
         .Text => {
-            let t = ui.add_element(
-                mosaic_layout.Style { width: .Fill, height: .Px(24.0) },
-                mosaic_widgets.Visual.none(),
-                mosaic_widgets.INTERACTION_NONE,
+            let is_heading = comp_id.contains("head") || comp_id.contains("title")
+            let t = ui.mount_label(
+                text,
+                mosaic_layout.Style { width: .Fill, height: .Auto },
+                mosaic_widgets.InheritedTextStyle {
+                    font_size: .Some(if is_heading { 22.0 } else { 14.5 }),
+                    font_weight: .Some(if is_heading { 800 } else { 500 }),
+                    font_color: .Some(if is_heading { pal.text } else { pal.subtext0 }),
+                },
             )
-            ui.set_accessibility(t, .Text, text)
+            ui.set_text_options(t, mosaic_widgets.TextOptions { wrap: true })
             t
+        }
+        .TextField => ui.mount_text_input(
+            text,
+            comp.label,
+            false,
+            pal.surface1,
+            pal.border_strong,
+            pal.accent,
+            pal.text,
+            pal.subtext0,
+            mosaic_layout.Style { width: .Fill, height: .Px(40.0) },
+        ),
+        .Slider => {
+            let init_v = match comp.value_path {
+                .Some(vp) => match json_pointer_get(surf.data_model, vp) {
+                    .Some(.Num(n)) => n.to_f32(),
+                    _ => comp.min,
+                },
+                .None => comp.min,
+            }
+            ui.mount_slider(
+                comp.min,
+                comp.max,
+                1.0,
+                init_v,
+                pal.accent,
+                mosaic_layout.Style { width: .Fill, height: .Px(28.0) },
+            )
+        }
+        .CheckBox => {
+            let init_b = match comp.value_path {
+                .Some(vp) => match json_pointer_get(surf.data_model, vp) {
+                    .Some(.Bool(b)) => b,
+                    _ => false,
+                },
+                .None => false,
+            }
+            ui.mount_checkbox(
+                init_b,
+                pal.accent,
+                pal.border_strong,
+                mosaic_layout.Style.fixed(24.0, 24.0),
+            )
         }
         .Divider => ui.add_element(
             mosaic_layout.Style { width: .Fill, height: .Px(1.0) },
@@ -615,22 +687,82 @@ priv fn mount_a2ui_node(
             mosaic_widgets.INTERACTION_NONE,
         ),
         _ => {
-            let g = ui.add_element(
-                mosaic_layout.Style { width: .Fill, height: .Px(36.0) },
-                mosaic_widgets.Visual.card(.Solid(pal.surface1), 10.0),
-                mosaic_widgets.INTERACTION_BUTTON,
+            let g = ui.mount_label(
+                text,
+                mosaic_layout.Style { width: .Fill, height: .Auto },
+                mosaic_widgets.InheritedTextStyle { font_size: .Some(14.0), font_color: .Some(pal.text) },
             )
-            ui.set_accessibility(g, .Group, text)
             g
         }
     }
+    elem_to_comp.insert(el.index, comp_id.clone())
+    comp_to_elem.insert(comp_id.clone(), el)
+
     let children = comp.children.clone()
     for cid in children {
-        if mount_a2ui_node(host, surface_id, cid, mut ui, pal, depth + 1) is .Some(child_el) {
+        if mount_a2ui_node(host, surface_id, cid, mut ui, pal, depth + 1, mut elem_to_comp, mut comp_to_elem) is .Some(child_el) {
             ui.append_child(el, child_el)
         }
     }
     .Some(el)
+}
+
+/// Mounts an A2UI surface into a live `mosaic_widgets.UiTree` with bidirectional element <-> component tracking.
+pub fn A2uiHost.mount_surface_tracked(
+    host: A2uiHost,
+    surface_id: str,
+    mut ui: mosaic_widgets.UiTree,
+    pal: mosaic_core.Palette,
+) -> Option<MountedA2uiSurface> {
+    let .Some(surf) = host.surfaces.get_view(surface_id) else { return .None }
+    let .Some(root_id) = surf.root_id.clone() else { return .None }
+    let elem_to_comp: Map<u32, str> = Map.new()
+    let comp_to_elem: Map<str, mosaic_widgets.ElementId> = Map.new()
+    let .Some(root) = mount_a2ui_node(host, surface_id, root_id, mut ui, pal, 0, mut elem_to_comp, mut comp_to_elem) else {
+        return .None
+    }
+    .Some(MountedA2uiSurface {
+        surface_id: surface_id.clone(),
+        root,
+        element_to_comp: move elem_to_comp,
+        comp_to_element: move comp_to_elem,
+    })
+}
+
+/// Updates all mounted `UiTree` text/widget bindings after a `dataModelUpdate`.
+pub fn A2uiHost.sync_mounted(
+    host: A2uiHost,
+    mounted: MountedA2uiSurface,
+    mut ui: mosaic_widgets.UiTree,
+) {
+    let .Some(surf) = host.surfaces.get_view(mounted.surface_id) else { return }
+    let keys = mounted.comp_to_element.keys_view()
+    for cid in keys {
+        let .Some(eid) = mounted.comp_to_element.lookup(cid) else { continue }
+        let .Some(comp) = surf.components.get_view(cid) else { continue }
+        match comp.kind {
+            .Text | .Button => {
+                let txt = host.resolve_text(mounted.surface_id, cid)
+                ui.set_text(eid, txt)
+                ui.set_accessibility(eid, if comp.kind is .Button { .Button } else { .Text }, txt)
+            }
+            .Slider => {
+                if comp.value_path is .Some(vp) {
+                    if json_pointer_get(surf.data_model, vp) is .Some(.Num(n)) {
+                        ui.set_slider_value(eid, n.to_f32())
+                    }
+                }
+            }
+            .CheckBox => {
+                if comp.value_path is .Some(vp) {
+                    if json_pointer_get(surf.data_model, vp) is .Some(.Bool(b)) {
+                        ui.set_checkbox_checked(eid, b)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Mounts an A2UI surface into a live `mosaic_widgets.UiTree`.
@@ -640,7 +772,8 @@ pub fn A2uiHost.mount_surface(
     mut ui: mosaic_widgets.UiTree,
     pal: mosaic_core.Palette,
 ) -> Option<mosaic_widgets.ElementId> {
-    let .Some(surf) = host.surfaces.get_view(surface_id) else { return .None }
-    let .Some(root_id) = surf.root_id.clone() else { return .None }
-    mount_a2ui_node(host, surface_id, root_id, mut ui, pal, 0)
+    match host.mount_surface_tracked(surface_id, mut ui, pal) {
+        .Some(m) => .Some(m.root),
+        .None => .None,
+    }
 }

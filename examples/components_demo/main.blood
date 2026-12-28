@@ -1,10 +1,8 @@
 /// Built-in Component Gallery (`examples/components_demo`):
-/// Demonstrates every Mosaic widget with demand-driven idle rendering and Oklab theme switching:
-/// - `SplitPaneState` (live resizable divider)
-/// - `Tabs`, `Checkbox`, `RadioGroup`, `Slider`, `Toggle`, `ProgressBar`
-/// - `SelectState` (auto-flipping dropdown menu), `PopoverState`, `ModalState`, `TooltipState`
-/// - Multi-line `EditBuffer` editor, `ReorderListState` (spring drag-to-reorder), `VirtualList` (10k rows)
-/// - Vector `SvgIcon` gallery + live `FrameTimings` HUD
+/// 100% mounted retained `UiTree` application using `rt.layout_and_paint` & `rt.dispatch_ui_event`:
+/// - Mounted `SplitPane`, `Tabs`, `Checkbox`, `Toggle`, `Slider`, `ProgressBar`, `Radio` group
+/// - Mounted `Select` dropdown overlay, `TextInput` multiline editor, `ReorderList`, `ScrollView`, `Modal`
+/// - Retained vector `SvgIcon` elements, hover `Tooltip`, and live GPU `FrameTimings` HUD
 namespace components_demo
 
 priv const ICON_CHECK: str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"#
@@ -12,31 +10,32 @@ priv const ICON_SPARK: str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 priv const ICON_LAYERS: str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5.5 12 2l7 3.5-7 3.5-7-3.5Z"/><path d="m5 10 7 3.5 7-3.5M5 14.5l7 3.5 7-3.5"/></svg>"#
 priv const ICON_MOON: str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.4 15.2A8.5 8.5 0 0 1 8.8 3.6 8.5 8.5 0 1 0 20.4 15.2Z"/></svg>"#
 
-priv fn paint_card(
-    rect: mosaic_core.Rect,
-    bg: mosaic_core.Color,
-    border: mosaic_core.Color,
-    mut scene: mosaic_render.Scene,
-) {
-    scene.push_shape(mosaic_render.Shape {
-        rect,
-        radii: mosaic_render.CornerRadii.all(16.0),
-        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
-        fill: .Some(.Solid(bg)),
-        strokes: [mosaic_render.Stroke.inset(border, 1.0)],
-    })
+priv struct GalleryHandles {
+    root: mosaic_widgets.ElementId
+    hud_lbl: mosaic_widgets.ElementId
+    theme_btn: mosaic_widgets.ElementId
+    slider: mosaic_widgets.ElementId
+    slider_lbl: mosaic_widgets.ElementId
+    progress: mosaic_widgets.ElementId
+    select: mosaic_widgets.ElementId
+    status_lbl: mosaic_widgets.ElementId
+    modal_btn: mosaic_widgets.ElementId
+    modal: mosaic_widgets.ElementId
+    modal_close_btn: mosaic_widgets.ElementId
 }
 
-priv fn card_title(idx: u64) -> str {
-    match idx {
-        1 => "1. Dynamic WGSL Pipeline Cache",
-        2 => "2. HarfBuzz + FreeType Shaping",
-        3 => "3. Spring Reorder & SplitPane",
-        _ => "4. Demand-Driven Idle Runtime",
+priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
+    let args = std.os.args()
+    let n = args.len()
+    for i in 0..n {
+        if args[i] == "--frames" && i + 1 < n {
+            return std.num.parse_u64(args[i + 1]) ?? 0
+        }
     }
+    0
 }
 
-pub fn main() -> u8 {
+pub fn main() -> u8 needs { std.sys.Env } {
     provide {
         mosaic_platform.PlatformSys,
         mosaic_render_wgpu.WgpuSys,
@@ -46,11 +45,394 @@ pub fn main() -> u8 {
     }
 }
 
+priv fn build_gallery(
+    mut ui: mosaic_widgets.UiTree,
+    pal: mosaic_core.Palette,
+    dark_mode: bool,
+) -> GalleryHandles {
+    let root = ui.container(mosaic_layout.Style {
+        direction: .Stack,
+        width: .Fill,
+        height: .Fill,
+    })
+
+    let page = ui.container(mosaic_layout.Style {
+        direction: .Col,
+        width: .Fill,
+        height: .Fill,
+        padding: mosaic_core.Edges.all(20.0),
+        gap: 14.0,
+    })
+
+    // 1. Header bar.
+    let header = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        width: .Fill,
+        height: .Auto,
+        justify: .SpaceBetween,
+        align: .Center,
+    })
+    let title_col = ui.container(mosaic_layout.Style {
+        direction: .Col,
+        width: .Auto,
+        height: .Auto,
+        gap: 4.0,
+    })
+    let title = ui.mount_label(
+        "Mosaic Component Gallery",
+        mosaic_layout.Style { width: .Auto, height: .Auto },
+        mosaic_widgets.InheritedTextStyle {
+            font_size: .Some(22.0),
+            font_weight: .Some(800),
+            font_color: .Some(pal.text),
+        },
+    )
+    let hud_lbl = ui.mount_label(
+        "Mounted UiTree · Demand-driven idle runtime",
+        mosaic_layout.Style { width: .Auto, height: .Auto },
+        mosaic_widgets.InheritedTextStyle {
+            font_family: .Some("monospace"),
+            font_size: .Some(12.0),
+            font_weight: .Some(500),
+            font_color: .Some(pal.subtext0),
+        },
+    )
+    ui.set_children(title_col, [title, hud_lbl])
+
+    let theme_btn = ui.mount_button(
+        if dark_mode { "Light Mode (T)" } else { "Dark Mode (T)" },
+        mosaic_layout.Style { width: .Auto, height: .Px(36.0) },
+        mosaic_widgets.Visual {
+            fill: .Some(.Solid(pal.surface0)),
+            hover_fill: .Some(.Solid(pal.surface1)),
+            radii: mosaic_render.CornerRadii.all(12.0),
+            strokes: [mosaic_render.Stroke.inset(pal.border_strong, 1.0)],
+            text_padding: mosaic_core.Edges.xy(16.0, 9.0),
+        },
+        mosaic_widgets.InheritedTextStyle {
+            font_size: .Some(13.0),
+            font_weight: .Some(700),
+            font_color: .Some(pal.text),
+        },
+    )
+    ui.set_tooltip(theme_btn, .Some("Cross-fade Catppuccin Mocha / Latte in Oklab space"))
+    ui.set_children(header, [title_col, theme_btn])
+
+    // 2. Main resizable SplitPane.
+    let split = ui.mount_split_pane(
+        false,
+        0.48,
+        pal.border_strong,
+        mosaic_layout.Style {
+            direction: .Row,
+            width: .Fill,
+            height: .Fill,
+            gap: 10.0,
+        },
+    )
+
+    let left_pane = ui.add_element(
+        mosaic_layout.Style {
+            direction: .Col,
+            width: .Fill,
+            height: .Fill,
+            padding: mosaic_core.Edges.all(18.0),
+            gap: 16.0,
+        },
+        mosaic_widgets.Visual {
+            fill: .Some(.Solid(pal.surface0.with_alpha(0.65))),
+            radii: mosaic_render.CornerRadii.all(16.0),
+            strokes: [mosaic_render.Stroke.inset(pal.border_strong, 1.0)],
+        },
+        mosaic_widgets.INTERACTION_NONE,
+    )
+
+    let tabs = ui.mount_tabs(
+        ["Controls", "Overlays", "Icons"],
+        0,
+        pal.accent,
+        pal.surface1,
+        pal.crust,
+        pal.text,
+        mosaic_layout.Style { width: .Fill, height: .Px(38.0) },
+    )
+
+    // Checkbox + Toggle row.
+    let bool_row = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        width: .Fill,
+        height: .Auto,
+        justify: .SpaceBetween,
+        align: .Center,
+    })
+    let cb_group = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        width: .Auto,
+        height: .Auto,
+        align: .Center,
+        gap: 10.0,
+    })
+    let chk = ui.mount_checkbox(true, pal.accent, pal.border_strong, mosaic_layout.Style.fixed(24.0, 24.0))
+    let chk_lbl = ui.mount_label(
+        "Enable Hardware VSync",
+        mosaic_layout.Style { width: .Auto, height: .Auto },
+        mosaic_widgets.InheritedTextStyle { font_size: .Some(14.0), font_weight: .Some(600), font_color: .Some(pal.text) },
+    )
+    ui.set_children(cb_group, [chk, chk_lbl])
+    let tog = ui.mount_toggle(true, pal.accent, mosaic_layout.Style.fixed(54.0, 28.0))
+    ui.set_tooltip(tog, .Some("Spring-animated boolean Toggle mounted in UiTree"))
+    ui.set_children(bool_row, [cb_group, tog])
+
+    // Slider + linked Progress bar.
+    let slider_lbl = ui.mount_label(
+        "Intensity: 68%",
+        mosaic_layout.Style { width: .Fill, height: .Auto },
+        mosaic_widgets.InheritedTextStyle { font_size: .Some(13.0), font_weight: .Some(600), font_color: .Some(pal.subtext0) },
+    )
+    let slider = ui.mount_slider(0.0, 100.0, 1.0, 68.0, pal.accent, mosaic_layout.Style { width: .Fill, height: .Px(28.0) })
+    let progress = ui.mount_progress(0.68, pal.surface1, pal.accent, mosaic_layout.Style { width: .Fill, height: .Px(10.0) })
+
+    // Mutually exclusive Radio group.
+    let radio_row = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        width: .Fill,
+        height: .Auto,
+        gap: 18.0,
+        align: .Center,
+    })
+    let r_names = ["Compact", "Balanced", "Spacious"]
+    for ri in 0..3u64 {
+        let item = ui.container(mosaic_layout.Style { direction: .Row, width: .Auto, height: .Auto, gap: 8.0, align: .Center })
+        let rb = ui.mount_radio(1, ri, ri == 1, pal.accent, pal.border_strong, mosaic_layout.Style.fixed(20.0, 20.0))
+        let rl = ui.mount_label(
+            r_names[ri],
+            mosaic_layout.Style { width: .Auto, height: .Auto },
+            mosaic_widgets.InheritedTextStyle { font_size: .Some(13.0), font_weight: .Some(600), font_color: .Some(pal.text) },
+        )
+        ui.set_children(item, [rb, rl])
+        ui.append_child(radio_row, item)
+    }
+
+    // Select dropdown + Modal button.
+    let select = ui.mount_select(
+        ["Vulkan (RADV)", "Metal (Apple)", "WebGPU (WASM)", "Direct3D 12"],
+        0,
+        pal.surface1,
+        pal.border_strong,
+        pal.accent,
+        pal.text,
+        mosaic_layout.Style { width: .Fill, height: .Px(38.0) },
+    )
+
+    let action_row = ui.container(mosaic_layout.Style { direction: .Row, width: .Fill, height: .Auto, gap: 12.0, align: .Center })
+    let modal_btn = ui.mount_button(
+        "Open Modal Dialog",
+        mosaic_layout.Style { width: .Auto, height: .Px(36.0) },
+        mosaic_widgets.Visual {
+            fill: .Some(.Solid(pal.accent.with_alpha(0.22))),
+            hover_fill: .Some(.Solid(pal.accent.with_alpha(0.34))),
+            radii: mosaic_render.CornerRadii.all(10.0),
+            strokes: [mosaic_render.Stroke.inset(pal.accent, 1.0)],
+            text_padding: mosaic_core.Edges.xy(16.0, 9.0),
+        },
+        mosaic_widgets.InheritedTextStyle { font_size: .Some(13.0), font_weight: .Some(700), font_color: .Some(pal.accent) },
+    )
+    let status_lbl = ui.mount_label(
+        "Backend: Vulkan (RADV)",
+        mosaic_layout.Style { width: .Fill, height: .Auto },
+        mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(12.0), font_color: .Some(pal.subtext0) },
+    )
+    ui.set_children(action_row, [modal_btn, status_lbl])
+
+    // Retained SvgIcon strip.
+    let icon_hdr = ui.mount_label(
+        "Tessellated SVG Icons (UiTree.icon)",
+        mosaic_layout.Style { width: .Fill, height: .Auto },
+        mosaic_widgets.InheritedTextStyle { font_size: .Some(12.0), font_weight: .Some(700), font_color: .Some(pal.subtext0) },
+    )
+    let icon_row = ui.container(mosaic_layout.Style { direction: .Row, width: .Fill, height: .Auto, gap: 18.0 })
+    let ic1 = ui.icon(28.0, mosaic_render.SvgIcon.parse(ICON_CHECK), pal.success)
+    let ic2 = ui.icon(28.0, mosaic_render.SvgIcon.parse(ICON_SPARK), pal.accent)
+    let ic3 = ui.icon(28.0, mosaic_render.SvgIcon.parse(ICON_LAYERS), pal.accent_secondary)
+    let ic4 = ui.icon(28.0, mosaic_render.SvgIcon.parse(ICON_MOON), pal.warning)
+    ui.set_children(icon_row, [ic1, ic2, ic3, ic4])
+
+    ui.set_children(left_pane, [tabs, bool_row, slider_lbl, slider, progress, radio_row, select, action_row, icon_hdr, icon_row])
+
+    // RIGHT PANE: Multiline TextInput + Spring ReorderList + ScrollView.
+    let right_pane = ui.add_element(
+        mosaic_layout.Style {
+            direction: .Col,
+            width: .Fill,
+            height: .Fill,
+            padding: mosaic_core.Edges.all(18.0),
+            gap: 14.0,
+        },
+        mosaic_widgets.Visual {
+            fill: .Some(.Solid(pal.surface0.with_alpha(0.65))),
+            radii: mosaic_render.CornerRadii.all(16.0),
+            strokes: [mosaic_render.Stroke.inset(pal.border_strong, 1.0)],
+        },
+        mosaic_widgets.INTERACTION_NONE,
+    )
+
+    let ed_hdr = ui.mount_label(
+        "Multi-Line TextInput (Click to type · Arrow keys · Ctrl+Z/Y/C/V)",
+        mosaic_layout.Style { width: .Fill, height: .Auto },
+        mosaic_widgets.InheritedTextStyle { font_size: .Some(12.0), font_weight: .Some(700), font_color: .Some(pal.subtext0) },
+    )
+    let editor = ui.mount_text_input(
+        "Mosaic in Blood\n100% Mounted UiTree Widgets\nType here or use Arrow keys!",
+        "Enter text...",
+        true,
+        pal.surface1.with_alpha(0.8),
+        pal.border_strong,
+        pal.accent,
+        pal.text,
+        pal.subtext0,
+        mosaic_layout.Style { width: .Fill, height: .Px(110.0) },
+    )
+
+    let rl_hdr = ui.mount_label(
+        "Drag-to-Reorder List (Spring Sibling Displacement)",
+        mosaic_layout.Style { width: .Fill, height: .Auto },
+        mosaic_widgets.InheritedTextStyle { font_size: .Some(12.0), font_weight: .Some(700), font_color: .Some(pal.subtext0) },
+    )
+    let reorder = ui.mount_reorder_list(
+        [0, 1, 2, 3],
+        [
+            "1. All 15 WGSL Shaders Wired",
+            "2. HarfBuzz + FreeType Auto-Text",
+            "3. Mounted UiTree Widgets & Events",
+            "4. Demand-Driven Idle Runtime",
+        ],
+        40.0,
+        8.0,
+        pal.accent,
+        pal.surface1,
+        pal.border_strong,
+        pal.text,
+        mosaic_layout.Style { width: .Fill, height: .Px(190.0) },
+    )
+
+    let sc_hdr = ui.mount_label(
+        "Mounted ScrollView (Mouse Wheel or Drag Scrollbar)",
+        mosaic_layout.Style { width: .Fill, height: .Auto },
+        mosaic_widgets.InheritedTextStyle { font_size: .Some(12.0), font_weight: .Some(700), font_color: .Some(pal.subtext0) },
+    )
+    let scroll = ui.mount_scroll_view(
+        pal.accent.with_alpha(0.7),
+        mosaic_layout.Style {
+            direction: .Col,
+            width: .Fill,
+            height: .Fill,
+            padding: mosaic_core.Edges.new(6.0, 14.0, 6.0, 6.0),
+            gap: 6.0,
+        },
+    )
+    for row_i in 0..40u64 {
+        let r_el = ui.add_element(
+            mosaic_layout.Style {
+                direction: .Row,
+                width: .Fill,
+                height: .Px(28.0),
+                padding: mosaic_core.Edges.xy(10.0, 5.0),
+            },
+            mosaic_widgets.Visual {
+                fill: .Some(.Solid(if row_i % 2 == 0 { pal.surface1.with_alpha(0.6) } else { pal.surface1.with_alpha(0.3) })),
+                radii: mosaic_render.CornerRadii.all(8.0),
+            },
+            mosaic_widgets.INTERACTION_NONE,
+        )
+        let r_lbl = ui.mount_label(
+            "Retained Row #${row_i + 1} — clipped & scrolled by UiTree",
+            mosaic_layout.Style { width: .Fill, height: .Auto },
+            mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(12.0), font_color: .Some(pal.text) },
+        )
+        ui.set_children(r_el, [r_lbl])
+        ui.append_child(scroll, r_el)
+    }
+
+    ui.set_children(right_pane, [ed_hdr, editor, rl_hdr, reorder, sc_hdr, scroll])
+    ui.set_children(split, [left_pane, right_pane])
+    ui.set_children(page, [header, split])
+
+    // 3. Mounted Modal overlay (hidden until opened; blocks background clicks while open).
+    let modal = ui.mount_modal(
+        mosaic_core.COLOR_BLACK.with_alpha(0.55),
+        mosaic_layout.Style {
+            direction: .Col,
+            width: .Fill,
+            height: .Fill,
+            justify: .Center,
+            align: .Center,
+            z_index: 50,
+        },
+    )
+    let dlg = ui.add_element(
+        mosaic_layout.Style {
+            direction: .Col,
+            width: .Px(400.0),
+            height: .Auto,
+            padding: mosaic_core.Edges.all(24.0),
+            gap: 14.0,
+        },
+        mosaic_widgets.Visual {
+            fill: .Some(.Solid(pal.surface0)),
+            radii: mosaic_render.CornerRadii.all(18.0),
+            strokes: [mosaic_render.Stroke.inset(pal.accent, 1.5)],
+            shadows: [mosaic_render.Shadow { color: pal.shadow, offset: mosaic_core.Vec2.new(0.0, 12.0), blur: 28.0 }],
+        },
+        mosaic_widgets.INTERACTION_POINTER,
+    )
+    let dlg_title = ui.mount_label(
+        "Mounted Modal Dialog",
+        mosaic_layout.Style { width: .Fill, height: .Auto },
+        mosaic_widgets.InheritedTextStyle { font_size: .Some(18.0), font_weight: .Some(800), font_color: .Some(pal.text) },
+    )
+    let dlg_body = ui.mount_label(
+        "Click outside, press Escape, or click Close below. Handled automatically by UiTree.",
+        mosaic_layout.Style { width: .Fill, height: .Auto },
+        mosaic_widgets.InheritedTextStyle { font_size: .Some(13.5), font_color: .Some(pal.subtext0) },
+    )
+    ui.set_text_options(dlg_body, mosaic_widgets.TextOptions { wrap: true })
+    let modal_close_btn = ui.mount_button(
+        "Close Modal",
+        mosaic_layout.Style { width: .Auto, height: .Px(36.0) },
+        mosaic_widgets.Visual {
+            fill: .Some(.Solid(pal.accent)),
+            hover_fill: .Some(.Solid(pal.accent_secondary)),
+            radii: mosaic_render.CornerRadii.all(10.0),
+            text_padding: mosaic_core.Edges.xy(16.0, 9.0),
+        },
+        mosaic_widgets.InheritedTextStyle { font_size: .Some(13.0), font_weight: .Some(800), font_color: .Some(pal.crust) },
+    )
+    ui.set_children(dlg, [dlg_title, dlg_body, modal_close_btn])
+    ui.set_children(modal, [dlg])
+
+    ui.set_children(root, [page, modal])
+    GalleryHandles {
+        root,
+        hud_lbl,
+        theme_btn,
+        slider,
+        slider_lbl,
+        progress,
+        select,
+        status_lbl,
+        modal_btn,
+        modal,
+        modal_close_btn,
+    }
+}
+
 priv fn run_demo() -> u8 needs {
+    std.sys.Env,
     mosaic_platform.PlatformSys,
     mosaic_render_wgpu.WgpuSys,
     mosaic_text.TextSys,
 } {
+    let max_frames = parse_max_frames()
     let rt = match try mosaic_runtime.AppConfig.new("Mosaic — Component Gallery")
         .size(1240, 820)
         .open()
@@ -59,186 +441,57 @@ priv fn run_demo() -> u8 needs {
         .Err(_) => return 1,
     }
 
-    let split = mosaic_widgets.SplitPaneState.horizontal(0.48)
-    let tabs = mosaic_widgets.Tabs.new(["Controls", "Overlays", "Icons"], 0)
-    let checkbox = mosaic_widgets.Checkbox.new(true)
-    let radios = mosaic_widgets.RadioGroup.new(3, 1)
-    let slider = mosaic_widgets.Slider.new(0.0, 100.0, 1.0, 68.0)
-    let toggle = mosaic_widgets.Toggle.new(true)
-    let progress = mosaic_widgets.ProgressBar.new(0.68)
-    let select = mosaic_widgets.SelectState.new(["Vulkan (RADV)", "Metal (Apple)", "WebGPU (WASM)", "Direct3D 12"], 0)
-    let popover = mosaic_widgets.PopoverState.closed()
-    let modal = mosaic_widgets.ModalState.closed()
-
-    let editor = mosaic_widgets.EditBuffer.from_str("Mosaic in Blood\nDemand-driven GPU UI\nType here or use Arrow keys!")
-    let editor_focused = false
-
-    let reorder = mosaic_widgets.ReorderListState.new([1, 2, 3, 4], 42.0, 8.0)
-    let vlist = mosaic_widgets.VirtualList.new(10_000, 32.0, 4.0)
-    let vscroll = mosaic_widgets.ScrollState { content_height: vlist.total_height(), viewport_height: 220.0 }
-
-    let svg_check = mosaic_render.SvgIcon.parse(ICON_CHECK)
-    let svg_spark = mosaic_render.SvgIcon.parse(ICON_SPARK)
-    let svg_layers = mosaic_render.SvgIcon.parse(ICON_LAYERS)
-    let svg_moon = mosaic_render.SvgIcon.parse(ICON_MOON)
-
-    let pointer = mosaic_core.POINT_ZERO
+    let h = build_gallery(mut rt.ui, rt.theme().palette, rt.dark_mode)
+    let last_dark = rt.dark_mode
     let active_anim = true
 
     loop () {
         if !rt.running { break }
+        if max_frames > 0 && rt.clock.frame_count >= max_frames { break }
 
-        let first = rt.wait_event_if_idle(active_anim)
-        let ev_opt = first
+        let ev_opt = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(active_anim) }
         loop () {
             let .Some(ev) = ev_opt else { break }
-            let vp = rt.metrics.logical_size()
-            let content_bounds = mosaic_core.Rect.new(20.0, 76.0, vp.width - 40.0, vp.height - 96.0)
-            let (left_pane, _, right_pane) = split.pane_rects(content_bounds)
-
-            let theme_btn = mosaic_core.Rect.new(vp.width - 144.0, 18.0, 124.0, 36.0)
-            let tab_bar = mosaic_core.Rect.new(left_pane.x + 16.0, left_pane.y + 16.0, left_pane.width - 32.0, 38.0)
-            let cb_rect = mosaic_core.Rect.new(left_pane.x + 20.0, left_pane.y + 82.0, 24.0, 24.0)
-            let tog_rect = mosaic_core.Rect.new(left_pane.max_x() - 74.0, left_pane.y + 80.0, 54.0, 28.0)
-            let sl_rect = mosaic_core.Rect.new(left_pane.x + 20.0, left_pane.y + 148.0, left_pane.width - 40.0, 28.0)
-            let sel_rect = mosaic_core.Rect.new(left_pane.x + 20.0, left_pane.y + 292.0, left_pane.width - 40.0, 38.0)
-            let pop_btn = mosaic_core.Rect.new(left_pane.x + 20.0, left_pane.y + 356.0, 148.0, 36.0)
-            let mod_btn = mosaic_core.Rect.new(left_pane.x + 180.0, left_pane.y + 356.0, 148.0, 36.0)
-
-            let ed_rect = mosaic_core.Rect.new(right_pane.x + 16.0, right_pane.y + 44.0, right_pane.width - 32.0, 118.0)
-            let reorder_origin = mosaic_core.Point.new(right_pane.x + 16.0, right_pane.y + 202.0)
-            let reorder_w = right_pane.width - 32.0
-            let vl_rect = mosaic_core.Rect.new(right_pane.x + 16.0, right_pane.y + 436.0, right_pane.width - 32.0, std.f32.max(right_pane.max_y() - (right_pane.y + 452.0), 120.0))
-
-            match ev {
-                .PointerMove { pos } => {
-                    pointer = pos
-                    let _ = split.update_drag(content_bounds, pos)
-                    if slider.dragging {
-                        let _ = slider.set_from_x(sl_rect, pos.x)
-                        progress.set(slider.fraction())
-                    }
-                    let _ = reorder.update_drag(pos.y)
-                    let _ = vscroll.update_thumb_drag(vl_rect, pos.y)
-                }
-                .PointerDown { pos, button } => {
-                    pointer = pos
-                    if button == 1 {
-                        if modal.open {
-                            let dlg = mosaic_core.Rect.from_center_half(
-                                mosaic_core.Point.new(vp.width * 0.5, vp.height * 0.5),
-                                200.0,
-                                105.0,
-                            )
-                            if !dlg.contains(pos) {
-                                modal.set_open(false)
-                            }
-                        } else if select.open {
-                            let mrect = select.menu_rect(sel_rect, vp)
-                            if select.hit_test_option(mrect, pos) is .Some(idx) {
-                                select.highlighted = idx
-                                let _ = select.confirm()
-                            } else {
-                                select.close()
-                            }
-                        } else if theme_btn.contains(pos) {
+            let was_text_focused = rt.ui.focused_is_text_input()
+            let uevents = rt.dispatch_ui_event(h.root, ev)
+            let is_text_focused = rt.ui.focused_is_text_input()
+            if is_text_focused != was_text_focused {
+                rt.window.set_text_input(is_text_focused)
+            }
+            for uev in uevents {
+                match uev {
+                    .Click(cid) => {
+                        if cid == h.theme_btn {
                             rt.toggle_theme()
-                        } else if split.begin_drag(content_bounds, pos) {
-                            editor_focused = false
-                        } else if vscroll.begin_thumb_drag(vl_rect, pos) {
-                            editor_focused = false
-                        } else if tab_bar.contains(pos) {
-                            let tab_w = tab_bar.width / 3.0
-                            let idx = std.f32.floor((pos.x - tab_bar.x) / tab_w).to_u64()
-                            let _ = tabs.select(idx)
-                        } else if cb_rect.contains(pos) {
-                            checkbox.toggle()
-                        } else if tog_rect.contains(pos) {
-                            toggle.flip()
-                        } else if sl_rect.contains(pos) {
-                            slider.dragging = true
-                            let _ = slider.set_from_x(sl_rect, pos.x)
-                            progress.set(slider.fraction())
-                        } else if sel_rect.contains(pos) {
-                            select.toggle()
-                        } else if pop_btn.contains(pos) {
-                            popover.toggle()
-                        } else if mod_btn.contains(pos) {
-                            modal.set_open(true)
-                        } else if ed_rect.contains(pos) {
-                            editor_focused = true
-                            rt.window.set_text_input(true)
-                        } else {
-                            editor_focused = false
-                            rt.window.set_text_input(false)
-                            popover.dismiss()
-                            // Radio buttons
-                            for ri in 0..3u64 {
-                                let rr = mosaic_core.Rect.new(left_pane.x + 20.0 + ri.to_f32() * 116.0, left_pane.y + 236.0, 108.0, 28.0)
-                                if rr.contains(pos) {
-                                    let _ = radios.select(ri)
-                                }
-                            }
-                            // Reorder list drag hit test
-                            for slot in 0..reorder.order.len() {
-                                let sy = reorder_origin.y + reorder.slot_y(slot)
-                                let sr = mosaic_core.Rect.new(reorder_origin.x, sy, reorder_w, reorder.item_height)
-                                if sr.contains(pos) {
-                                    reorder.begin_drag(slot, pos.y)
-                                    break
-                                }
-                            }
+                        } else if cid == h.modal_btn {
+                            rt.ui.modal_set_open(h.modal, true)
+                        } else if cid == h.modal_close_btn {
+                            rt.ui.modal_set_open(h.modal, false)
                         }
                     }
-                }
-                .PointerUp { pos: _, button } => {
-                    if button == 1 {
-                        split.end_drag()
-                        slider.dragging = false
-                        reorder.end_drag()
-                        vscroll.end_thumb_drag()
-                    }
-                }
-                .Scroll { dx: _, dy, discrete_x: _, discrete_y: _, is_discrete } => {
-                    if vl_rect.contains(pointer) {
-                        let mult = if is_discrete { 42.0 } else { 1.0 }
-                        vscroll.scroll_by(dy * mult)
-                    }
-                }
-                .TextChar { codepoint } => {
-                    if editor_focused {
-                        editor.insert_char(codepoint)
-                    }
-                }
-                .KeyDown { keycode, scancode: _, mods, repeat: _ } => {
-                    if keycode == 27 {
-                        if modal.open {
-                            modal.set_open(false)
-                        } else if select.open {
-                            select.close()
-                        } else if popover.open {
-                            popover.dismiss()
-                        } else {
-                            rt.running = false
+                    .ChangedF32 { id, value } => {
+                        if id == h.slider {
+                            rt.ui.progress_set(h.progress, value / 100.0)
+                            rt.ui.set_text(h.slider_lbl, "Intensity: ${value.to_i32()}%")
                         }
-                    } else if editor_focused {
-                        let ctrl = (mods & 3) != 0
-                        let shift = (mods & 12) != 0
-                        if keycode == 8 { let _ = editor.backspace() }
-                        else if keycode == 127 { let _ = editor.delete_forward() }
-                        else if keycode == 13 { editor.insert_char(10) }
-                        else if keycode == 1073741904 { if shift { editor.select_left() } else { editor.move_left() } }
-                        else if keycode == 1073741903 { if shift { editor.select_right() } else { editor.move_right() } }
-                        else if keycode == 1073741906 { editor.move_up(shift) }
-                        else if keycode == 1073741905 { editor.move_down(shift) }
-                        else if ctrl && keycode == 97 { editor.select_all() }
-                        else if ctrl && keycode == 122 { let _ = editor.undo() }
-                        else if ctrl && keycode == 121 { let _ = editor.redo() }
+                    }
+                    .ChangedIndex { id, index: _ } => {
+                        if id == h.select {
+                            let lbl = rt.ui.select_selected_label(h.select)
+                            rt.ui.set_text(h.status_lbl, "Backend: $lbl")
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !is_text_focused {
+                if ev is .KeyDown { keycode, scancode: _, mods: _, repeat: _ } {
+                    if keycode == 27 && !rt.ui.modal_is_open(h.modal) {
+                        rt.running = false
                     } else if keycode == 116 {
                         rt.toggle_theme()
                     }
                 }
-                _ => {}
             }
             ev_opt = rt.poll_event()
             continue()
@@ -246,269 +499,24 @@ priv fn run_demo() -> u8 needs {
 
         if !rt.running { break }
 
-        let (dt, rt_anim) = rt.tick_frame()
-        let a_tog = toggle.step(dt)
-        let a_prog = progress.step(dt)
-        let a_tabs = tabs.step(dt)
-        let a_sel = select.step(dt)
-        let a_pop = popover.step(dt)
-        let a_mod = modal.step(dt)
-        let a_re = reorder.step(dt)
-        let a_scr = vscroll.step(dt)
-        active_anim = rt_anim || a_tog || a_prog || a_tabs || a_sel || a_pop || a_mod || a_re || a_scr || split.dragging || slider.dragging
+        let (_, rt_anim) = rt.tick_frame()
+        active_anim = rt_anim
 
-        let vp = rt.metrics.logical_size()
-        let scale = rt.metrics.scale
-        let bg = rt.themes.color("bg")
-        let surface = rt.themes.color("surface")
-        let elevated = rt.themes.color("surface_elevated")
-        let text_col = rt.themes.color("text")
-        let muted = rt.themes.color("text_muted")
-        let accent = rt.themes.color("accent")
-        let border = rt.themes.color("border_strong")
+        if rt.dark_mode != last_dark {
+            last_dark = rt.dark_mode
+            rt.ui.remove_element(h.root)
+            h = build_gallery(mut rt.ui, rt.theme().palette, rt.dark_mode)
+        }
 
-        let scene = mosaic_render.Scene.new(bg)
-
-        // Header bar + live timings + Theme toggle.
-        let _ = rt.text.draw_text(
-            mut scene,
-            "Mosaic Component Gallery",
-            mosaic_core.Point.new(20.0, 18.0),
-            mosaic_text.FontSpec.sans(22.0, 800),
-            .Solid(text_col),
-            scale,
-            0.0,
-        )
         let tm = rt.last_timings()
-        let hud = "encode ${tm.encode_us}us · ${tm.shape_count} shapes · ${tm.glyph_count} glyphs · ${if active_anim { "ACTIVE" } else { "IDLE" }}"
-        let _ = rt.text.draw_text(
-            mut scene,
-            hud,
-            mosaic_core.Point.new(20.0, 46.0),
-            mosaic_text.FontSpec.mono(12.0, 500),
-            .Solid(muted),
-            scale,
-            0.0,
-        )
-        let theme_btn = mosaic_core.Rect.new(vp.width - 144.0, 18.0, 124.0, 36.0)
-        paint_card(theme_btn, surface, border, mut scene)
-        let _ = rt.text.draw_text(
-            mut scene,
-            if rt.themes.is_dark() { "Light Mode" } else { "Dark Mode" },
-            mosaic_core.Point.new(theme_btn.x + 18.0, theme_btn.y + 9.0),
-            mosaic_text.FontSpec.sans(13.0, 700),
-            .Solid(text_col),
-            scale,
-            0.0,
+        rt.ui.set_text(
+            h.hud_lbl,
+            "encode ${tm.encode_us}us · ${tm.shape_count} shapes · ${tm.glyph_count} glyphs · ${if active_anim { "ACTIVE" } else { "IDLE" }}",
         )
 
-        // Main SplitPane.
-        let content_bounds = mosaic_core.Rect.new(20.0, 76.0, vp.width - 40.0, vp.height - 96.0)
-        let (left_pane, handle, right_pane) = split.pane_rects(content_bounds)
-        paint_card(left_pane, surface.with_alpha(0.55), border, mut scene)
-        paint_card(right_pane, surface.with_alpha(0.55), border, mut scene)
-
-        // Split handle visual pill.
-        let h_col = if split.dragging || handle.contains(pointer) { accent } else { border }
-        scene.push_shape(mosaic_render.Shape {
-            rect: mosaic_core.Rect.new(handle.x + 2.0, handle.y + handle.height * 0.42, 4.0, handle.height * 0.16),
-            radii: mosaic_render.CornerRadii.all(2.0),
-            fill: .Some(.Solid(h_col)),
-        })
-
-        // LEFT PANE: Tabs + Controls + Select + Popover/Modal triggers + SVG icons.
-        let tab_bar = mosaic_core.Rect.new(left_pane.x + 16.0, left_pane.y + 16.0, left_pane.width - 32.0, 38.0)
-        paint_card(tab_bar, elevated.with_alpha(0.6), border, mut scene)
-        let tab_w = tab_bar.width / 3.0
-        let ind_x = tab_bar.x + tabs.indicator.value * tab_w + 4.0
-        scene.push_shape(mosaic_render.Shape {
-            rect: mosaic_core.Rect.new(ind_x, tab_bar.y + 4.0, tab_w - 8.0, tab_bar.height - 8.0),
-            radii: mosaic_render.CornerRadii.all(10.0),
-            fill: .Some(.Solid(accent.with_alpha(0.26))),
-            strokes: [mosaic_render.Stroke.inset(accent, 1.0)],
-        })
-        for ti in 0..3u64 {
-            let tx = tab_bar.x + ti.to_f32() * tab_w + 18.0
-            let _ = rt.text.draw_text(
-                mut scene,
-                tabs.labels[ti],
-                mosaic_core.Point.new(tx, tab_bar.y + 10.0),
-                mosaic_text.FontSpec.sans(13.0, if tabs.active == ti { 800 } else { 500 }),
-                .Solid(if tabs.active == ti { accent } else { text_col }),
-                scale,
-                0.0,
-            )
-        }
-
-        // Checkbox & Toggle row.
-        let cb_rect = mosaic_core.Rect.new(left_pane.x + 20.0, left_pane.y + 82.0, 24.0, 24.0)
-        checkbox.paint(cb_rect, accent, border, mut scene)
-        let _ = rt.text.draw_text(
-            mut scene,
-            "Enable Hardware VSync",
-            mosaic_core.Point.new(cb_rect.max_x() + 10.0, cb_rect.y + 3.0),
-            mosaic_text.FontSpec.sans(14.0, 600),
-            .Solid(text_col),
-            scale,
-            0.0,
-        )
-        let tog_rect = mosaic_core.Rect.new(left_pane.max_x() - 74.0, left_pane.y + 80.0, 54.0, 28.0)
-        toggle.paint(tog_rect, accent, mut scene)
-
-        // Slider + Progress bar.
-        let sl_rect = mosaic_core.Rect.new(left_pane.x + 20.0, left_pane.y + 148.0, left_pane.width - 40.0, 28.0)
-        let _ = rt.text.draw_text(
-            mut scene,
-            "Intensity: ${slider.value.to_i32()}%",
-            mosaic_core.Point.new(sl_rect.x, sl_rect.y - 22.0),
-            mosaic_text.FontSpec.sans(13.0, 600),
-            .Solid(muted),
-            scale,
-            0.0,
-        )
-        slider.paint(sl_rect, accent, sl_rect.contains(pointer), mut scene)
-        progress.paint(
-            mosaic_core.Rect.new(sl_rect.x + 10.0, sl_rect.max_y() + 14.0, sl_rect.width - 20.0, 10.0),
-            elevated,
-            accent,
-            mut scene,
-        )
-
-        // Radio group.
-        let r_labels = ["Compact", "Balanced", "Spacious"]
-        for ri in 0..3u64 {
-            let rx = left_pane.x + 20.0 + ri.to_f32() * 116.0
-            let ry = left_pane.y + 236.0
-            radios.paint_item(ri, mosaic_core.Rect.new(rx, ry + 2.0, 20.0, 20.0), accent, border, mut scene)
-            let _ = rt.text.draw_text(
-                mut scene,
-                r_labels[ri],
-                mosaic_core.Point.new(rx + 28.0, ry + 3.0),
-                mosaic_text.FontSpec.sans(13.0, 600),
-                .Solid(text_col),
-                scale,
-                0.0,
-            )
-        }
-
-        // Select dropdown trigger.
-        let sel_rect = mosaic_core.Rect.new(left_pane.x + 20.0, left_pane.y + 292.0, left_pane.width - 40.0, 38.0)
-        select.paint_trigger(sel_rect, elevated, border, text_col, mut scene)
-        let _ = rt.text.draw_text(
-            mut scene,
-            select.selected_label(),
-            mosaic_core.Point.new(sel_rect.x + 14.0, sel_rect.y + 10.0),
-            mosaic_text.FontSpec.sans(14.0, 600),
-            .Solid(text_col),
-            scale,
-            0.0,
-        )
-
-        // Popover & Modal trigger buttons.
-        let pop_btn = mosaic_core.Rect.new(left_pane.x + 20.0, left_pane.y + 356.0, 148.0, 36.0)
-        let mod_btn = mosaic_core.Rect.new(left_pane.x + 180.0, left_pane.y + 356.0, 148.0, 36.0)
-        paint_card(pop_btn, elevated, border, mut scene)
-        paint_card(mod_btn, accent.with_alpha(0.22), accent, mut scene)
-        let _ = rt.text.draw_text(mut scene, "Toggle Popover", mosaic_core.Point.new(pop_btn.x + 20.0, pop_btn.y + 9.0), mosaic_text.FontSpec.sans(13.0, 700), .Solid(text_col), scale, 0.0)
-        let _ = rt.text.draw_text(mut scene, "Open Modal", mosaic_core.Point.new(mod_btn.x + 30.0, mod_btn.y + 9.0), mosaic_text.FontSpec.sans(13.0, 700), .Solid(accent), scale, 0.0)
-
-        // Vector SVG icon strip.
-        let icon_y = left_pane.y + 434.0
-        let _ = rt.text.draw_text(mut scene, "Tessellated SVG Icons (mosaic_render.SvgIcon)", mosaic_core.Point.new(left_pane.x + 20.0, icon_y - 24.0), mosaic_text.FontSpec.sans(12.0, 700), .Solid(muted), scale, 0.0)
-        svg_check.paint(mosaic_core.Rect.new(left_pane.x + 24.0, icon_y, 28.0, 28.0), rt.themes.color("success"), mut scene)
-        svg_spark.paint(mosaic_core.Rect.new(left_pane.x + 72.0, icon_y, 28.0, 28.0), accent, mut scene)
-        svg_layers.paint(mosaic_core.Rect.new(left_pane.x + 120.0, icon_y, 28.0, 28.0), rt.themes.color("accent_secondary"), mut scene)
-        svg_moon.paint(mosaic_core.Rect.new(left_pane.x + 168.0, icon_y, 28.0, 28.0), rt.themes.color("warning"), mut scene)
-
-        // RIGHT PANE: Multi-line Editor + Spring Reorderable List + 10k VirtualList.
-        let _ = rt.text.draw_text(mut scene, "Multi-Line Editor (Click to Type · ArrowUp/Down · Ctrl+Z/Y)", mosaic_core.Point.new(right_pane.x + 16.0, right_pane.y + 18.0), mosaic_text.FontSpec.sans(12.0, 700), .Solid(muted), scale, 0.0)
-        let ed_rect = mosaic_core.Rect.new(right_pane.x + 16.0, right_pane.y + 44.0, right_pane.width - 32.0, 118.0)
-        paint_card(ed_rect, elevated.with_alpha(0.75), if editor_focused { accent } else { border }, mut scene)
-        let _ = rt.text.draw_text(
-            mut scene,
-            editor.display_str(editor_focused),
-            mosaic_core.Point.new(ed_rect.x + 12.0, ed_rect.y + 12.0),
-            mosaic_text.FontSpec.mono(13.0, 500),
-            .Solid(text_col),
-            scale,
-            ed_rect.width - 24.0,
-        )
-
-        // Reorderable List with spring displacement.
-        let reorder_origin = mosaic_core.Point.new(right_pane.x + 16.0, right_pane.y + 202.0)
-        let reorder_w = right_pane.width - 32.0
-        let _ = rt.text.draw_text(mut scene, "Drag-to-Reorder List (Spring Sibling Displacement)", mosaic_core.Point.new(reorder_origin.x, reorder_origin.y - 24.0), mosaic_text.FontSpec.sans(12.0, 700), .Solid(muted), scale, 0.0)
-        for slot in 0..reorder.order.len() {
-            let key = reorder.order[slot]
-            let is_dragged = match reorder.dragging_slot { .Some(ds) => ds == slot, .None => false }
-            let sy = reorder_origin.y + reorder.slot_y(slot)
-            let sr = mosaic_core.Rect.new(reorder_origin.x, sy, reorder_w, reorder.item_height)
-            paint_card(sr, if is_dragged { accent.with_alpha(0.25) } else { elevated }, if is_dragged { accent } else { border }, mut scene)
-            let _ = rt.text.draw_text(mut scene, card_title(key), mosaic_core.Point.new(sr.x + 14.0, sr.y + 12.0), mosaic_text.FontSpec.sans(13.0, 700), .Solid(text_col), scale, 0.0)
-        }
-
-        // 10,000-row VirtualList with draggable scrollbar.
-        let vl_rect = mosaic_core.Rect.new(right_pane.x + 16.0, right_pane.y + 436.0, right_pane.width - 32.0, std.f32.max(right_pane.max_y() - (right_pane.y + 452.0), 120.0))
-        vscroll.viewport_height = vl_rect.height
-        let _ = rt.text.draw_text(mut scene, "VirtualList (10,000 Rows · Scroll or Drag Scrollbar)", mosaic_core.Point.new(vl_rect.x, vl_rect.y - 22.0), mosaic_text.FontSpec.sans(12.0, 700), .Solid(muted), scale, 0.0)
-        paint_card(vl_rect, elevated.with_alpha(0.5), border, mut scene)
-        scene.push_clip(mosaic_render.ClipShape { rect: vl_rect, radii: mosaic_render.CornerRadii.all(16.0) })
-        let (vstart, vend) = vlist.visible_range(vscroll.offset_y, vl_rect.height, 2)
-        for vi in vstart..vend {
-            let ry = vl_rect.y + vlist.row_y(vi) - vscroll.offset_y
-            let rbox = mosaic_core.Rect.new(vl_rect.x + 8.0, ry + 4.0, vl_rect.width - 24.0, 28.0)
-            scene.push_shape(mosaic_render.Shape {
-                rect: rbox,
-                radii: mosaic_render.CornerRadii.all(8.0),
-                fill: .Some(.Solid(if vi % 2 == 0 { surface.with_alpha(0.55) } else { surface.with_alpha(0.30) })),
-            })
-            let _ = rt.text.draw_text(mut scene, "Row #${vi + 1} — O(visible) retained virtual slot", mosaic_core.Point.new(rbox.x + 10.0, rbox.y + 6.0), mosaic_text.FontSpec.mono(12.0, 500), .Solid(text_col), scale, 0.0)
-        }
-        scene.pop_clip()
-        vscroll.paint_scrollbar(vl_rect, accent.with_alpha(0.65), mut scene)
-
-        // Anchored Select dropdown overlay.
-        if select.open || select.opacity.value > 0.02 {
-            let mrect = select.menu_rect(sel_rect, vp)
-            scene.push_layer(mosaic_render.LayerDesc { opacity: std.f32.clamp(select.opacity.value, 0.0, 1.0), bounds: .Some(mrect) })
-            paint_card(mrect, elevated, accent, mut scene)
-            for oi in 0..select.options.len() {
-                let oy = mrect.y + 6.0 + oi.to_f32() * select.item_height
-                let or = mosaic_core.Rect.new(mrect.x + 6.0, oy, mrect.width - 12.0, select.item_height - 4.0)
-                if oi == select.selected || or.contains(pointer) {
-                    scene.push_shape(mosaic_render.Shape {
-                        rect: or,
-                        radii: mosaic_render.CornerRadii.all(8.0),
-                        fill: .Some(.Solid(accent.with_alpha(0.22))),
-                    })
-                }
-                let _ = rt.text.draw_text(mut scene, select.options[oi], mosaic_core.Point.new(or.x + 10.0, or.y + 7.0), mosaic_text.FontSpec.sans(13.0, 600), .Solid(text_col), scale, 0.0)
-            }
-            scene.pop_layer()
-        }
-
-        // Anchored Popover overlay.
-        if popover.open || popover.opacity.value > 0.02 {
-            let prect = popover.overlay_rect(pop_btn, mosaic_core.Size.new(240.0, 76.0), vp)
-            scene.push_layer(mosaic_render.LayerDesc { opacity: std.f32.clamp(popover.opacity.value, 0.0, 1.0), bounds: .Some(prect) })
-            paint_card(prect, elevated, accent, mut scene)
-            let _ = rt.text.draw_text(mut scene, "Anchored Popover", mosaic_core.Point.new(prect.x + 14.0, prect.y + 12.0), mosaic_text.FontSpec.sans(14.0, 800), .Solid(accent), scale, 0.0)
-            let _ = rt.text.draw_text(mut scene, "Auto-flips near viewport edges.", mosaic_core.Point.new(prect.x + 14.0, prect.y + 38.0), mosaic_text.FontSpec.sans(12.0, 500), .Solid(text_col), scale, 0.0)
-            scene.pop_layer()
-        }
-
-        // Modal dialog overlay.
-        if modal.open || modal.opacity.value > 0.02 {
-            let op = std.f32.clamp(modal.opacity.value, 0.0, 1.0)
-            scene.push_shape(mosaic_render.Shape.rect_solid(mosaic_core.Rect.new(0.0, 0.0, vp.width, vp.height), mosaic_core.COLOR_BLACK.with_alpha(0.5 * op)))
-            let dlg = mosaic_core.Rect.from_center_half(mosaic_core.Point.new(vp.width * 0.5, vp.height * 0.5), 200.0, 105.0)
-            scene.push_layer(mosaic_render.LayerDesc { opacity: op, bounds: .Some(dlg) })
-            paint_card(dlg, surface, accent, mut scene)
-            let _ = rt.text.draw_text(mut scene, "Modal Dialog", mosaic_core.Point.new(dlg.x + 22.0, dlg.y + 22.0), mosaic_text.FontSpec.sans(18.0, 800), .Solid(text_col), scale, 0.0)
-            let _ = rt.text.draw_text(mut scene, "Click outside or press Escape to dismiss.\nBlocks background clicks while open.", mosaic_core.Point.new(dlg.x + 22.0, dlg.y + 58.0), mosaic_text.FontSpec.sans(13.0, 500), .Solid(muted), scale, dlg.width - 44.0)
-            scene.pop_layer()
-        }
-
+        let pal = rt.theme().palette
+        let scene = mosaic_render.Scene.new(pal.base)
+        rt.layout_and_paint(h.root, mut scene)
         rt.present(mut scene)
         continue()
     }

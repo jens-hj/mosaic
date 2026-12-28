@@ -117,23 +117,30 @@ pub fn LiquidSliderState.paint(
         ],
     })
 
-    // Morph between crisp opaque thumb at rest and crystal `cove_surface()` + tangent aberration droplet!
+    // Morph between crisp opaque thumb at rest and dynamically compiled `SurfaceProfile.Program`
+    // + `SamplingKernel.aberration` refractive droplet via the 64-slot GPU LRU pipeline cache!
     if a > 0.02 {
         let bz = std.f32.clamp(lens_bezel * 0.55, 4.0, 17.0) * a
         let th = std.f32.clamp(lens_thickness * 0.75, 4.0, 22.0) * a
+        let cove_prog = mosaic_render.FieldProgram.new(
+            "1.0 - x * x * (3.0 - 2.0 * x) - (6.0 / 34.0) * pow(max(1.0 - x / (12.0 / 44.0), 0.0), 3.0)",
+        )
         scene.push_backdrop(mosaic_render.BackdropFilter {
             rect: thumb_rect,
             radii,
             exps: mosaic_render.CORNER_EXPS_CIRCULAR,
             blur_sigma: 0.25,
             refraction: .Some(mosaic_render.Refraction {
-                profile: .CoveLens,
+                profile: .Program(move cove_prog),
                 bezel: bz,
                 thickness: th,
                 index: std.f32.lerp(1.001, 1.48, a),
                 dispersion: 0.0,
             }),
-            optical_kernel: .TangentAberration(2.0 * a),
+            optical_kernel: .Custom {
+                kernel: mosaic_render.SamplingKernel.aberration(48, "side * strength"),
+                strength: 2.0 * a,
+            },
             gloss: 0.0,
             tint: .Some(mosaic_core.Color.mix_linear(pal.glass_thumb, pal.glass_lens, a)),
         })
@@ -274,19 +281,25 @@ pub fn LiquidToggleState.paint(
     })
 
     if a > 0.02 {
+        let cove_prog = mosaic_render.FieldProgram.new(
+            "1.0 - x * x * (3.0 - 2.0 * x) - (6.0 / 34.0) * pow(max(1.0 - x / (12.0 / 44.0), 0.0), 3.0)",
+        )
         scene.push_backdrop(mosaic_render.BackdropFilter {
             rect: thumb_rect,
             radii,
             exps: mosaic_render.CORNER_EXPS_CIRCULAR,
             blur_sigma: 0.25,
             refraction: .Some(mosaic_render.Refraction {
-                profile: .CoveLens,
+                profile: .Program(move cove_prog),
                 bezel: 10.5 * a,
                 thickness: 12.0 * a,
                 index: std.f32.lerp(1.001, 1.48, a),
                 dispersion: 0.0,
             }),
-            optical_kernel: .TangentAberration(1.8 * a),
+            optical_kernel: .Custom {
+                kernel: mosaic_render.SamplingKernel.aberration(48, "side * strength"),
+                strength: 1.8 * a,
+            },
             gloss: 0.0,
             tint: .Some(mosaic_core.Color.mix_linear(pal.glass_thumb, pal.glass_lens, a)),
         })
@@ -317,74 +330,127 @@ pub struct StageRects {
     pub search_orb: mosaic_core.Rect
 }
 
-/// Computes exact responsive layout rects matching Rust Mosaic's `examples/liquid-glass` geometry.
+/// Computes responsive layout rects via a real `mosaic_widgets.UiTree` layout pass
+/// (matching Rust Mosaic's desktop 2-column bento and mobile single-column stack with safe-area insets).
 pub fn compute_stage_rects(vp: mosaic_core.Size, safe: mosaic_core.Edges) -> StageRects {
     let wide = vp.width >= WIDE_BREAKPOINT
     let pad_h = if wide { 36.0 } else { 20.0 }
-    let pad_t = (if wide { 32.0 } else { 18.0 }) + safe.top
-    let pad_b = (if wide { 22.0 } else { 14.0 }) + safe.bottom
-    let content_w = std.f32.min(std.f32.max(vp.width - pad_h * 2.0 - safe.left - safe.right, 260.0), 980.0)
-    let content_x = (vp.width - content_w) * 0.5
-
-    // Header top-right theme switch (`86x48`).
-    let header_h = if wide { 76.0 } else { 58.0 }
-    let theme_switch = mosaic_core.Rect.new(
-        content_x + content_w - 86.0,
-        pad_t + (header_h - 48.0) * 0.5,
-        86.0,
-        48.0,
-    )
-
-    let cards_y = pad_t + header_h + (if wide { 22.0 } else { 14.0 })
+    let pad_t = if wide { 32.0 } else { 18.0 }
+    let pad_b = if wide { 22.0 } else { 14.0 }
     let gap = if wide { 20.0 } else { 14.0 }
 
-    let (hero_card, switch_card, optics_card, spec_card) = if wide {
-        let col_w = (content_w - gap) * 0.5
-        let hero = mosaic_core.Rect.new(content_x, cards_y, col_w, 178.0)
-        let sw = mosaic_core.Rect.new(content_x, hero.max_y() + gap, col_w, 124.0)
-        let opt = mosaic_core.Rect.new(content_x + col_w + gap, cards_y, col_w, 186.0)
-        let sp = mosaic_core.Rect.new(content_x + col_w + gap, opt.max_y() + gap, col_w, 168.0)
-        (hero, sw, opt, sp)
+    let ui = mosaic_widgets.UiTree.new()
+    let root = ui.container(mosaic_layout.Style {
+        direction: .Stack,
+        width: .Fill,
+        height: .Fill,
+        safe_area: mosaic_layout.SAFE_ALL,
+    })
+
+    // Centered stage column (`max_width = 980px`).
+    let stage_wrap = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        width: .Fill,
+        height: .Fill,
+        justify: .Center,
+        padding: mosaic_core.Edges.new(pad_t, pad_h, pad_b, pad_h),
+    })
+    let stage = ui.container(mosaic_layout.Style {
+        direction: .Col,
+        width: .Fill,
+        height: .Fill,
+        max_width: 980.0,
+        justify: .SpaceBetween,
+    })
+
+    // Top section: Header + Cards.
+    let top_sec = ui.container(mosaic_layout.Style {
+        direction: .Col,
+        width: .Fill,
+        height: .Auto,
+        gap: if wide { 22.0 } else { 14.0 },
+    })
+    let header_h = if wide { 76.0 } else { 58.0 }
+    let header = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        width: .Fill,
+        height: .Px(header_h),
+        justify: .End,
+        align: .Center,
+    })
+    let theme_sw_el = ui.container(mosaic_layout.Style.fixed(86.0, 48.0))
+    ui.set_children(header, [theme_sw_el])
+
+    let hero_el = ui.container(mosaic_layout.Style { width: .Fill, height: .Px(if wide { 178.0 } else { 134.0 }) })
+    let sw_el = ui.container(mosaic_layout.Style { width: .Fill, height: .Px(if wide { 124.0 } else { 118.0 }) })
+    let opt_el = ui.container(mosaic_layout.Style { width: .Fill, height: .Px(if wide { 186.0 } else { 182.0 }) })
+    let spec_el = ui.container(mosaic_layout.Style { width: .Fill, height: .Px(168.0) })
+
+    let cards_container = if wide {
+        let row = ui.container(mosaic_layout.Style { direction: .Row, width: .Fill, height: .Auto, gap })
+        let left_col = ui.container(mosaic_layout.Style { direction: .Col, width: .Fill, height: .Auto, gap })
+        let right_col = ui.container(mosaic_layout.Style { direction: .Col, width: .Fill, height: .Auto, gap })
+        ui.set_children(left_col, [hero_el, sw_el])
+        ui.set_children(right_col, [opt_el, spec_el])
+        ui.set_children(row, [left_col, right_col])
+        row
     } else {
-        let hero = mosaic_core.Rect.new(content_x, cards_y, content_w, 134.0)
-        let opt = mosaic_core.Rect.new(content_x, hero.max_y() + gap, content_w, 182.0)
-        let sw = mosaic_core.Rect.new(content_x, opt.max_y() + gap, content_w, 118.0)
-        (hero, sw, opt, mosaic_core.RECT_ZERO)
+        let col = ui.container(mosaic_layout.Style { direction: .Col, width: .Fill, height: .Auto, gap })
+        ui.set_children(col, [hero_el, opt_el, sw_el])
+        col
     }
+    ui.set_children(top_sec, [header, cards_container])
+
+    // Bottom backdrop strips behind the floating dock.
+    let strip_a_el = ui.container(mosaic_layout.Style { width: .Fill, height: .Px(64.0) })
+    let strip_b_el = ui.container(mosaic_layout.Style { width: .Fill, height: .Px(64.0) })
+    let strips_box = ui.container(mosaic_layout.Style {
+        direction: if wide { .Row } else { .Col },
+        width: .Fill,
+        height: .Auto,
+        gap: if wide { 16.0 } else { 10.0 },
+    })
+    ui.set_children(strips_box, [strip_a_el, strip_b_el])
+    ui.set_children(stage, [top_sec, strips_box])
+    ui.set_children(stage_wrap, [stage])
+
+    // Floating dock overlay (`max_width = 460px` centered at bottom).
+    let dock_pad_h = if wide { 24.0 } else { 14.0 }
+    let dock_layer = ui.container(mosaic_layout.Style {
+        direction: .Col,
+        width: .Fill,
+        height: .Fill,
+        justify: .End,
+        align: .Center,
+        padding: mosaic_core.Edges.new(0.0, dock_pad_h, pad_b, dock_pad_h),
+    })
+    let dock_row = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        width: .Fill,
+        max_width: 460.0,
+        height: .Px(BAR_HEIGHT),
+        gap: 10.0,
+    })
+    let dock_bar_el = ui.container(mosaic_layout.Style { width: .Fill, height: .Px(BAR_HEIGHT) })
+    let search_orb_el = ui.container(mosaic_layout.Style.fixed(BAR_HEIGHT, BAR_HEIGHT))
+    ui.set_children(dock_row, [dock_bar_el, search_orb_el])
+    ui.set_children(dock_layer, [dock_row])
+
+    ui.set_children(root, [stage_wrap, dock_layer])
+    ui.compute_layout_with_safe_area(root, vp, safe)
+
+    let hero_card = ui.layout_rect(hero_el)
+    let optics_card = ui.layout_rect(opt_el)
+    let switch_card = ui.layout_rect(sw_el)
+    let spec_card = if wide { ui.layout_rect(spec_el) } else { mosaic_core.RECT_ZERO }
 
     let bezel_slider = mosaic_core.Rect.new(optics_card.x + 20.0, optics_card.y + 42.0, optics_card.width - 40.0, 44.0)
     let thick_slider = mosaic_core.Rect.new(optics_card.x + 20.0, optics_card.y + 124.0, optics_card.width - 40.0, 44.0)
     let toggle_rect = mosaic_core.Rect.new(switch_card.max_x() - 20.0 - 56.0, switch_card.y + 24.0, 56.0, 32.0)
 
-    // Bottom backdrop strips behind the floating dock.
-    let (strip_a, strip_b) = if wide {
-        let sw = (content_w - 16.0) * 0.5
-        let sy = vp.height - pad_b - 64.0
-        (
-            mosaic_core.Rect.new(content_x, sy, sw, 64.0),
-            mosaic_core.Rect.new(content_x + sw + 16.0, sy, sw, 64.0),
-        )
-    } else {
-        let sy_b = vp.height - pad_b - 64.0
-        let sy_a = sy_b - 10.0 - 64.0
-        (
-            mosaic_core.Rect.new(content_x, sy_a, content_w, 64.0),
-            mosaic_core.Rect.new(content_x, sy_b, content_w, 64.0),
-        )
-    }
-
-    // Floating dock overlay (`max-width: 460px` centered on desktop, full width on mobile).
-    let dock_pad_h = if wide { 24.0 } else { 14.0 }
-    let dock_total_w = std.f32.min(vp.width - dock_pad_h * 2.0, 460.0)
-    let dock_x = (vp.width - dock_total_w) * 0.5
-    let dock_y = vp.height - pad_b - BAR_HEIGHT
-    let bar_w = std.f32.max(dock_total_w - BAR_HEIGHT - 10.0, 180.0)
-    let dock_bar = mosaic_core.Rect.new(dock_x, dock_y, bar_w, BAR_HEIGHT)
-    let search_orb = mosaic_core.Rect.new(dock_bar.max_x() + 10.0, dock_y, BAR_HEIGHT, BAR_HEIGHT)
-
     StageRects {
         wide,
-        theme_switch,
+        theme_switch: ui.layout_rect(theme_sw_el),
         hero_card,
         optics_card,
         bezel_slider,
@@ -392,10 +458,10 @@ pub fn compute_stage_rects(vp: mosaic_core.Size, safe: mosaic_core.Edges) -> Sta
         switch_card,
         toggle_rect,
         spec_card,
-        strip_a,
-        strip_b,
-        dock_bar,
-        search_orb,
+        strip_a: ui.layout_rect(strip_a_el),
+        strip_b: ui.layout_rect(strip_b_el),
+        dock_bar: ui.layout_rect(dock_bar_el),
+        search_orb: ui.layout_rect(search_orb_el),
     }
 }
 

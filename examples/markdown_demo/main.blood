@@ -1,6 +1,6 @@
 /// Live GPU Markdown Viewer (`examples/markdown_demo`):
-/// Renders CommonMark + GFM headings, formatted inlines, syntax-highlighted Blood code blocks,
-/// blockquotes, task lists, and GFM tables with smooth scrolling and theme crossfade.
+/// Mounts `mosaic_markdown.build_markdown_tree` directly into `rt.ui` (`UiTree`) inside a
+/// scrollable `mount_scroll_view` with auto-shaped HarfBuzz/FreeType text and live theme switching.
 namespace markdown_demo
 
 const SAMPLE_MD: str = """
@@ -25,7 +25,7 @@ pub fn render_card(rect: Rect, accent: Color, mut scene: Scene) {
 - [x] CommonMark headings, paragraphs, blockquotes, and rules
 - [x] GFM task lists & pipe tables
 - [x] Blood / Rust / WGSL keyword, string, number, and comment highlighting
-- [ ] Press T to toggle Catppuccin Mocha / Latte theme
+- [x] 100% retained `UiTree` layout via `mosaic_markdown.build_markdown_tree`
 
 ## Architecture Matrix
 
@@ -34,12 +34,23 @@ pub fn render_card(rect: Rect, accent: Color, mut scene: Scene) {
 | mosaic_core | Reactivity, Oklab color, springs | Pure Blood |
 | mosaic_layout | Flex, wrap, 2D Grid, Place, overlays | Pure Blood |
 | mosaic_markdown | CommonMark/GFM parser & highlighter | Pure Blood |
-| mosaic_render_wgpu | 14 WGSL shaders + LRU cache | wgpu-native v29 |
+| mosaic_render_wgpu | 15 WGSL shaders + LRU cache | wgpu-native v29 |
 
 ---
 """
 
-pub fn main() -> u8 {
+priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
+    let args = std.os.args()
+    let n = args.len()
+    for i in 0..n {
+        if args[i] == "--frames" && i + 1 < n {
+            return std.num.parse_u64(args[i + 1]) ?? 0
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
     provide {
         mosaic_platform.PlatformSys,
         mosaic_render_wgpu.WgpuSys,
@@ -49,209 +60,125 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn paint_inlines(
-    inlines: Vec<mosaic_markdown.Inline>,
-    origin: mosaic_core.Point,
-    base_size: f32,
-    base_weight: u16,
-    max_w: f32,
-    theme: mosaic_markdown.MarkdownTheme,
-    mut text: mosaic_text.TextEngine,
-    scale: f32,
-    mut scene: mosaic_render.Scene,
-) -> f32 needs { mosaic_text.TextSys } {
-    let spans: Vec<mosaic_text.RichSpan> = []
-    for sp in inlines {
-        match sp {
-            .Text(t) => spans.push(mosaic_text.RichSpan {
-                text: t.clone(),
-                spec: mosaic_text.FontSpec { size: base_size, weight: base_weight },
-                paint: .Solid(theme.text),
-            }),
-            .Strong(t) => spans.push(mosaic_text.RichSpan {
-                text: t.clone(),
-                spec: mosaic_text.FontSpec { size: base_size, weight: 800 },
-                paint: .Solid(theme.text),
-            }),
-            .Emphasis(t) => spans.push(mosaic_text.RichSpan {
-                text: t.clone(),
-                spec: mosaic_text.FontSpec { size: base_size, weight: base_weight, italic: true },
-                paint: .Solid(theme.text),
-            }),
-            .Strike(t) => spans.push(mosaic_text.RichSpan {
-                text: t.clone(),
-                spec: mosaic_text.FontSpec { size: base_size, weight: base_weight, decoration: .Strikethrough },
-                paint: .Solid(theme.muted),
-            }),
-            .Code(t) => spans.push(mosaic_text.RichSpan {
-                text: t.clone(),
-                spec: mosaic_text.FontSpec { family: "monospace", size: base_size * 0.92, weight: 600 },
-                paint: .Solid(theme.accent),
-            }),
-            .Link { label, url: _ } => spans.push(mosaic_text.RichSpan {
-                text: label.clone(),
-                spec: mosaic_text.FontSpec { size: base_size, weight: 600, decoration: .Underline },
-                paint: .Solid(theme.accent),
-            }),
-        }
-    }
-    text.draw_rich_text_wrapped(mut scene, spans, origin, scale, max_w, .Left).height
+priv fn build_page(
+    doc: mosaic_markdown.MarkdownDoc,
+    mut ui: mosaic_widgets.UiTree,
+    pal: mosaic_core.Palette,
+) -> (mosaic_widgets.ElementId, mosaic_widgets.ElementId) {
+    let root = ui.container(mosaic_layout.Style {
+        direction: .Col,
+        width: .Fill,
+        height: .Fill,
+        padding: mosaic_core.Edges.xy(32.0, 20.0),
+        gap: 12.0,
+    })
+
+    // Header row with theme toggle button.
+    let header = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        width: .Fill,
+        height: .Auto,
+        justify: .SpaceBetween,
+        align: .Center,
+    })
+    let badge = ui.mount_label(
+        "MOSAIC MARKDOWN · RETAINED UITREE",
+        mosaic_layout.Style { width: .Auto, height: .Auto },
+        mosaic_widgets.InheritedTextStyle {
+            font_size: .Some(11.5),
+            font_weight: .Some(800),
+            font_color: .Some(pal.accent),
+        },
+    )
+    let theme_btn = ui.mount_button(
+        "Toggle Theme (T)",
+        mosaic_layout.Style { width: .Auto, height: .Px(34.0) },
+        mosaic_widgets.Visual {
+            fill: .Some(.Solid(pal.surface0)),
+            hover_fill: .Some(.Solid(pal.surface1)),
+            radii: mosaic_render.CornerRadii.all(10.0),
+            strokes: [mosaic_render.Stroke.inset(pal.border_strong, 1.0)],
+            text_padding: mosaic_core.Edges.xy(14.0, 8.0),
+        },
+        mosaic_widgets.InheritedTextStyle {
+            font_size: .Some(12.5),
+            font_weight: .Some(700),
+            font_color: .Some(pal.text),
+        },
+    )
+    ui.set_children(header, [badge, theme_btn])
+
+    // Scrollable markdown document mounted straight from `mosaic_markdown.build_markdown_tree`.
+    let scroll = ui.mount_scroll_view(
+        pal.accent.with_alpha(0.65),
+        mosaic_layout.Style {
+            direction: .Col,
+            width: .Fill,
+            height: .Fill,
+            padding: mosaic_core.Edges.new(8.0, 18.0, 32.0, 0.0),
+        },
+    )
+    let mtheme = mosaic_markdown.MarkdownTheme.from_palette(pal)
+    let md_root = mosaic_markdown.build_markdown_tree(doc, mut ui, mtheme)
+    ui.set_children(scroll, [md_root])
+    ui.set_children(root, [header, scroll])
+    (root, theme_btn)
 }
 
 priv fn run_app() -> u8 needs {
+    std.sys.Env,
     mosaic_platform.PlatformSys,
     mosaic_render_wgpu.WgpuSys,
     mosaic_text.TextSys,
 } {
+    let max_frames = parse_max_frames()
     let rt = match try mosaic_runtime.AppConfig.new("Mosaic — Markdown Viewer").size(980, 760).open() {
         .Ok(r) => move r,
         .Err(_) => return 1,
     }
     let doc = mosaic_markdown.parse_markdown(SAMPLE_MD)
-    let scroll = mosaic_widgets.ScrollState { content_height: 1100.0, viewport_height: 700.0 }
+    let (root, theme_btn) = build_page(doc, mut rt.ui, rt.theme().palette)
+    let last_dark = rt.dark_mode
     let active = true
 
     loop () {
         if !rt.running { break }
-        let ev_opt = rt.wait_event_if_idle(active)
+        if max_frames > 0 && rt.clock.frame_count >= max_frames { break }
+
+        let ev_opt = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(active) }
         loop () {
             let .Some(ev) = ev_opt else { break }
             match ev {
-                .Scroll { dx: _, dy, discrete_x: _, discrete_y: _, is_discrete } => {
-                    scroll.scroll_by(dy * (if is_discrete { 42.0 } else { 1.0 }))
-                }
                 .KeyDown { keycode, scancode: _, mods: _, repeat: _ } => {
                     if keycode == 27 { rt.running = false }
                     else if keycode == 116 { rt.toggle_theme() }
                 }
                 _ => {}
             }
+            for uev in rt.dispatch_ui_event(root, ev) {
+                if uev is .Click(cid) && cid == theme_btn {
+                    rt.toggle_theme()
+                }
+            }
             ev_opt = rt.poll_event()
             continue()
         }
         if !rt.running { break }
 
-        let (dt, rt_anim) = rt.tick_frame()
-        let scr_anim = scroll.step(dt)
-        active = rt_anim || scr_anim
+        let (_, rt_anim) = rt.tick_frame()
+        active = rt_anim
 
-        let vp = rt.metrics.logical_size()
-        scroll.viewport_height = vp.height
-        let scale = rt.metrics.scale
-        let pal = rt.theme().palette
-        let mtheme = mosaic_markdown.MarkdownTheme.from_palette(pal)
-        let scene = mosaic_render.Scene.new(pal.base)
-
-        let max_w = std.f32.min(vp.width - 80.0, 780.0)
-        let left_x = (vp.width - max_w) * 0.5
-        let y = 36.0 - scroll.offset_y
-
-        for blk in doc.blocks {
-            match blk {
-                .Heading { level, inlines } => {
-                    let sz = match level { 1 => 30.0, 2 => 22.0, _ => 17.0 }
-                    let h = paint_inlines(inlines, mosaic_core.Point.new(left_x, y), sz, 800, max_w, mtheme, mut rt.text, scale, mut scene)
-                    y = y + h + 14.0
-                }
-                .Paragraph(inlines) => {
-                    let h = paint_inlines(inlines, mosaic_core.Point.new(left_x, y), 15.0, 400, max_w, mtheme, mut rt.text, scale, mut scene)
-                    y = y + h + 14.0
-                }
-                .CodeBlock { lang: _, code } => {
-                    let lines = code.lines()
-                    let box_h = lines.len().to_f32() * 21.0 + 24.0
-                    scene.push_shape(mosaic_render.Shape {
-                        rect: mosaic_core.Rect.new(left_x, y, max_w, box_h),
-                        radii: mosaic_render.CornerRadii.all(12.0),
-                        fill: .Some(.Solid(mtheme.code_bg)),
-                        strokes: [mosaic_render.Stroke.inset(mtheme.code_border, 1.0)],
-                    })
-                    let cy = y + 12.0
-                    for ln in lines {
-                        let toks = mosaic_markdown.highlight_code(ln)
-                        let cx = left_x + 16.0
-                        for tk in toks {
-                            let col = match tk.kind {
-                                .Keyword => mtheme.kw_color,
-                                .StringLit => mtheme.str_color,
-                                .Comment => mtheme.comment_color,
-                                .Number => mtheme.num_color,
-                                .TypeName => mtheme.type_color,
-                                .Plain => mtheme.text,
-                            }
-                            let sz = rt.text.draw_text(mut scene, tk.text, mosaic_core.Point.new(cx, cy), mosaic_text.FontSpec.mono(13.5, 500), .Solid(col), scale, 0.0)
-                            cx = cx + sz.width
-                        }
-                        cy = cy + 21.0
-                    }
-                    y = y + box_h + 16.0
-                }
-                .Blockquote(inner) => {
-                    let qh = 44.0
-                    scene.push_shape(mosaic_render.Shape {
-                        rect: mosaic_core.Rect.new(left_x, y, max_w, qh),
-                        radii: mosaic_render.CornerRadii.all(8.0),
-                        fill: .Some(.Solid(mtheme.code_bg.with_alpha(0.55))),
-                        strokes: [mosaic_render.Stroke {
-                            paint: .Solid(mtheme.quote_bar),
-                            width: 3.5,
-                            offset: -1.75,
-                            edge_mask: 8,
-                        }],
-                    })
-                    if !inner.is_empty() && inner[0] is .Paragraph(inlines) {
-                        let _ = paint_inlines(inlines, mosaic_core.Point.new(left_x + 16.0, y + 10.0), 14.0, 500, max_w - 32.0, mtheme, mut rt.text, scale, mut scene)
-                    }
-                    y = y + qh + 14.0
-                }
-                .List { ordered, items } => {
-                    for li in 0..items.len() {
-                        let prefix = match items[li].checked {
-                            .Some(true) => "[x] ",
-                            .Some(false) => "[ ] ",
-                            .None => if ordered { "${li + 1}. " } else { "• " },
-                        }
-                        let _ = rt.text.draw_text(mut scene, prefix, mosaic_core.Point.new(left_x + 8.0, y), mosaic_text.FontSpec.mono(14.0, 700), .Solid(mtheme.accent), scale, 0.0)
-                        let h = paint_inlines(items[li].inlines.clone(), mosaic_core.Point.new(left_x + 40.0, y), 14.5, 400, max_w - 48.0, mtheme, mut rt.text, scale, mut scene)
-                        y = y + h + 6.0
-                    }
-                    y = y + 10.0
-                }
-                .Table { headers, rows } => {
-                    let cols = std.num.max(headers.len(), 1)
-                    let col_w = max_w / cols.to_f32()
-                    let row_h = 30.0
-                    let tbl_h = (rows.len() + 1).to_f32() * row_h
-                    scene.push_shape(mosaic_render.Shape {
-                        rect: mosaic_core.Rect.new(left_x, y, max_w, row_h),
-                        radii: mosaic_render.CornerRadii.all(8.0),
-                        fill: .Some(.Solid(mtheme.table_header)),
-                    })
-                    scene.push_shape(mosaic_render.Shape {
-                        rect: mosaic_core.Rect.new(left_x, y, max_w, tbl_h),
-                        radii: mosaic_render.CornerRadii.all(8.0),
-                        strokes: [mosaic_render.Stroke.inset(mtheme.code_border, 1.0)],
-                    })
-                    for ci in 0..headers.len() {
-                        let _ = rt.text.draw_text(mut scene, headers[ci], mosaic_core.Point.new(left_x + ci.to_f32() * col_w + 10.0, y + 6.0), mosaic_text.FontSpec.sans(13.0, 800), .Solid(mtheme.text), scale, col_w - 16.0)
-                    }
-                    for ri in 0..rows.len() {
-                        let ry = y + (ri + 1).to_f32() * row_h
-                        for ci in 0..rows[ri].len() {
-                            let _ = rt.text.draw_text(mut scene, rows[ri][ci], mosaic_core.Point.new(left_x + ci.to_f32() * col_w + 10.0, ry + 6.0), mosaic_text.FontSpec.sans(13.0, 400), .Solid(mtheme.text), scale, col_w - 16.0)
-                        }
-                    }
-                    y = y + tbl_h + 16.0
-                }
-                .Rule => {
-                    scene.push_shape(mosaic_render.Shape.rect_solid(mosaic_core.Rect.new(left_x, y + 6.0, max_w, 1.5), mtheme.code_border))
-                    y = y + 18.0
-                }
-            }
+        if rt.dark_mode != last_dark {
+            last_dark = rt.dark_mode
+            rt.ui.remove_element(root)
+            let (next_root, next_btn) = build_page(doc, mut rt.ui, rt.theme().palette)
+            root = next_root
+            theme_btn = next_btn
         }
-        scroll.content_height = (y + scroll.offset_y) + 40.0
-        scroll.paint_scrollbar(mosaic_core.Rect.new(0.0, 0.0, vp.width, vp.height), pal.accent.with_alpha(0.6), mut scene)
 
+        let pal = rt.theme().palette
+        let scene = mosaic_render.Scene.new(pal.base)
+        rt.layout_and_paint(root, mut scene)
         rt.present(mut scene)
         continue()
     }

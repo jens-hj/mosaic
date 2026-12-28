@@ -499,7 +499,8 @@ pub fn inlines_plain_text(inlines: Vec<Inline>) -> str {
     out
 }
 
-/// Mounts a parsed `MarkdownDoc` as a retained `mosaic_widgets.UiTree` subtree.
+/// Mounts a parsed `MarkdownDoc` as a real, auto-shaped retained `mosaic_widgets.UiTree` subtree
+/// (headings, wrapped paragraphs, syntax-highlighted code blocks, blockquotes, lists, GFM tables, rules).
 pub fn build_markdown_tree(
     doc: MarkdownDoc,
     mut ui: mosaic_widgets.UiTree,
@@ -507,7 +508,7 @@ pub fn build_markdown_tree(
 ) -> mosaic_widgets.ElementId {
     let root = ui.container(mosaic_layout.Style {
         direction: .Col,
-        gap: 12.0,
+        gap: 14.0,
         width: .Fill,
         height: .Auto,
     })
@@ -515,54 +516,100 @@ pub fn build_markdown_tree(
         let child = match b {
             .Heading { level, inlines } => {
                 let sz = match level {
-                    1 => 26.0,
+                    1 => 28.0,
                     2 => 22.0,
                     3 => 18.0,
-                    _ => 15.0,
+                    _ => 15.5,
                 }
-                let el = ui.add_element(
-                    mosaic_layout.Style { width: .Fill, height: .Px(sz * 1.45) },
-                    mosaic_widgets.Visual.none(),
-                    mosaic_widgets.INTERACTION_NONE,
+                let txt = inlines_plain_text(inlines)
+                let el = ui.mount_label(
+                    txt,
+                    mosaic_layout.Style { width: .Fill, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle {
+                        font_size: .Some(sz),
+                        font_weight: .Some(800),
+                        font_color: .Some(theme.text),
+                    },
                 )
-                ui.set_text_style(el, mosaic_widgets.InheritedTextStyle {
-                    font_size: .Some(sz),
-                    font_weight: .Some(800),
-                    font_color: .Some(theme.text),
-                })
-                ui.set_accessibility(el, .Text, inlines_plain_text(inlines))
+                ui.set_text_options(el, mosaic_widgets.TextOptions { wrap: true })
                 el
             }
             .Paragraph(inlines) => {
-                let el = ui.add_element(
-                    mosaic_layout.Style { width: .Fill, height: .Px(24.0) },
-                    mosaic_widgets.Visual.none(),
-                    mosaic_widgets.INTERACTION_NONE,
+                let txt = inlines_plain_text(inlines)
+                let el = ui.mount_label(
+                    txt,
+                    mosaic_layout.Style { width: .Fill, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle {
+                        font_size: .Some(15.0),
+                        font_weight: .Some(400),
+                        font_color: .Some(theme.text),
+                    },
                 )
-                ui.set_accessibility(el, .Text, inlines_plain_text(inlines))
+                ui.set_text_options(el, mosaic_widgets.TextOptions { wrap: true })
                 el
             }
             .CodeBlock { lang: _, code } => {
-                let line_c = std.num.max(code.lines().len(), 1)
-                let el = ui.add_element(
+                let box = ui.add_element(
                     mosaic_layout.Style {
+                        direction: .Col,
                         width: .Fill,
-                        height: .Px(line_c.to_f32() * 20.0 + 24.0),
-                        padding: mosaic_core.Edges.all(12.0),
+                        height: .Auto,
+                        padding: mosaic_core.Edges.all(14.0),
+                        gap: 4.0,
                     },
                     mosaic_widgets.Visual {
                         fill: .Some(.Solid(theme.code_bg)),
-                        radii: mosaic_render.CornerRadii.all(10.0),
+                        radii: mosaic_render.CornerRadii.all(12.0),
                         strokes: [mosaic_render.Stroke.inset(theme.code_border, 1.0)],
                     },
                     mosaic_widgets.INTERACTION_NONE,
                 )
-                ui.set_text_style(el, mosaic_widgets.InheritedTextStyle {
-                    font_family: .Some("monospace"),
-                    font_size: .Some(13.0),
-                })
-                ui.set_accessibility(el, .Text, code)
-                el
+                ui.set_accessibility(box, .Text, code)
+                for ln in code.lines() {
+                    let row = ui.container(mosaic_layout.Style {
+                        direction: .Row,
+                        width: .Fill,
+                        height: .Auto,
+                        gap: 0.0,
+                    })
+                    let toks = highlight_code(ln)
+                    if toks.is_empty() {
+                        let sp = ui.mount_label(
+                            " ",
+                            mosaic_layout.Style { width: .Auto, height: .Auto },
+                            mosaic_widgets.InheritedTextStyle {
+                                font_family: .Some("monospace"),
+                                font_size: .Some(13.5),
+                                font_color: .Some(theme.text),
+                            },
+                        )
+                        ui.append_child(row, sp)
+                    } else {
+                        for tk in toks {
+                            let col = match tk.kind {
+                                .Keyword => theme.kw_color,
+                                .StringLit => theme.str_color,
+                                .Comment => theme.comment_color,
+                                .Number => theme.num_color,
+                                .TypeName => theme.type_color,
+                                .Plain => theme.text,
+                            }
+                            let span = ui.mount_label(
+                                tk.text,
+                                mosaic_layout.Style { width: .Auto, height: .Auto },
+                                mosaic_widgets.InheritedTextStyle {
+                                    font_family: .Some("monospace"),
+                                    font_size: .Some(13.5),
+                                    font_weight: .Some(500),
+                                    font_color: .Some(col),
+                                },
+                            )
+                            ui.append_child(row, span)
+                        }
+                    }
+                    ui.append_child(box, row)
+                }
+                box
             }
             .Blockquote(inner) => {
                 let q = ui.add_element(
@@ -570,17 +617,17 @@ pub fn build_markdown_tree(
                         direction: .Col,
                         width: .Fill,
                         height: .Auto,
-                        padding: mosaic_core.Edges.new(6.0, 12.0, 6.0, 14.0),
+                        padding: mosaic_core.Edges.new(10.0, 14.0, 10.0, 16.0),
                         gap: 6.0,
                     },
                     mosaic_widgets.Visual {
-                        fill: .Some(.Solid(theme.code_bg.with_alpha(0.45))),
-                        radii: mosaic_render.CornerRadii.all(6.0),
+                        fill: .Some(.Solid(theme.code_bg.with_alpha(0.55))),
+                        radii: mosaic_render.CornerRadii.all(8.0),
                         strokes: [mosaic_render.Stroke {
                             paint: .Solid(theme.quote_bar),
-                            width: 3.0,
-                            offset: -1.5,
-                            edge_mask: 8,
+                            width: 3.5,
+                            offset: -1.75,
+                            edge_mask: 1,
                         }],
                     },
                     mosaic_widgets.INTERACTION_NONE,
@@ -589,22 +636,50 @@ pub fn build_markdown_tree(
                 ui.append_child(q, sub)
                 q
             }
-            .List { ordered: _, items } => {
+            .List { ordered, items } => {
                 let list_el = ui.container(mosaic_layout.Style {
                     direction: .Col,
                     width: .Fill,
                     height: .Auto,
-                    gap: 4.0,
-                    padding: mosaic_core.Edges.new(0.0, 0.0, 0.0, 16.0),
+                    gap: 6.0,
+                    padding: mosaic_core.Edges.new(0.0, 0.0, 0.0, 8.0),
                 })
                 ui.set_accessibility(list_el, .List, "List")
-                for it in items {
-                    let row = ui.add_element(
-                        mosaic_layout.Style { width: .Fill, height: .Px(22.0) },
-                        mosaic_widgets.Visual.none(),
-                        mosaic_widgets.INTERACTION_NONE,
+                for li in 0..items.len() {
+                    let prefix = match items[li].checked {
+                        .Some(true) => "[x] ",
+                        .Some(false) => "[ ] ",
+                        .None => if ordered { "${li + 1}. " } else { "• " },
+                    }
+                    let row = ui.container(mosaic_layout.Style {
+                        direction: .Row,
+                        width: .Fill,
+                        height: .Auto,
+                        gap: 8.0,
+                    })
+                    let pre_el = ui.mount_label(
+                        prefix,
+                        mosaic_layout.Style { width: .Auto, height: .Auto },
+                        mosaic_widgets.InheritedTextStyle {
+                            font_family: .Some("monospace"),
+                            font_size: .Some(14.0),
+                            font_weight: .Some(700),
+                            font_color: .Some(theme.accent),
+                        },
                     )
-                    ui.set_accessibility(row, .ListItem, inlines_plain_text(it.inlines))
+                    let body_txt = inlines_plain_text(items[li].inlines.clone())
+                    let body_el = ui.mount_label(
+                        body_txt,
+                        mosaic_layout.Style { width: .Fill, height: .Auto },
+                        mosaic_widgets.InheritedTextStyle {
+                            font_size: .Some(14.5),
+                            font_weight: .Some(400),
+                            font_color: .Some(theme.text),
+                        },
+                    )
+                    ui.set_text_options(body_el, mosaic_widgets.TextOptions { wrap: true })
+                    ui.set_accessibility(row, .ListItem, body_txt)
+                    ui.set_children(row, [pre_el, body_el])
                     ui.append_child(list_el, row)
                 }
                 list_el
@@ -614,21 +689,69 @@ pub fn build_markdown_tree(
                     mosaic_layout.Style {
                         direction: .Col,
                         width: .Fill,
-                        height: .Px(((rows.len() + 1).to_f32()) * 32.0),
+                        height: .Auto,
+                        gap: 0.0,
                     },
                     mosaic_widgets.Visual {
                         fill: .Some(.Solid(theme.code_bg.with_alpha(0.35))),
-                        radii: mosaic_render.CornerRadii.all(8.0),
+                        radii: mosaic_render.CornerRadii.all(10.0),
                         strokes: [mosaic_render.Stroke.inset(theme.code_border, 1.0)],
+                        clip_children: true,
                     },
                     mosaic_widgets.INTERACTION_NONE,
                 )
                 ui.set_accessibility(tbl, .Group, "Table (${headers.len()} cols)")
+                let hdr_row = ui.add_element(
+                    mosaic_layout.Style {
+                        direction: .Row,
+                        width: .Fill,
+                        height: .Auto,
+                        padding: mosaic_core.Edges.xy(10.0, 8.0),
+                        gap: 8.0,
+                    },
+                    mosaic_widgets.Visual { fill: .Some(.Solid(theme.table_header)) },
+                    mosaic_widgets.INTERACTION_NONE,
+                )
+                for h in headers {
+                    let cell = ui.mount_label(
+                        h,
+                        mosaic_layout.Style { width: .Fill, height: .Auto },
+                        mosaic_widgets.InheritedTextStyle {
+                            font_size: .Some(13.0),
+                            font_weight: .Some(800),
+                            font_color: .Some(theme.text),
+                        },
+                    )
+                    ui.append_child(hdr_row, cell)
+                }
+                ui.append_child(tbl, hdr_row)
+                for r in rows {
+                    let data_row = ui.container(mosaic_layout.Style {
+                        direction: .Row,
+                        width: .Fill,
+                        height: .Auto,
+                        padding: mosaic_core.Edges.xy(10.0, 7.0),
+                        gap: 8.0,
+                    })
+                    for cell_txt in r {
+                        let cell = ui.mount_label(
+                            cell_txt,
+                            mosaic_layout.Style { width: .Fill, height: .Auto },
+                            mosaic_widgets.InheritedTextStyle {
+                                font_size: .Some(13.0),
+                                font_weight: .Some(400),
+                                font_color: .Some(theme.text),
+                            },
+                        )
+                        ui.append_child(data_row, cell)
+                    }
+                    ui.append_child(tbl, data_row)
+                }
                 tbl
             }
             .Rule => {
                 ui.add_element(
-                    mosaic_layout.Style { width: .Fill, height: .Px(1.0) },
+                    mosaic_layout.Style { width: .Fill, height: .Px(1.5) },
                     mosaic_widgets.Visual { fill: .Some(.Solid(theme.code_border)) },
                     mosaic_widgets.INTERACTION_NONE,
                 )
