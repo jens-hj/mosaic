@@ -1,0 +1,88 @@
+/// Thin native runner shell for `counter.mosaic` (compiled to `view_gen.blood` via `mosaic_compile`).
+namespace counter_mosaic
+
+priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
+    let args = std.os.args()
+    let n = args.len()
+    for i in 0..n {
+        if args[i] == "--frames" && i + 1 < n {
+            return std.num.parse_u64(args[i + 1]) ?? 0
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide {
+        mosaic_platform.PlatformSys,
+        mosaic_render_wgpu.WgpuSys,
+        mosaic_text.TextSys,
+    } {
+        run_counter()
+    }
+}
+
+priv fn run_counter() -> u8 needs {
+    std.sys.Env,
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+    mosaic_text.TextSys,
+} {
+    let max_frames = parse_max_frames()
+    let rt = match try mosaic_runtime.AppConfig.new("Mosaic — Counter (.mosaic)").size(640, 520).open() {
+        .Ok(r) => move r,
+        .Err(_) => return 1,
+    }
+
+    let state = ViewState.new()
+    let view = build_view_with_state(mut rt.ui, state)
+    let dirty = false
+    let active = true
+
+    loop () {
+        if !rt.running { break }
+        if max_frames > 0 && rt.clock.frame_count >= max_frames { break }
+
+        let ev_opt = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(active) }
+        loop () {
+            let .Some(ev) = ev_opt else { break }
+            match ev {
+                .KeyDown { keycode, scancode: _, mods: _, repeat: _ } => {
+                    if keycode == 27 { rt.running = false }
+                    else if keycode == 61 || keycode == 43 { state.count = state.count + 1; dirty = true }
+                    else if keycode == 45 { state.count = state.count - 1; dirty = true }
+                    else if keycode == 114 { state.count = 0; dirty = true }
+                }
+                _ => {}
+            }
+            for uev in rt.dispatch_ui_event(view.root, ev) {
+                if uev is .Click(cid) {
+                    if view.handlers.lookup(cid.index) is .Some(action) {
+                        if action == "inc" { state.count = state.count + 1; dirty = true }
+                        else if action == "dec" { state.count = state.count - 1; dirty = true }
+                        else if action == "reset" { state.count = 0; dirty = true }
+                    }
+                }
+            }
+            ev_opt = rt.poll_event()
+            continue()
+        }
+        if !rt.running { break }
+
+        if dirty {
+            dirty = false
+            rt.ui.remove_element(view.root)
+            view = build_view_with_state(mut rt.ui, state)
+        }
+
+        let (_, rt_anim) = rt.tick_frame()
+        active = rt_anim
+
+        let scene = mosaic_render.Scene.new(MochaScheme.default().base)
+        rt.layout_and_paint(view.root, mut scene)
+        rt.present(mut scene)
+        continue()
+    }
+    mosaic_runtime.Runtime.close(move rt)
+    0
+}

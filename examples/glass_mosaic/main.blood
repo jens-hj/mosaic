@@ -1,0 +1,97 @@
+/// Thin native runner shell for `app.mosaic` (compiled to `view_gen.blood` via `mosaic_compile`).
+namespace glass_mosaic
+
+priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
+    let args = std.os.args()
+    let n = args.len()
+    for i in 0..n {
+        if args[i] == "--frames" && i + 1 < n {
+            return std.num.parse_u64(args[i + 1]) ?? 0
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide {
+        mosaic_platform.PlatformSys,
+        mosaic_render_wgpu.WgpuSys,
+        mosaic_text.TextSys,
+    } {
+        run_studio()
+    }
+}
+
+priv fn run_studio() -> u8 needs {
+    std.sys.Env,
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+    mosaic_text.TextSys,
+} {
+    let max_frames = parse_max_frames()
+    let rt = match try mosaic_runtime.AppConfig.new("Mosaic — Liquid Glass Studio (.mosaic)").size(1200, 780).open() {
+        .Ok(r) => move r,
+        .Err(_) => return 1,
+    }
+
+    let state = ViewState.new()
+    let view = build_view_with_state(mut rt.ui, state)
+    let dirty = false
+    let active = true
+
+    loop () {
+        if !rt.running { break }
+        if max_frames > 0 && rt.clock.frame_count >= max_frames { break }
+
+        let ev_opt = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(active) }
+        loop () {
+            let .Some(ev) = ev_opt else { break }
+            if ev is .KeyDown { keycode: 27, scancode: _, mods: _, repeat: _ } {
+                rt.running = false
+            }
+            for uev in rt.dispatch_ui_event(view.root, ev) {
+                match uev {
+                    .Click(cid) => {
+                        if view.handlers.lookup(cid.index) is .Some(action) && action == "pulse" {
+                            state.pulses = state.pulses + 1
+                            dirty = true
+                        }
+                    }
+                    .ChangedF32 { id, value } => {
+                        if view.handlers.lookup(id.index) is .Some(action) {
+                            if action == "set_bezel" { state.bezel = value; dirty = true }
+                            else if action == "set_thickness" { state.thickness = value; dirty = true }
+                            else if action == "set_blur" { state.blur = value; dirty = true }
+                        }
+                    }
+                    .ChangedBool { id, value } => {
+                        if view.handlers.lookup(id.index) is .Some(action) && action == "set_focus" {
+                            state.focus_mode = value
+                            dirty = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ev_opt = rt.poll_event()
+            continue()
+        }
+        if !rt.running { break }
+
+        if dirty {
+            dirty = false
+            rt.ui.remove_element(view.root)
+            view = build_view_with_state(mut rt.ui, state)
+        }
+
+        let (_, rt_anim) = rt.tick_frame()
+        active = rt_anim
+
+        let scene = mosaic_render.Scene.new(StudioScheme.default().crust)
+        rt.layout_and_paint(view.root, mut scene)
+        rt.present(mut scene)
+        continue()
+    }
+    mosaic_runtime.Runtime.close(move rt)
+    0
+}

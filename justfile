@@ -42,9 +42,27 @@ preview *ARGS:
 run-dashboard *ARGS:
     blood run dashboard_app.main -- {{ARGS}}
 
+# Compile all `.mosaic` declarative example views into Blood (`view_gen.blood`)
+compile-mosaic:
+    mkdir -p build
+    blood build mosaic_compile.main -o build/mosaic_compile
+    ./build/mosaic_compile --namespace counter_mosaic examples/counter_mosaic/counter.mosaic -o examples/counter_mosaic/view_gen.blood
+    ./build/mosaic_compile --namespace glass_mosaic examples/glass_mosaic/app.mosaic -o examples/glass_mosaic/view_gen.blood
+
+# Run the `.mosaic`-authored Reactive Counter example
+run-counter *ARGS:
+    blood run counter_mosaic.main -- {{ARGS}}
+
+# Run the `.mosaic`-authored Liquid Glass Studio example
+run-glass-mosaic *ARGS:
+    blood run glass_mosaic.main -- {{ARGS}}
+
 # Build all native binaries (demos + .mosaic DSL compiler + live previewer)
 build:
     mkdir -p build
+    blood build mosaic_compile.main -o build/mosaic_compile
+    ./build/mosaic_compile --namespace counter_mosaic examples/counter_mosaic/counter.mosaic -o examples/counter_mosaic/view_gen.blood
+    ./build/mosaic_compile --namespace glass_mosaic examples/glass_mosaic/app.mosaic -o examples/glass_mosaic/view_gen.blood
     blood build glass_demo.main -o build/glass_demo
     blood build liquid_glass.main -o build/liquid_glass
     blood build chat_demo.main -o build/chat_demo
@@ -52,7 +70,8 @@ build:
     blood build markdown_demo.main -o build/markdown_demo
     blood build a2ui_demo.main -o build/a2ui_demo
     blood build dashboard_app.main -o build/dashboard_app
-    blood build mosaic_compile.main -o build/mosaic_compile
+    blood build counter_mosaic.main -o build/counter_mosaic
+    blood build glass_mosaic.main -o build/glass_mosaic
     blood build mosaic_preview.main -o build/mosaic_preview
 
 # Build WebAssembly (`wasm32-unknown-unknown`) module for browser host
