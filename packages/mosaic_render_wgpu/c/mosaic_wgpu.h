@@ -39,6 +39,28 @@ typedef struct MosaicShapeInstanceGpu {
     float spill_aux[4];
 } MosaicShapeInstanceGpu;
 
+typedef struct MosaicGlyphDrawGpu {
+    uint64_t key;
+    uint32_t pad0;
+    uint32_t pad1;
+    float bounds[4];
+    float color[4];
+    float paint[4];
+    float clip_bounds[4];
+    float clip_radii[4];
+    float clip_exps[4];
+    float clip_rot[4];
+    float quad_rot[4];
+} MosaicGlyphDrawGpu;
+
+typedef struct MosaicGlyphUploadHeaderGpu {
+    uint64_t key;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixel_offset;
+    uint32_t pad;
+} MosaicGlyphUploadHeaderGpu;
+
 typedef struct MosaicPaintLayerGpu {
     uint32_t kind;
     uint32_t space;
@@ -81,7 +103,7 @@ typedef struct MosaicBackdropParamsGpu {
 } MosaicBackdropParamsGpu;
 
 typedef struct MosaicDrawBatchGpu {
-    uint32_t kind;  /* 0 = shapes, 1 = backdrop */
+    uint32_t kind;  /* 0 = shapes, 1 = backdrop, 2 = glyphs */
     uint32_t start;
     uint32_t count;
     uint32_t pad;
@@ -96,6 +118,14 @@ typedef struct MosaicFrameDesc {
 
     const MosaicShapeInstanceGpu *shapes;
     uint32_t shape_count;
+
+    const MosaicGlyphDrawGpu *glyphs;
+    uint32_t glyph_count;
+
+    const MosaicGlyphUploadHeaderGpu *glyph_uploads;
+    uint32_t glyph_upload_count;
+    const uint8_t *glyph_upload_pixels;
+    uint32_t glyph_upload_pixel_len;
 
     const MosaicPaintLayerGpu *paint_layers;
     uint32_t paint_layer_count;
@@ -115,6 +145,7 @@ uint64_t mosaic_wgpu_create_for_surface(
     uint32_t phys_width,
     uint32_t phys_height,
     const char *shape_wgsl,
+    const char *glyph_wgsl,
     const char *gaussian_wgsl,
     const char *backdrop_wgsl,
     const char *blit_wgsl
@@ -125,6 +156,7 @@ uint64_t mosaic_wgpu_create_from_device(
     uint64_t queue_ptr,
     uint32_t target_format,
     const char *shape_wgsl,
+    const char *glyph_wgsl,
     const char *gaussian_wgsl,
     const char *backdrop_wgsl,
     const char *blit_wgsl
@@ -145,6 +177,12 @@ int32_t mosaic_wgpu_render_surface(
     float clear_a,
     const MosaicShapeInstanceGpu *shapes,
     uint32_t shape_count,
+    const MosaicGlyphDrawGpu *glyphs,
+    uint32_t glyph_count,
+    const MosaicGlyphUploadHeaderGpu *glyph_uploads,
+    uint32_t glyph_upload_count,
+    const uint8_t *glyph_upload_pixels,
+    uint32_t glyph_upload_pixel_len,
     const MosaicPaintLayerGpu *paint_layers,
     uint32_t paint_layer_count,
     const MosaicPaintStopGpu *paint_stops,
@@ -170,6 +208,12 @@ int32_t mosaic_wgpu_encode_into(
     float clear_a,
     const MosaicShapeInstanceGpu *shapes,
     uint32_t shape_count,
+    const MosaicGlyphDrawGpu *glyphs,
+    uint32_t glyph_count,
+    const MosaicGlyphUploadHeaderGpu *glyph_uploads,
+    uint32_t glyph_upload_count,
+    const uint8_t *glyph_upload_pixels,
+    uint32_t glyph_upload_pixel_len,
     const MosaicPaintLayerGpu *paint_layers,
     uint32_t paint_layer_count,
     const MosaicPaintStopGpu *paint_stops,

@@ -1,0 +1,598 @@
+/// Retained element tree (`UiTree` / `ElementId`) with scope-per-element ownership,
+/// painter-order scene assembly, unified pointer hit-testing/capture/click, and focus traversal.
+namespace mosaic_widgets
+
+/// Generational handle to a retained UI element.
+@derive(Copy, Eq)
+pub struct ElementId {
+    pub index: u32
+    pub gen: u32
+}
+
+/// Visual styling for a retained element.
+@derive(Eq)
+pub struct Visual {
+    pub fill: Option<mosaic_render.Paint> = .None
+    pub hover_fill: Option<mosaic_render.Paint> = .None
+    pub press_fill: Option<mosaic_render.Paint> = .None
+    pub radii: mosaic_render.CornerRadii = mosaic_render.CORNER_RADII_ZERO
+    pub exps: mosaic_render.CornerExponents = mosaic_render.CORNER_EXPS_SQUIRCLE
+    pub rotation: f32 = 0.0
+    pub strokes: Vec<mosaic_render.Stroke> = []
+    pub focus_stroke: Option<mosaic_render.Stroke> = .None
+    pub shadows: Vec<mosaic_render.Shadow> = []
+    /// Optional Liquid Glass backdrop whose `rect` tracks this element's computed layout rect.
+    pub backdrop: Option<mosaic_render.BackdropFilter> = .None
+    /// Clips descendant shapes, text, and hit-testing to this element's rounded outline.
+    pub clip_children: bool = false
+    /// Content inset for shaped text painted inside this element.
+    pub text_padding: mosaic_core.Edges = mosaic_core.EDGES_ZERO
+}
+
+pub fn Visual.none() -> Visual {
+    Visual {}
+}
+
+pub fn Visual.card(move fill: mosaic_render.Paint, radius: f32) -> Visual {
+    Visual {
+        fill: .Some(move fill),
+        radii: mosaic_render.CornerRadii.all(radius),
+        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+    }
+}
+
+/// Pointer and keyboard focus participation for a retained element.
+@derive(Copy, Eq)
+pub struct Interaction {
+    pub hit_testable: bool = false
+    pub focusable: bool = false
+}
+
+pub const INTERACTION_NONE: Interaction = Interaction { hit_testable: false, focusable: false }
+pub const INTERACTION_POINTER: Interaction = Interaction { hit_testable: true, focusable: false }
+pub const INTERACTION_BUTTON: Interaction = Interaction { hit_testable: true, focusable: true }
+
+/// Result of dispatching a platform input event into `UiTree`.
+/// Explicit `consumed` lets external 3D engines embed Mosaic UI without shadow state.
+@derive(Copy, Eq)
+pub struct InputOutcome {
+    pub consumed: bool = false
+    pub clicked: Option<ElementId> = .None
+    pub dirty: bool = false
+}
+
+priv struct ElementNode {
+    gen: u32
+    alive: bool
+    scope: mosaic_core.ScopeId
+    layout_node: mosaic_layout.LayoutNodeId
+    parent: Option<ElementId>
+    children: Vec<ElementId>
+    visual: Visual
+    text_run: Option<mosaic_render.TextRun>
+    hit_testable: bool
+    focusable: bool
+    visible: bool
+}
+
+/// Retained UI tree owning reactive scopes, incremental layout, pointer state, and focus.
+pub struct UiTree {
+    pub reactive: mosaic_core.ReactiveGraph
+    pub layout: mosaic_layout.LayoutTree
+    priv elements: Vec<ElementNode>
+    priv free_list: Vec<u32>
+    priv hovered: Option<ElementId>
+    priv captured: Option<ElementId>
+    priv focused: Option<ElementId>
+    priv pointer: mosaic_core.Point
+    priv dirty: bool
+}
+
+pub fn UiTree.new() -> UiTree {
+    UiTree {
+        reactive: mosaic_core.ReactiveGraph.new(),
+        layout: mosaic_layout.LayoutTree.new(),
+        elements: [],
+        free_list: [],
+        hovered: .None,
+        captured: .None,
+        focused: .None,
+        pointer: mosaic_core.POINT_ZERO,
+        dirty: true,
+    }
+}
+
+pub fn UiTree.alive(ui: UiTree, id: ElementId) -> bool {
+    let idx = id.index.to_u64()
+    idx < ui.elements.len() && ui.elements[idx].alive && ui.elements[idx].gen == id.gen
+}
+
+pub fn UiTree.is_dirty(ui: UiTree) -> bool {
+    ui.dirty || ui.reactive.is_dirty()
+}
+
+pub fn UiTree.take_dirty(mut ui: UiTree) -> bool {
+    let was = ui.dirty || ui.reactive.take_dirty()
+    ui.dirty = false
+    was
+}
+
+pub fn UiTree.hovered_element(ui: UiTree) -> Option<ElementId> {
+    ui.hovered
+}
+
+pub fn UiTree.captured_element(ui: UiTree) -> Option<ElementId> {
+    ui.captured
+}
+
+pub fn UiTree.focused_element(ui: UiTree) -> Option<ElementId> {
+    ui.focused
+}
+
+pub fn UiTree.is_hovered(ui: UiTree, id: ElementId) -> bool {
+    match ui.hovered {
+        .Some(h) => h == id,
+        .None => false,
+    }
+}
+
+pub fn UiTree.is_pressed(ui: UiTree, id: ElementId) -> bool {
+    match ui.captured {
+        .Some(c) => c == id && ui.is_hovered(id),
+        .None => false,
+    }
+}
+
+pub fn UiTree.is_focused(ui: UiTree, id: ElementId) -> bool {
+    match ui.focused {
+        .Some(f) => f == id,
+        .None => false,
+    }
+}
+
+/// Allocates a new retained element with its own reactive `ScopeId` and `LayoutNodeId`.
+pub fn UiTree.add_element(
+    mut ui: UiTree,
+    move style: mosaic_layout.Style,
+    move visual: Visual,
+    interaction: Interaction,
+) -> ElementId {
+    let scope = ui.reactive.create_scope()
+    let layout_node = ui.layout.add_node(move style)
+    ui.dirty = true
+    if ui.free_list.len() > 0 {
+        let idx = ui.free_list.pop() ?? 0
+        let gen = ui.elements[idx.to_u64()].gen
+        ui.elements[idx.to_u64()] = ElementNode {
+            gen,
+            alive: true,
+            scope,
+            layout_node,
+            parent: .None,
+            children: [],
+            visual: move visual,
+            text_run: .None,
+            hit_testable: interaction.hit_testable,
+            focusable: interaction.focusable,
+            visible: true,
+        }
+        ElementId { index: idx, gen }
+    } else {
+        let idx = ui.elements.len().to_u32()
+        ui.elements.push(ElementNode {
+            gen: 1,
+            alive: true,
+            scope,
+            layout_node,
+            parent: .None,
+            children: [],
+            visual: move visual,
+            text_run: .None,
+            hit_testable: interaction.hit_testable,
+            focusable: interaction.focusable,
+            visible: true,
+        })
+        ElementId { index: idx, gen: 1 }
+    }
+}
+
+/// Composable container element (non-hit-testable by default so overlays do not swallow clicks).
+pub fn UiTree.container(mut ui: UiTree, move style: mosaic_layout.Style) -> ElementId {
+    ui.add_element(move style, Visual.none(), INTERACTION_NONE)
+}
+
+/// Composable interactive button element (hit-testable and keyboard-focusable).
+pub fn UiTree.button(mut ui: UiTree, move style: mosaic_layout.Style, move visual: Visual) -> ElementId {
+    ui.add_element(move style, move visual, INTERACTION_BUTTON)
+}
+
+/// Removes an element, recursively disposing its descendants, reactive scopes, and layout nodes.
+pub fn UiTree.remove_element(mut ui: UiTree, id: ElementId) {
+    if !ui.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    let parent = ui.elements[idx].parent
+    if parent is .Some(pid) {
+        if ui.alive(pid) {
+            let pidx = pid.index.to_u64()
+            let kept: Vec<ElementId> = []
+            let kept_layout: Vec<mosaic_layout.LayoutNodeId> = []
+            for c in ui.elements[pidx].children {
+                if c != id {
+                    kept.push(c)
+                    if ui.alive(c) {
+                        kept_layout.push(ui.elements[c.index.to_u64()].layout_node)
+                    }
+                }
+            }
+            ui.elements[pidx].children = move kept
+            ui.layout.set_children(ui.elements[pidx].layout_node, move kept_layout)
+        }
+    }
+    ui.dispose_subtree(id)
+    ui.dirty = true
+}
+
+priv fn UiTree.dispose_subtree(mut ui: UiTree, id: ElementId) {
+    if !ui.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    let children = std.mem.take(mut ui.elements[idx].children)
+    for c in children {
+        ui.dispose_subtree(c)
+    }
+    if ui.hovered is .Some(h) && h == id { ui.hovered = .None }
+    if ui.captured is .Some(c) && c == id { ui.captured = .None }
+    if ui.focused is .Some(f) && f == id { ui.focused = .None }
+    ui.reactive.dispose_scope(ui.elements[idx].scope)
+    ui.layout.remove_node(ui.elements[idx].layout_node)
+    ui.elements[idx].alive = false
+    ui.elements[idx].gen = ui.elements[idx].gen + 1
+    ui.elements[idx].parent = .None
+    ui.elements[idx].text_run = .None
+    ui.free_list.push(id.index)
+}
+
+pub fn UiTree.scope_of(ui: UiTree, id: ElementId) -> Option<mosaic_core.ScopeId> {
+    if !ui.alive(id) {
+        return .None
+    }
+    .Some(ui.elements[id.index.to_u64()].scope)
+}
+
+pub fn UiTree.set_children(mut ui: UiTree, parent: ElementId, move children: Vec<ElementId>) {
+    if !ui.alive(parent) {
+        return
+    }
+    let pidx = parent.index.to_u64()
+    for old_c in ui.elements[pidx].children {
+        if ui.alive(old_c) {
+            ui.elements[old_c.index.to_u64()].parent = .None
+        }
+    }
+    let layout_children: Vec<mosaic_layout.LayoutNodeId> = Vec.with_capacity(children.len())
+    for c in children {
+        if ui.alive(c) {
+            ui.elements[c.index.to_u64()].parent = .Some(parent)
+            layout_children.push(ui.elements[c.index.to_u64()].layout_node)
+        }
+    }
+    ui.elements[pidx].children = move children
+    ui.layout.set_children(ui.elements[pidx].layout_node, move layout_children)
+    ui.dirty = true
+}
+
+pub fn UiTree.append_child(mut ui: UiTree, parent: ElementId, child: ElementId) {
+    if !ui.alive(parent) || !ui.alive(child) {
+        return
+    }
+    ui.elements[child.index.to_u64()].parent = .Some(parent)
+    ui.elements[parent.index.to_u64()].children.push(child)
+    ui.layout.append_child(
+        ui.elements[parent.index.to_u64()].layout_node,
+        ui.elements[child.index.to_u64()].layout_node,
+    )
+    ui.dirty = true
+}
+
+pub fn UiTree.set_style(mut ui: UiTree, id: ElementId, move style: mosaic_layout.Style) {
+    if !ui.alive(id) {
+        return
+    }
+    ui.layout.set_style(ui.elements[id.index.to_u64()].layout_node, move style)
+    ui.dirty = true
+}
+
+pub fn UiTree.set_visual(mut ui: UiTree, id: ElementId, move visual: Visual) {
+    if !ui.alive(id) {
+        return
+    }
+    ui.elements[id.index.to_u64()].visual = move visual
+    ui.dirty = true
+}
+
+pub fn UiTree.set_visible(mut ui: UiTree, id: ElementId, visible: bool) {
+    if !ui.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].visible != visible {
+        ui.elements[idx].visible = visible
+        ui.dirty = true
+    }
+}
+
+pub fn UiTree.set_hit_testable(mut ui: UiTree, id: ElementId, hit_testable: bool) {
+    if !ui.alive(id) {
+        return
+    }
+    ui.elements[id.index.to_u64()].hit_testable = hit_testable
+}
+
+/// Attaches a pre-shaped `TextRun` and updates the element's intrinsic layout size.
+pub fn UiTree.set_shaped_text(
+    mut ui: UiTree,
+    id: ElementId,
+    move run: mosaic_render.TextRun,
+    intrinsic_size: mosaic_core.Size,
+) {
+    if !ui.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    ui.elements[idx].text_run = .Some(move run)
+    let pad = ui.elements[idx].visual.text_padding
+    ui.layout.set_intrinsic_size(
+        ui.elements[idx].layout_node,
+        mosaic_core.Size.new(
+            intrinsic_size.width + pad.horizontal(),
+            intrinsic_size.height + pad.vertical(),
+        ),
+    )
+    ui.dirty = true
+}
+
+pub fn UiTree.compute_layout(mut ui: UiTree, root: ElementId, viewport: mosaic_core.Size) {
+    if !ui.alive(root) {
+        return
+    }
+    ui.layout.compute_layout(ui.elements[root.index.to_u64()].layout_node, viewport)
+}
+
+pub fn UiTree.layout_rect(ui: UiTree, id: ElementId) -> mosaic_core.Rect {
+    if !ui.alive(id) {
+        return mosaic_core.RECT_ZERO
+    }
+    ui.layout.layout_rect(ui.elements[id.index.to_u64()].layout_node)
+}
+
+/// Reverse painter-order hit test: topmost `hit_testable` visible element containing `p` wins.
+pub fn UiTree.hit_test(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Option<ElementId> {
+    if !ui.alive(root) {
+        return .None
+    }
+    let idx = root.index.to_u64()
+    if !ui.elements[idx].visible {
+        return .None
+    }
+    let rect = ui.layout_rect(root)
+    if ui.elements[idx].visual.clip_children && !rect.contains(p) {
+        return .None
+    }
+    let n = ui.elements[idx].children.len()
+    loop (i: u64 = n) {
+        if i == 0 {
+            break
+        }
+        let cid = ui.elements[idx].children[i - 1]
+        if ui.hit_test(cid, p) is .Some(hit) {
+            return .Some(hit)
+        }
+        continue(i - 1)
+    }
+    if ui.elements[idx].hit_testable && rect.contains(p) {
+        .Some(root)
+    } else {
+        .None
+    }
+}
+
+pub fn UiTree.dispatch_pointer_move(mut ui: UiTree, root: ElementId, pos: mosaic_core.Point) -> InputOutcome {
+    ui.pointer = pos
+    let next_hover = ui.hit_test(root, pos)
+    let changed = ui.hovered != next_hover
+    ui.hovered = next_hover
+    if changed {
+        ui.dirty = true
+    }
+    let consumed = ui.captured is .Some(_) || next_hover is .Some(_)
+    InputOutcome { consumed, clicked: .None, dirty: changed }
+}
+
+pub fn UiTree.dispatch_pointer_down(mut ui: UiTree, root: ElementId, pos: mosaic_core.Point, button: u32) -> InputOutcome {
+    ui.pointer = pos
+    let hit = ui.hit_test(root, pos)
+    ui.hovered = hit
+    if button != 1 {
+        return InputOutcome { consumed: hit is .Some(_), clicked: .None, dirty: false }
+    }
+    ui.captured = hit
+    let next_focus: Option<ElementId> = match hit {
+        .Some(id) => if ui.alive(id) && ui.elements[id.index.to_u64()].focusable { .Some(id) } else { .None },
+        .None => .None,
+    }
+    let focus_changed = ui.focused != next_focus
+    ui.focused = next_focus
+    let changed = hit is .Some(_) || focus_changed
+    if changed {
+        ui.dirty = true
+    }
+    InputOutcome { consumed: hit is .Some(_), clicked: .None, dirty: changed }
+}
+
+pub fn UiTree.dispatch_pointer_up(mut ui: UiTree, root: ElementId, pos: mosaic_core.Point, button: u32) -> InputOutcome {
+    ui.pointer = pos
+    let hit = ui.hit_test(root, pos)
+    ui.hovered = hit
+    if button != 1 {
+        return InputOutcome { consumed: hit is .Some(_), clicked: .None, dirty: false }
+    }
+    let prev_cap = ui.captured
+    ui.captured = .None
+    let clicked: Option<ElementId> = match (prev_cap, hit) {
+        (.Some(c), .Some(h)) if c == h => .Some(c),
+        _ => .None,
+    }
+    let changed = prev_cap is .Some(_)
+    if changed {
+        ui.dirty = true
+    }
+    InputOutcome { consumed: changed || hit is .Some(_), clicked, dirty: changed }
+}
+
+priv fn UiTree.collect_focusable(ui: UiTree, id: ElementId, mut out: Vec<ElementId>) {
+    if !ui.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    if !ui.elements[idx].visible {
+        return
+    }
+    if ui.elements[idx].focusable {
+        out.push(id)
+    }
+    for c in ui.elements[idx].children {
+        ui.collect_focusable(c, mut out)
+    }
+}
+
+/// Cycles keyboard focus forward (`reverse == false`) or backward (`reverse == true`).
+pub fn UiTree.dispatch_tab(mut ui: UiTree, root: ElementId, reverse: bool) -> InputOutcome {
+    let focusables: Vec<ElementId> = []
+    ui.collect_focusable(root, mut focusables)
+    let n = focusables.len()
+    if n == 0 {
+        return InputOutcome {}
+    }
+    let next = match ui.focused {
+        .None => if reverse { focusables[n - 1] } else { focusables[0] },
+        .Some(cur) => {
+            let found_idx: Option<u64> = .None
+            for i in 0..n {
+                if focusables[i] == cur {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            match found_idx {
+                .None => if reverse { focusables[n - 1] } else { focusables[0] },
+                .Some(i) => {
+                    if reverse {
+                        if i == 0 { focusables[n - 1] } else { focusables[i - 1] }
+                    } else {
+                        focusables[(i + 1) % n]
+                    }
+                }
+            }
+        }
+    }
+    let changed = ui.focused != .Some(next)
+    ui.focused = .Some(next)
+    if changed {
+        ui.dirty = true
+    }
+    InputOutcome { consumed: true, clicked: .None, dirty: changed }
+}
+
+/// Emits shapes, Liquid Glass backdrops, shaped text runs, and clips in exact painter order.
+pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene) {
+    if !ui.alive(root) {
+        return
+    }
+    let idx = root.index.to_u64()
+    if !ui.elements[idx].visible {
+        return
+    }
+    let rect = ui.layout_rect(root)
+    let vis = ui.elements[idx].visual.clone()
+
+    // 1. Optional Liquid Glass backdrop (shadows first if any, then backdrop pass).
+    if vis.backdrop is .Some(bd) {
+        if !vis.shadows.is_empty() {
+            scene.push_shape(mosaic_render.Shape {
+                rect,
+                radii: vis.radii,
+                exps: vis.exps,
+                rotation: vis.rotation,
+                shadows: vis.shadows.clone(),
+            })
+        }
+        let positioned = mosaic_render.BackdropFilter {
+            rect,
+            radii: vis.radii,
+            exps: vis.exps,
+            rotation: vis.rotation,
+            blur_sigma: bd.blur_sigma,
+            refraction: bd.refraction,
+            gloss: bd.gloss,
+            lights: bd.lights.clone(),
+            tint: bd.tint,
+            border: bd.border.clone(),
+        }
+        scene.push_backdrop(move positioned)
+    } else {
+        // 2. Standard SDF shape with hover/press fill and optional focus ring.
+        let active_fill: Option<mosaic_render.Paint> = if ui.is_pressed(root) && vis.press_fill is .Some(pf) {
+            .Some(pf.clone())
+        } else if ui.is_hovered(root) && vis.hover_fill is .Some(hf) {
+            .Some(hf.clone())
+        } else {
+            vis.fill.clone()
+        }
+        let strokes = vis.strokes.clone()
+        if ui.is_focused(root) && vis.focus_stroke is .Some(fs) {
+            strokes.push(fs.clone())
+        }
+        if active_fill is .Some(_) || !strokes.is_empty() || !vis.shadows.is_empty() {
+            scene.push_shape(mosaic_render.Shape {
+                rect,
+                radii: vis.radii,
+                exps: vis.exps,
+                rotation: vis.rotation,
+                fill: move active_fill,
+                strokes: move strokes,
+                shadows: vis.shadows.clone(),
+            })
+        }
+    }
+
+    // 3. Optional shaped text run anchored to element's padded content origin.
+    if ui.elements[idx].text_run is .Some(tr) {
+        let inner = rect.inset(vis.text_padding)
+        let positioned_run = mosaic_render.TextRun {
+            origin: mosaic_core.Point.new(inner.x + tr.origin.x, inner.y + tr.origin.y),
+            paint: tr.paint.clone(),
+            rotation: tr.rotation,
+            glyphs: tr.glyphs.clone(),
+        }
+        scene.push_text(move positioned_run)
+    }
+
+    // 4. Descendants (with optional analytical SDF clip).
+    if vis.clip_children {
+        scene.push_clip(mosaic_render.ClipShape {
+            rect,
+            radii: vis.radii,
+            exps: vis.exps,
+            rotation: vis.rotation,
+        })
+    }
+    for c in ui.elements[idx].children {
+        ui.paint(c, mut scene)
+    }
+    if vis.clip_children {
+        scene.pop_clip()
+    }
+}

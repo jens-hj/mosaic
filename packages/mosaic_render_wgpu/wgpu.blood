@@ -1,4 +1,4 @@
-/// Safe Blood wrapper over the `wgpu-native` v29 renderer seam.
+/// Safe Blood wrapper over the `wgpu-native` v29 renderer seam (SDF + Glyph Atlas + Liquid Glass).
 namespace mosaic_render_wgpu
 
 @derive(Copy, Eq, Show)
@@ -14,6 +14,7 @@ pub extern service WgpuSys {
         phys_w: u32,
         phys_h: u32,
         shape_wgsl: std.ffi.CStr,
+        glyph_wgsl: std.ffi.CStr,
         gaussian_wgsl: std.ffi.CStr,
         backdrop_wgsl: std.ffi.CStr,
         blit_wgsl: std.ffi.CStr,
@@ -24,6 +25,7 @@ pub extern service WgpuSys {
         queue_ptr: u64,
         target_format: u32,
         shape_wgsl: std.ffi.CStr,
+        glyph_wgsl: std.ffi.CStr,
         gaussian_wgsl: std.ffi.CStr,
         backdrop_wgsl: std.ffi.CStr,
         blit_wgsl: std.ffi.CStr,
@@ -44,6 +46,12 @@ pub extern service WgpuSys {
         clear_a: f32,
         @ptr shapes: Option<[ShapeInstanceGpu]>,
         shape_count: u32,
+        @ptr glyphs: Option<[GlyphDrawGpu]>,
+        glyph_count: u32,
+        @ptr glyph_uploads: Option<[GlyphUploadHeaderGpu]>,
+        glyph_upload_count: u32,
+        @ptr glyph_upload_pixels: Option<[u8]>,
+        glyph_upload_pixel_len: u32,
         @ptr paint_layers: Option<[PaintLayerGpu]>,
         paint_layer_count: u32,
         @ptr paint_stops: Option<[PaintStopGpu]>,
@@ -69,6 +77,12 @@ pub extern service WgpuSys {
         clear_a: f32,
         @ptr shapes: Option<[ShapeInstanceGpu]>,
         shape_count: u32,
+        @ptr glyphs: Option<[GlyphDrawGpu]>,
+        glyph_count: u32,
+        @ptr glyph_uploads: Option<[GlyphUploadHeaderGpu]>,
+        glyph_upload_count: u32,
+        @ptr glyph_upload_pixels: Option<[u8]>,
+        glyph_upload_pixel_len: u32,
         @ptr paint_layers: Option<[PaintLayerGpu]>,
         paint_layer_count: u32,
         @ptr paint_stops: Option<[PaintStopGpu]>,
@@ -95,6 +109,9 @@ pub fn WgpuRenderer.for_surface(
         let s_shape = try { std.ffi.CStr.from_str(shape_shader_source())? } catch {
             std.Malformed { .. } => fail .InvalidShaderSource
         }
+        let s_glyph = try { std.ffi.CStr.from_str(glyph_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
         let s_gauss = try { std.ffi.CStr.from_str(gaussian_shader_source())? } catch {
             std.Malformed { .. } => fail .InvalidShaderSource
         }
@@ -104,7 +121,7 @@ pub fn WgpuRenderer.for_surface(
         let s_blit = try { std.ffi.CStr.from_str(blit_shader_source())? } catch {
             std.Malformed { .. } => fail .InvalidShaderSource
         }
-        WgpuSys.create_for_surface(surface, phys_w, phys_h, s_shape, s_gauss, s_backdrop, s_blit)
+        WgpuSys.create_for_surface(surface, phys_w, phys_h, s_shape, s_glyph, s_gauss, s_backdrop, s_blit)
     }
     if raw == 0 {
         fail .InitFailed
@@ -122,6 +139,9 @@ pub fn WgpuRenderer.from_device(
         let s_shape = try { std.ffi.CStr.from_str(shape_shader_source())? } catch {
             std.Malformed { .. } => fail .InvalidShaderSource
         }
+        let s_glyph = try { std.ffi.CStr.from_str(glyph_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
         let s_gauss = try { std.ffi.CStr.from_str(gaussian_shader_source())? } catch {
             std.Malformed { .. } => fail .InvalidShaderSource
         }
@@ -136,6 +156,7 @@ pub fn WgpuRenderer.from_device(
             queue_ptr,
             target_format,
             s_shape,
+            s_glyph,
             s_gauss,
             s_backdrop,
             s_blit,
@@ -166,6 +187,21 @@ pub fn WgpuRenderer.render_surface(
         .None
     } else {
         .Some(r.scratch.shapes.view_of())
+    }
+    let glyphs_opt: Option<[GlyphDrawGpu]> = if r.scratch.glyphs.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.glyphs.view_of())
+    }
+    let uploads_opt: Option<[GlyphUploadHeaderGpu]> = if r.scratch.glyph_uploads.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.glyph_uploads.view_of())
+    }
+    let upload_px_opt: Option<[u8]> = if r.scratch.glyph_upload_pixels.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.glyph_upload_pixels.view_of())
     }
     let layers_opt: Option<[PaintLayerGpu]> = if r.scratch.paint_layers.is_empty() {
         .None
@@ -199,6 +235,12 @@ pub fn WgpuRenderer.render_surface(
         clear.a,
         shapes_opt,
         r.scratch.shapes.len().to_u32(),
+        glyphs_opt,
+        r.scratch.glyphs.len().to_u32(),
+        uploads_opt,
+        r.scratch.glyph_uploads.len().to_u32(),
+        upload_px_opt,
+        r.scratch.glyph_upload_pixels.len().to_u32(),
         layers_opt,
         r.scratch.paint_layers.len().to_u32(),
         stops_opt,
@@ -229,6 +271,21 @@ pub fn WgpuRenderer.encode_into(
         .None
     } else {
         .Some(r.scratch.shapes.view_of())
+    }
+    let glyphs_opt: Option<[GlyphDrawGpu]> = if r.scratch.glyphs.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.glyphs.view_of())
+    }
+    let uploads_opt: Option<[GlyphUploadHeaderGpu]> = if r.scratch.glyph_uploads.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.glyph_uploads.view_of())
+    }
+    let upload_px_opt: Option<[u8]> = if r.scratch.glyph_upload_pixels.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.glyph_upload_pixels.view_of())
     }
     let layers_opt: Option<[PaintLayerGpu]> = if r.scratch.paint_layers.is_empty() {
         .None
@@ -265,6 +322,12 @@ pub fn WgpuRenderer.encode_into(
         clear.a,
         shapes_opt,
         r.scratch.shapes.len().to_u32(),
+        glyphs_opt,
+        r.scratch.glyphs.len().to_u32(),
+        uploads_opt,
+        r.scratch.glyph_uploads.len().to_u32(),
+        upload_px_opt,
+        r.scratch.glyph_upload_pixels.len().to_u32(),
         layers_opt,
         r.scratch.paint_layers.len().to_u32(),
         stops_opt,

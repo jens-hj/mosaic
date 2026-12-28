@@ -257,11 +257,37 @@ pub enum TargetLoad {
     Load
 }
 
+/// One positioned glyph in logical coordinates relative to its `TextRun.origin`.
+@derive(Copy, Eq)
+pub struct PositionedGlyph {
+    pub key: u64
+    pub rect: mosaic_core.Rect
+}
+
+/// Newly rasterized 8-bit coverage bitmap to upload once into the GPU glyph atlas.
+@derive(Eq)
+pub struct GlyphUpload {
+    pub key: u64
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+/// A shaped run of glyphs sharing a paint and transform, painted in order with shapes.
+@derive(Eq)
+pub struct TextRun {
+    pub origin: mosaic_core.Point = mosaic_core.POINT_ZERO
+    pub paint: Paint = .Solid(mosaic_core.COLOR_WHITE)
+    pub rotation: f32 = 0.0
+    pub glyphs: Vec<PositionedGlyph> = []
+}
+
 /// Retained draw command in painter order.
 @derive(Eq)
 pub enum PaintCmd {
     Shape(Shape)
     Backdrop(BackdropFilter)
+    Text(TextRun)
     PushClip(ClipShape)
     PopClip
 }
@@ -270,19 +296,21 @@ pub enum PaintCmd {
 pub struct Scene {
     pub load: TargetLoad = .Clear(mosaic_core.COLOR_BLACK)
     pub commands: Vec<PaintCmd> = []
+    pub glyph_uploads: Vec<GlyphUpload> = []
 }
 
 pub fn Scene.new(clear_color: mosaic_core.Color) -> Scene {
-    Scene { load: .Clear(clear_color), commands: [] }
+    Scene { load: .Clear(clear_color), commands: [], glyph_uploads: [] }
 }
 
 pub fn Scene.overlay() -> Scene {
-    Scene { load: .Load, commands: [] }
+    Scene { load: .Load, commands: [], glyph_uploads: [] }
 }
 
 pub fn Scene.clear(mut s: Scene, clear_color: mosaic_core.Color) {
     s.load = .Clear(clear_color)
     s.commands.clear()
+    s.glyph_uploads.clear()
 }
 
 pub fn Scene.push_shape(mut s: Scene, move shape: Shape) {
@@ -291,6 +319,14 @@ pub fn Scene.push_shape(mut s: Scene, move shape: Shape) {
 
 pub fn Scene.push_backdrop(mut s: Scene, move backdrop: BackdropFilter) {
     s.commands.push(.Backdrop(move backdrop))
+}
+
+pub fn Scene.push_text(mut s: Scene, move run: TextRun) {
+    s.commands.push(.Text(move run))
+}
+
+pub fn Scene.push_glyph_upload(mut s: Scene, move upload: GlyphUpload) {
+    s.glyph_uploads.push(move upload)
 }
 
 pub fn Scene.push_clip(mut s: Scene, clip: ClipShape) {

@@ -1,0 +1,29 @@
+/// Unit tests for HarfBuzz + FreeType + Fontconfig shaping, wrapping, and glyph rasterization.
+namespace mosaic_text
+
+test "shapes and measures system sans font with glyph uploads cached" {
+    provide { TextSys } {
+        let eng = TextEngine.new()?
+        let s1 = eng.shape("Hello Mosaic!", FontSpec.sans(18.0, 600), 1.5, 0.0)
+        assert s1.size.width > 40.0
+        assert s1.size.height > 14.0
+        assert s1.glyphs.len() >= 10
+
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        eng.flush_uploads(mut scene)
+        assert scene.glyph_uploads.len() > 0
+
+        // Shaping the exact same string again must emit zero new glyph uploads.
+        let s2 = eng.shape("Hello Mosaic!", FontSpec.sans(18.0, 600), 1.5, 0.0)
+        assert s2.glyphs.len() == s1.glyphs.len()
+        let scene2 = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        eng.flush_uploads(mut scene2)
+        assert scene2.glyph_uploads.len() == 0
+
+        // Word wrapping increases line count when max_width is narrow.
+        let wrapped = eng.shape("Liquid Glass typography in Blood", FontSpec.sans(16.0, 400), 1.0, 120.0)
+        assert wrapped.line_count >= 2
+
+        TextEngine.close(move eng)
+    }
+}

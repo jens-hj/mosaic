@@ -1,0 +1,306 @@
+/// Safe Blood text shaping, measurement, and HiDPI glyph rasterization over HarfBuzz + FreeType.
+namespace mosaic_text
+
+/// Typography styling for a shaped text run.
+@derive(Eq)
+pub struct FontSpec {
+    pub family: str = "sans-serif"
+    pub size: f32 = 16.0
+    pub weight: u16 = 400
+    pub line_height: f32 = 1.35
+}
+
+pub fn FontSpec.sans(size: f32, weight: u16) -> FontSpec {
+    FontSpec { family: "sans-serif", size, weight, line_height: 1.35 }
+}
+
+pub fn FontSpec.mono(size: f32, weight: u16) -> FontSpec {
+    FontSpec { family: "monospace", size, weight, line_height: 1.4 }
+}
+
+/// Shaped run ready for layout measurement and painting into `mosaic_render.Scene`.
+pub struct ShapedText {
+    pub size: mosaic_core.Size
+    pub line_count: u32
+    pub glyphs: Vec<mosaic_render.PositionedGlyph>
+}
+
+@repr(C)
+@derive(Copy, Eq)
+priv struct RawShapedGlyph {
+    key: u64 = 0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    width: f32 = 0.0
+    height: f32 = 0.0
+    font_id: u32 = 0
+    glyph_id: u32 = 0
+    px_size: u32 = 0
+    pad: u32 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+priv struct RawTextMetrics {
+    width: f32 = 0.0
+    height: f32 = 0.0
+    glyph_count: u32 = 0
+    line_count: u32 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+priv struct RawBitmapInfo {
+    width: u32 = 0
+    height: u32 = 0
+    byte_len: u32 = 0
+    ok: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextError {
+    InitFailed
+}
+
+pub extern service TextSys {
+    fn create() -> u64 = "mosaic_text_create"
+    fn destroy(handle: u64) = "mosaic_text_destroy"
+    fn resolve_font(handle: u64, family: std.ffi.CStr, weight: u32) -> u32 = "mosaic_text_resolve_font"
+    fn shape(
+        handle: u64,
+        font_id: u32,
+        @ptr text: Option<[u8]>,
+        text_len: u32,
+        font_size: f32,
+        line_height: f32,
+        scale: f32,
+        max_width: f32,
+        @ptr mut out_glyphs: [RawShapedGlyph],
+        out_cap: u32,
+        mut out_metrics: RawTextMetrics,
+    ) = "mosaic_text_shape"
+    fn rasterize(
+        handle: u64,
+        font_id: u32,
+        glyph_id: u32,
+        px_size: u32,
+        @ptr mut buf: [u8],
+        buf_cap: u32,
+        mut out_info: RawBitmapInfo,
+    ) = "mosaic_text_rasterize"
+}
+
+/// Linear text shaping & glyph rasterization engine.
+/// Tracks uploaded glyph keys so each unique `(font, glyph, px_size)` bitmap is rasterized once.
+pub linear struct TextEngine {
+    priv raw: u64
+    priv uploaded_keys: Set<u64>
+    priv pending_uploads: Vec<mosaic_render.GlyphUpload>
+    priv scratch: Vec<RawShapedGlyph>
+}
+
+pub fn TextEngine.new() -> TextEngine needs { TextSys } fails { TextError } {
+    let raw = TextSys.create()
+    if raw == 0 {
+        fail .InitFailed
+    }
+    TextEngine {
+        raw,
+        uploaded_keys: Set.new(),
+        pending_uploads: [],
+        scratch: Vec.filled(256, RawShapedGlyph {}),
+    }
+}
+
+pub fn TextEngine.close(move t: TextEngine) needs { TextSys } {
+    let TextEngine { raw, uploaded_keys: _, pending_uploads: _, scratch: _ } = t
+    TextSys.destroy(raw)
+}
+
+priv fn TextEngine.resolve_font(t: TextEngine, spec: FontSpec) -> u32 needs { TextSys } {
+    provide { std.mem.Arena } {
+        let fam = try { std.ffi.CStr.from_str(spec.family)? } catch {
+            std.Malformed { .. } => c"sans-serif"
+        }
+        TextSys.resolve_font(t.raw, fam, spec.weight.to_u32())
+    }
+}
+
+priv fn TextEngine.ensure_glyph_uploaded(
+    mut t: TextEngine,
+    key: u64,
+    font_id: u32,
+    glyph_id: u32,
+    px_size: u32,
+) needs { TextSys } {
+    if t.uploaded_keys.contains(key) {
+        return
+    }
+    let info = RawBitmapInfo {}
+    let empty_buf: Vec<u8> = []
+    TextSys.rasterize(t.raw, font_id, glyph_id, px_size, mut empty_buf.items.slice_mut(0, 0), 0, mut info)
+    if info.width == 0 || info.height == 0 || info.byte_len == 0 {
+        let _ = t.uploaded_keys.insert(key)
+        return
+    }
+    let pixels: Vec<u8> = Vec.filled(info.byte_len.to_u64(), 0u8)
+    let info2 = RawBitmapInfo {}
+    let slice_len = pixels.len().to_u32()
+    TextSys.rasterize(
+        t.raw,
+        font_id,
+        glyph_id,
+        px_size,
+        mut pixels.items.slice_mut(0, pixels.len()),
+        slice_len,
+        mut info2,
+    )
+    if info2.ok != 0 {
+        let _ = t.uploaded_keys.insert(key)
+        t.pending_uploads.push(mosaic_render.GlyphUpload {
+            key,
+            width: info2.width,
+            height: info2.height,
+            pixels: move pixels,
+        })
+    }
+}
+
+/// Shapes UTF-8 text (with optional word wrap when `max_width > 0`) and queues any new glyph bitmaps.
+pub fn TextEngine.shape(
+    mut t: TextEngine,
+    text: str,
+    spec: FontSpec,
+    scale: f32,
+    max_width: f32,
+) -> ShapedText needs { TextSys } {
+    let font_id = t.resolve_font(spec)
+    if font_id == 0 || text.is_empty() {
+        return ShapedText {
+            size: mosaic_core.Size.new(0.0, spec.size * spec.line_height),
+            line_count: 1,
+            glyphs: [],
+        }
+    }
+
+    let bytes = std.bytes.of_str(text)
+    let text_len = bytes.len().to_u32()
+    let metrics = RawTextMetrics {}
+
+    let cap = t.scratch.len().to_u32()
+    TextSys.shape(
+        t.raw,
+        font_id,
+        .Some(bytes.view_of()),
+        text_len,
+        spec.size,
+        spec.line_height,
+        scale,
+        max_width,
+        mut t.scratch.items.slice_mut(0, t.scratch.len()),
+        cap,
+        mut metrics,
+    )
+
+    if metrics.glyph_count > cap {
+        let new_cap = metrics.glyph_count.to_u64() + 64
+        t.scratch = Vec.filled(new_cap, RawShapedGlyph {})
+        let cap2 = t.scratch.len().to_u32()
+        let m2 = RawTextMetrics {}
+        TextSys.shape(
+            t.raw,
+            font_id,
+            .Some(bytes.view_of()),
+            text_len,
+            spec.size,
+            spec.line_height,
+            scale,
+            max_width,
+            mut t.scratch.items.slice_mut(0, new_cap),
+            cap2,
+            mut m2,
+        )
+        metrics = m2
+    }
+
+    let count = metrics.glyph_count.to_u64()
+    let glyphs: Vec<mosaic_render.PositionedGlyph> = Vec.with_capacity(count)
+    for i in 0..count {
+        let g = t.scratch[i]
+        t.ensure_glyph_uploaded(g.key, g.font_id, g.glyph_id, g.px_size)
+        glyphs.push(mosaic_render.PositionedGlyph {
+            key: g.key,
+            rect: mosaic_core.Rect.new(g.x, g.y, g.width, g.height),
+        })
+    }
+
+    ShapedText {
+        size: mosaic_core.Size.new(metrics.width, metrics.height),
+        line_count: metrics.line_count,
+        glyphs: move glyphs,
+    }
+}
+
+/// Measures UTF-8 text without rasterizing glyphs.
+pub fn TextEngine.measure(
+    mut t: TextEngine,
+    text: str,
+    spec: FontSpec,
+    scale: f32,
+    max_width: f32,
+) -> mosaic_core.Size needs { TextSys } {
+    let font_id = t.resolve_font(spec)
+    if font_id == 0 || text.is_empty() {
+        return mosaic_core.Size.new(0.0, spec.size * spec.line_height)
+    }
+    let bytes = std.bytes.of_str(text)
+    let metrics = RawTextMetrics {}
+    TextSys.shape(
+        t.raw,
+        font_id,
+        .Some(bytes.view_of()),
+        bytes.len().to_u32(),
+        spec.size,
+        spec.line_height,
+        scale,
+        max_width,
+        mut t.scratch.items.slice_mut(0, 0),
+        0,
+        mut metrics,
+    )
+    mosaic_core.Size.new(metrics.width, metrics.height)
+}
+
+/// Moves newly rasterized glyph bitmaps into `scene` for one-time GPU atlas upload.
+pub fn TextEngine.flush_uploads(mut t: TextEngine, mut scene: mosaic_render.Scene) {
+    if t.pending_uploads.is_empty() {
+        return
+    }
+    let batch = std.mem.take(mut t.pending_uploads)
+    for up in move batch {
+        scene.push_glyph_upload(move up)
+    }
+}
+
+/// Convenience helper: shapes `text`, flushes any new glyph bitmaps, and appends a `TextRun` to `scene`.
+pub fn TextEngine.draw_text(
+    mut t: TextEngine,
+    mut scene: mosaic_render.Scene,
+    text: str,
+    origin: mosaic_core.Point,
+    spec: FontSpec,
+    move paint: mosaic_render.Paint,
+    scale: f32,
+    max_width: f32,
+) -> mosaic_core.Size needs { TextSys } {
+    let shaped = t.shape(text, spec, scale, max_width)
+    t.flush_uploads(mut scene)
+    let sz = shaped.size
+    scene.push_text(mosaic_render.TextRun {
+        origin,
+        paint: move paint,
+        rotation: 0.0,
+        glyphs: move shaped.glyphs,
+    })
+    sz
+}

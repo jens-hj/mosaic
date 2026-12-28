@@ -22,7 +22,7 @@
         system:
         let
           pkgs = import nixpkgs { inherit system; };
-          isLinux = pkgs.stdenv.isLinux;
+          isLinux = pkgs.stdenv.hostPlatform.isLinux;
 
           bloodVersion = "0.0.25";
           bloodSources = {

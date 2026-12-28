@@ -1,0 +1,69 @@
+/// Headless unit tests for `mosaic_widgets` hit-testing, pointer capture/click, focus, and disposal.
+namespace mosaic_widgets
+
+test "hit test respects painter order and hit_testable overlays" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let btn = ui.button(
+        mosaic_layout.Style { width: .Px(140.0), height: .Px(48.0), inset_x: .Some(20.0), inset_y: .Some(20.0) },
+        Visual.card(.Solid(mosaic_core.Color.from_hex(0x3b82f6)), 12.0),
+    )
+    // Transparent full-bleed overlay that is NOT hit-testable must NOT swallow pointer events.
+    let overlay = ui.container(mosaic_layout.Style.stack())
+    ui.set_children(root, [btn, overlay])
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+
+    let hit = ui.hit_test(root, mosaic_core.Point.new(50.0, 40.0))
+    assert hit == .Some(btn)
+
+    // Turning hit_testable on lets the overlay intercept pointer events.
+    ui.set_hit_testable(overlay, true)
+    assert ui.hit_test(root, mosaic_core.Point.new(50.0, 40.0)) == .Some(overlay)
+}
+
+test "pointer capture synthesizes click only when released over captured button" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.row())
+    let b1 = ui.button(mosaic_layout.Style.fixed(100.0, 40.0), Visual.none())
+    let b2 = ui.button(mosaic_layout.Style.fixed(100.0, 40.0), Visual.none())
+    ui.set_children(root, [b1, b2])
+    ui.compute_layout(root, mosaic_core.Size.new(300.0, 100.0))
+
+    let down = ui.dispatch_pointer_down(root, mosaic_core.Point.new(20.0, 20.0), 1)
+    assert down.consumed
+    assert ui.is_pressed(b1)
+    assert ui.is_focused(b1)
+
+    // Releasing inside b1 synthesizes click(b1).
+    let up = ui.dispatch_pointer_up(root, mosaic_core.Point.new(30.0, 20.0), 1)
+    assert up.clicked == .Some(b1)
+
+    // Dragging off b1 onto b2 before releasing cancels the click.
+    let _ = ui.dispatch_pointer_down(root, mosaic_core.Point.new(20.0, 20.0), 1)
+    let cancel_up = ui.dispatch_pointer_up(root, mosaic_core.Point.new(150.0, 20.0), 1)
+    assert cancel_up.clicked is .None
+}
+
+test "tab focus traversal and scope disposal on element removal" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.row())
+    let b1 = ui.button(mosaic_layout.Style.fixed(80.0, 32.0), Visual.none())
+    let b2 = ui.button(mosaic_layout.Style.fixed(80.0, 32.0), Visual.none())
+    ui.set_children(root, [b1, b2])
+
+    let _ = ui.dispatch_tab(root, false)
+    assert ui.focused_element() == .Some(b1)
+    let _ = ui.dispatch_tab(root, false)
+    assert ui.focused_element() == .Some(b2)
+    let _ = ui.dispatch_tab(root, true)
+    assert ui.focused_element() == .Some(b1)
+
+    let sc = ui.scope_of(b1)
+    assert sc is .Some(_)
+    ui.remove_element(b1)
+    assert !ui.alive(b1)
+    if sc is .Some(sid) {
+        assert !ui.reactive.scope_alive(sid)
+    }
+    assert ui.focused_element() is .None
+}

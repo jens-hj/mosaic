@@ -1,0 +1,74 @@
+#ifndef MOSAIC_TEXT_H
+#define MOSAIC_TEXT_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct MosaicShapedGlyph {
+    uint64_t key;
+    float x;
+    float y;
+    float width;
+    float height;
+    uint32_t font_id;
+    uint32_t glyph_id;
+    uint32_t px_size;
+    uint32_t _pad;
+} MosaicShapedGlyph;
+
+typedef struct MosaicTextMetrics {
+    float width;
+    float height;
+    uint32_t glyph_count;
+    uint32_t line_count;
+} MosaicTextMetrics;
+
+typedef struct MosaicGlyphBitmapInfo {
+    uint32_t width;
+    uint32_t height;
+    uint32_t byte_len;
+    uint32_t ok;
+} MosaicGlyphBitmapInfo;
+
+uint64_t mosaic_text_create(void);
+void mosaic_text_destroy(uint64_t handle);
+
+/* Resolves and caches a system font face via Fontconfig + FreeType; returns 1-based font_id or 0. */
+uint32_t mosaic_text_resolve_font(uint64_t handle, const char *family, uint32_t weight);
+
+/* Shapes UTF-8 text (with optional word wrapping if max_width > 0).
+ * Writes up to `out_cap` glyphs into `out_glyphs` and always fills `out_metrics`. */
+void mosaic_text_shape(
+    uint64_t handle,
+    uint32_t font_id,
+    const char *text,
+    uint32_t text_len,
+    float font_size,
+    float line_height,
+    float scale,
+    float max_width,
+    MosaicShapedGlyph *out_glyphs,
+    uint32_t out_cap,
+    MosaicTextMetrics *out_metrics
+);
+
+/* Rasterizes a glyph into 8-bit grayscale coverage pixels.
+ * Pass buf=NULL / buf_cap=0 to query required byte_len first. */
+void mosaic_text_rasterize(
+    uint64_t handle,
+    uint32_t font_id,
+    uint32_t glyph_id,
+    uint32_t px_size,
+    uint8_t *buf,
+    uint32_t buf_cap,
+    MosaicGlyphBitmapInfo *out_info
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MOSAIC_TEXT_H */
