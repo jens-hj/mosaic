@@ -269,6 +269,80 @@ priv fn is_word_char(cp: u32) -> bool {
     (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95
 }
 
+/// Unicode UAX #29 Extend / Combining / Variation Selector / Skin Tone / Tag check.
+priv fn is_grapheme_extend(cp: u32) -> bool {
+    (cp >= 0x0300 && cp <= 0x036F)
+        || (cp >= 0x1AB0 && cp <= 0x1AFF)
+        || (cp >= 0x1DC0 && cp <= 0x1DFF)
+        || (cp >= 0x20D0 && cp <= 0x20FF)
+        || (cp >= 0xFE00 && cp <= 0xFE0F)
+        || (cp >= 0xFE20 && cp <= 0xFE2F)
+        || (cp >= 0x1F3FB && cp <= 0x1F3FF)
+        || (cp >= 0xE0020 && cp <= 0xE007F)
+        || (cp >= 0xE0100 && cp <= 0xE01EF)
+}
+
+priv fn is_regional_indicator(cp: u32) -> bool {
+    cp >= 0x1F1E6 && cp <= 0x1F1FF
+}
+
+/// Advances `pos` forward by one UAX #29 extended grapheme cluster (CRLF, combining marks,
+/// emoji skin-tone modifiers, ZWJ sequences, and regional indicator flag pairs).
+pub fn next_grapheme_index(chars: [u32], pos: u64) -> u64 {
+    let n = chars.len()
+    if pos >= n { return n }
+    // CRLF pair.
+    if chars[pos] == 13 && pos + 1 < n && chars[pos + 1] == 10 {
+        return pos + 2
+    }
+    // Regional indicator flag pair (two RIs form one flag).
+    if is_regional_indicator(chars[pos]) {
+        let p = pos + 1
+        if p < n && is_regional_indicator(chars[p]) {
+            p = p + 1
+        }
+        loop () {
+            if p >= n || !is_grapheme_extend(chars[p]) { break }
+            p = p + 1
+            continue()
+        }
+        return p
+    }
+    let p = pos + 1
+    loop () {
+        if p >= n { break }
+        if is_grapheme_extend(chars[p]) {
+            p = p + 1
+            continue()
+        }
+        // ZWJ joins the next base scalar + its extenders into the same grapheme cluster.
+        if chars[p] == 0x200D {
+            p = p + 1
+            if p < n { p = p + 1 }
+            continue()
+        }
+        break
+    }
+    p
+}
+
+/// Steps `pos` backward by one UAX #29 extended grapheme cluster.
+pub fn prev_grapheme_index(chars: [u32], pos: u64) -> u64 {
+    if pos == 0 { return 0 }
+    let n = chars.len()
+    let target = if pos > n { n } else { pos }
+    let cur: u64 = 0
+    let prev: u64 = 0
+    loop () {
+        if cur >= target { break }
+        prev = cur
+        cur = next_grapheme_index(chars, cur)
+        if cur <= prev { break }
+        continue()
+    }
+    prev
+}
+
 /// UTF-8 text editing buffer with cursor, selection range, word navigation, undo/redo, and IME preedit.
 pub struct EditBuffer {
     priv chars: Vec<u32>
@@ -505,7 +579,8 @@ pub fn EditBuffer.backspace(mut b: EditBuffer) -> bool {
     }
     b.push_undo()
     let cur = if b.cursor > b.chars.len() { b.chars.len() } else { b.cursor }
-    b.remove_range_no_undo(cur - 1, cur)
+    let prev = prev_grapheme_index(b.chars.view_of(), cur)
+    b.remove_range_no_undo(prev, cur)
     true
 }
 
@@ -517,7 +592,8 @@ pub fn EditBuffer.delete_forward(mut b: EditBuffer) -> bool {
         return false
     }
     b.push_undo()
-    b.remove_range_no_undo(b.cursor, b.cursor + 1)
+    let next = next_grapheme_index(b.chars.view_of(), b.cursor)
+    b.remove_range_no_undo(b.cursor, next)
     true
 }
 
@@ -527,7 +603,7 @@ pub fn EditBuffer.move_left(mut b: EditBuffer) {
         b.cursor = lo
         b.anchor = lo
     } else if b.cursor > 0 {
-        b.cursor = b.cursor - 1
+        b.cursor = prev_grapheme_index(b.chars.view_of(), b.cursor)
         b.anchor = b.cursor
     }
 }
@@ -538,20 +614,20 @@ pub fn EditBuffer.move_right(mut b: EditBuffer) {
         b.cursor = hi
         b.anchor = hi
     } else if b.cursor < b.chars.len() {
-        b.cursor = b.cursor + 1
+        b.cursor = next_grapheme_index(b.chars.view_of(), b.cursor)
         b.anchor = b.cursor
     }
 }
 
 pub fn EditBuffer.select_left(mut b: EditBuffer) {
     if b.cursor > 0 {
-        b.cursor = b.cursor - 1
+        b.cursor = prev_grapheme_index(b.chars.view_of(), b.cursor)
     }
 }
 
 pub fn EditBuffer.select_right(mut b: EditBuffer) {
     if b.cursor < b.chars.len() {
-        b.cursor = b.cursor + 1
+        b.cursor = next_grapheme_index(b.chars.view_of(), b.cursor)
     }
 }
 

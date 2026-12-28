@@ -119,6 +119,14 @@ pub extern service TextSys {
     fn create() -> u64 = "mosaic_text_create"
     fn destroy(handle: u64) = "mosaic_text_destroy"
     fn resolve_font_ex(handle: u64, family: std.ffi.CStr, weight: u32, italic: u32) -> u32 = "mosaic_text_resolve_font_ex"
+    fn load_font_bytes(
+        handle: u64,
+        family: std.ffi.CStr,
+        weight: u32,
+        italic: u32,
+        @ptr bytes: [u8],
+        byte_len: u32,
+    ) -> u32 = "mosaic_text_load_font_bytes"
     fn shape_ex(
         handle: u64,
         font_id: u32,
@@ -172,6 +180,26 @@ pub fn TextEngine.new() -> TextEngine needs { TextSys } fails { TextError } {
 pub fn TextEngine.close(move t: TextEngine) needs { TextSys } {
     let TextEngine { raw, uploaded_keys: _, pending_uploads: _, scratch: _ } = t
     TextSys.destroy(raw)
+}
+
+/// Registers an embedded in-memory TTF/OTF font under `(family, weight, italic)`.
+/// Returns `true` if FreeType + HarfBuzz loaded the font face cleanly.
+pub fn TextEngine.load_font_bytes(
+    mut t: TextEngine,
+    family: str,
+    weight: u16,
+    italic: bool,
+    bytes: [u8],
+) -> bool needs { TextSys } {
+    if bytes.is_empty() { return false }
+    let id = provide { std.mem.Arena } {
+        let fam = try { std.ffi.CStr.from_str(family)? } catch {
+            std.Malformed { .. } => c"custom"
+        }
+        TextSys.load_font_bytes(t.raw, fam, weight.to_u32(), if italic { 1 } else { 0 }, bytes, bytes.len().to_u32())
+    }
+    let _ = t.raw
+    id != 0
 }
 
 priv fn TextEngine.resolve_font(t: TextEngine, spec: FontSpec) -> u32 needs { TextSys } {

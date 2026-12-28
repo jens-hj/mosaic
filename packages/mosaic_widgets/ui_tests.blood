@@ -452,3 +452,38 @@ test "mounted UiTree widgets dispatch UiEvents, tick springs, and paint automati
     ui.paint_overlays(root, vp, mut scene)
     assert scene.commands.len() > 15
 }
+
+test "UAX #29 grapheme clusters keep combining accents, flags, and ZWJ emoji atomic in EditBuffer" {
+    // 1. Base 'e' + combining acute accent (U+0301) -> single grapheme cluster.
+    let eb1 = EditBuffer.from_str("caf")
+    eb1.insert_char(0x0065) // 'e'
+    eb1.insert_char(0x0301) // combining acute
+    assert eb1.len_chars() == 5
+    eb1.move_left()
+    assert eb1.cursor == 3 // jumped over BOTH 'e' and U+0301 as 1 grapheme!
+    eb1.move_right()
+    assert eb1.cursor == 5
+    assert eb1.backspace()
+    assert eb1.to_str() == "caf"
+
+    // 2. Regional Indicator flag pair (🇩🇰 = U+1F1E9 U+1F1F0) -> single grapheme.
+    let eb2 = EditBuffer.from_str("A")
+    eb2.insert_char(0x1F1E9)
+    eb2.insert_char(0x1F1F0)
+    assert eb2.len_chars() == 3
+    assert eb2.backspace()
+    assert eb2.to_str() == "A"
+
+    // 3. ZWJ family sequence (👨‍👩‍👧 = 5 scalars joined by U+200D) -> single grapheme!
+    let eb3 = EditBuffer.from_str("X")
+    eb3.insert_char(0x1F468)
+    eb3.insert_char(0x200D)
+    eb3.insert_char(0x1F469)
+    eb3.insert_char(0x200D)
+    eb3.insert_char(0x1F467)
+    assert eb3.len_chars() == 6
+    eb3.move_left()
+    assert eb3.cursor == 1
+    assert eb3.delete_forward()
+    assert eb3.to_str() == "X"
+}

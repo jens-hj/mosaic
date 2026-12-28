@@ -44,6 +44,17 @@ void mosaic_text_destroy(uint64_t handle);
 uint32_t mosaic_text_resolve_font(uint64_t handle, const char *family, uint32_t weight);
 uint32_t mosaic_text_resolve_font_ex(uint64_t handle, const char *family, uint32_t weight, uint32_t italic);
 
+/* Registers an in-memory TTF/OTF font face (`FT_New_Memory_Face`) under (family, weight, italic).
+ * Copies `bytes` internally so caller may release its buffer immediately. Returns 1-based font_id or 0. */
+uint32_t mosaic_text_load_font_bytes(
+    uint64_t handle,
+    const char *family,
+    uint32_t weight,
+    uint32_t italic,
+    const uint8_t *bytes,
+    uint32_t byte_len
+);
+
 /* Shapes UTF-8 text (with optional word wrapping if max_width > 0).
  * Writes up to `out_cap` glyphs into `out_glyphs` and always fills `out_metrics`. */
 void mosaic_text_shape(

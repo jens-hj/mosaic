@@ -19,6 +19,7 @@ typedef struct CachedFont {
     uint32_t italic;
     FT_Face ft_face;
     hb_font_t *hb_font;
+    uint8_t *mem_buf;
     uint32_t current_px_size;
     uint32_t fallbacks[MOSAIC_MAX_FALLBACKS];
     uint32_t fallback_count;
@@ -66,6 +67,7 @@ void mosaic_text_destroy(uint64_t handle) {
     for (uint32_t i = 0; i < ctx->font_count; i++) {
         if (ctx->fonts[i].hb_font) hb_font_destroy(ctx->fonts[i].hb_font);
         if (ctx->fonts[i].ft_face) FT_Done_Face(ctx->fonts[i].ft_face);
+        if (ctx->fonts[i].mem_buf) free(ctx->fonts[i].mem_buf);
     }
     if (ctx->hb_buf) hb_buffer_destroy(ctx->hb_buf);
     if (ctx->fc) FcConfigDestroy(ctx->fc);
@@ -196,6 +198,52 @@ uint32_t mosaic_text_resolve_font_ex(uint64_t handle, const char *family, uint32
     return primary_id;
 }
 
+uint32_t mosaic_text_load_font_bytes(
+    uint64_t handle,
+    const char *family,
+    uint32_t weight,
+    uint32_t italic,
+    const uint8_t *bytes,
+    uint32_t byte_len
+) {
+    if (handle == 0 || !bytes || byte_len == 0) return 0;
+    MosaicTextCtx *ctx = (MosaicTextCtx *)(uintptr_t)handle;
+    if (ctx->font_count >= MOSAIC_MAX_FONTS) return 0;
+    const char *fam = (family && family[0]) ? family : "custom";
+    uint32_t it = italic ? 1u : 0u;
+
+    uint8_t *copy = (uint8_t *)malloc(byte_len);
+    if (!copy) return 0;
+    memcpy(copy, bytes, byte_len);
+
+    FT_Face face = NULL;
+    if (FT_New_Memory_Face(ctx->ft, copy, (FT_Long)byte_len, 0, &face) != 0) {
+        free(copy);
+        return 0;
+    }
+    FT_Set_Pixel_Sizes(face, 0, 16);
+    hb_font_t *hb_font = hb_ft_font_create_referenced(face);
+    if (!hb_font) {
+        FT_Done_Face(face);
+        free(copy);
+        return 0;
+    }
+
+    CachedFont *slot = &ctx->fonts[ctx->font_count];
+    memset(slot, 0, sizeof(*slot));
+    strncpy(slot->family, fam, sizeof(slot->family) - 1);
+    slot->family[sizeof(slot->family) - 1] = '\0';
+    slot->weight = weight;
+    slot->italic = it;
+    slot->ft_face = face;
+    slot->hb_font = hb_font;
+    slot->mem_buf = copy;
+    slot->current_px_size = 16;
+    slot->fallback_count = 0;
+    ctx->font_count++;
+    return ctx->font_count;
+}
+
 static void set_font_px_size(CachedFont *font, uint32_t px_size) {
     if (px_size < 4) px_size = 4;
     if (px_size > 256) px_size = 256;
@@ -205,11 +253,54 @@ static void set_font_px_size(CachedFont *font, uint32_t px_size) {
     font->current_px_size = px_size;
 }
 
+static hb_direction_t detect_bidi_direction(const char *s, uint32_t len) {
+    uint32_t i = 0;
+    while (i < len) {
+        unsigned char b0 = (unsigned char)s[i];
+        uint32_t cp = b0;
+        uint32_t adv = 1;
+        if ((b0 & 0x80u) == 0) {
+            cp = b0;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < len) {
+            cp = ((uint32_t)(b0 & 0x1Fu) << 6) | ((unsigned char)s[i + 1] & 0x3Fu);
+            adv = 2;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < len) {
+            cp = ((uint32_t)(b0 & 0x0Fu) << 12)
+               | (((uint32_t)((unsigned char)s[i + 1] & 0x3Fu)) << 6)
+               | ((unsigned char)s[i + 2] & 0x3Fu);
+            adv = 3;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < len) {
+            cp = ((uint32_t)(b0 & 0x07u) << 18)
+               | (((uint32_t)((unsigned char)s[i + 1] & 0x3Fu)) << 12)
+               | (((uint32_t)((unsigned char)s[i + 2] & 0x3Fu)) << 6)
+               | ((unsigned char)s[i + 3] & 0x3Fu);
+            adv = 4;
+        }
+        /* Strong RTL scripts: Hebrew, Arabic, Syriac, Thaana, Arabic Presentation Forms. */
+        if ((cp >= 0x0590u && cp <= 0x07BFu) ||
+            (cp >= 0x08A0u && cp <= 0x08FFu) ||
+            (cp >= 0xFB1Du && cp <= 0xFDFFu) ||
+            (cp >= 0xFE70u && cp <= 0xFEFFu)) {
+            return HB_DIRECTION_RTL;
+        }
+        /* Strong LTR scripts (ASCII letters, Latin Extended, Greek, Cyrillic). */
+        if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+            (cp >= 0x00C0u && cp <= 0x052Fu)) {
+            return HB_DIRECTION_LTR;
+        }
+        i += adv;
+    }
+    return HB_DIRECTION_LTR;
+}
+
 static float measure_segment_px(MosaicTextCtx *ctx, CachedFont *font, const char *seg, uint32_t len, float spacing_px) {
     if (len == 0) return 0.0f;
     hb_buffer_reset(ctx->hb_buf);
     hb_buffer_add_utf8(ctx->hb_buf, seg, (int)len, 0, (int)len);
     hb_buffer_guess_segment_properties(ctx->hb_buf);
+    if (detect_bidi_direction(seg, len) == HB_DIRECTION_RTL) {
+        hb_buffer_set_direction(ctx->hb_buf, HB_DIRECTION_RTL);
+    }
     hb_shape(font->hb_font, ctx->hb_buf, NULL, 0);
     unsigned int count = 0;
     hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(ctx->hb_buf, &count);
@@ -243,6 +334,9 @@ static void emit_line_glyphs(
     hb_buffer_reset(ctx->hb_buf);
     hb_buffer_add_utf8(ctx->hb_buf, line, (int)len, 0, (int)len);
     hb_buffer_guess_segment_properties(ctx->hb_buf);
+    if (detect_bidi_direction(line, len) == HB_DIRECTION_RTL) {
+        hb_buffer_set_direction(ctx->hb_buf, HB_DIRECTION_RTL);
+    }
     hb_shape(font->hb_font, ctx->hb_buf, NULL, 0);
 
     unsigned int count = 0;
