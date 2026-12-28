@@ -109,6 +109,8 @@ pub struct Visual {
     pub clip_children: bool = false
     /// Content inset for shaped text painted inside this element.
     pub text_padding: mosaic_core.Edges = mosaic_core.EDGES_ZERO
+    /// Optional custom SDF shapes painted in element-local coordinates (offset by `rect.origin()`).
+    pub custom_shapes: Vec<mosaic_render.Shape> = []
 }
 
 pub fn Visual.none() -> Visual {
@@ -152,7 +154,18 @@ priv struct ElementNode {
     children: Vec<ElementId>
     visual: Visual
     text_style: InheritedTextStyle
+    text_content: Option<str>
+    text_wrap: bool
+    text_align: u8
+    text_max_lines: u32
+    text_ellipsis: bool
+    text_decoration: u8
+    text_dirty: bool
+    last_shape_width: f32
+    last_shape_scale: f32
     text_run: Option<mosaic_render.TextRun>
+    decoration_rects: Vec<mosaic_core.Rect>
+    widget: WidgetKind
     hit_testable: bool
     focusable: bool
     visible: bool
@@ -228,6 +241,10 @@ pub fn UiTree.focused_element(ui: UiTree) -> Option<ElementId> {
     ui.focused
 }
 
+pub fn UiTree.pointer_pos(ui: UiTree) -> mosaic_core.Point {
+    ui.pointer
+}
+
 pub fn UiTree.is_hovered(ui: UiTree, id: ElementId) -> bool {
     match ui.hovered {
         .Some(h) => h == id,
@@ -280,7 +297,18 @@ pub fn UiTree.add_element(
             children: [],
             visual: move visual,
             text_style: InheritedTextStyle {},
+            text_content: .None,
+            text_wrap: false,
+            text_align: 0,
+            text_max_lines: 0,
+            text_ellipsis: false,
+            text_decoration: 0,
+            text_dirty: false,
+            last_shape_width: -1.0,
+            last_shape_scale: 0.0,
             text_run: .None,
+            decoration_rects: [],
+            widget: .None,
             hit_testable: interaction.hit_testable,
             focusable: interaction.focusable,
             visible: true,
@@ -311,7 +339,18 @@ pub fn UiTree.add_element(
             children: [],
             visual: move visual,
             text_style: InheritedTextStyle {},
+            text_content: .None,
+            text_wrap: false,
+            text_align: 0,
+            text_max_lines: 0,
+            text_ellipsis: false,
+            text_decoration: 0,
+            text_dirty: false,
+            last_shape_width: -1.0,
+            last_shape_scale: 0.0,
             text_run: .None,
+            decoration_rects: [],
+            widget: .None,
             hit_testable: interaction.hit_testable,
             focusable: interaction.focusable,
             visible: true,
@@ -403,7 +442,10 @@ priv fn UiTree.dispose_subtree(mut ui: UiTree, id: ElementId) {
     ui.elements[idx].alive = false
     ui.elements[idx].gen = ui.elements[idx].gen + 1
     ui.elements[idx].parent = .None
+    ui.elements[idx].text_content = .None
     ui.elements[idx].text_run = .None
+    ui.elements[idx].decoration_rects.clear()
+    ui.elements[idx].widget = .None
     ui.free_list.push(id.index)
 }
 
@@ -531,6 +573,59 @@ pub fn UiTree.hovered_tooltip(ui: UiTree) -> Option<str> {
 pub fn UiTree.set_text_style(mut ui: UiTree, id: ElementId, move style: InheritedTextStyle) {
     if !ui.alive(id) { return }
     ui.elements[id.index.to_u64()].text_style = move style
+    ui.mark_subtree_text_dirty(id)
+    ui.dirty = true
+}
+
+priv fn UiTree.mark_subtree_text_dirty(mut ui: UiTree, id: ElementId) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].text_content is .Some(_) {
+        ui.elements[idx].text_dirty = true
+    }
+    let kids = ui.elements[idx].children.clone()
+    for c in kids {
+        ui.mark_subtree_text_dirty(c)
+    }
+}
+
+/// Sets declarative text content on an element (auto-shaped by `Runtime.layout_and_paint`).
+pub fn UiTree.set_text(mut ui: UiTree, id: ElementId, text: str) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].text_content is .Some(prev) && prev == text {
+        return
+    }
+    ui.elements[idx].text_content = .Some(text.clone())
+    ui.elements[idx].text_dirty = true
+    ui.dirty = true
+}
+
+pub fn UiTree.text_of(ui: UiTree, id: ElementId) -> Option<str> {
+    if !ui.alive(id) { return .None }
+    ui.elements[id.index.to_u64()].text_content.clone()
+}
+
+/// Declarative text layout options for `UiTree.set_text_options`.
+@derive(Copy, Eq)
+pub struct TextOptions {
+    pub wrap: bool = false
+    pub align: u8 = 0
+    pub max_lines: u32 = 0
+    pub ellipsis: bool = false
+    pub decoration: u8 = 0
+}
+
+/// Configures text wrapping, alignment (`0=Left, 1=Center, 2=Right`), max lines, ellipsis, and decoration (`0..3`).
+pub fn UiTree.set_text_options(mut ui: UiTree, id: ElementId, opts: TextOptions) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    ui.elements[idx].text_wrap = opts.wrap
+    ui.elements[idx].text_align = opts.align
+    ui.elements[idx].text_max_lines = opts.max_lines
+    ui.elements[idx].text_ellipsis = opts.ellipsis
+    ui.elements[idx].text_decoration = opts.decoration
+    ui.elements[idx].text_dirty = true
     ui.dirty = true
 }
 
@@ -617,6 +712,10 @@ pub fn UiTree.tick(mut ui: UiTree, dt: f32) -> bool {
             ui.dirty = true
         }
     }
+    if ui.tick_widgets(dt) {
+        active = true
+        ui.dirty = true
+    }
     active
 }
 
@@ -696,18 +795,25 @@ pub fn UiTree.build_accessibility_tree(ui: UiTree, root: ElementId) -> Accessibi
     AccessibilityTree { root, focused: ui.focused, nodes: move nodes }
 }
 
-/// Attaches a pre-shaped `TextRun` and updates the element's intrinsic layout size.
-pub fn UiTree.set_shaped_text(
+/// Attaches a pre-shaped `TextRun` (and optional underline/strikethrough rects) and updates intrinsic layout size.
+pub fn UiTree.set_shaped_text_decorated(
     mut ui: UiTree,
     id: ElementId,
     move run: mosaic_render.TextRun,
+    move decorations: Vec<mosaic_core.Rect>,
     intrinsic_size: mosaic_core.Size,
+    shaped_width: f32,
+    scale: f32,
 ) {
     if !ui.alive(id) {
         return
     }
     let idx = id.index.to_u64()
     ui.elements[idx].text_run = .Some(move run)
+    ui.elements[idx].decoration_rects = move decorations
+    ui.elements[idx].text_dirty = false
+    ui.elements[idx].last_shape_width = shaped_width
+    ui.elements[idx].last_shape_scale = scale
     let pad = ui.elements[idx].visual.text_padding
     ui.layout.set_intrinsic_size(
         ui.elements[idx].layout_node,
@@ -717,6 +823,16 @@ pub fn UiTree.set_shaped_text(
         ),
     )
     ui.dirty = true
+}
+
+/// Attaches a pre-shaped `TextRun` and updates the element's intrinsic layout size.
+pub fn UiTree.set_shaped_text(
+    mut ui: UiTree,
+    id: ElementId,
+    move run: mosaic_render.TextRun,
+    intrinsic_size: mosaic_core.Size,
+) {
+    ui.set_shaped_text_decorated(id, move run, [], intrinsic_size, 0.0, 1.0)
 }
 
 priv fn UiTree.record_resized(mut ui: UiTree, id: ElementId) {
@@ -1051,11 +1167,34 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
         svg.paint(icon_rect, col, mut scene)
     }
 
-    // 3. Optional shaped text run anchored to element's padded content origin.
+    // 2d. Optional element-local custom SDF shapes (charts, gauges, sparklines).
+    for cs in vis.custom_shapes {
+        let shifted = cs.clone()
+        shifted.rect = mosaic_core.Rect.new(
+            rect.x + cs.rect.x,
+            rect.y + cs.rect.y,
+            cs.rect.width,
+            cs.rect.height,
+        )
+        scene.push_shape(move shifted)
+    }
+
+    // 2e. Mounted interactive widget visuals (`Slider`, `Toggle`, `Checkbox`, `Radio`, `Progress`, `Tabs`, `Select`, `TextInput`, `SplitPane`, `ReorderList`).
+    ui.paint_widget(root, rect, mut scene)
+
+    // 3. Optional shaped text run + underline/strikethrough rects anchored to element's padded content origin.
     if ui.elements[idx].text_run is .Some(tr) {
         let inner = rect.inset(vis.text_padding)
+        let ox = inner.x + tr.origin.x
+        let oy = inner.y + tr.origin.y
+        for dr in ui.elements[idx].decoration_rects {
+            scene.push_shape(mosaic_render.Shape {
+                rect: mosaic_core.Rect.new(ox + dr.x, oy + dr.y, dr.width, dr.height),
+                fill: .Some(tr.paint.clone()),
+            })
+        }
         let positioned_run = mosaic_render.TextRun {
-            origin: mosaic_core.Point.new(inner.x + tr.origin.x, inner.y + tr.origin.y),
+            origin: mosaic_core.Point.new(ox, oy),
             paint: tr.paint.clone(),
             rotation: tr.rotation,
             glyphs: tr.glyphs.clone(),
@@ -1079,6 +1218,10 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     if vis.clip_children {
         scene.pop_clip()
     }
+
+    // 4b. ScrollView overlay scrollbar painted above clipped children.
+    ui.paint_widget_after_children(root, rect, mut scene)
+
     if has_layer {
         scene.pop_layer()
     }

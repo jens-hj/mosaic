@@ -217,6 +217,216 @@ pub fn Runtime.sync_cursor_from_ui(mut r: Runtime) needs { mosaic_platform.Platf
     r.set_cursor(mapped)
 }
 
+priv fn font_spec_from_req(req: mosaic_widgets.TextShapeReq) -> mosaic_text.FontSpec {
+    let align: mosaic_text.TextAlign = match req.align {
+        1 => .Center,
+        2 => .Right,
+        _ => .Left,
+    }
+    let overflow: mosaic_text.TextOverflow = if req.ellipsis { .Ellipsis } else { .Clip }
+    let dec: mosaic_text.TextDecoration = match req.decoration {
+        1 => .Underline,
+        2 => .Strikethrough,
+        3 => .Both,
+        _ => .None,
+    }
+    mosaic_text.FontSpec {
+        family: req.style.font_family.clone(),
+        size: req.style.font_size,
+        weight: req.style.font_weight,
+        italic: req.style.font_italic,
+        line_height: 1.35,
+        letter_spacing: req.style.letter_spacing,
+        align,
+        overflow,
+        decoration: dec,
+        max_lines: req.max_lines,
+    }
+}
+
+priv fn Runtime.apply_text_reqs(mut r: Runtime, reqs: Vec<mosaic_widgets.TextShapeReq>) needs {
+    mosaic_text.TextSys,
+} {
+    let scale = r.metrics.scale
+    for req in reqs {
+        let spec = font_spec_from_req(req)
+        let shaped = r.text.shape(req.text, spec, scale, req.max_width)
+        let run = mosaic_render.TextRun {
+            origin: mosaic_core.POINT_ZERO,
+            paint: .Solid(req.style.font_color),
+            rotation: 0.0,
+            glyphs: move shaped.glyphs,
+        }
+        r.ui.set_shaped_text_decorated(
+            req.id,
+            move run,
+            move shaped.decoration_rects,
+            shaped.size,
+            req.max_width,
+            scale,
+        )
+    }
+}
+
+/// Shapes dirty declarative text, runs incremental layout (with safe-area insets),
+/// re-shapes wrapped text to laid-out widths, and paints the entire retained `UiTree`
+/// including mounted widgets, floating overlays (`Select`), and hover tooltips.
+pub fn Runtime.layout_and_paint(
+    mut r: Runtime,
+    root: mosaic_widgets.ElementId,
+    mut scene: mosaic_render.Scene,
+) needs { mosaic_text.TextSys } {
+    let vp = r.metrics.logical_size()
+    let safe = r.metrics.safe_area()
+    let scale = r.metrics.scale
+
+    // 1. Pre-layout intrinsic text shaping for dirty/unshaped elements.
+    let pre_reqs: Vec<mosaic_widgets.TextShapeReq> = []
+    r.ui.collect_text_reqs(root, scale, false, mut pre_reqs)
+    if !pre_reqs.is_empty() {
+        r.apply_text_reqs(pre_reqs)
+    }
+
+    // 2. Compute layout with safe area.
+    r.ui.compute_layout_with_safe_area(root, vp, safe)
+
+    // 3. Post-layout wrapped / ellipsis text shaping against allocated widths.
+    let post_reqs: Vec<mosaic_widgets.TextShapeReq> = []
+    r.ui.collect_text_reqs(root, scale, true, mut post_reqs)
+    if !post_reqs.is_empty() {
+        r.apply_text_reqs(post_reqs)
+        r.ui.compute_layout_with_safe_area(root, vp, safe)
+    }
+
+    // 4. Paint retained UiTree + mounted widgets + non-overlay composite widget text.
+    r.ui.paint(root, mut scene)
+    let wtexts: Vec<mosaic_widgets.WidgetTextDraw> = []
+    r.ui.collect_widget_text_draws(root, vp, mut wtexts)
+    for wt in wtexts {
+        if wt.overlay { continue }
+        let spec = mosaic_text.FontSpec.sans(wt.font_size, wt.font_weight)
+        let ox = if wt.centered {
+            let sz = r.text.measure(wt.text, spec, scale, 0.0)
+            wt.origin.x - sz.width * 0.5
+        } else {
+            wt.origin.x
+        }
+        let _ = r.text.draw_text(mut scene, wt.text, mosaic_core.Point.new(ox, wt.origin.y), spec, .Solid(wt.color), scale, wt.max_width)
+    }
+
+    // 5. Paint floating overlays (`Select` dropdowns, dragged `ReorderList` labels) above everything.
+    r.ui.paint_overlays(root, vp, mut scene)
+    for wt in wtexts {
+        if !wt.overlay { continue }
+        let spec = mosaic_text.FontSpec.sans(wt.font_size, wt.font_weight)
+        let ox = if wt.centered {
+            let sz = r.text.measure(wt.text, spec, scale, 0.0)
+            wt.origin.x - sz.width * 0.5
+        } else {
+            wt.origin.x
+        }
+        let _ = r.text.draw_text(mut scene, wt.text, mosaic_core.Point.new(ox, wt.origin.y), spec, .Solid(wt.color), scale, wt.max_width)
+    }
+
+    // 6. Paint hover-delay Tooltip bubble on top if active.
+    if r.tooltip.opacity.value > 0.02 && !r.tooltip.text.is_empty() {
+        if r.tooltip.target is .Some(tid) && r.ui.alive(tid) {
+            let spec = mosaic_text.FontSpec.sans(12.0, 600)
+            let tsz = r.text.measure(r.tooltip.text, spec, scale, 260.0)
+            let bubble = r.tooltip.bubble_rect(r.ui.layout_rect(tid), tsz, vp)
+            let th = r.theme()
+            let op = std.f32.clamp(r.tooltip.opacity.value, 0.0, 1.0)
+            if op < 0.999 {
+                scene.push_layer(mosaic_render.LayerDesc { opacity: op, bounds: .Some(bubble) })
+            }
+            scene.push_shape(mosaic_render.Shape {
+                rect: bubble,
+                radii: mosaic_render.CornerRadii.all(8.0),
+                exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+                fill: .Some(.Solid(th.palette.surface1)),
+                strokes: [mosaic_render.Stroke.inset(th.palette.border, 1.0)],
+                shadows: [mosaic_render.Shadow {
+                    color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.35),
+                    offset: mosaic_core.Vec2.new(0.0, 6.0),
+                    blur: 14.0,
+                }],
+            })
+            let _ = r.text.draw_text(
+                mut scene,
+                r.tooltip.text,
+                mosaic_core.Point.new(bubble.x + 10.0, bubble.y + 6.0),
+                spec,
+                .Solid(th.palette.text),
+                scale,
+                260.0,
+            )
+            if op < 0.999 {
+                scene.pop_layer()
+            }
+        }
+    }
+}
+
+/// Routes a native platform event through `rt.ui.dispatch_input`, automatically syncing
+/// OS mouse cursor and native clipboard (`Ctrl+C` / `Ctrl+V`) for focused `TextInput`s.
+pub fn Runtime.dispatch_ui_event(
+    mut r: Runtime,
+    root: mosaic_widgets.ElementId,
+    ev: mosaic_platform.Event,
+) -> Vec<mosaic_widgets.UiEvent> needs { mosaic_platform.PlatformSys } {
+    let vp = r.metrics.logical_size()
+    let input_opt: Option<mosaic_widgets.UiInput> = match ev {
+        .PointerMove { pos } => .Some(.PointerMove(pos)),
+        .PointerDown { pos, button } => .Some(.PointerDown { pos, button }),
+        .PointerUp { pos, button } => .Some(.PointerUp { pos, button }),
+        .Scroll { dx, dy, discrete_x: _, discrete_y: _, is_discrete: _ } => .Some(.MouseWheel {
+            pos: r.ui.pointer_pos(),
+            delta_x: dx,
+            delta_y: dy,
+        }),
+        .KeyDown { keycode, scancode: _, mods, repeat } => {
+            let ctrl = (mods & 2) != 0
+            if ctrl && r.ui.focused_is_text_input() {
+                if keycode == 99 || keycode == 67 {
+                    if r.ui.focused_element() is .Some(fid) {
+                        let s = r.ui.text_input_str(fid)
+                        mosaic_platform.set_clipboard(s)
+                    }
+                    return []
+                }
+                if keycode == 118 || keycode == 86 {
+                    if mosaic_platform.get_clipboard() is .Some(clip) && !clip.is_empty() {
+                        let (_, evs) = r.ui.dispatch_input(root, .TextInput(clip), vp)
+                        return evs
+                    }
+                    return []
+                }
+            }
+            .Some(.KeyDown { keycode, mods, repeat })
+        }
+        .TextChar { codepoint } => {
+            let s = ""
+            std.text.push_scalar(mut s, codepoint)
+            .Some(.TextInput(move s))
+        }
+        .TextEditing { cursor: _, length: _ } => {
+            let pre = mosaic_platform.last_preedit() ?? ""
+            .Some(.ImePreedit(move pre))
+        }
+        _ => .None,
+    }
+    let events: Vec<mosaic_widgets.UiEvent> = match input_opt {
+        .Some(inp) => {
+            let (consumed, evs) = r.ui.dispatch_input(root, inp, vp)
+            if consumed { r.needs_redraw = true }
+            evs
+        }
+        .None => [],
+    }
+    r.sync_cursor_from_ui()
+    events
+}
+
 /// Returns GPU frame encoding metrics from the last presented frame.
 pub fn Runtime.last_timings(r: Runtime) -> mosaic_render_wgpu.FrameTimings needs {
     mosaic_render_wgpu.WgpuSys,

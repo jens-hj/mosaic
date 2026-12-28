@@ -342,3 +342,113 @@ test "UiTree tick syncs animated translate with hit_test and VirtualList Fenwick
     let (vstart, vend) = vl.visible_range(15030.0, 300.0, 4)
     assert vstart <= 501 && vend > 505
 }
+
+test "mounted UiTree widgets dispatch UiEvents, tick springs, and paint automatically" {
+    let ui = UiTree.new()
+    let accent = mosaic_core.Color.from_hex(0x89b4fa)
+    let surface = mosaic_core.Color.from_hex(0x313244)
+    let border = mosaic_core.Color.from_hex(0x45475a)
+    let text_col = mosaic_core.COLOR_WHITE
+    let muted = mosaic_core.Color.from_hex(0xa6adc8)
+
+    let root = ui.container(mosaic_layout.Style {
+        direction: .Col,
+        width: .Px(600.0),
+        height: .Px(800.0),
+        gap: 8.0,
+    })
+
+    let lbl = ui.mount_label("Hello Mosaic", mosaic_layout.Style.fixed(200.0, 24.0), InheritedTextStyle { font_size: .Some(16.0) })
+    let sl = ui.mount_slider(0.0, 100.0, 5.0, 20.0, accent, mosaic_layout.Style.fixed(220.0, 28.0))
+    let tog = ui.mount_toggle(false, accent, mosaic_layout.Style.fixed(52.0, 28.0))
+    let chk = ui.mount_checkbox(false, accent, border, mosaic_layout.Style.fixed(24.0, 24.0))
+    let r0 = ui.mount_radio(7, 0, true, accent, border, mosaic_layout.Style.fixed(24.0, 24.0))
+    let r1 = ui.mount_radio(7, 1, false, accent, border, mosaic_layout.Style.fixed(24.0, 24.0))
+    let prog = ui.mount_progress(0.25, surface, accent, mosaic_layout.Style.fixed(200.0, 12.0))
+    let tabs = ui.mount_tabs(["Overview", "Optics", "Logs"], 0, accent, surface, text_col, muted, mosaic_layout.Style.fixed(300.0, 36.0))
+    let sel = ui.mount_select(["Vulkan", "Metal", "WebGPU"], 0, surface, border, accent, text_col, mosaic_layout.Style.fixed(200.0, 36.0))
+    let inp = ui.mount_text_input("hi", "Type...", false, surface, border, accent, text_col, muted, mosaic_layout.Style.fixed(200.0, 36.0))
+    let rl = ui.mount_reorder_list([0, 1, 2], ["First", "Second", "Third"], 36.0, 4.0, accent, surface, border, text_col, mosaic_layout.Style.fixed(240.0, 120.0))
+    let modal = ui.mount_modal(mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.5), mosaic_layout.Style.stack())
+
+    ui.set_children(root, [lbl, sl, tog, chk, r0, r1, prog, tabs, sel, inp, rl, modal])
+    let vp = mosaic_core.Size.new(600.0, 800.0)
+    ui.compute_layout(root, vp)
+
+    // 1. Declarative text sync request collected for label, select, text input.
+    let reqs: Vec<TextShapeReq> = []
+    ui.collect_text_reqs(root, 1.0, false, mut reqs)
+    assert reqs.len() >= 3
+
+    // 2. Slider scrub via dispatch_input emits ChangedF32.
+    let sl_r = ui.layout_rect(sl)
+    let (_, ev_sl) = ui.dispatch_input(root, .PointerDown { pos: sl_r.center(), button: 1 }, vp)
+    let (_, _) = ui.dispatch_input(root, .PointerUp { pos: sl_r.center(), button: 1 }, vp)
+    assert ev_sl.len() == 1
+    assert std.f32.abs(ui.slider_value(sl) - 50.0) < 1e-3
+
+    // 3. Toggle click emits ChangedBool(true) and animates via UiTree.tick.
+    let tog_r = ui.layout_rect(tog)
+    let (_, _) = ui.dispatch_input(root, .PointerDown { pos: tog_r.center(), button: 1 }, vp)
+    let (_, ev_tog) = ui.dispatch_input(root, .PointerUp { pos: tog_r.center(), button: 1 }, vp)
+    assert ev_tog.len() == 1 && ui.toggle_on(tog)
+    assert ui.tick(0.016)
+
+    // 4. Checkbox click toggles checked.
+    let chk_r = ui.layout_rect(chk)
+    let (_, _) = ui.dispatch_input(root, .PointerDown { pos: chk_r.center(), button: 1 }, vp)
+    let (_, ev_chk) = ui.dispatch_input(root, .PointerUp { pos: chk_r.center(), button: 1 }, vp)
+    assert ev_chk.len() == 1 && ui.checkbox_checked(chk)
+
+    // 5. Radio click mutually unchecks r0 and checks r1.
+    let r1_r = ui.layout_rect(r1)
+    let (_, _) = ui.dispatch_input(root, .PointerDown { pos: r1_r.center(), button: 1 }, vp)
+    let (_, ev_rad) = ui.dispatch_input(root, .PointerUp { pos: r1_r.center(), button: 1 }, vp)
+    assert ev_rad.len() == 1 && !ui.radio_selected(r0) && ui.radio_selected(r1)
+
+    // 6. Tabs click selects segment 2.
+    let tab_r = ui.layout_rect(tabs)
+    let tab2_pt = mosaic_core.Point.new(tab_r.x + tab_r.width * 0.85, tab_r.y + tab_r.height * 0.5)
+    let (_, _) = ui.dispatch_input(root, .PointerDown { pos: tab2_pt, button: 1 }, vp)
+    let (_, ev_tab) = ui.dispatch_input(root, .PointerUp { pos: tab2_pt, button: 1 }, vp)
+    assert ev_tab.len() == 1 && ui.tabs_active(tabs) == 2
+
+    // 7. Select click opens dropdown, clicking option 1 picks "Metal" and closes.
+    let sel_r = ui.layout_rect(sel)
+    let (_, _) = ui.dispatch_input(root, .PointerDown { pos: sel_r.center(), button: 1 }, vp)
+    let (_, _) = ui.dispatch_input(root, .PointerUp { pos: sel_r.center(), button: 1 }, vp)
+    let pick_pt = mosaic_core.Point.new(sel_r.x + 20.0, sel_r.max_y() + 6.0 + 6.0 + 34.0 + 12.0)
+    let (_, ev_sel) = ui.dispatch_input(root, .PointerDown { pos: pick_pt, button: 1 }, vp)
+    assert ev_sel.len() == 1 && ui.select_selected(sel) == 1 && ui.select_selected_label(sel) == "Metal"
+
+    // 8. TextInput click focuses, TextInput event inserts text, Backspace removes, Enter submits.
+    let inp_r = ui.layout_rect(inp)
+    let (_, _) = ui.dispatch_input(root, .PointerDown { pos: inp_r.center(), button: 1 }, vp)
+    let (_, _) = ui.dispatch_input(root, .PointerUp { pos: inp_r.center(), button: 1 }, vp)
+    let (_, ev_txt) = ui.dispatch_input(root, .TextInput("!"), vp)
+    assert ev_txt.len() == 1 && ui.text_input_str(inp) == "hi!"
+    let (_, ev_sub) = ui.dispatch_input(root, .KeyDown { keycode: 13, mods: 0, repeat: false }, vp)
+    assert ev_sub.len() == 1
+
+    // 9. ReorderList drag swaps items 0 and 1.
+    let rl_r = ui.layout_rect(rl)
+    let (_, _) = ui.dispatch_input(root, .PointerDown { pos: mosaic_core.Point.new(rl_r.x + 20.0, rl_r.y + 18.0), button: 1 }, vp)
+    let (_, ev_rl) = ui.dispatch_input(root, .PointerMove(mosaic_core.Point.new(rl_r.x + 20.0, rl_r.y + 62.0)), vp)
+    let (_, _) = ui.dispatch_input(root, .PointerUp { pos: mosaic_core.Point.new(rl_r.x + 20.0, rl_r.y + 62.0), button: 1 }, vp)
+    assert ev_rl.len() == 1
+    let ord = ui.reorder_order(rl)
+    assert ord[0] == 1 && ord[1] == 0
+
+    // 10. Modal open + Escape dismiss.
+    ui.modal_set_open(modal, true)
+    assert ui.modal_is_open(modal)
+    let (_, ev_esc) = ui.dispatch_input(root, .KeyDown { keycode: 27, mods: 0, repeat: false }, vp)
+    assert ev_esc.len() == 1 && !ui.modal_is_open(modal)
+
+    // 11. Full paint + overlay paint emits shapes cleanly.
+    ui.progress_set(prog, 0.8)
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    ui.paint(root, mut scene)
+    ui.paint_overlays(root, vp, mut scene)
+    assert scene.commands.len() > 15
+}
