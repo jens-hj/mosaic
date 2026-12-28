@@ -36,3 +36,58 @@ test "file watcher detects initial mtime and handles missing paths cleanly" {
         }
     }
 }
+
+test "live dylib hot-reload loads v1, invokes symbol, unloads, compiles v2, and reloads live" {
+    provide { std.sys.Host, HotSys } {
+        let td = std.r#test.TempDir.with_prefix("mosaic-hot-live")?
+        let c1 = std.path.join(td.path(), "v1.c")
+        let so1 = std.path.join(td.path(), "libhot_v1.so")
+        let c2 = std.path.join(td.path(), "v2.c")
+        let so2 = std.path.join(td.path(), "libhot_v2.so")
+
+        let w1 = (try std.sys.write_text(c1, "#include <stdint.h>\nuint64_t mosaic_entry(uint64_t x) { return x + 101ULL; }\n")).is_ok()
+        let w2 = (try std.sys.write_text(c2, "#include <stdint.h>\nuint64_t mosaic_entry(uint64_t x) { return x + 202ULL; }\n")).is_ok()
+
+        let cmd1 = std.sys.command("clang")
+        cmd1.args.push("-shared")
+        cmd1.args.push("-fPIC")
+        cmd1.args.push(c1)
+        cmd1.args.push("-o")
+        cmd1.args.push(so1.clone())
+        let o1: Option<std.sys.Output> = try std.sys.Process.run(cmd1)
+        let b1 = o1.is_some()
+
+        let cmd2 = std.sys.command("clang")
+        cmd2.args.push("-shared")
+        cmd2.args.push("-fPIC")
+        cmd2.args.push(c2)
+        cmd2.args.push("-o")
+        cmd2.args.push(so2.clone())
+        let o2: Option<std.sys.Output> = try std.sys.Process.run(cmd2)
+        let b2 = o2.is_some()
+
+        let r1: u64 = 0
+        let r2: u64 = 0
+        if b1 && b2 {
+            match try HotLibrary.load(so1, 1) {
+                .Ok(lib1) => {
+                    r1 = (try lib1.call_u64("mosaic_entry", 5)).ok() ?? 0
+                    HotLibrary.close(move lib1)
+                }
+                .Err(_) => {}
+            }
+            match try HotLibrary.load(so2, 2) {
+                .Ok(lib2) => {
+                    r2 = (try lib2.call_u64("mosaic_entry", 5)).ok() ?? 0
+                    HotLibrary.close(move lib2)
+                }
+                .Err(_) => {}
+            }
+        }
+
+        std.r#test.TempDir.close(move td)?
+        assert w1 && w2 && b1 && b2
+        assert r1 == 106
+        assert r2 == 207
+    }
+}

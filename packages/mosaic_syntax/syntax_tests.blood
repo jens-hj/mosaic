@@ -116,3 +116,51 @@ row pad: 12 gap: 8 {
     assert diags[0].suggestion == .Some("radius")
     assert diags[1].suggestion == .Some("button")
 }
+
+test "codegen emits reactive ViewState, derived, schemes, components, if/for, states, glass, and handlers" {
+    let full = """
+$$state show_badge = true
+$$state item_count = 3
+$$derived doubled = $$item_count + $$item_count
+
+@scheme Brand {
+    accent: #38bdf8
+}
+
+@component Badge {
+    el w: 80px h: 28px bg: #38bdf8 radius: 14 label: "Badge"
+}
+
+row pad: 16 gap: 12 bg: #1e1e2e {
+    col w: 220px h: fill gap: 8 {
+        if $$show_badge {
+            Badge
+        }
+        for i in 0..$$item_count {
+            button "Item" @click: on_pick w: fill h: 40px bg: #313244 radius: 10 tooltip: "Pick" {
+                hover { bg: #45475a }
+                pressed { bg: #89b4fa }
+                focused { bg: #38bdf8 }
+            }
+        }
+    }
+    el w: 1fr h: fill radius: 24 blur: 2.5 refract: (profile: dome, bezel: 36, thickness: 60, ior: 1.52, dispersion: 0.45)
+}
+"""
+    let doc = parse(full)?
+    let out = codegen_blood(doc, "rich_view")
+    assert out.contains("pub struct BrandScheme")
+    assert out.contains("pub struct ViewState")
+    assert out.contains("pub show_badge: bool = true")
+    assert out.contains("pub fn ViewState.doubled(s: ViewState) -> i64")
+    assert out.contains("pub fn build_comp_Badge(")
+    assert out.contains("if state.show_badge {")
+    assert out.contains("for i in (0)..(state.item_count) {")
+    assert out.contains("hover_fill: .Some(.Solid(mosaic_core.Color.from_hex(0x45475a)))")
+    assert out.contains("press_fill: .Some(.Solid(mosaic_core.Color.from_hex(0x89b4fa)))")
+    assert out.contains("focus_stroke: .Some(mosaic_render.Stroke.inset(mosaic_core.Color.from_hex(0x38bdf8), 2.0))")
+    assert out.contains("ui.set_tooltip(")
+    assert out.contains("handlers.insert(")
+    assert out.contains("\"on_pick\"")
+    assert out.contains("mosaic_render.Refraction { profile: .Dome, bezel: 36.0, thickness: 60.0, index: 1.52, dispersion: 0.45 }")
+}

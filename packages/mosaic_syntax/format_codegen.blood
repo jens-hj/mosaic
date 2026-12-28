@@ -243,6 +243,10 @@ priv fn format_f32_blood(v: f32) -> str {
     if s.contains(".") { s } else { "${s}.0" }
 }
 
+priv fn escape_blood_str(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "$$")
+}
+
 priv fn emit_dim(e: Expr) -> str {
     match e {
         .Num { value, unit } => match unit {
@@ -279,9 +283,104 @@ priv fn emit_color(e: Expr) -> str {
     }
 }
 
-priv fn emit_node_blood(node: Node, mut next_id: u64, depth: u64, mut out: str) -> str {
+priv fn infer_blood_type(e: Expr) -> str {
+    match e {
+        .Bool(_) | .Not { .. } => "bool",
+        .Str(_) => "str",
+        .Color(_, _) => "mosaic_core.Color",
+        .Num { value, unit: _ } => {
+            let iv = std.f32.round(value)
+            if std.f32.abs(value - iv) < 1e-4 { "i64" } else { "f32" }
+        }
+        .Binary { op, left, right: _ } => {
+            if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "&&" || op == "||" {
+                "bool"
+            } else {
+                infer_blood_type(left)
+            }
+        }
+        _ => "i64",
+    }
+}
+
+priv fn emit_expr_blood(e: Expr, state_prefix: str) -> str {
+    match e {
+        .Bool(b) => if b { "true" } else { "false" },
+        .Str(s) => "\"${escape_blood_str(s)}\"",
+        .Color(rgb, a) => emit_color(.Color(rgb, a)),
+        .Num { value, unit: _ } => {
+            let iv = std.f32.round(value).to_i64()
+            if std.f32.abs(value - iv.to_f32()) < 1e-4 { "$iv" } else { format_f32_blood(value) }
+        }
+        .Ident(s) => s.clone(),
+        .StateRef(s) => "${state_prefix}${s}",
+        .Not { inner } => "(!${emit_expr_blood(inner, state_prefix)})",
+        .Binary { op, left, right } => {
+            "(${emit_expr_blood(left, state_prefix)} ${op} ${emit_expr_blood(right, state_prefix)})"
+        }
+        _ => "0",
+    }
+}
+
+priv fn emit_refraction_blood(e: Expr) -> str {
+    let profile = ".Dome"
+    let bezel = "20.0"
+    let thickness = "24.0"
+    let index = "1.48"
+    let dispersion = "0.25"
+    if e is .Record { fields } {
+        for f in fields {
+            if f.name == "profile" {
+                if f.value is .Ident(p) {
+                    profile = if p == "convex" { ".Convex" }
+                        else if p == "concave" { ".Concave" }
+                        else if p == "lip" { ".Lip" }
+                        else if p == "cove" { ".Cove" }
+                        else { ".Dome" }
+                }
+            } else if f.name == "bezel" && f.value is .Num { value, unit: _ } {
+                bezel = format_f32_blood(value)
+            } else if f.name == "thickness" && f.value is .Num { value, unit: _ } {
+                thickness = format_f32_blood(value)
+            } else if (f.name == "ior" || f.name == "index") && f.value is .Num { value, unit: _ } {
+                index = format_f32_blood(value)
+            } else if f.name == "dispersion" && f.value is .Num { value, unit: _ } {
+                dispersion = format_f32_blood(value)
+            }
+        }
+    }
+    "mosaic_render.Refraction { profile: $profile, bezel: $bezel, thickness: $thickness, index: $index, dispersion: $dispersion }"
+}
+
+priv fn has_component(doc: Document, name: str) -> bool {
+    for c in doc.components {
+        if c.name == name { return true }
+    }
+    false
+}
+
+priv fn emit_node_into(
+    doc: Document,
+    node: Node,
+    parent_var: Option<str>,
+    mut next_id: u64,
+    depth: u64,
+    mut out: str,
+) -> str {
     match node {
-        .Element { tag, text_arg: _, attrs, handlers: _, state_blocks: _, children } => {
+        .Element { tag, text_arg, attrs, handlers, state_blocks, children } => {
+            if has_component(doc, tag) {
+                let var_name = "el_$next_id"
+                next_id = next_id + 1
+                push_indent(mut out, depth)
+                out.push("let $var_name = build_comp_${tag}(mut ui, state, mut handlers)\n")
+                if parent_var is .Some(pv) {
+                    push_indent(mut out, depth)
+                    out.push("ui.append_child($pv, $var_name)\n")
+                }
+                return var_name
+            }
+
             let var_name = "el_$next_id"
             next_id = next_id + 1
             let dir = match tag {
@@ -290,59 +389,140 @@ priv fn emit_node_blood(node: Node, mut next_id: u64, depth: u64, mut out: str) 
                 "grid" => ".Grid",
                 _ => ".Col",
             }
-            let interactive = tag == "button" || tag == "input" || tag == "toggle" || tag == "slider"
+            let interactive = tag == "button" || tag == "input" || tag == "toggle" || tag == "slider" || !handlers.is_empty()
             let w_expr = ".Fill"
             let h_expr = ".Fill"
             let gap_expr = "0.0"
             let pad_expr = "mosaic_core.EDGES_ZERO"
+            let align_expr = ".Stretch"
+            let justify_expr = ".Start"
             let fill_expr = ".None"
+            let hover_fill_expr = ".None"
+            let press_fill_expr = ".None"
+            let focus_stroke_expr = ".None"
             let radius_expr = "mosaic_render.CORNER_RADII_ZERO"
+            let opacity_expr = "1.0"
+            let clip_expr = "false"
             let blur_val: Option<str> = .None
+            let refract_val: Option<str> = .None
+            let stroke_expr: Option<str> = .None
+            let shadow_expr: Option<str> = .None
+            let label_expr: Option<str> = match text_arg {
+                .Some(ta) => .Some(emit_expr_blood(ta, "state.")),
+                .None => .None,
+            }
+            let tooltip_expr: Option<str> = .None
+            let transition_ms: Option<str> = .None
 
             for a in attrs {
                 if a.name == "w" || a.name == "width" { w_expr = emit_dim(a.value) }
                 else if a.name == "h" || a.name == "height" { h_expr = emit_dim(a.value) }
-                else if a.name == "gap" {
-                    if a.value is .Num { value, unit: _ } { gap_expr = format_f32_blood(value) }
-                } else if a.name == "pad" || a.name == "padding" {
-                    if a.value is .Num { value, unit: _ } {
-                        pad_expr = "mosaic_core.Edges.all(${format_f32_blood(value)})"
-                    }
+                else if a.name == "gap" && a.value is .Num { value, unit: _ } { gap_expr = format_f32_blood(value) }
+                else if (a.name == "pad" || a.name == "padding") && a.value is .Num { value, unit: _ } {
+                    pad_expr = "mosaic_core.Edges.all(${format_f32_blood(value)})"
+                } else if a.name == "align" && a.value is .Ident(s) {
+                    align_expr = if s == "center" { ".Center" } else if s == "end" { ".End" } else if s == "start" { ".Start" } else { ".Stretch" }
+                } else if a.name == "justify" && a.value is .Ident(s) {
+                    justify_expr = if s == "center" { ".Center" } else if s == "end" { ".End" } else if s == "between" { ".SpaceBetween" } else { ".Start" }
                 } else if a.name == "bg" || a.name == "fill" {
                     fill_expr = ".Some(.Solid(${emit_color(a.value)}))"
-                } else if a.name == "radius" {
-                    if a.value is .Num { value, unit: _ } {
-                        radius_expr = "mosaic_render.CornerRadii.all(${format_f32_blood(value)})"
-                    }
-                } else if a.name == "blur" {
-                    if a.value is .Num { value, unit: _ } {
-                        blur_val = .Some(format_f32_blood(value))
+                } else if a.name == "radius" && a.value is .Num { value, unit: _ } {
+                    radius_expr = "mosaic_render.CornerRadii.all(${format_f32_blood(value)})"
+                } else if a.name == "opacity" && a.value is .Num { value, unit: _ } {
+                    opacity_expr = format_f32_blood(value)
+                } else if a.name == "clip" && a.value is .Bool(b) {
+                    clip_expr = if b { "true" } else { "false" }
+                } else if a.name == "blur" && a.value is .Num { value, unit: _ } {
+                    blur_val = .Some(format_f32_blood(value))
+                } else if a.name == "refract" {
+                    refract_val = .Some(emit_refraction_blood(a.value))
+                } else if a.name == "stroke" {
+                    stroke_expr = .Some("mosaic_render.Stroke.inset(${emit_color(a.value)}, 1.0)")
+                } else if a.name == "shadow" {
+                    shadow_expr = .Some("mosaic_render.Shadow { color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.35), offset: mosaic_core.Vec2.new(0.0, 8.0), blur: 20.0 }")
+                } else if a.name == "label" || a.name == "text" {
+                    label_expr = .Some(emit_expr_blood(a.value, "state."))
+                } else if a.name == "tooltip" && a.value is .Str(ts) {
+                    tooltip_expr = .Some("\"${escape_blood_str(ts)}\"")
+                } else if a.name == "transition" && a.value is .Num { value, unit: _ } {
+                    transition_ms = .Some(format_f32_blood(value / 1000.0))
+                }
+            }
+
+            for sb in state_blocks {
+                for sa in sb.attrs {
+                    if sa.name == "bg" || sa.name == "fill" {
+                        let col = emit_color(sa.value)
+                        if sb.state_name == "hover" { hover_fill_expr = ".Some(.Solid($col))" }
+                        else if sb.state_name == "pressed" { press_fill_expr = ".Some(.Solid($col))" }
+                        else if sb.state_name == "focused" { focus_stroke_expr = ".Some(mosaic_render.Stroke.inset($col, 2.0))" }
                     }
                 }
+            }
+
+            let strokes_vec = match stroke_expr {
+                .Some(se) => "[$se]",
+                .None => "[]",
+            }
+            let shadows_vec = match shadow_expr {
+                .Some(sh) => "[$sh]",
+                .None => "[]",
             }
 
             push_indent(mut out, depth)
             out.push("let $var_name = ui.add_element(\n")
             push_indent(mut out, depth + 1)
-            out.push("mosaic_layout.Style { direction: $dir, width: $w_expr, height: $h_expr, padding: $pad_expr, gap: $gap_expr },\n")
+            out.push("mosaic_layout.Style { direction: $dir, width: $w_expr, height: $h_expr, padding: $pad_expr, gap: $gap_expr, align: $align_expr, justify: $justify_expr },\n")
             push_indent(mut out, depth + 1)
-            match blur_val {
-                .Some(bv) => {
-                    out.push("mosaic_widgets.Visual { radii: $radius_expr, backdrop: .Some(mosaic_render.BackdropFilter { rect: mosaic_core.RECT_ZERO, blur_sigma: $bv }) },\n")
+            if blur_val is .Some(_) || refract_val is .Some(_) {
+                let bv = blur_val ?? "4.0"
+                let rf = match refract_val {
+                    .Some(r) => ".Some($r)",
+                    .None => ".None",
                 }
-                .None => {
-                    out.push("mosaic_widgets.Visual { fill: $fill_expr, radii: $radius_expr },\n")
-                }
+                out.push("mosaic_widgets.Visual { radii: $radius_expr, opacity: $opacity_expr, clip_children: $clip_expr, strokes: $strokes_vec, shadows: $shadows_vec, backdrop: .Some(mosaic_render.BackdropFilter { rect: mosaic_core.RECT_ZERO, blur_sigma: $bv, refraction: $rf }) },\n")
+            } else {
+                out.push("mosaic_widgets.Visual { fill: $fill_expr, hover_fill: $hover_fill_expr, press_fill: $press_fill_expr, focus_stroke: $focus_stroke_expr, radii: $radius_expr, opacity: $opacity_expr, clip_children: $clip_expr, strokes: $strokes_vec, shadows: $shadows_vec },\n")
             }
             push_indent(mut out, depth + 1)
             out.push(if interactive { "mosaic_widgets.INTERACTION_BUTTON,\n" } else { "mosaic_widgets.INTERACTION_NONE,\n" })
             push_indent(mut out, depth)
             out.push(")\n")
 
-            if !children.is_empty() {
+            if label_expr is .Some(le) {
+                push_indent(mut out, depth)
+                out.push("ui.set_text($var_name, $le)\n")
+            }
+            if tooltip_expr is .Some(te) {
+                push_indent(mut out, depth)
+                out.push("ui.set_tooltip($var_name, .Some($te))\n")
+            }
+            if transition_ms is .Some(ts) {
+                push_indent(mut out, depth)
+                out.push("ui.set_transition($var_name, mosaic_widgets.ElementTransition.all(mosaic_core.Transition.timed($ts, .EaseInOut)))\n")
+            }
+            for h in handlers {
+                push_indent(mut out, depth)
+                out.push("handlers.insert(${var_name}.index, \"${escape_blood_str(h.handler)}\")\n")
+            }
+
+            // Emit children: use `set_children` when all children are static elements, or `append_child` when control flow is present.
+            let has_cf = for c in children {
+                if !(c is .Element { .. }) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_cf {
+                let pv: Option<str> = .Some(var_name.clone())
+                for c in children {
+                    let _ = emit_node_into(doc, c, pv, mut next_id, depth, mut out)
+                }
+            } else if !children.is_empty() {
                 let cnames: Vec<str> = []
                 for c in children {
-                    let cname = emit_node_blood(c, mut next_id, depth, mut out)
+                    let cname = emit_node_into(doc, c, .None, mut next_id, depth, mut out)
                     if !cname.is_empty() {
                         cnames.push(move cname)
                     }
@@ -357,37 +537,142 @@ priv fn emit_node_blood(node: Node, mut next_id: u64, depth: u64, mut out: str) 
                     out.push("])\n")
                 }
             }
+            if parent_var is .Some(pv) {
+                push_indent(mut out, depth)
+                out.push("ui.append_child($pv, $var_name)\n")
+            }
             var_name
         }
-        _ => "",
+        .If { cond, then_nodes, else_nodes } => {
+            let cond_s = emit_expr_blood(cond, "state.")
+            push_indent(mut out, depth)
+            out.push("if $cond_s {\n")
+            for tn in then_nodes {
+                let _ = emit_node_into(doc, tn, parent_var, mut next_id, depth + 1, mut out)
+            }
+            push_indent(mut out, depth)
+            if !else_nodes.is_empty() {
+                out.push("} else {\n")
+                for en in else_nodes {
+                    let _ = emit_node_into(doc, en, parent_var, mut next_id, depth + 1, mut out)
+                }
+                push_indent(mut out, depth)
+            }
+            out.push("}\n")
+            ""
+        }
+        .ForRange { var_name, start, end, body } => {
+            let st_s = emit_expr_blood(start, "state.")
+            let en_s = emit_expr_blood(end, "state.")
+            push_indent(mut out, depth)
+            out.push("for $var_name in ($st_s)..($en_s) {\n")
+            push_indent(mut out, depth + 1)
+            out.push("let _ = $var_name\n")
+            for bn in body {
+                let _ = emit_node_into(doc, bn, parent_var, mut next_id, depth + 1, mut out)
+            }
+            push_indent(mut out, depth)
+            out.push("}\n")
+            ""
+        }
     }
 }
 
-/// Compiles a parsed `.mosaic` `Document` into idiomatic Blood `v0.0.25` source code.
+/// Compiles a parsed `.mosaic` `Document` into complete, reactive Blood `v0.0.25` source code:
+/// emits `@scheme` structs, `$state` / `$derived` `ViewState`, `@component` helpers,
+/// `if`/`else` & `for` control flow, interactive `hover`/`pressed`/`focused` visuals,
+/// Liquid Glass `refract`/`blur`, and `@click` handler bindings (`ViewBindings`).
 pub fn codegen_blood(doc: Document, target_ns: str) -> str {
     let out = "/// Generated from `.mosaic` DSL by `mosaic_syntax.codegen_blood`.\n"
     out.push("namespace $target_ns\n\n")
-    out.push("pub fn build_view(mut ui: mosaic_widgets.UiTree) -> mosaic_widgets.ElementId {\n")
+
+    // 1. Emit @scheme color structs.
+    for sc in doc.schemes {
+        out.push("pub struct ${sc.name}Scheme {\n")
+        for e in sc.entries {
+            out.push("    pub ${e.name}: mosaic_core.Color\n")
+        }
+        out.push("}\n\n")
+        out.push("pub fn ${sc.name}Scheme.default() -> ${sc.name}Scheme {\n")
+        out.push("    ${sc.name}Scheme {\n")
+        for e in sc.entries {
+            out.push("        ${e.name}: ${emit_color(e.value)},\n")
+        }
+        out.push("    }\n}\n\n")
+    }
+
+    // 2. Emit $state + $derived ViewState struct.
+    out.push("pub struct ViewState {\n")
+    if doc.states.is_empty() {
+        out.push("    pub _empty: u8 = 0\n")
+    } else {
+        for st in doc.states {
+            let ty = infer_blood_type(st.initial)
+            let init = emit_expr_blood(st.initial, "")
+            out.push("    pub ${st.name}: $ty = $init\n")
+        }
+    }
+    out.push("}\n\n")
+    out.push("pub fn ViewState.new() -> ViewState { ViewState {} }\n\n")
+    for dv in doc.derived {
+        let ty = infer_blood_type(dv.expr)
+        let expr_s = emit_expr_blood(dv.expr, "s.")
+        out.push("pub fn ViewState.${dv.name}(s: ViewState) -> $ty {\n")
+        out.push("    $expr_s\n}\n\n")
+    }
+
+    // 3. Emit ViewBindings holding root + @click handler table.
+    out.push("pub struct ViewBindings {\n")
+    out.push("    pub root: mosaic_widgets.ElementId\n")
+    out.push("    pub handlers: Map<u32, str>\n")
+    out.push("}\n\n")
+
+    // 4. Emit @component builder functions.
+    for comp in doc.components {
+        out.push("pub fn build_comp_${comp.name}(\n")
+        out.push("    mut ui: mosaic_widgets.UiTree,\n")
+        out.push("    state: ViewState,\n")
+        out.push("    mut handlers: Map<u32, str>,\n")
+        out.push(") -> mosaic_widgets.ElementId {\n")
+        out.push("    let _ = state\n")
+        out.push("    let _ = handlers.len()\n")
+        let cid: u64 = 0
+        if comp.body.is_empty() {
+            out.push("    ui.container(mosaic_layout.Style.col())\n")
+        } else if comp.body.len() == 1 && comp.body[0] is .Element { .. } {
+            let rv = emit_node_into(doc, comp.body[0], .None, mut cid, 1, mut out)
+            out.push("    $rv\n")
+        } else {
+            out.push("    let root = ui.container(mosaic_layout.Style.col())\n")
+            for bn in comp.body {
+                let _ = emit_node_into(doc, bn, .Some("root"), mut cid, 1, mut out)
+            }
+            out.push("    root\n")
+        }
+        out.push("}\n\n")
+    }
+
+    // 5. Emit primary `build_view_with_state` + backwards-compatible `build_view`.
+    out.push("pub fn build_view_with_state(mut ui: mosaic_widgets.UiTree, state: ViewState) -> ViewBindings {\n")
+    out.push("    let _ = state\n")
+    out.push("    let handlers: Map<u32, str> = Map.new()\n")
     let next_id: u64 = 0
     if doc.roots.is_empty() {
-        out.push("    ui.container(mosaic_layout.Style.col())\n")
-    } else if doc.roots.len() == 1 {
-        let root_var = emit_node_blood(doc.roots[0], mut next_id, 1, mut out)
-        out.push("    $root_var\n")
+        out.push("    let root = ui.container(mosaic_layout.Style.col())\n")
+    } else if doc.roots.len() == 1 && doc.roots[0] is .Element { .. } {
+        let root_var = emit_node_into(doc, doc.roots[0], .None, mut next_id, 1, mut out)
+        out.push("    let root = $root_var\n")
     } else {
         out.push("    let root = ui.container(mosaic_layout.Style.col())\n")
-        let rnames: Vec<str> = []
         for r in doc.roots {
-            let rv = emit_node_blood(r, mut next_id, 1, mut out)
-            if !rv.is_empty() { rnames.push(move rv) }
+            let _ = emit_node_into(doc, r, .Some("root"), mut next_id, 1, mut out)
         }
-        out.push("    ui.set_children(root, [")
-        for i in 0..rnames.len() {
-            if i > 0 { out.push(", ") }
-            out.push(rnames[i])
-        }
-        out.push("])\n    root\n")
     }
+    out.push("    ViewBindings { root, handlers: move handlers }\n")
+    out.push("}\n\n")
+
+    out.push("pub fn build_view(mut ui: mosaic_widgets.UiTree) -> mosaic_widgets.ElementId {\n")
+    out.push("    build_view_with_state(mut ui, ViewState.new()).root\n")
     out.push("}\n")
     out
 }
