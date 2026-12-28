@@ -81,3 +81,38 @@ test "live evaluator constructs interactive UiTree, expands components/if/for, a
     ui2.compute_layout(root2, mosaic_core.Size.new(800.0, 500.0))
     assert ui2.build_accessibility_tree(root2).nodes.len() == 6
 }
+
+test "derived, scheme, event handlers, focused state, and Levenshtein did-you-mean diagnostics" {
+    let dsl = """
+$$state count = 2
+$$derived double = $$count + $$count
+
+@scheme Brand {
+    accent: #38bdf8
+    bg: #0f172a
+}
+
+row pad: 12 gap: 8 {
+    button "Go" @click: handle_go w: 120px h: 40px radius: 10 tooltip: "Launch" {
+        focused {
+            bg: #38bdf8
+        }
+    }
+}
+"""
+    let doc = parse(dsl)?
+    assert doc.derived.len() == 1
+    assert doc.schemes.len() == 1
+    assert validate_document(doc).is_empty()
+
+    let fmt1 = format_document(doc)
+    let doc2 = parse(fmt1)?
+    assert format_document(doc2) == fmt1
+
+    // Typo diagnostic triggers Levenshtein "did you mean?"
+    let bad = parse("row raduis: 12 { buttno w: 100px }")?
+    let diags = validate_document(bad)
+    assert diags.len() == 2
+    assert diags[0].suggestion == .Some("radius")
+    assert diags[1].suggestion == .Some("button")
+}

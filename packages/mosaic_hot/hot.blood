@@ -1,0 +1,93 @@
+/// Safe Blood hot-reload host (`FileWatcher` + linear `HotLibrary`).
+namespace mosaic_hot
+
+@derive(Copy, Eq, Show)
+pub enum HotError {
+    OpenFailed
+    SymbolNotFound
+    InvalidPath
+}
+
+pub extern service HotSys {
+    fn file_mtime_ns(path: std.ffi.CStr) -> u64 = "mosaic_hot_file_mtime_ns"
+    fn open(path: std.ffi.CStr) -> u64 = "mosaic_hot_open"
+    fn sym(lib: u64, name: std.ffi.CStr) -> u64 = "mosaic_hot_sym"
+    fn close(lib: u64) = "mosaic_hot_close"
+    fn call_u64(fn_ptr: u64, arg: u64) -> u64 = "mosaic_hot_call_u64"
+}
+
+/// Queries a file's modification timestamp in nanoseconds (`0` if missing).
+pub fn file_mtime_ns(path: str) -> u64 needs { HotSys } {
+    provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(path) {
+            .Ok(cstr) => HotSys.file_mtime_ns(cstr),
+            .Err(_) => 0u64,
+        }
+    }
+}
+
+/// Polling file mtime watcher for live `.mosaic` and dylib hot-reload.
+pub struct FileWatcher {
+    pub path: str
+    pub last_mtime_ns: u64
+    pub reload_count: u64
+}
+
+pub fn FileWatcher.new(path: str) -> FileWatcher needs { HotSys } {
+    let mt = file_mtime_ns(path)
+    FileWatcher { path: path.clone(), last_mtime_ns: mt, reload_count: 0 }
+}
+
+/// Returns `true` whenever the watched file's mtime advances.
+pub fn FileWatcher.poll_changed(mut w: FileWatcher) -> bool needs { HotSys } {
+    let cur = file_mtime_ns(w.path)
+    if cur != 0 && cur != w.last_mtime_ns {
+        w.last_mtime_ns = cur
+        w.reload_count = w.reload_count + 1
+        true
+    } else {
+        false
+    }
+}
+
+/// Linear handle to a dynamically loaded `--emit dylib` module.
+pub linear struct HotLibrary {
+    priv raw: u64
+    pub generation: u64
+}
+
+pub fn HotLibrary.load(dylib_path: str, generation: u64) -> HotLibrary needs { HotSys } fails { HotError } {
+    let raw = provide { std.mem.Arena } {
+        let cstr = try { std.ffi.CStr.from_str(dylib_path)? } catch {
+            std.Malformed { .. } => fail .InvalidPath
+        }
+        HotSys.open(cstr)
+    }
+    if raw == 0 {
+        fail .OpenFailed
+    }
+    HotLibrary { raw, generation }
+}
+
+pub fn HotLibrary.resolve(lib: HotLibrary, symbol: str) -> u64 needs { HotSys } fails { HotError } {
+    let ptr = provide { std.mem.Arena } {
+        let cstr = try { std.ffi.CStr.from_str(symbol)? } catch {
+            std.Malformed { .. } => fail .InvalidPath
+        }
+        HotSys.sym(lib.raw, cstr)
+    }
+    if ptr == 0 {
+        fail .SymbolNotFound
+    }
+    ptr
+}
+
+pub fn HotLibrary.call_u64(lib: HotLibrary, symbol: str, arg: u64) -> u64 needs { HotSys } fails { HotError } {
+    let ptr = lib.resolve(symbol)?
+    HotSys.call_u64(ptr, arg)
+}
+
+pub fn HotLibrary.close(move lib: HotLibrary) needs { HotSys } {
+    let HotLibrary { raw, generation: _ } = lib
+    HotSys.close(raw)
+}

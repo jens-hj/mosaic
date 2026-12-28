@@ -33,7 +33,11 @@ run-markdown *ARGS:
 run-a2ui *ARGS:
     blood run a2ui_demo.main -- {{ARGS}}
 
-# Build all native binaries (demos + .mosaic DSL compiler)
+# Run the live auto-reloading .mosaic DSL previewer
+preview *ARGS:
+    blood run mosaic_preview.main -- {{ARGS}}
+
+# Build all native binaries (demos + .mosaic DSL compiler + live previewer)
 build:
     mkdir -p build
     blood build glass_demo.main -o build/glass_demo
@@ -43,6 +47,7 @@ build:
     blood build markdown_demo.main -o build/markdown_demo
     blood build a2ui_demo.main -o build/a2ui_demo
     blood build mosaic_compile.main -o build/mosaic_compile
+    blood build mosaic_preview.main -o build/mosaic_preview
 
 # Build WebAssembly (`wasm32-unknown-unknown`) module for browser host
 build-wasm:

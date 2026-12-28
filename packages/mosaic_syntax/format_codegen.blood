@@ -101,7 +101,7 @@ priv fn format_expr(e: Expr, mut out: str) {
 
 priv fn format_node(node: Node, depth: u64, mut out: str) {
     match node {
-        .Element { tag, text_arg, attrs, state_blocks, children } => {
+        .Element { tag, text_arg, attrs, handlers, state_blocks, children } => {
             push_indent(mut out, depth)
             out.push(tag)
             if text_arg is .Some(ta) {
@@ -113,6 +113,12 @@ priv fn format_node(node: Node, depth: u64, mut out: str) {
                 out.push(a.name)
                 out.push(": ")
                 format_expr(a.value, mut out)
+            }
+            for h in handlers {
+                out.push(" @")
+                out.push(h.event)
+                out.push(": ")
+                out.push(h.handler)
             }
             if !state_blocks.is_empty() || !children.is_empty() {
                 out.push(" {\n")
@@ -188,7 +194,27 @@ pub fn format_document(doc: Document) -> str {
         format_expr(st.initial, mut out)
         out.push("\n")
     }
-    if !doc.states.is_empty() { out.push("\n") }
+    for dv in doc.derived {
+        out.push("$$derived ")
+        out.push(dv.name)
+        out.push(" = ")
+        format_expr(dv.expr, mut out)
+        out.push("\n")
+    }
+    if !doc.states.is_empty() || !doc.derived.is_empty() { out.push("\n") }
+    for sc in doc.schemes {
+        out.push("@scheme ")
+        out.push(sc.name)
+        out.push(" {\n")
+        for e in sc.entries {
+            out.push("    ")
+            out.push(e.name)
+            out.push(": ")
+            format_expr(e.value, mut out)
+            out.push("\n")
+        }
+        out.push("}\n\n")
+    }
     for comp in doc.components {
         out.push("@component ")
         out.push(comp.name)
@@ -255,7 +281,7 @@ priv fn emit_color(e: Expr) -> str {
 
 priv fn emit_node_blood(node: Node, mut next_id: u64, depth: u64, mut out: str) -> str {
     match node {
-        .Element { tag, text_arg: _, attrs, state_blocks: _, children } => {
+        .Element { tag, text_arg: _, attrs, handlers: _, state_blocks: _, children } => {
             let var_name = "el_$next_id"
             next_id = next_id + 1
             let dir = match tag {

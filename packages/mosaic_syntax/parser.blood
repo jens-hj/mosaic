@@ -46,6 +46,13 @@ pub struct StateStyleBlock {
     pub attrs: Vec<Attr>
 }
 
+/// Event handler binding on an element (`@click: submit`, `@layout: on_resize`).
+@derive(Eq)
+pub struct EventHandler {
+    pub event: str
+    pub handler: str
+}
+
 /// Declarative UI tree node.
 @derive(Eq)
 pub enum Node {
@@ -53,6 +60,7 @@ pub enum Node {
         tag: str
         text_arg: Option<Expr>
         attrs: Vec<Attr>
+        handlers: Vec<EventHandler>
         state_blocks: Vec<StateStyleBlock>
         children: Vec<Node>
     }
@@ -76,6 +84,20 @@ pub struct StateDecl {
     pub initial: Expr
 }
 
+/// Top-level reactive derived binding (`$derived doubled = $count + $count`).
+@derive(Eq)
+pub struct DerivedDecl {
+    pub name: str
+    pub expr: Expr
+}
+
+/// Top-level semantic color scheme declaration (`@scheme Mocha { bg: #1e1e2e }`).
+@derive(Eq)
+pub struct SchemeDecl {
+    pub name: str
+    pub entries: Vec<Attr>
+}
+
 /// Reusable `@component Name(p1, p2) { ... }` declaration.
 @derive(Eq)
 pub struct ComponentDecl {
@@ -88,8 +110,17 @@ pub struct ComponentDecl {
 @derive(Eq)
 pub struct Document {
     pub states: Vec<StateDecl>
+    pub derived: Vec<DerivedDecl> = []
+    pub schemes: Vec<SchemeDecl> = []
     pub components: Vec<ComponentDecl>
     pub roots: Vec<Node>
+}
+
+/// Diagnostic with optional Levenshtein "did you mean?" suggestion.
+@derive(Eq)
+pub struct LintDiagnostic {
+    pub message: str
+    pub suggestion: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -360,12 +391,21 @@ priv fn Parser.parse_node(mut p: Parser) -> Node fails { ParseError } {
     }
 
     let attrs: Vec<Attr> = []
+    let handlers: Vec<EventHandler> = []
     let state_blocks: Vec<StateStyleBlock> = []
     let children: Vec<Node> = []
 
-    // Header attributes before `{` or terminating at another node/brace.
+    // Header attributes and `@event: handler` bindings before `{`.
     loop () {
         let pk = p.peek()
+        if pk.kind is .AtIdent(ev_name) && p.peek_at(1).kind is .Colon {
+            let _ = p.bump()
+            let _ = p.bump()
+            let h_name = p.expect_ident()?
+            handlers.push(EventHandler { event: ev_name.clone(), handler: move h_name })
+            if p.peek().kind is .Comma { let _ = p.bump() }
+            continue()
+        }
         if pk.kind is .Ident(name) {
             if p.peek_at(1).kind is .Colon {
                 let _ = p.bump()
@@ -388,8 +428,11 @@ priv fn Parser.parse_node(mut p: Parser) -> Node fails { ParseError } {
             if pk.kind is .RBrace || pk.kind is .Eof {
                 break
             }
-            // Interactive state block: `hover { ... }` or `pressed { ... }`
-            if pk.kind is .Ident(sname) && (sname == "hover" || sname == "pressed") && p.peek_at(1).kind is .LBrace {
+            // Interactive state block: `hover { ... }`, `pressed { ... }`, or `focused { ... }`
+            if pk.kind is .Ident(sname)
+                && (sname == "hover" || sname == "pressed" || sname == "focused")
+                && p.peek_at(1).kind is .LBrace
+            {
                 let _ = p.bump()
                 let _ = p.bump()
                 let sattrs: Vec<Attr> = []
@@ -411,6 +454,15 @@ priv fn Parser.parse_node(mut p: Parser) -> Node fails { ParseError } {
                 state_blocks.push(StateStyleBlock { state_name: sname.clone(), attrs: move sattrs })
                 continue()
             }
+            // Event handler inside body: `@click: handler`
+            if pk.kind is .AtIdent(ev_name) && p.peek_at(1).kind is .Colon {
+                let _ = p.bump()
+                let _ = p.bump()
+                let h_name = p.expect_ident()?
+                handlers.push(EventHandler { event: ev_name.clone(), handler: move h_name })
+                if p.peek().kind is .Comma { let _ = p.bump() }
+                continue()
+            }
             // Attribute inside body: `name: value`
             if pk.kind is .Ident(aname) && p.peek_at(1).kind is .Colon {
                 let _ = p.bump()
@@ -430,6 +482,7 @@ priv fn Parser.parse_node(mut p: Parser) -> Node fails { ParseError } {
         tag: move tag,
         text_arg: move text_arg,
         attrs: move attrs,
+        handlers: move handlers,
         state_blocks: move state_blocks,
         children: move children,
     }
@@ -442,6 +495,8 @@ pub fn parse(src: str) -> Document fails { ParseError } {
     }
     let p = Parser { tokens: move tokens, pos: 0 }
     let states: Vec<StateDecl> = []
+    let derived: Vec<DerivedDecl> = []
+    let schemes: Vec<SchemeDecl> = []
     let components: Vec<ComponentDecl> = []
     let roots: Vec<Node> = []
 
@@ -450,15 +505,41 @@ pub fn parse(src: str) -> Document fails { ParseError } {
         if t.kind is .Eof {
             break
         }
-        if t.kind is .DollarIdent(kw) && kw == "state" {
+        if t.kind is .DollarIdent(kw) && (kw == "state" || kw == "derived") {
+            let is_derived = kw == "derived"
             let _ = p.bump()
             let name = p.expect_ident()?
             let eq = p.bump()
             if !(eq.kind is .Eq) {
-                fail ParseError { message: "expected `=` in `$$state` declaration", line: eq.span.line, col: eq.span.col }
+                fail ParseError { message: "expected `=` in declaration", line: eq.span.line, col: eq.span.col }
             }
             let init = p.parse_expr()?
-            states.push(StateDecl { name: move name, initial: move init })
+            if is_derived {
+                derived.push(DerivedDecl { name: move name, expr: move init })
+            } else {
+                states.push(StateDecl { name: move name, initial: move init })
+            }
+            continue()
+        }
+        if t.kind is .AtIdent(kw) && (kw == "scheme" || kw == "theme") {
+            let _ = p.bump()
+            let name = p.expect_ident()?
+            p.expect_lbrace()?
+            let entries: Vec<Attr> = []
+            loop () {
+                if p.peek().kind is .RBrace || p.peek().kind is .Eof { break }
+                let k = p.expect_ident()?
+                let col = p.bump()
+                if !(col.kind is .Colon) {
+                    fail ParseError { message: "expected `:` in `@scheme`", line: col.span.line, col: col.span.col }
+                }
+                let v = p.parse_expr()?
+                entries.push(Attr { name: move k, value: move v })
+                if p.peek().kind is .Comma { let _ = p.bump() }
+                continue()
+            }
+            p.expect_rbrace()?
+            schemes.push(SchemeDecl { name: move name, entries: move entries })
             continue()
         }
         if t.kind is .AtIdent(kw) && kw == "component" {
@@ -488,5 +569,130 @@ pub fn parse(src: str) -> Document fails { ParseError } {
         continue()
     }
 
-    Document { states: move states, components: move components, roots: move roots }
+    Document {
+        states: move states,
+        derived: move derived,
+        schemes: move schemes,
+        components: move components,
+        roots: move roots,
+    }
+}
+
+/// Computes Levenshtein edit distance between two ASCII identifiers for "did you mean?" diagnostics.
+pub fn levenshtein(a: str, b: str) -> u64 {
+    let m = a.len()
+    let n = b.len()
+    if m == 0 { return n }
+    if n == 0 { return m }
+    let prev: Vec<u64> = Vec.with_capacity(n + 1)
+    for j in 0..=n { prev.push(j) }
+    for i in 1..=m {
+        let cur: Vec<u64> = Vec.filled(n + 1, 0u64)
+        cur[0] = i
+        for j in 1..=n {
+            let cost: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            let del = prev[j] + 1
+            let ins = cur[j - 1] + 1
+            let sub = prev[j - 1] + cost
+            cur[j] = std.num.min(del, std.num.min(ins, sub))
+        }
+        prev = move cur
+    }
+    prev[n]
+}
+
+priv fn known_tags() -> Vec<str> {
+    [
+        "el", "row", "col", "stack", "grid", "text", "button", "input", "slider",
+        "toggle", "checkbox", "radio", "select", "tabs", "modal", "popover",
+        "tooltip", "scroll", "split", "icon", "image", "markdown",
+    ]
+}
+
+priv fn known_attrs() -> Vec<str> {
+    [
+        "w", "width", "h", "height", "min_w", "max_w", "min_h", "max_h",
+        "margin", "pad", "padding", "gap", "row_gap", "col_gap",
+        "align", "align_self", "justify", "place", "wrap", "z", "z_index",
+        "translate", "aspect_ratio", "bg", "fill", "radius", "opacity", "clip",
+        "blur", "refract", "displace", "sample", "light", "shadow", "stroke",
+        "transition", "tooltip", "cursor", "role", "label", "scale",
+        "font_size", "font_weight", "font_family", "color", "italic", "svg", "src",
+    ]
+}
+
+priv fn closest_match(name: str, vocab: Vec<str>) -> Option<str> {
+    let best_d: u64 = 3
+    let best: Option<str> = .None
+    for cand in vocab {
+        let d = levenshtein(name, cand)
+        if d < best_d {
+            best_d = d
+            best = .Some(cand.clone())
+        }
+    }
+    best
+}
+
+priv fn validate_nodes(nodes: Vec<Node>, doc: Document, mut diags: Vec<LintDiagnostic>) {
+    let tags = known_tags()
+    let attr_vocab = known_attrs()
+    for n in nodes {
+        match n {
+            .Element { tag, text_arg: _, attrs, handlers: _, state_blocks, children } => {
+                let is_comp = for c in doc.components { if c.name == tag { break true } } else { false }
+                let is_known_tag = is_comp || (for kt in tags { if kt == tag { break true } } else { false })
+                if !is_known_tag {
+                    let sug = closest_match(tag, tags)
+                    let msg = match sug {
+                        .Some(s) => "unknown tag '$tag'; did you mean '$s'?",
+                        .None => "unknown tag '$tag'",
+                    }
+                    diags.push(LintDiagnostic { message: move msg, suggestion: move sug })
+                }
+                for a in attrs {
+                    let ok = for ka in attr_vocab { if ka == a.name { break true } } else { false }
+                    if !ok {
+                        let sug = closest_match(a.name, attr_vocab)
+                        let msg = match sug {
+                            .Some(s) => "unknown attribute '${a.name}'; did you mean '$s'?",
+                            .None => "unknown attribute '${a.name}'",
+                        }
+                        diags.push(LintDiagnostic { message: move msg, suggestion: move sug })
+                    }
+                }
+                for sb in state_blocks {
+                    for a in sb.attrs {
+                        let ok = for ka in attr_vocab { if ka == a.name { break true } } else { false }
+                        if !ok {
+                            let sug = closest_match(a.name, attr_vocab)
+                            let msg = match sug {
+                                .Some(s) => "unknown attribute '${a.name}' in ${sb.state_name}; did you mean '$s'?",
+                                .None => "unknown attribute '${a.name}' in ${sb.state_name}",
+                            }
+                            diags.push(LintDiagnostic { message: move msg, suggestion: move sug })
+                        }
+                    }
+                }
+                validate_nodes(children, doc, mut diags)
+            }
+            .If { cond: _, then_nodes, else_nodes } => {
+                validate_nodes(then_nodes, doc, mut diags)
+                validate_nodes(else_nodes, doc, mut diags)
+            }
+            .ForRange { var_name: _, start: _, end: _, body } => {
+                validate_nodes(body, doc, mut diags)
+            }
+        }
+    }
+}
+
+/// Validates tag and attribute names across a `.mosaic` document, returning Levenshtein diagnostics.
+pub fn validate_document(doc: Document) -> Vec<LintDiagnostic> {
+    let diags: Vec<LintDiagnostic> = []
+    for comp in doc.components {
+        validate_nodes(comp.body, doc, mut diags)
+    }
+    validate_nodes(doc.roots, doc, mut diags)
+    diags
 }

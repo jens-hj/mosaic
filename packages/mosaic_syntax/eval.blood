@@ -157,7 +157,7 @@ priv fn eval_node(
                 }
             }
         }
-        .Element { tag, text_arg: _, attrs, state_blocks, children } => {
+        .Element { tag, text_arg: _, attrs, handlers: _, state_blocks, children } => {
             // Check if `tag` resolves to a user-defined `@component`.
             for comp in doc.components {
                 if comp.name == tag {
@@ -175,13 +175,17 @@ priv fn eval_node(
                 },
             }
             let vis = mosaic_widgets.Visual.none()
-            let interaction = if tag == "button" || tag == "input" || tag == "toggle" || tag == "slider" {
+            let interaction = if tag == "button" || tag == "input" || tag == "toggle" || tag == "slider" || tag == "checkbox" || tag == "select" {
                 mosaic_widgets.INTERACTION_BUTTON
             } else {
                 mosaic_widgets.INTERACTION_NONE
             }
             let a11y_role: Option<mosaic_widgets.AccessibilityRole> = .None
             let a11y_label = ""
+            let tooltip_opt: Option<str> = .None
+            let transition_opt: Option<mosaic_widgets.ElementTransition> = .None
+            let text_style = mosaic_widgets.InheritedTextStyle {}
+            let has_text_style = false
             let blur_sigma: Option<f32> = .None
             let refraction: Option<mosaic_render.Refraction> = .None
             let bd_scale = 1.0
@@ -195,6 +199,22 @@ priv fn eval_node(
                     style.gap = eval_f32(a.value, env)
                 } else if a.name == "pad" || a.name == "padding" {
                     style.padding = mosaic_core.Edges.all(eval_f32(a.value, env))
+                } else if a.name == "margin" {
+                    style.margin = mosaic_core.Edges.all(eval_f32(a.value, env))
+                } else if a.name == "z" || a.name == "z_index" {
+                    style.z_index = eval_f32(a.value, env).to_i32()
+                } else if a.name == "aspect_ratio" {
+                    style.aspect_ratio = .Some(eval_f32(a.value, env))
+                } else if a.name == "place" {
+                    if a.value is .Ident(pv) {
+                        if pv == "center" { style.place = .Some(.Center) }
+                        else if pv == "top_left" { style.place = .Some(.TopLeft) }
+                        else if pv == "top_center" { style.place = .Some(.TopCenter) }
+                        else if pv == "top_right" { style.place = .Some(.TopRight) }
+                        else if pv == "bottom_left" { style.place = .Some(.BottomLeft) }
+                        else if pv == "bottom_center" { style.place = .Some(.BottomCenter) }
+                        else if pv == "bottom_right" { style.place = .Some(.BottomRight) }
+                    }
                 } else if a.name == "wrap" {
                     style.wrap = eval_bool(a.value, env)
                 } else if a.name == "align" {
@@ -225,6 +245,25 @@ priv fn eval_node(
                     blur_sigma = .Some(eval_f32(a.value, env))
                 } else if a.name == "scale" {
                     bd_scale = eval_f32(a.value, env)
+                } else if a.name == "tooltip" {
+                    if a.value is .Str(ts) { tooltip_opt = .Some(ts.clone()) }
+                } else if a.name == "transition" {
+                    transition_opt = .Some(mosaic_widgets.ElementTransition.all(
+                        mosaic_core.Transition.timed(std.f32.max(eval_f32(a.value, env), 0.05), .EaseOut)
+                    ))
+                } else if a.name == "font_size" {
+                    text_style.font_size = .Some(eval_f32(a.value, env))
+                    has_text_style = true
+                } else if a.name == "font_weight" {
+                    text_style.font_weight = .Some(eval_f32(a.value, env).to_u16())
+                    has_text_style = true
+                } else if a.name == "color" {
+                    text_style.font_color = .Some(eval_color(a.value))
+                    has_text_style = true
+                } else if a.name == "svg" {
+                    if a.value is .Str(svg_src) {
+                        vis.icon = .Some(mosaic_render.SvgIcon.parse(svg_src))
+                    }
                 } else if a.name == "refract" {
                     if a.value is .Record { fields } {
                         let prof = mosaic_render.SurfaceProfile.Dome
@@ -287,6 +326,15 @@ priv fn eval_node(
             }
 
             let elem = ui.add_element(move style, move vis, interaction)
+            if tooltip_opt is .Some(tt) {
+                ui.set_tooltip(elem, .Some(move tt))
+            }
+            if transition_opt is .Some(tr) {
+                ui.set_transition(elem, move tr)
+            }
+            if has_text_style {
+                ui.set_text_style(elem, move text_style)
+            }
             if a11y_role is .Some(r) {
                 ui.set_accessibility(elem, r, a11y_label)
             } else if !a11y_label.is_empty() {

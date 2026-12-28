@@ -1,0 +1,38 @@
+/// Tests for `mosaic_hot` file mtime watcher and dynamic library loader error handling.
+namespace mosaic_hot
+
+test "file watcher detects initial mtime and handles missing paths cleanly" {
+    provide { std.sys.Host, HotSys } {
+        assert file_mtime_ns("/nonexistent/path/definitely_missing_mosaic.blood") == 0
+
+        let td = std.r#test.TempDir.with_prefix("mosaic-hot")?
+        let file_path = std.path.join(td.path(), "view.mosaic")
+        let write_ok = (try std.sys.write_text(file_path, "row { el }")).is_ok()
+
+        let w = FileWatcher.new(file_path)
+        let mt0 = w.last_mtime_ns
+        let changed0 = w.poll_changed()
+        w.last_mtime_ns = 1
+        let changed1 = w.poll_changed()
+        let reloads = w.reload_count
+        let changed2 = w.poll_changed()
+
+        std.r#test.TempDir.close(move td)?
+
+        assert write_ok
+        assert mt0 > 0
+        assert !changed0
+        assert changed1
+        assert reloads == 1
+        assert !changed2
+
+        // Invalid dylib fails cleanly with OpenFailed.
+        match try HotLibrary.load("/nonexistent/libmissing.so", 1) {
+            .Ok(lib) => {
+                HotLibrary.close(move lib)
+                assert false
+            }
+            .Err(_) => {}
+        }
+    }
+}
