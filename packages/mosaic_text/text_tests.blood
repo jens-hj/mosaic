@@ -23,6 +23,45 @@ test "shapes and measures system sans font with glyph uploads cached" {
         // Word wrapping increases line count when max_width is narrow.
         let wrapped = eng.shape("Liquid Glass typography in Blood", FontSpec.sans(16.0, 400), 1.0, 120.0)
         assert wrapped.line_count >= 2
+        assert wrapped.ascent > 0.0
+        assert wrapped.line_step >= 16.0
+
+        // Italic, letter_spacing, right alignment, ellipsis truncation, and underline/strikethrough.
+        let base_w = eng.measure("Mosaic", FontSpec.sans(16.0, 400), 1.0, 0.0).width
+        let spaced_w = eng.measure(
+            "Mosaic",
+            FontSpec { size: 16.0, letter_spacing: 4.0 },
+            1.0,
+            0.0,
+        ).width
+        assert spaced_w > base_w + 15.0
+
+        let italic_shaped = eng.shape(
+            "Italic Decorated",
+            FontSpec { size: 16.0, italic: true, decoration: .Both },
+            1.0,
+            0.0,
+        )
+        assert italic_shaped.glyphs.len() >= 14
+        assert italic_shaped.decoration_rects.len() == 2
+
+        let right_aligned = eng.shape(
+            "Hi",
+            FontSpec { size: 16.0, align: .Right },
+            1.0,
+            200.0,
+        )
+        assert right_aligned.glyphs.len() >= 2
+        assert right_aligned.glyphs[0].rect.x > 150.0
+
+        let ell = eng.shape(
+            "This is a very long sentence that should be truncated cleanly",
+            FontSpec { size: 16.0, overflow: .Ellipsis, max_lines: 1 },
+            1.0,
+            90.0,
+        )
+        assert ell.line_count == 1
+        assert ell.size.width <= 92.0
 
         TextEngine.close(move eng)
     }

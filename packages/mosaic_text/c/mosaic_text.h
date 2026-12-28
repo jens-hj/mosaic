@@ -22,8 +22,12 @@ typedef struct MosaicShapedGlyph {
 typedef struct MosaicTextMetrics {
     float width;
     float height;
+    float ascent;
+    float descent;
+    float line_step;
     uint32_t glyph_count;
     uint32_t line_count;
+    uint32_t _pad;
 } MosaicTextMetrics;
 
 typedef struct MosaicGlyphBitmapInfo {
@@ -38,6 +42,7 @@ void mosaic_text_destroy(uint64_t handle);
 
 /* Resolves and caches a system font face via Fontconfig + FreeType; returns 1-based font_id or 0. */
 uint32_t mosaic_text_resolve_font(uint64_t handle, const char *family, uint32_t weight);
+uint32_t mosaic_text_resolve_font_ex(uint64_t handle, const char *family, uint32_t weight, uint32_t italic);
 
 /* Shapes UTF-8 text (with optional word wrapping if max_width > 0).
  * Writes up to `out_cap` glyphs into `out_glyphs` and always fills `out_metrics`. */
@@ -48,6 +53,26 @@ void mosaic_text_shape(
     uint32_t text_len,
     float font_size,
     float line_height,
+    float scale,
+    float max_width,
+    MosaicShapedGlyph *out_glyphs,
+    uint32_t out_cap,
+    MosaicTextMetrics *out_metrics
+);
+
+/* Extended shaping with letter_spacing (logical px), align (0=Left,1=Center,2=Right),
+ * overflow (0=Clip,1=Ellipsis), and max_lines (0=unlimited). */
+void mosaic_text_shape_ex(
+    uint64_t handle,
+    uint32_t font_id,
+    const char *text,
+    uint32_t text_len,
+    float font_size,
+    float line_height,
+    float letter_spacing,
+    uint32_t align,
+    uint32_t overflow,
+    uint32_t max_lines,
     float scale,
     float max_width,
     MosaicShapedGlyph *out_glyphs,

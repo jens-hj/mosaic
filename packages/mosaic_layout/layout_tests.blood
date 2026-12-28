@@ -166,3 +166,69 @@ test "safe area consumption prevents double padding in nested containers" {
     assert approx(r_leaf.width, 368.0, 1e-3)
     assert approx(r_leaf.height, 722.0, 1e-3)
 }
+
+test "margin, aspect_ratio, align_self, Place 9-point stack, translate, scroll_offset, and anchored overlay flip" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style { direction: .Row, align: .Start, padding: mosaic_core.Edges.all(10.0) })
+    let card_a = t.add_node(Style {
+        width: .Px(100.0),
+        height: .Auto,
+        aspect_ratio: .Some(2.0),
+        margin: mosaic_core.Edges.new(4.0, 8.0, 4.0, 6.0),
+        align_self: .Some(.Center),
+        translate: mosaic_core.Vec2.new(5.0, -3.0),
+    })
+    let card_b = t.add_node(Style {
+        width: .Px(80.0),
+        height: .Px(40.0),
+        align_self: .Some(.End),
+    })
+    t.set_children(root, [card_a, card_b])
+    t.compute_layout(root, mosaic_core.Size.new(400.0, 200.0))
+
+    let ra = t.layout_rect(card_a)
+    let rb = t.layout_rect(card_b)
+    // card_a: x = 10 + 6 + translate(5) = 21, width = 100, height = 100 / 2.0 = 50,
+    // centered in (180 - 8) = 172 -> y = 10 + 4 + (172 - 50)/2 - 3 = 72
+    assert approx(ra.x, 21.0, 1e-3)
+    assert approx(ra.width, 100.0, 1e-3)
+    assert approx(ra.height, 50.0, 1e-3)
+    assert approx(ra.y, 72.0, 1e-3)
+    // card_b starts after card_a's layout box + right margin (unperturbed by card_a.translate!): 10 + 6 + 100 + 8 = 124
+    assert approx(rb.x, 124.0, 1e-3)
+    assert approx(rb.y, 150.0, 1e-3)
+
+    // 9-point Stack Place + margin.
+    let stack = t.add_node(Style { direction: .Stack })
+    let dock = t.add_node(Style {
+        width: .Px(200.0),
+        height: .Px(60.0),
+        place: .Some(.BottomCenter),
+        margin: mosaic_core.Edges.new(0.0, 0.0, 20.0, 0.0),
+    })
+    let badge = t.add_node(Style {
+        width: .Px(32.0),
+        height: .Px(32.0),
+        place: .Some(.TopRight),
+        margin: mosaic_core.Edges.all(12.0),
+    })
+    t.set_children(stack, [dock, badge])
+    t.compute_layout(stack, mosaic_core.Size.new(800.0, 600.0))
+    let rd = t.layout_rect(dock)
+    assert approx(rd.x, 300.0, 1e-3)
+    assert approx(rd.y, 520.0, 1e-3)
+    let rbg = t.layout_rect(badge)
+    assert approx(rbg.x, 756.0, 1e-3)
+    assert approx(rbg.y, 12.0, 1e-3)
+
+    // Anchored overlay auto-flips from Bottom to Top when anchor is near bottom edge.
+    let anchor = mosaic_core.Rect.new(100.0, 560.0, 80.0, 30.0)
+    let placed = place_anchored_overlay(
+        anchor,
+        mosaic_core.Size.new(140.0, 50.0),
+        mosaic_core.Size.new(800.0, 600.0),
+        AnchorPlacement { side: .Bottom, align: .Center, offset: 8.0, margin: 8.0, auto_flip: true },
+    )
+    assert approx(placed.y, 502.0, 1e-3)
+    assert approx(placed.x, 70.0, 1e-3)
+}

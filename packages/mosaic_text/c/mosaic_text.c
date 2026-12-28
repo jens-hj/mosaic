@@ -16,6 +16,7 @@
 typedef struct CachedFont {
     char family[128];
     uint32_t weight;
+    uint32_t italic;
     FT_Face ft_face;
     hb_font_t *hb_font;
     uint32_t current_px_size;
@@ -72,14 +73,14 @@ void mosaic_text_destroy(uint64_t handle) {
     free(ctx);
 }
 
-static int resolve_font_path(FcConfig *fc, const char *family, uint32_t weight, char *out_path, size_t cap, int *out_index) {
+static int resolve_font_path(FcConfig *fc, const char *family, uint32_t weight, uint32_t italic, char *out_path, size_t cap, int *out_index) {
     *out_index = 0;
     if (!fc) return 0;
     FcPattern *pat = FcPatternCreate();
     if (!pat) return 0;
     FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)(family && family[0] ? family : "sans-serif"));
     FcPatternAddInteger(pat, FC_WEIGHT, fc_weight_from_css(weight));
-    FcPatternAddInteger(pat, FC_SLANT, FC_SLANT_ROMAN);
+    FcPatternAddInteger(pat, FC_SLANT, italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
     FcConfigSubstitute(fc, pat, FcMatchPattern);
     FcDefaultSubstitute(pat);
 
@@ -104,12 +105,17 @@ static int resolve_font_path(FcConfig *fc, const char *family, uint32_t weight, 
 }
 
 uint32_t mosaic_text_resolve_font(uint64_t handle, const char *family, uint32_t weight) {
+    return mosaic_text_resolve_font_ex(handle, family, weight, 0);
+}
+
+uint32_t mosaic_text_resolve_font_ex(uint64_t handle, const char *family, uint32_t weight, uint32_t italic) {
     if (handle == 0) return 0;
     MosaicTextCtx *ctx = (MosaicTextCtx *)(uintptr_t)handle;
     const char *fam = (family && family[0]) ? family : "sans-serif";
+    uint32_t it = italic ? 1u : 0u;
 
     for (uint32_t i = 0; i < ctx->font_count; i++) {
-        if (ctx->fonts[i].weight == weight && strcmp(ctx->fonts[i].family, fam) == 0) {
+        if (ctx->fonts[i].weight == weight && ctx->fonts[i].italic == it && strcmp(ctx->fonts[i].family, fam) == 0) {
             return i + 1;
         }
     }
@@ -119,8 +125,8 @@ uint32_t mosaic_text_resolve_font(uint64_t handle, const char *family, uint32_t 
 
     char path[1024];
     int face_idx = 0;
-    if (!resolve_font_path(ctx->fc, fam, weight, path, sizeof(path), &face_idx)) {
-        if (!resolve_font_path(ctx->fc, "DejaVu Sans", weight, path, sizeof(path), &face_idx)) {
+    if (!resolve_font_path(ctx->fc, fam, weight, it, path, sizeof(path), &face_idx)) {
+        if (!resolve_font_path(ctx->fc, "DejaVu Sans", weight, it, path, sizeof(path), &face_idx)) {
             return 0;
         }
     }
@@ -140,6 +146,7 @@ uint32_t mosaic_text_resolve_font(uint64_t handle, const char *family, uint32_t 
     strncpy(slot->family, fam, sizeof(slot->family) - 1);
     slot->family[sizeof(slot->family) - 1] = '\0';
     slot->weight = weight;
+    slot->italic = it;
     slot->ft_face = face;
     slot->hb_font = hb_font;
     slot->current_px_size = 16;
@@ -153,6 +160,7 @@ uint32_t mosaic_text_resolve_font(uint64_t handle, const char *family, uint32_t 
         if (pat) {
             FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)fam);
             FcPatternAddInteger(pat, FC_WEIGHT, fc_weight_from_css(weight));
+            FcPatternAddInteger(pat, FC_SLANT, it ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
             FcConfigSubstitute(ctx->fc, pat, FcMatchPattern);
             FcDefaultSubstitute(pat);
             FcResult res = FcResultNoMatch;
@@ -172,6 +180,7 @@ uint32_t mosaic_text_resolve_font(uint64_t handle, const char *family, uint32_t 
                     CachedFont *fb_slot = &ctx->fonts[ctx->font_count];
                     fb_slot->family[0] = '\0';
                     fb_slot->weight = weight;
+                    fb_slot->italic = it;
                     fb_slot->ft_face = fb_face;
                     fb_slot->hb_font = fb_hb;
                     fb_slot->current_px_size = 16;
@@ -196,7 +205,7 @@ static void set_font_px_size(CachedFont *font, uint32_t px_size) {
     font->current_px_size = px_size;
 }
 
-static float measure_segment_px(MosaicTextCtx *ctx, CachedFont *font, const char *seg, uint32_t len) {
+static float measure_segment_px(MosaicTextCtx *ctx, CachedFont *font, const char *seg, uint32_t len, float spacing_px) {
     if (len == 0) return 0.0f;
     hb_buffer_reset(ctx->hb_buf);
     hb_buffer_add_utf8(ctx->hb_buf, seg, (int)len, 0, (int)len);
@@ -207,6 +216,7 @@ static float measure_segment_px(MosaicTextCtx *ctx, CachedFont *font, const char
     float w = 0.0f;
     for (unsigned int i = 0; i < count; i++) {
         w += (float)pos[i].x_advance / 64.0f;
+        if (i + 1 < count) w += spacing_px;
     }
     return w;
 }
@@ -217,6 +227,7 @@ static void emit_line_glyphs(
     uint32_t font_id,
     uint32_t px_size,
     float scale,
+    float spacing_px,
     float baseline_px,
     const char *line,
     uint32_t len,
@@ -304,8 +315,57 @@ static void emit_line_glyphs(
             }
         }
         pen_x_px += x_adv;
+        if (i + 1 < count) pen_x_px += spacing_px;
     }
     *out_line_width_logical = pen_x_px / scale;
+}
+
+typedef struct LineSpanInfo {
+    uint32_t glyph_start;
+    uint32_t glyph_end;
+    float width_logical;
+} LineSpanInfo;
+
+static void emit_ellipsized_line(
+    MosaicTextCtx *ctx,
+    CachedFont *font,
+    uint32_t font_id,
+    uint32_t px_size,
+    float scale,
+    float spacing_px,
+    float baseline_px,
+    const char *seg,
+    uint32_t len,
+    float max_w_px,
+    MosaicShapedGlyph *out_glyphs,
+    uint32_t out_cap,
+    uint32_t *out_count,
+    float *out_lw
+) {
+    const char *ell = "...";
+    float ell_w = measure_segment_px(ctx, font, ell, 3, spacing_px);
+    uint32_t cut = len;
+    while (cut > 0) {
+        float w = measure_segment_px(ctx, font, seg, cut, spacing_px);
+        if (w + ell_w <= max_w_px) break;
+        /* Back up one UTF-8 scalar boundary. */
+        cut--;
+        while (cut > 0 && (((unsigned char)seg[cut] & 0xC0u) == 0x80u)) cut--;
+    }
+    while (cut > 0 && seg[cut - 1] == ' ') cut--;
+    char stack_buf[512];
+    char *tmp = (cut + 4 <= sizeof(stack_buf)) ? stack_buf : (char *)malloc(cut + 4);
+    if (!tmp) {
+        emit_line_glyphs(ctx, font, font_id, px_size, scale, spacing_px, baseline_px,
+                         seg, cut, out_glyphs, out_cap, out_count, out_lw);
+        return;
+    }
+    if (cut > 0) memcpy(tmp, seg, cut);
+    memcpy(tmp + cut, ell, 3);
+    tmp[cut + 3] = '\0';
+    emit_line_glyphs(ctx, font, font_id, px_size, scale, spacing_px, baseline_px,
+                     tmp, cut + 3, out_glyphs, out_cap, out_count, out_lw);
+    if (tmp != stack_buf) free(tmp);
 }
 
 void mosaic_text_shape(
@@ -315,6 +375,29 @@ void mosaic_text_shape(
     uint32_t text_len,
     float font_size,
     float line_height,
+    float scale,
+    float max_width,
+    MosaicShapedGlyph *out_glyphs,
+    uint32_t out_cap,
+    MosaicTextMetrics *out_metrics
+) {
+    mosaic_text_shape_ex(
+        handle, font_id, text, text_len, font_size, line_height,
+        0.0f, 0u, 0u, 0u, scale, max_width, out_glyphs, out_cap, out_metrics
+    );
+}
+
+void mosaic_text_shape_ex(
+    uint64_t handle,
+    uint32_t font_id,
+    const char *text,
+    uint32_t text_len,
+    float font_size,
+    float line_height,
+    float letter_spacing,
+    uint32_t align,
+    uint32_t overflow,
+    uint32_t max_lines,
     float scale,
     float max_width,
     MosaicShapedGlyph *out_glyphs,
@@ -338,17 +421,22 @@ void mosaic_text_shape(
     set_font_px_size(font, px_size);
 
     float ascender_px = (float)(font->ft_face->size->metrics.ascender) / 64.0f;
+    float descender_px = (float)(-font->ft_face->size->metrics.descender) / 64.0f;
     float line_step_px = roundf(font_size * line_height * scale);
     if (line_step_px < (float)px_size) line_step_px = (float)px_size;
     float max_w_px = (max_width > 0.0f) ? (max_width * scale) : 0.0f;
+    float spacing_px = letter_spacing * scale;
 
     uint32_t glyph_count = 0;
     uint32_t line_count = 0;
     float max_line_w = 0.0f;
+    LineSpanInfo line_spans[256];
+    uint32_t span_count = 0;
 
     uint32_t pos = 0;
-    while (pos <= text_len) {
-        /* Split explicit hard lines on '\n'. */
+    int stopped = 0;
+    while (pos <= text_len && !stopped) {
+        if (max_lines > 0 && line_count >= max_lines) break;
         uint32_t hard_end = pos;
         while (hard_end < text_len && text[hard_end] != '\n') {
             hard_end++;
@@ -358,25 +446,53 @@ void mosaic_text_shape(
             line_count++;
         } else if (max_w_px <= 0.0f) {
             float baseline = roundf((float)line_count * line_step_px + ascender_px);
+            uint32_t g0 = glyph_count;
             float lw = 0.0f;
             emit_line_glyphs(
-                ctx, font, font_id, px_size, scale, baseline,
+                ctx, font, font_id, px_size, scale, spacing_px, baseline,
                 text + pos, hard_end - pos,
                 out_glyphs, out_cap, &glyph_count, &lw
             );
+            if (span_count < 256) {
+                line_spans[span_count++] = (LineSpanInfo){ g0, glyph_count, lw };
+            }
             if (lw > max_line_w) max_line_w = lw;
             line_count++;
         } else {
-            /* Greedy word wrap within max_w_px. */
             uint32_t seg_start = pos;
             while (seg_start < hard_end) {
+                if (max_lines > 0 && line_count >= max_lines) {
+                    stopped = 1;
+                    break;
+                }
+                int is_last_allowed = (max_lines > 0 && line_count + 1 == max_lines);
+                if (is_last_allowed && overflow == 1u) {
+                    float full_w = measure_segment_px(ctx, font, text + seg_start, hard_end - seg_start, spacing_px);
+                    if (full_w > max_w_px) {
+                        float baseline = roundf((float)line_count * line_step_px + ascender_px);
+                        uint32_t g0 = glyph_count;
+                        float lw = 0.0f;
+                        emit_ellipsized_line(
+                            ctx, font, font_id, px_size, scale, spacing_px, baseline,
+                            text + seg_start, hard_end - seg_start, max_w_px,
+                            out_glyphs, out_cap, &glyph_count, &lw
+                        );
+                        if (span_count < 256) {
+                            line_spans[span_count++] = (LineSpanInfo){ g0, glyph_count, lw };
+                        }
+                        if (lw > max_line_w) max_line_w = lw;
+                        line_count++;
+                        stopped = 1;
+                        break;
+                    }
+                }
                 uint32_t seg_end = seg_start;
                 uint32_t last_fit = seg_start;
                 while (seg_end < hard_end) {
                     uint32_t next_word = seg_end;
                     while (next_word < hard_end && text[next_word] == ' ') next_word++;
                     while (next_word < hard_end && text[next_word] != ' ') next_word++;
-                    float w = measure_segment_px(ctx, font, text + seg_start, next_word - seg_start);
+                    float w = measure_segment_px(ctx, font, text + seg_start, next_word - seg_start, spacing_px);
                     if (w <= max_w_px || last_fit == seg_start) {
                         last_fit = next_word;
                         seg_end = next_word;
@@ -388,12 +504,25 @@ void mosaic_text_shape(
                 uint32_t trim_end = last_fit;
                 while (trim_end > seg_start && text[trim_end - 1] == ' ') trim_end--;
                 float baseline = roundf((float)line_count * line_step_px + ascender_px);
+                uint32_t g0 = glyph_count;
                 float lw = 0.0f;
-                emit_line_glyphs(
-                    ctx, font, font_id, px_size, scale, baseline,
-                    text + seg_start, trim_end - seg_start,
-                    out_glyphs, out_cap, &glyph_count, &lw
-                );
+                if (overflow == 1u && last_fit == hard_end &&
+                    measure_segment_px(ctx, font, text + seg_start, trim_end - seg_start, spacing_px) > max_w_px) {
+                    emit_ellipsized_line(
+                        ctx, font, font_id, px_size, scale, spacing_px, baseline,
+                        text + seg_start, trim_end - seg_start, max_w_px,
+                        out_glyphs, out_cap, &glyph_count, &lw
+                    );
+                } else {
+                    emit_line_glyphs(
+                        ctx, font, font_id, px_size, scale, spacing_px, baseline,
+                        text + seg_start, trim_end - seg_start,
+                        out_glyphs, out_cap, &glyph_count, &lw
+                    );
+                }
+                if (span_count < 256) {
+                    line_spans[span_count++] = (LineSpanInfo){ g0, glyph_count, lw };
+                }
                 if (lw > max_line_w) max_line_w = lw;
                 line_count++;
                 seg_start = last_fit;
@@ -405,9 +534,28 @@ void mosaic_text_shape(
         pos = hard_end + 1;
     }
 
+    /* Apply horizontal alignment (Center=1, Right=2) relative to box width. */
+    if (align != 0u && out_glyphs && span_count > 0) {
+        float box_w = (max_width > 0.0f) ? max_width : max_line_w;
+        for (uint32_t si = 0; si < span_count; si++) {
+            float dx = (align == 1u)
+                ? (box_w - line_spans[si].width_logical) * 0.5f
+                : (box_w - line_spans[si].width_logical);
+            if (dx != 0.0f) {
+                uint32_t end_g = line_spans[si].glyph_end < out_cap ? line_spans[si].glyph_end : out_cap;
+                for (uint32_t gi = line_spans[si].glyph_start; gi < end_g; gi++) {
+                    out_glyphs[gi].x += dx;
+                }
+            }
+        }
+    }
+
     if (line_count == 0) line_count = 1;
     out_metrics->width = max_line_w;
     out_metrics->height = ((float)line_count * line_step_px) / scale;
+    out_metrics->ascent = ascender_px / scale;
+    out_metrics->descent = descender_px / scale;
+    out_metrics->line_step = line_step_px / scale;
     out_metrics->glyph_count = glyph_count;
     out_metrics->line_count = line_count;
 }

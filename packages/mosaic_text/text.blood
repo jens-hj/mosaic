@@ -1,13 +1,58 @@
 /// Safe Blood text shaping, measurement, and HiDPI glyph rasterization over HarfBuzz + FreeType.
 namespace mosaic_text
 
+/// Horizontal text alignment within the layout box.
+@derive(Copy, Eq)
+pub enum TextAlign {
+    Left
+    Center
+    Right
+}
+
+pub fn TextAlign.code(a: TextAlign) -> u32 {
+    match a {
+        .Left => 0,
+        .Center => 1,
+        .Right => 2,
+    }
+}
+
+/// Overflow behavior when text exceeds `max_width` / `max_lines`.
+@derive(Copy, Eq)
+pub enum TextOverflow {
+    Clip
+    Ellipsis
+}
+
+pub fn TextOverflow.code(o: TextOverflow) -> u32 {
+    match o {
+        .Clip => 0,
+        .Ellipsis => 1,
+    }
+}
+
+/// Text line decoration (underline and/or strikethrough).
+@derive(Copy, Eq)
+pub enum TextDecoration {
+    None
+    Underline
+    Strikethrough
+    Both
+}
+
 /// Typography styling for a shaped text run.
 @derive(Eq)
 pub struct FontSpec {
     pub family: str = "sans-serif"
     pub size: f32 = 16.0
     pub weight: u16 = 400
+    pub italic: bool = false
     pub line_height: f32 = 1.35
+    pub letter_spacing: f32 = 0.0
+    pub align: TextAlign = .Left
+    pub overflow: TextOverflow = .Clip
+    pub decoration: TextDecoration = .None
+    pub max_lines: u32 = 0
 }
 
 pub fn FontSpec.sans(size: f32, weight: u16) -> FontSpec {
@@ -22,7 +67,11 @@ pub fn FontSpec.mono(size: f32, weight: u16) -> FontSpec {
 pub struct ShapedText {
     pub size: mosaic_core.Size
     pub line_count: u32
+    pub ascent: f32 = 0.0
+    pub descent: f32 = 0.0
+    pub line_step: f32 = 0.0
     pub glyphs: Vec<mosaic_render.PositionedGlyph>
+    pub decoration_rects: Vec<mosaic_core.Rect> = []
 }
 
 @repr(C)
@@ -44,8 +93,12 @@ priv struct RawShapedGlyph {
 priv struct RawTextMetrics {
     width: f32 = 0.0
     height: f32 = 0.0
+    ascent: f32 = 0.0
+    descent: f32 = 0.0
+    line_step: f32 = 0.0
     glyph_count: u32 = 0
     line_count: u32 = 0
+    pad: u32 = 0
 }
 
 @repr(C)
@@ -65,20 +118,24 @@ pub enum TextError {
 pub extern service TextSys {
     fn create() -> u64 = "mosaic_text_create"
     fn destroy(handle: u64) = "mosaic_text_destroy"
-    fn resolve_font(handle: u64, family: std.ffi.CStr, weight: u32) -> u32 = "mosaic_text_resolve_font"
-    fn shape(
+    fn resolve_font_ex(handle: u64, family: std.ffi.CStr, weight: u32, italic: u32) -> u32 = "mosaic_text_resolve_font_ex"
+    fn shape_ex(
         handle: u64,
         font_id: u32,
         @ptr text: Option<[u8]>,
         text_len: u32,
         font_size: f32,
         line_height: f32,
+        letter_spacing: f32,
+        align: u32,
+        overflow: u32,
+        max_lines: u32,
         scale: f32,
         max_width: f32,
         @ptr mut out_glyphs: [RawShapedGlyph],
         out_cap: u32,
         mut out_metrics: RawTextMetrics,
-    ) = "mosaic_text_shape"
+    ) = "mosaic_text_shape_ex"
     fn rasterize(
         handle: u64,
         font_id: u32,
@@ -122,7 +179,7 @@ priv fn TextEngine.resolve_font(t: TextEngine, spec: FontSpec) -> u32 needs { Te
         let fam = try { std.ffi.CStr.from_str(spec.family)? } catch {
             std.Malformed { .. } => c"sans-serif"
         }
-        TextSys.resolve_font(t.raw, fam, spec.weight.to_u32())
+        TextSys.resolve_font_ex(t.raw, fam, spec.weight.to_u32(), if spec.italic { 1 } else { 0 })
     }
 }
 
@@ -188,13 +245,17 @@ pub fn TextEngine.shape(
     let metrics = RawTextMetrics {}
 
     let cap = t.scratch.len().to_u32()
-    TextSys.shape(
+    TextSys.shape_ex(
         t.raw,
         font_id,
         .Some(bytes.view_of()),
         text_len,
         spec.size,
         spec.line_height,
+        spec.letter_spacing,
+        spec.align.code(),
+        spec.overflow.code(),
+        spec.max_lines,
         scale,
         max_width,
         mut t.scratch.items.slice_mut(0, t.scratch.len()),
@@ -207,13 +268,17 @@ pub fn TextEngine.shape(
         t.scratch = Vec.filled(new_cap, RawShapedGlyph {})
         let cap2 = t.scratch.len().to_u32()
         let m2 = RawTextMetrics {}
-        TextSys.shape(
+        TextSys.shape_ex(
             t.raw,
             font_id,
             .Some(bytes.view_of()),
             text_len,
             spec.size,
             spec.line_height,
+            spec.letter_spacing,
+            spec.align.code(),
+            spec.overflow.code(),
+            spec.max_lines,
             scale,
             max_width,
             mut t.scratch.items.slice_mut(0, new_cap),
@@ -234,10 +299,31 @@ pub fn TextEngine.shape(
         })
     }
 
+    let decs: Vec<mosaic_core.Rect> = []
+    if !(spec.decoration is .None) && metrics.width > 0.0 {
+        let thickness = std.f32.max(spec.size * 0.075, 1.0)
+        let lines = std.num.max(metrics.line_count, 1)
+        let step = if metrics.line_step > 0.0 { metrics.line_step } else { spec.size * spec.line_height }
+        let asc = if metrics.ascent > 0.0 { metrics.ascent } else { spec.size * 0.8 }
+        for li in 0..lines {
+            let base_y = li.to_f32() * step + asc
+            if spec.decoration is .Underline || spec.decoration is .Both {
+                decs.push(mosaic_core.Rect.new(0.0, base_y + thickness * 1.4, metrics.width, thickness))
+            }
+            if spec.decoration is .Strikethrough || spec.decoration is .Both {
+                decs.push(mosaic_core.Rect.new(0.0, base_y - asc * 0.34, metrics.width, thickness))
+            }
+        }
+    }
+
     ShapedText {
         size: mosaic_core.Size.new(metrics.width, metrics.height),
         line_count: metrics.line_count,
+        ascent: metrics.ascent,
+        descent: metrics.descent,
+        line_step: metrics.line_step,
         glyphs: move glyphs,
+        decoration_rects: move decs,
     }
 }
 
@@ -255,13 +341,17 @@ pub fn TextEngine.measure(
     }
     let bytes = std.bytes.of_str(text)
     let metrics = RawTextMetrics {}
-    TextSys.shape(
+    TextSys.shape_ex(
         t.raw,
         font_id,
         .Some(bytes.view_of()),
         bytes.len().to_u32(),
         spec.size,
         spec.line_height,
+        spec.letter_spacing,
+        spec.align.code(),
+        spec.overflow.code(),
+        spec.max_lines,
         scale,
         max_width,
         mut t.scratch.items.slice_mut(0, 0),
@@ -296,6 +386,12 @@ pub fn TextEngine.draw_text(
     let shaped = t.shape(text, spec, scale, max_width)
     t.flush_uploads(mut scene)
     let sz = shaped.size
+    for dr in shaped.decoration_rects {
+        scene.push_shape(mosaic_render.Shape {
+            rect: mosaic_core.Rect.new(origin.x + dr.x, origin.y + dr.y, dr.width, dr.height),
+            fill: .Some(paint.clone()),
+        })
+    }
     scene.push_text(mosaic_render.TextRun {
         origin,
         paint: move paint,
@@ -321,21 +417,64 @@ pub fn TextEngine.draw_rich_text(
     origin: mosaic_core.Point,
     scale: f32,
 ) -> mosaic_core.Size needs { TextSys } {
-    let cursor_x = origin.x
-    let max_h = 0.0
+    t.draw_rich_text_wrapped(mut scene, spans, origin, scale, 0.0, .Left)
+}
+
+/// Shapes and wraps multi-span rich text paragraphs within `max_width` (`<= 0` for single line).
+pub fn TextEngine.draw_rich_text_wrapped(
+    mut t: TextEngine,
+    mut scene: mosaic_render.Scene,
+    spans: Vec<RichSpan>,
+    origin: mosaic_core.Point,
+    scale: f32,
+    max_width: f32,
+    align: TextAlign,
+) -> mosaic_core.Size needs { TextSys } {
+    let cursor_x: f32 = 0.0
+    let cursor_y: f32 = 0.0
+    let line_h: f32 = 0.0
+    let max_line_w: f32 = 0.0
+
     for sp in spans {
-        let shaped = t.shape(sp.text, sp.spec, scale, 0.0)
-        t.flush_uploads(mut scene)
-        scene.push_text(mosaic_render.TextRun {
-            origin: mosaic_core.Point.new(cursor_x, origin.y),
-            paint: sp.paint.clone(),
-            rotation: 0.0,
-            glyphs: move shaped.glyphs,
-        })
-        cursor_x = cursor_x + shaped.size.width
-        max_h = std.f32.max(max_h, shaped.size.height)
+        let words = sp.text.split(" ")
+        let nw = words.len()
+        for wi in 0..nw {
+            let chunk = words[wi].clone()
+            if wi + 1 < nw {
+                chunk.push(" ")
+            }
+            if chunk.is_empty() {
+                continue
+            }
+            let shaped = t.shape(chunk, sp.spec, scale, 0.0)
+            t.flush_uploads(mut scene)
+            if max_width > 0.0 && cursor_x > 0.0 && cursor_x + shaped.size.width > max_width {
+                max_line_w = std.f32.max(max_line_w, cursor_x)
+                cursor_x = 0.0
+                cursor_y = cursor_y + std.f32.max(line_h, sp.spec.size * sp.spec.line_height)
+                line_h = 0.0
+            }
+            let ox = origin.x + cursor_x
+            let oy = origin.y + cursor_y
+            for dr in shaped.decoration_rects {
+                scene.push_shape(mosaic_render.Shape {
+                    rect: mosaic_core.Rect.new(ox + dr.x, oy + dr.y, dr.width, dr.height),
+                    fill: .Some(sp.paint.clone()),
+                })
+            }
+            scene.push_text(mosaic_render.TextRun {
+                origin: mosaic_core.Point.new(ox, oy),
+                paint: sp.paint.clone(),
+                rotation: 0.0,
+                glyphs: move shaped.glyphs,
+            })
+            cursor_x = cursor_x + shaped.size.width
+            line_h = std.f32.max(line_h, shaped.size.height)
+        }
     }
-    mosaic_core.Size.new(cursor_x - origin.x, max_h)
+    max_line_w = std.f32.max(max_line_w, cursor_x)
+    let _ = align
+    mosaic_core.Size.new(max_line_w, cursor_y + line_h)
 }
 
 /// Computes the horizontal logical x-offset of the caret at `char_index` in `text`.

@@ -60,6 +60,133 @@ pub enum Justify {
     SpaceEvenly
 }
 
+/// 9-point placement inside a `Direction.Stack` container.
+@derive(Copy, Eq)
+pub enum Place {
+    TopLeft
+    TopCenter
+    TopRight
+    CenterLeft
+    Center
+    CenterRight
+    BottomLeft
+    BottomCenter
+    BottomRight
+}
+
+/// Preferred side for an anchored overlay (tooltip, popover, dropdown menu).
+@derive(Copy, Eq)
+pub enum AnchorSide {
+    Top
+    Bottom
+    Left
+    Right
+}
+
+/// Configuration for `place_anchored_overlay`.
+@derive(Copy, Eq)
+pub struct AnchorPlacement {
+    pub side: AnchorSide = .Bottom
+    pub align: Align = .Center
+    pub offset: f32 = 8.0
+    pub margin: f32 = 8.0
+    pub auto_flip: bool = true
+}
+
+/// Computes an on-screen rect for an anchored overlay (tooltip, popover, menu) with
+/// automatic viewport-edge flipping and clamping.
+pub fn place_anchored_overlay(
+    anchor: mosaic_core.Rect,
+    overlay_size: mosaic_core.Size,
+    viewport: mosaic_core.Size,
+    placement: AnchorPlacement,
+) -> mosaic_core.Rect {
+    let w = overlay_size.width
+    let h = overlay_size.height
+    let off = placement.offset
+    let m = placement.margin
+    let side = placement.side
+
+    if placement.auto_flip {
+        match side {
+            .Bottom => {
+                let space_below = viewport.height - m - (anchor.max_y() + off)
+                let space_above = (anchor.y - off) - m
+                if space_below < h && space_above > space_below {
+                    side = .Top
+                }
+            }
+            .Top => {
+                let space_above = (anchor.y - off) - m
+                let space_below = viewport.height - m - (anchor.max_y() + off)
+                if space_above < h && space_below > space_above {
+                    side = .Bottom
+                }
+            }
+            .Right => {
+                let space_right = viewport.width - m - (anchor.max_x() + off)
+                let space_left = (anchor.x - off) - m
+                if space_right < w && space_left > space_right {
+                    side = .Left
+                }
+            }
+            .Left => {
+                let space_left = (anchor.x - off) - m
+                let space_right = viewport.width - m - (anchor.max_x() + off)
+                if space_left < w && space_right > space_left {
+                    side = .Right
+                }
+            }
+        }
+    }
+
+    let x = 0.0
+    let y = 0.0
+    match side {
+        .Bottom => {
+            y = anchor.max_y() + off
+            x = match placement.align {
+                .Start | .Stretch => anchor.x,
+                .Center => anchor.x + (anchor.width - w) * 0.5,
+                .End => anchor.max_x() - w,
+            }
+        }
+        .Top => {
+            y = anchor.y - off - h
+            x = match placement.align {
+                .Start | .Stretch => anchor.x,
+                .Center => anchor.x + (anchor.width - w) * 0.5,
+                .End => anchor.max_x() - w,
+            }
+        }
+        .Right => {
+            x = anchor.max_x() + off
+            y = match placement.align {
+                .Start | .Stretch => anchor.y,
+                .Center => anchor.y + (anchor.height - h) * 0.5,
+                .End => anchor.max_y() - h,
+            }
+        }
+        .Left => {
+            x = anchor.x - off - w
+            y = match placement.align {
+                .Start | .Stretch => anchor.y,
+                .Center => anchor.y + (anchor.height - h) * 0.5,
+                .End => anchor.max_y() - h,
+            }
+        }
+    }
+
+    let max_x = std.f32.max(m, viewport.width - m - w)
+    let max_y = std.f32.max(m, viewport.height - m - h)
+    mosaic_core.Rect.new(
+        std.f32.clamp(x, m, max_x),
+        std.f32.clamp(y, m, max_y),
+        w,
+        h,
+    )
+}
+
 /// Bitmask constants for `Style.safe_area` edge consumption (prevents nested double-padding).
 pub const SAFE_NONE: u8 = 0
 pub const SAFE_TOP: u8 = 1
@@ -85,16 +212,32 @@ pub struct Style {
     /// Enables multi-line wrapping along the cross axis for `Row` and `Col` containers.
     pub wrap: bool = false
     pub padding: mosaic_core.Edges = mosaic_core.EDGES_ZERO
+    /// Outer margin reserved around this node inside its parent's layout slot.
+    pub margin: mosaic_core.Edges = mosaic_core.EDGES_ZERO
+    /// Optional width / height ratio preserved when one axis is `Auto` or `MinContent`.
+    pub aspect_ratio: Option<f32> = .None
     pub gap: f32 = 0.0
     /// Optional separate vertical gap for wrapped rows or 2D grid rows (defaults to `gap`).
     pub row_gap: Option<f32> = .None
     /// Optional separate horizontal gap for wrapped columns or 2D grid columns (defaults to `gap`).
     pub col_gap: Option<f32> = .None
     pub align: Align = .Stretch
+    /// Overrides the parent's `align` for this individual child.
+    pub align_self: Option<Align> = .None
     pub justify: Justify = .Start
-    /// Optional explicit offset relative to parent's padded content box (for Stack overlays).
+    /// 9-point placement inside a `Direction.Stack` parent.
+    pub place: Option<Place> = .None
+    /// Optional explicit offsets relative to parent's padded content box (for Stack overlays).
     pub inset_x: Option<f32> = .None
     pub inset_y: Option<f32> = .None
+    pub inset_right: Option<f32> = .None
+    pub inset_bottom: Option<f32> = .None
+    /// Visual translation applied to this node and its subtree without shifting siblings.
+    pub translate: mosaic_core.Vec2 = mosaic_core.VEC2_ZERO
+    /// Scroll offset subtracted from this container's children during layout.
+    pub scroll_offset: mosaic_core.Vec2 = mosaic_core.VEC2_ZERO
+    /// Stacking order hint for overlapping siblings.
+    pub z_index: i32 = 0
     /// Column track template for `Direction.Grid`.
     pub grid_cols: Vec<TrackSize> = []
     /// Row track template for `Direction.Grid` (additional auto-placed rows default to `Auto`).
@@ -313,6 +456,28 @@ pub fn LayoutTree.layout_rect(t: LayoutTree, id: LayoutNodeId) -> mosaic_core.Re
     t.nodes[id.index.to_u64()].last_rect
 }
 
+/// Returns the natural content extent of a container's children (for scroll bounds calculation).
+pub fn LayoutTree.content_size(t: LayoutTree, id: LayoutNodeId) -> mosaic_core.Size {
+    if !t.alive(id) {
+        return mosaic_core.SIZE_ZERO
+    }
+    let idx = id.index.to_u64()
+    let st = t.nodes[idx].style.clone()
+    let rect = t.nodes[idx].last_rect
+    let origin_x = rect.x + st.padding.left - st.scroll_offset.x
+    let origin_y = rect.y + st.padding.top - st.scroll_offset.y
+    let max_r = 0.0
+    let max_b = 0.0
+    for cid in t.nodes[idx].children {
+        if !t.alive(cid) { continue }
+        let cr = t.nodes[cid.index.to_u64()].last_rect
+        let cm = t.nodes[cid.index.to_u64()].style.margin
+        max_r = std.f32.max(max_r, cr.max_x() + cm.right - origin_x)
+        max_b = std.f32.max(max_b, cr.max_y() + cm.bottom - origin_y)
+    }
+    mosaic_core.Size.new(max_r + st.padding.horizontal(), max_b + st.padding.vertical())
+}
+
 /// Computes layout for `root` inside `viewport`, skipping clean subtrees whose rect is unchanged.
 pub fn LayoutTree.compute_layout(mut t: LayoutTree, root: LayoutNodeId, viewport: mosaic_core.Size) {
     t.compute_layout_with_safe_area(root, viewport, mosaic_core.EDGES_ZERO)
@@ -386,13 +551,14 @@ priv fn LayoutTree.measure_min_content(t: LayoutTree, id: LayoutNodeId) -> mosai
                 continue
             }
             let cs = t.measure_min_content(cid)
+            let cm = t.nodes[cid.index.to_u64()].style.margin
             match st.direction {
                 .Row => {
-                    acc = acc + cs.width
+                    acc = acc + cs.width + cm.horizontal()
                     count = count + 1
                 }
                 .Col | .Stack | .Grid => {
-                    acc = std.f32.max(acc, cs.width)
+                    acc = std.f32.max(acc, cs.width + cm.horizontal())
                 }
             }
         }
@@ -412,13 +578,14 @@ priv fn LayoutTree.measure_min_content(t: LayoutTree, id: LayoutNodeId) -> mosai
                 continue
             }
             let cs = t.measure_min_content(cid)
+            let cm = t.nodes[cid.index.to_u64()].style.margin
             match st.direction {
                 .Col => {
-                    acc = acc + cs.height
+                    acc = acc + cs.height + cm.vertical()
                     count = count + 1
                 }
                 .Row | .Stack | .Grid => {
-                    acc = std.f32.max(acc, cs.height)
+                    acc = std.f32.max(acc, cs.height + cm.vertical())
                 }
             }
         }
@@ -436,10 +603,37 @@ priv fn LayoutTree.measure_min_content(t: LayoutTree, id: LayoutNodeId) -> mosai
         .Px(px) => px,
         _ => content_h + pad_h,
     }
+    if st.aspect_ratio is .Some(ratio) {
+        if ratio > 0.0 {
+            if raw_w > 0.0 && raw_h <= 0.0 {
+                raw_h = raw_w / ratio
+            } else if raw_h > 0.0 && raw_w <= 0.0 {
+                raw_w = raw_h * ratio
+            }
+        }
+    }
     mosaic_core.Size.new(
         clamp_axis(raw_w, st.min_width, st.max_width),
         clamp_axis(raw_h, st.min_height, st.max_height),
     )
+}
+
+priv fn apply_aspect_ratio(st: Style, w_in: f32, h_in: f32) -> (f32, f32) {
+    let .Some(ratio) = st.aspect_ratio else {
+        return (w_in, h_in)
+    }
+    if ratio <= 0.0 {
+        return (w_in, h_in)
+    }
+    let w_fixed = !(st.width is .Auto || st.width is .MinContent)
+    let h_fixed = !(st.height is .Auto || st.height is .MinContent)
+    if w_fixed && !h_fixed {
+        return (w_in, clamp_axis(w_in / ratio, st.min_height, st.max_height))
+    }
+    if h_fixed && !w_fixed {
+        return (clamp_axis(h_in * ratio, st.min_width, st.max_width), h_in)
+    }
+    (w_in, h_in)
 }
 
 priv fn LayoutTree.resolve_axis(
@@ -636,9 +830,14 @@ priv fn LayoutTree.arrange_grid(
             if dr > 0 { cell_h = cell_h + row_gap }
         }
         let cst = t.nodes[cid.index.to_u64()].style.clone()
-        let w = t.resolve_axis(cid, cst.width, cell_w, true)
-        let h = t.resolve_axis(cid, cst.height, cell_h, false)
-        t.arrange_node(cid, mosaic_core.Rect.new(col_x[c0], row_y[r0], w, h), child_safe)
+        let avail_w = std.f32.max(cell_w - cst.margin.horizontal(), 0.0)
+        let avail_h = std.f32.max(cell_h - cst.margin.vertical(), 0.0)
+        let rw = t.resolve_axis(cid, cst.width, avail_w, true)
+        let rh = t.resolve_axis(cid, cst.height, avail_h, false)
+        let (w, h) = apply_aspect_ratio(cst, rw, rh)
+        let cx = col_x[c0] + cst.margin.left - st.scroll_offset.x
+        let cy = row_y[r0] + cst.margin.top - st.scroll_offset.y
+        t.arrange_node(cid, mosaic_core.Rect.new(cx, cy, w, h), child_safe)
     }
 }
 
@@ -666,6 +865,7 @@ priv fn LayoutTree.arrange_flex_line(
     let total_flex = 0.0
     let total_shrink_weighted = 0.0
     let main_sizes: Vec<f32> = Vec.with_capacity(count)
+    let margin_sum = 0.0
     for k in 0..count {
         let cid = children[start_idx + k]
         if !t.alive(cid) {
@@ -673,20 +873,22 @@ priv fn LayoutTree.arrange_flex_line(
             continue
         }
         let cst = t.nodes[cid.index.to_u64()].style
+        let main_margin = if is_row { cst.margin.horizontal() } else { cst.margin.vertical() }
+        margin_sum = margin_sum + main_margin
         let main_dim = if is_row { cst.width } else { cst.height }
         let w = flex_weight(main_dim)
         if w > 0.0 {
             total_flex = total_flex + w
             main_sizes.push(0.0)
         } else {
-            let sz = t.resolve_axis(cid, main_dim, main_avail, is_row)
+            let sz = t.resolve_axis(cid, main_dim, std.f32.max(main_avail - main_margin, 0.0), is_row)
             fixed_sum = fixed_sum + sz
             total_shrink_weighted = total_shrink_weighted + std.f32.max(cst.shrink, 0.0) * sz
             main_sizes.push(sz)
         }
     }
 
-    let overflow = (fixed_sum + total_gap) - main_avail
+    let overflow = (fixed_sum + margin_sum + total_gap) - main_avail
     if overflow > 0.0 && total_shrink_weighted > 0.0 {
         for k in 0..count {
             let cid = children[start_idx + k]
@@ -705,8 +907,8 @@ priv fn LayoutTree.arrange_flex_line(
         }
     }
 
-    let remaining = std.f32.max(main_avail - fixed_sum - total_gap, 0.0)
-    let used_main = total_gap
+    let remaining = std.f32.max(main_avail - fixed_sum - margin_sum - total_gap, 0.0)
+    let used_main = total_gap + margin_sum
     for k in 0..count {
         let cid = children[start_idx + k]
         if !t.alive(cid) { continue }
@@ -753,22 +955,45 @@ priv fn LayoutTree.arrange_flex_line(
     for k in 0..count {
         let cid = children[start_idx + k]
         if !t.alive(cid) { continue }
-        let cst = t.nodes[cid.index.to_u64()].style
+        let cst = t.nodes[cid.index.to_u64()].style.clone()
+        let m_lead = if is_row { cst.margin.left } else { cst.margin.top }
+        let m_trail = if is_row { cst.margin.right } else { cst.margin.bottom }
+        let c_lead = if is_row { cst.margin.top } else { cst.margin.left }
+        let c_trail = if is_row { cst.margin.bottom } else { cst.margin.right }
         let main_len = main_sizes[k]
         let cross_dim = if is_row { cst.height } else { cst.width }
-        let cross_len = t.resolve_axis(cid, cross_dim, line_cross_avail, !is_row)
-        let cross_offset = match st.align {
-            .Start | .Stretch => line_cross_offset,
-            .Center => line_cross_offset + (line_cross_avail - cross_len) * 0.5,
-            .End => line_cross_offset + (line_cross_avail - cross_len),
+        let cross_slot = std.f32.max(line_cross_avail - c_lead - c_trail, 0.0)
+        let raw_cross = t.resolve_axis(cid, cross_dim, cross_slot, !is_row)
+        let (final_w, final_h) = if is_row {
+            apply_aspect_ratio(cst, main_len, raw_cross)
+        } else {
+            apply_aspect_ratio(cst, raw_cross, main_len)
+        }
+        let eff_main = if is_row { final_w } else { final_h }
+        let eff_cross = if is_row { final_h } else { final_w }
+        let eff_align = cst.align_self ?? st.align
+        let cross_offset = match eff_align {
+            .Start | .Stretch => line_cross_offset + c_lead,
+            .Center => line_cross_offset + c_lead + (cross_slot - eff_cross) * 0.5,
+            .End => line_cross_offset + line_cross_avail - c_trail - eff_cross,
         }
         let crect = if is_row {
-            mosaic_core.Rect.new(inner.x + cursor, inner.y + cross_offset, main_len, cross_len)
+            mosaic_core.Rect.new(
+                inner.x + cursor + m_lead - st.scroll_offset.x,
+                inner.y + cross_offset - st.scroll_offset.y,
+                eff_main,
+                eff_cross,
+            )
         } else {
-            mosaic_core.Rect.new(inner.x + cross_offset, inner.y + cursor, cross_len, main_len)
+            mosaic_core.Rect.new(
+                inner.x + cross_offset - st.scroll_offset.x,
+                inner.y + cursor + m_lead - st.scroll_offset.y,
+                eff_cross,
+                eff_main,
+            )
         }
         t.arrange_node(cid, crect, child_safe)
-        cursor = cursor + main_len + main_gap + extra_gap
+        cursor = cursor + m_lead + main_len + m_trail + main_gap + extra_gap
     }
 }
 
@@ -782,16 +1007,18 @@ priv fn LayoutTree.arrange_node(
         return
     }
     let idx = id.index.to_u64()
+    let tr = t.nodes[idx].style.translate
+    let placed = mosaic_core.Rect.new(rect.x + tr.x, rect.y + tr.y, rect.width, rect.height)
     if !t.nodes[idx].dirty
         && t.nodes[idx].has_layout
-        && t.nodes[idx].last_rect == rect
+        && t.nodes[idx].last_rect == placed
         && t.nodes[idx].last_safe == safe_area
     {
         t.last_stats.skipped_subtrees = t.last_stats.skipped_subtrees + 1
         return
     }
 
-    t.nodes[idx].last_rect = rect
+    t.nodes[idx].last_rect = placed
     t.nodes[idx].last_safe = safe_area
     t.nodes[idx].dirty = false
     t.nodes[idx].has_layout = true
@@ -799,7 +1026,7 @@ priv fn LayoutTree.arrange_node(
 
     let st = t.nodes[idx].style.clone()
     let (consumed_safe, child_safe) = consume_safe_area(safe_area, st.safe_area)
-    let inner = rect.inset(add_edges(st.padding, consumed_safe))
+    let inner = placed.inset(add_edges(st.padding, consumed_safe))
     let children = t.nodes[idx].children.clone()
     let count = children.len()
     if count == 0 {
@@ -817,25 +1044,56 @@ priv fn LayoutTree.arrange_node(
                 continue
             }
             let cst = t.nodes[cid.index.to_u64()].style.clone()
-            let cw = t.resolve_axis(cid, cst.width, inner.width, true)
-            let ch = t.resolve_axis(cid, cst.height, inner.height, false)
+            let avail_w = std.f32.max(inner.width - cst.margin.horizontal(), 0.0)
+            let avail_h = std.f32.max(inner.height - cst.margin.vertical(), 0.0)
+            let rw = t.resolve_axis(cid, cst.width, avail_w, true)
+            let rh = t.resolve_axis(cid, cst.height, avail_h, false)
+            let (cw, ch) = apply_aspect_ratio(cst, rw, rh)
+            let (px_default, py_default): (f32, f32) = match cst.place {
+                .Some(p) => match p {
+                    .TopLeft => (inner.x + cst.margin.left, inner.y + cst.margin.top),
+                    .TopCenter => (inner.x + (inner.width - cw) * 0.5, inner.y + cst.margin.top),
+                    .TopRight => (inner.max_x() - cst.margin.right - cw, inner.y + cst.margin.top),
+                    .CenterLeft => (inner.x + cst.margin.left, inner.y + (inner.height - ch) * 0.5),
+                    .Center => (inner.x + (inner.width - cw) * 0.5, inner.y + (inner.height - ch) * 0.5),
+                    .CenterRight => (inner.max_x() - cst.margin.right - cw, inner.y + (inner.height - ch) * 0.5),
+                    .BottomLeft => (inner.x + cst.margin.left, inner.max_y() - cst.margin.bottom - ch),
+                    .BottomCenter => (inner.x + (inner.width - cw) * 0.5, inner.max_y() - cst.margin.bottom - ch),
+                    .BottomRight => (inner.max_x() - cst.margin.right - cw, inner.max_y() - cst.margin.bottom - ch),
+                },
+                .None => {
+                    let dx = match st.justify {
+                        .Start | .SpaceBetween | .SpaceAround | .SpaceEvenly => inner.x + cst.margin.left,
+                        .Center => inner.x + (inner.width - cw) * 0.5,
+                        .End => inner.max_x() - cst.margin.right - cw,
+                    }
+                    let dy = match cst.align_self ?? st.align {
+                        .Start | .Stretch => inner.y + cst.margin.top,
+                        .Center => inner.y + (inner.height - ch) * 0.5,
+                        .End => inner.max_y() - cst.margin.bottom - ch,
+                    }
+                    (dx, dy)
+                }
+            }
             let cx = match cst.inset_x {
                 .Some(ox) => inner.x + ox,
-                .None => match st.justify {
-                    .Start | .SpaceBetween | .SpaceAround | .SpaceEvenly => inner.x,
-                    .Center => inner.x + (inner.width - cw) * 0.5,
-                    .End => inner.x + inner.width - cw,
+                .None => match cst.inset_right {
+                    .Some(rx) => inner.max_x() - rx - cw,
+                    .None => px_default,
                 },
             }
             let cy = match cst.inset_y {
                 .Some(oy) => inner.y + oy,
-                .None => match st.align {
-                    .Start | .Stretch => inner.y,
-                    .Center => inner.y + (inner.height - ch) * 0.5,
-                    .End => inner.y + inner.height - ch,
+                .None => match cst.inset_bottom {
+                    .Some(by) => inner.max_y() - by - ch,
+                    .None => py_default,
                 },
             }
-            t.arrange_node(cid, mosaic_core.Rect.new(cx, cy, cw, ch), child_safe)
+            t.arrange_node(
+                cid,
+                mosaic_core.Rect.new(cx - st.scroll_offset.x, cy - st.scroll_offset.y, cw, ch),
+                child_safe,
+            )
         }
         return
     }
