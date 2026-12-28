@@ -95,3 +95,120 @@ test "slider scrub, spring toggle, scroll clamp, and edit buffer" {
     assert eb.backspace()
     assert eb.to_str() == "Hello!"
 }
+
+test "edit buffer selection, word navigation, undo/redo, and preedit" {
+    let eb = EditBuffer.from_str("hello world mosaic")
+    eb.move_word_left()
+    assert eb.cursor == 12
+    eb.select_right()
+    eb.select_right()
+    eb.select_right()
+    assert eb.selected_str() == "mos"
+    eb.insert_str("BLOOD")
+    assert eb.to_str() == "hello world BLOODaic"
+    assert eb.undo()
+    assert eb.to_str() == "hello world mosaic"
+    assert eb.redo()
+    assert eb.to_str() == "hello world BLOODaic"
+    eb.select_all()
+    assert eb.delete_selection()
+    assert eb.to_str() == ""
+    eb.set_preedit("nihon")
+    assert eb.display_str(true) == "[nihon]|"
+}
+
+test "keyed reconciler reuses surviving elements and disposes removed subtrees" {
+    let ui = UiTree.new()
+    let parent = ui.container(mosaic_layout.Style.col())
+    let rec = Reconciler.new()
+
+    let ids1 = rec.reconcile(
+        mut ui,
+        parent,
+        [10, 20, 30],
+        mosaic_layout.Style.fixed(100.0, 32.0),
+        Visual.none(),
+        INTERACTION_NONE,
+    )
+    assert ids1.len() == 3
+    let id10 = ids1[0]
+    let id20 = ids1[1]
+    let id30 = ids1[2]
+
+    // Reorder [30, 10, 40]: 30 and 10 MUST be reused; 20 MUST be disposed; 40 newly allocated.
+    let ids2 = rec.reconcile(
+        mut ui,
+        parent,
+        [30, 10, 40],
+        mosaic_layout.Style.fixed(100.0, 32.0),
+        Visual.none(),
+        INTERACTION_NONE,
+    )
+    assert ids2.len() == 3
+    assert ids2[0] == id30
+    assert ids2[1] == id10
+    assert !ui.alive(id20)
+    assert ui.alive(ids2[2])
+    assert rec.element_for_key(10) == .Some(id10)
+    assert rec.element_for_key(20) is .None
+}
+
+test "virtual list handles 100k rows in O(visible) with variable height overrides" {
+    let vl = VirtualList.new(100_000, 56.0, 4.0)
+    // Total height = 100,000 * 56 + 99,999 * 4 = 5,999,996 px.
+    assert std.f32.abs(vl.total_height() - 5_999_996.0) < 4.0
+
+    // Scroll halfway down (row 50,000 -> y = 3,000,000) in a 600px viewport.
+    let (start, end) = vl.visible_range(3_000_000.0, 600.0, 2)
+    assert start == 49_998
+    assert end - start <= 16
+    assert end >= 50_010
+
+    // Measured override on row 10 grows total height by +44px and shifts row 11 down by +44px.
+    vl.set_measured_height(10, 100.0)
+    assert std.f32.abs(vl.row_y(11) - (11.0 * 60.0 + 44.0)) < 1e-3
+}
+
+test "checkbox, radio, progress, tabs, modal hit-test gating, and accessibility tree" {
+    let cb = Checkbox.new(false)
+    cb.toggle()
+    assert cb.checked
+
+    let rg = RadioGroup.new(3, 0)
+    assert rg.select(2)
+    assert rg.selected == 2
+    assert !rg.select(2)
+
+    let pb = ProgressBar.new(0.0)
+    pb.set(0.75)
+    for _ in 0..90 { let _ = pb.step(1.0 / 60.0) }
+    assert pb.motion.value > 0.72
+
+    let tabs = Tabs.new(["General", "Random", "Engineering"], 0)
+    assert tabs.select(2)
+    assert tabs.active == 2
+
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let under_btn = ui.button(mosaic_layout.Style.fixed(100.0, 40.0), Visual.none())
+    ui.set_accessibility(under_btn, .Button, "Send Message")
+    let modal_bg = ui.container(mosaic_layout.Style.stack())
+    ui.set_accessibility(modal_bg, .Dialog, "Confirm")
+    ui.set_children(root, [under_btn, modal_bg])
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+
+    let modal = ModalState.closed()
+    modal.sync_element(mut ui, modal_bg)
+    // Closed modal must not intercept pointer events or appear in visible a11y tree.
+    assert ui.hit_test(root, mosaic_core.Point.new(20.0, 20.0)) == .Some(under_btn)
+    let a11y_closed = ui.build_accessibility_tree(root)
+    assert a11y_closed.nodes.len() == 2
+    assert a11y_closed.nodes[1].label == "Send Message"
+
+    // Open modal intercepts pointer events and appears in accessibility tree.
+    modal.set_open(true)
+    modal.sync_element(mut ui, modal_bg)
+    assert ui.hit_test(root, mosaic_core.Point.new(20.0, 20.0)) == .Some(modal_bg)
+    let a11y_open = ui.build_accessibility_tree(root)
+    assert a11y_open.nodes.len() == 3
+}

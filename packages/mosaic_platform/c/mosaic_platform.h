@@ -22,6 +22,18 @@ typedef enum MosaicSystemTheme {
     MOSAIC_THEME_DARK = 2
 } MosaicSystemTheme;
 
+typedef enum MosaicCursorKind {
+    MOSAIC_CURSOR_DEFAULT = 0,
+    MOSAIC_CURSOR_POINTER = 1,
+    MOSAIC_CURSOR_TEXT = 2,
+    MOSAIC_CURSOR_GRAB = 3,
+    MOSAIC_CURSOR_GRABBING = 4,
+    MOSAIC_CURSOR_RESIZE_EW = 5,
+    MOSAIC_CURSOR_RESIZE_NS = 6,
+    MOSAIC_CURSOR_CROSSHAIR = 7,
+    MOSAIC_CURSOR_NOT_ALLOWED = 8
+} MosaicCursorKind;
+
 typedef enum MosaicEventKind {
     MOSAIC_EVENT_NONE = 0,
     MOSAIC_EVENT_QUIT = 1,
@@ -35,7 +47,11 @@ typedef enum MosaicEventKind {
     MOSAIC_EVENT_THEME_CHANGED = 9,
     MOSAIC_EVENT_FOCUS_CHANGED = 10,
     MOSAIC_EVENT_REDRAW_REQUESTED = 11,
-    MOSAIC_EVENT_TEXT_CHAR = 12
+    MOSAIC_EVENT_TEXT_CHAR = 12,
+    MOSAIC_EVENT_TEXT_EDITING = 13,
+    MOSAIC_EVENT_TOUCH_DOWN = 14,
+    MOSAIC_EVENT_TOUCH_MOVE = 15,
+    MOSAIC_EVENT_TOUCH_UP = 16
 } MosaicEventKind;
 
 typedef struct MosaicSurfaceHandle {
@@ -79,8 +95,14 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
 void mosaic_window_destroy(uint64_t win);
 void mosaic_window_set_title(uint64_t win, const char *title);
 void mosaic_window_set_text_input(uint64_t win, int32_t enabled);
+void mosaic_window_set_text_input_area(uint64_t win, int32_t x, int32_t y, int32_t w, int32_t h, int32_t cursor);
+void mosaic_window_set_cursor(uint64_t win, uint32_t cursor_kind);
 int32_t mosaic_window_surface(uint64_t win, MosaicSurfaceHandle *out);
 void mosaic_window_metrics(uint64_t win, MosaicWindowMetrics *out);
+
+void mosaic_clipboard_set(const char *utf8);
+uint32_t mosaic_clipboard_get(uint8_t *buf, uint32_t cap);
+uint32_t mosaic_platform_last_preedit(uint8_t *buf, uint32_t cap);
 
 int32_t mosaic_platform_poll_event(MosaicEvent *out);
 int32_t mosaic_platform_wait_event(int32_t timeout_ms, MosaicEvent *out);

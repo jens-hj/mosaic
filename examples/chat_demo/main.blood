@@ -1,0 +1,494 @@
+/// Mosaic Blood 100,000-Message Chat Scale Proof:
+/// - `VirtualList` over 100,000 messages rendered strictly in `O(visible)` (~14 rows/frame)
+/// - `mosaic_runtime.Runtime` with live Catppuccin Mocha (dark) <-> Latte (light) Oklab cross-fade
+/// - Spring-smoothed `ScrollState` with overlay scrollbar + Jump-to-Top / Jump-to-Bottom
+/// - Full `EditBuffer` composer (selection, Ctrl+A/C/V/Z/Y, word jump, Enter-to-send)
+/// - Frosted Liquid Glass floating header and composer dock
+namespace chat_demo
+
+const INITIAL_MESSAGES: u64 = 100_000
+
+priv struct SentMessage {
+    channel: u64
+    author: str
+    body: str
+}
+
+priv struct ChatUi {
+    root: mosaic_widgets.ElementId
+    sidebar: mosaic_widgets.ElementId
+    chan_btns: [mosaic_widgets.ElementId; 3]
+    theme_btn: mosaic_widgets.ElementId
+    top_btn: mosaic_widgets.ElementId
+    bottom_btn: mosaic_widgets.ElementId
+    main_col: mosaic_widgets.ElementId
+    header: mosaic_widgets.ElementId
+    list_viewport: mosaic_widgets.ElementId
+    composer_bar: mosaic_widgets.ElementId
+    input_box: mosaic_widgets.ElementId
+    send_btn: mosaic_widgets.ElementId
+}
+
+priv fn channel_name(idx: u64) -> str {
+    match idx {
+        0 => "# general",
+        1 => "# mosaic-blood",
+        _ => "# liquid-glass",
+    }
+}
+
+priv fn author_for_row(row: u64) -> str {
+    match row % 5 {
+        0 => "Ada",
+        1 => "Linus",
+        2 => "Grace",
+        3 => "Bjarne",
+        _ => "Satoshi",
+    }
+}
+
+priv fn message_body_for_row(channel: u64, row: u64) -> str {
+    let ch = channel_name(channel)
+    match row % 4 {
+        0 => "Message #${row + 1} in $ch — O(visible) VirtualList renders 100k+ rows at 144 Hz!",
+        1 => "Snell refraction + Oklab gradients running natively on Blood v0.0.25 + wgpu-native v29.",
+        2 => "Try Ctrl+A / Ctrl+C / Ctrl+V / Ctrl+Z in the glass composer, or toggle Dark/Light theme.",
+        _ => "Row #${row + 1}: Zero hidden allocations, zero GC pauses, pure Blood reactive layout.",
+    }
+}
+
+priv fn build_chat_ui(mut ui: mosaic_widgets.UiTree) -> ChatUi {
+    let root = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        safe_area: mosaic_layout.SAFE_ALL,
+    })
+
+    let sidebar = ui.add_element(
+        mosaic_layout.Style {
+            direction: .Col,
+            width: .Px(220.0),
+            height: .Fill,
+            padding: mosaic_core.Edges.all(14.0),
+            gap: 8.0,
+        },
+        mosaic_widgets.Visual.none(),
+        mosaic_widgets.INTERACTION_NONE,
+    )
+    let c0 = ui.button(mosaic_layout.Style { width: .Fill, height: .Px(38.0) }, mosaic_widgets.Visual.none())
+    let c1 = ui.button(mosaic_layout.Style { width: .Fill, height: .Px(38.0) }, mosaic_widgets.Visual.none())
+    let c2 = ui.button(mosaic_layout.Style { width: .Fill, height: .Px(38.0) }, mosaic_widgets.Visual.none())
+    let spacer = ui.container(mosaic_layout.Style { width: .Fill, height: .Fr(1.0) })
+    let top_btn = ui.button(mosaic_layout.Style { width: .Fill, height: .Px(36.0) }, mosaic_widgets.Visual.none())
+    let bottom_btn = ui.button(mosaic_layout.Style { width: .Fill, height: .Px(36.0) }, mosaic_widgets.Visual.none())
+    let theme_btn = ui.button(mosaic_layout.Style { width: .Fill, height: .Px(40.0) }, mosaic_widgets.Visual.none())
+    ui.set_children(sidebar, [c0, c1, c2, spacer, top_btn, bottom_btn, theme_btn])
+
+    let main_col = ui.container(mosaic_layout.Style {
+        direction: .Col,
+        width: .Fr(1.0),
+        height: .Fill,
+    })
+    let header = ui.add_element(
+        mosaic_layout.Style { width: .Fill, height: .Px(56.0) },
+        mosaic_widgets.Visual.none(),
+        mosaic_widgets.INTERACTION_NONE,
+    )
+    let list_viewport = ui.add_element(
+        mosaic_layout.Style { width: .Fill, height: .Fr(1.0) },
+        mosaic_widgets.Visual { clip_children: true },
+        mosaic_widgets.INTERACTION_NONE,
+    )
+    let composer_bar = ui.add_element(
+        mosaic_layout.Style {
+            direction: .Row,
+            width: .Fill,
+            height: .Px(72.0),
+            padding: mosaic_core.Edges.xy(16.0, 14.0),
+            gap: 10.0,
+            align: .Center,
+        },
+        mosaic_widgets.Visual.none(),
+        mosaic_widgets.INTERACTION_NONE,
+    )
+    let input_box = ui.button(
+        mosaic_layout.Style { width: .Fr(1.0), height: .Px(44.0) },
+        mosaic_widgets.Visual.none(),
+    )
+    let send_btn = ui.button(
+        mosaic_layout.Style { width: .Px(92.0), height: .Px(44.0) },
+        mosaic_widgets.Visual.none(),
+    )
+    ui.set_children(composer_bar, [input_box, send_btn])
+    ui.set_children(main_col, [header, list_viewport, composer_bar])
+    ui.set_children(root, [sidebar, main_col])
+
+    ui.set_accessibility(c0, .Tab, "general")
+    ui.set_accessibility(c1, .Tab, "mosaic-blood")
+    ui.set_accessibility(c2, .Tab, "liquid-glass")
+    ui.set_accessibility(input_box, .TextInput, "Message Composer")
+    ui.set_accessibility(send_btn, .Button, "Send")
+    ui.set_accessibility(theme_btn, .Button, "Toggle Theme")
+
+    ChatUi {
+        root,
+        sidebar,
+        chan_btns: [c0, c1, c2],
+        theme_btn,
+        top_btn,
+        bottom_btn,
+        main_col,
+        header,
+        list_viewport,
+        composer_bar,
+        input_box,
+        send_btn,
+    }
+}
+
+priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
+    let args = std.os.args()
+    let n = args.len()
+    for i in 0..n {
+        if args[i] == "--frames" && i + 1 < n {
+            return std.num.parse_u64(args[i + 1]) ?? 0
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        run_chat()
+    }
+}
+
+priv fn run_chat() -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+    mosaic_text.TextSys,
+} {
+    let max_frames = parse_max_frames()
+    let rt = try {
+        mosaic_runtime.Runtime.open(
+            c"Mosaic Blood — 100k VirtualList Chat",
+            mosaic_platform.WindowConfig { width: 1220, height: 780, resizable: true },
+        )?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("chat_demo: failed to start runtime: $e")
+            return 1
+        }
+    }
+
+    let nodes = build_chat_ui(mut rt.ui)
+    let tabs = mosaic_widgets.Tabs.new(["# general", "# mosaic-blood", "# liquid-glass"], 1)
+    let sent: Vec<SentMessage> = []
+    let vlist = mosaic_widgets.VirtualList.new(INITIAL_MESSAGES, 66.0, 6.0)
+    let scroll = mosaic_widgets.ScrollState {
+        content_height: vlist.total_height(),
+        viewport_height: 600.0,
+    }
+    // Start scrolled to the very bottom (message #100,000!).
+    scroll.jump_to(scroll.max_scroll())
+
+    let composer = mosaic_widgets.EditBuffer.from_str("")
+    let composer_focused = true
+    rt.window.set_text_input(true)
+
+    loop () {
+        if !rt.running {
+            break
+        }
+        if max_frames > 0 && rt.clock.frame_count >= max_frames {
+            break
+        }
+
+        loop () {
+            let .Some(ev) = rt.poll_event() else { break }
+            match ev {
+                .PointerMove { pos } => {
+                    let _ = rt.ui.dispatch_pointer_move(nodes.root, pos)
+                    if rt.ui.is_hovered(nodes.input_box) {
+                        rt.set_cursor(.Text)
+                    } else if rt.ui.hovered_element() is .Some(_) {
+                        rt.set_cursor(.Pointer)
+                    } else {
+                        rt.set_cursor(.Default)
+                    }
+                }
+                .PointerDown { pos, button } => {
+                    let _ = rt.ui.dispatch_pointer_down(nodes.root, pos, button)
+                    let want_text = rt.ui.is_focused(nodes.input_box)
+                    if want_text != composer_focused {
+                        composer_focused = want_text
+                        rt.window.set_text_input(composer_focused)
+                    }
+                }
+                .PointerUp { pos, button } => {
+                    let out = rt.ui.dispatch_pointer_up(nodes.root, pos, button)
+                    if out.clicked is .Some(cid) {
+                        if cid == nodes.theme_btn {
+                            rt.toggle_theme()
+                        } else if cid == nodes.top_btn {
+                            scroll.target_y = 0.0
+                        } else if cid == nodes.bottom_btn {
+                            scroll.target_y = scroll.max_scroll()
+                        } else if cid == nodes.send_btn {
+                            let body = composer.to_str()
+                            if !body.is_empty() {
+                                sent.push(SentMessage { channel: tabs.active, author: "You", body })
+                                vlist.set_count(INITIAL_MESSAGES + sent.len())
+                                scroll.content_height = vlist.total_height()
+                                scroll.target_y = scroll.max_scroll()
+                                composer.clear()
+                            }
+                        } else {
+                            for i in 0..3 {
+                                if cid == nodes.chan_btns[i] {
+                                    let _ = tabs.select(i)
+                                }
+                            }
+                        }
+                    }
+                }
+                .Scroll { dx: _, dy, discrete_x: _, discrete_y: _, is_discrete } => {
+                    let step = if is_discrete { dy * 110.0 } else { dy * 28.0 }
+                    scroll.scroll_by(step)
+                }
+                .TextChar { codepoint } => {
+                    if composer_focused {
+                        composer.clear_preedit()
+                        composer.insert_char(codepoint)
+                    }
+                }
+                .TextEditing { cursor: _, length: _ } => {
+                    if composer_focused {
+                        composer.set_preedit(mosaic_platform.last_preedit() ?? "")
+                    }
+                }
+                .KeyDown { keycode, scancode: _, mods, repeat: _ } => {
+                    let ctrl = (mods & 0x00C0) != 0
+                    let shift = (mods & 0x0003) != 0
+                    if keycode == 27 {
+                        rt.running = false
+                    } else if composer_focused {
+                        if keycode == 13 {
+                            let body = composer.to_str()
+                            if !body.is_empty() {
+                                sent.push(SentMessage { channel: tabs.active, author: "You", body })
+                                vlist.set_count(INITIAL_MESSAGES + sent.len())
+                                scroll.content_height = vlist.total_height()
+                                scroll.target_y = scroll.max_scroll()
+                                composer.clear()
+                            }
+                        } else if ctrl && keycode == 97 {
+                            composer.select_all()
+                        } else if ctrl && keycode == 99 {
+                            mosaic_platform.set_clipboard(composer.selected_str())
+                        } else if ctrl && keycode == 118 {
+                            if mosaic_platform.get_clipboard() is .Some(clip) {
+                                composer.insert_str(clip)
+                            }
+                        } else if ctrl && keycode == 122 {
+                            let _ = composer.undo()
+                        } else if ctrl && keycode == 121 {
+                            let _ = composer.redo()
+                        } else if keycode == 8 {
+                            let _ = composer.backspace()
+                        } else if keycode == 127 {
+                            let _ = composer.delete_forward()
+                        } else if keycode == 1073741904 {
+                            if ctrl { composer.move_word_left() }
+                            else if shift { composer.select_left() }
+                            else { composer.move_left() }
+                        } else if keycode == 1073741903 {
+                            if ctrl { composer.move_word_right() }
+                            else if shift { composer.select_right() }
+                            else { composer.move_right() }
+                        }
+                    } else if keycode == 116 {
+                        rt.toggle_theme()
+                    }
+                }
+                _ => {}
+            }
+            continue()
+        }
+
+        if !rt.running {
+            break
+        }
+
+        let dt = rt.begin_frame()
+        let _ = tabs.step(dt)
+        let theme = rt.theme()
+        let pal = theme.palette
+        let scale = rt.metrics.scale
+
+        rt.ui.compute_layout_with_safe_area(
+            nodes.root,
+            rt.metrics.logical_size(),
+            rt.metrics.safe_area(),
+        )
+        let vp_rect = rt.ui.layout_rect(nodes.list_viewport)
+        scroll.content_height = vlist.total_height() + 24.0
+        scroll.viewport_height = vp_rect.height
+        let _ = scroll.step(dt)
+
+        // Style retained chrome with live Catppuccin theme tokens.
+        rt.ui.set_visual(nodes.sidebar, mosaic_widgets.Visual {
+            fill: .Some(.Solid(pal.mantle)),
+            strokes: [mosaic_render.Stroke { paint: .Solid(pal.border), width: 1.0, offset: -0.5, edge_mask: 2 }],
+        })
+        for i in 0..3 {
+            let active = tabs.active == i
+            rt.ui.set_visual(nodes.chan_btns[i], mosaic_widgets.Visual {
+                fill: .Some(.Solid(if active { pal.accent.with_alpha(0.22) } else { mosaic_core.COLOR_TRANSPARENT })),
+                hover_fill: .Some(.Solid(pal.surface0)),
+                radii: mosaic_render.CornerRadii.all(10.0),
+                text_padding: mosaic_core.Edges.new(10.0, 12.0, 8.0, 12.0),
+            })
+            let ch_sh = rt.text.shape(channel_name(i), mosaic_text.FontSpec.sans(14.0, if active { 700 } else { 500 }), scale, 180.0)
+            rt.ui.set_shaped_text(
+                nodes.chan_btns[i],
+                mosaic_render.TextRun { paint: .Solid(if active { pal.accent } else { pal.text }), glyphs: move ch_sh.glyphs },
+                ch_sh.size,
+            )
+        }
+
+        let top_sh = rt.text.shape("Jump to #1", mosaic_text.FontSpec.sans(13.0, 600), scale, 180.0)
+        rt.ui.set_visual(nodes.top_btn, mosaic_widgets.Visual {
+            fill: .Some(.Solid(pal.surface0)),
+            hover_fill: .Some(.Solid(pal.surface1)),
+            radii: mosaic_render.CornerRadii.all(10.0),
+            text_padding: mosaic_core.Edges.new(9.0, 12.0, 8.0, 12.0),
+        })
+        rt.ui.set_shaped_text(nodes.top_btn, mosaic_render.TextRun { paint: .Solid(pal.text), glyphs: move top_sh.glyphs }, top_sh.size)
+
+        let bot_sh = rt.text.shape("Jump to #${vlist.item_count}", mosaic_text.FontSpec.sans(13.0, 600), scale, 180.0)
+        rt.ui.set_visual(nodes.bottom_btn, mosaic_widgets.Visual {
+            fill: .Some(.Solid(pal.surface0)),
+            hover_fill: .Some(.Solid(pal.surface1)),
+            radii: mosaic_render.CornerRadii.all(10.0),
+            text_padding: mosaic_core.Edges.new(9.0, 12.0, 8.0, 12.0),
+        })
+        rt.ui.set_shaped_text(nodes.bottom_btn, mosaic_render.TextRun { paint: .Solid(pal.text), glyphs: move bot_sh.glyphs }, bot_sh.size)
+
+        let th_lbl = if rt.dark_mode { "Switch to Latte Light" } else { "Switch to Mocha Dark" }
+        let th_sh = rt.text.shape(th_lbl, mosaic_text.FontSpec.sans(13.0, 700), scale, 180.0)
+        rt.ui.set_visual(nodes.theme_btn, mosaic_widgets.Visual {
+            fill: .Some(.Solid(pal.accent)),
+            hover_fill: .Some(.Solid(pal.accent_secondary)),
+            radii: mosaic_render.CornerRadii.all(12.0),
+            text_padding: mosaic_core.Edges.new(11.0, 12.0, 8.0, 12.0),
+        })
+        rt.ui.set_shaped_text(nodes.theme_btn, mosaic_render.TextRun { paint: .Solid(pal.crust), glyphs: move th_sh.glyphs }, th_sh.size)
+
+        let (vis_start, vis_end) = vlist.visible_range(scroll.offset_y, vp_rect.height, 2)
+        let hdr_txt = "${channel_name(tabs.active)}   •   ${vlist.item_count} messages   •   Rendering rows ${vis_start + 1}..${vis_end} (${vis_end - vis_start} live)"
+        let hdr_sh = rt.text.shape(hdr_txt, mosaic_text.FontSpec.sans(15.0, 700), scale, 880.0)
+        rt.ui.set_visual(nodes.header, mosaic_widgets.Visual {
+            fill: .Some(.Solid(pal.mantle)),
+            strokes: [mosaic_render.Stroke { paint: .Solid(pal.border), width: 1.0, offset: -0.5, edge_mask: 8 }],
+            text_padding: mosaic_core.Edges.new(18.0, 20.0, 12.0, 20.0),
+        })
+        rt.ui.set_shaped_text(nodes.header, mosaic_render.TextRun { paint: .Solid(pal.text), glyphs: move hdr_sh.glyphs }, hdr_sh.size)
+
+        rt.ui.set_visual(nodes.composer_bar, mosaic_widgets.Visual {
+            backdrop: .Some(mosaic_render.BackdropFilter {
+                rect: mosaic_core.RECT_ZERO,
+                blur_sigma: 10.0,
+                tint: .Some(pal.glass_tint),
+                border: .Some(mosaic_render.Stroke { paint: .Solid(pal.border), width: 1.0, offset: -0.5, edge_mask: 4 }),
+            }),
+        })
+        rt.ui.set_visual(nodes.input_box, mosaic_widgets.Visual {
+            fill: .Some(.Solid(pal.crust)),
+            radii: mosaic_render.CornerRadii.all(12.0),
+            strokes: [mosaic_render.Stroke.inset(if composer_focused { pal.accent } else { pal.border }, if composer_focused { 1.5 } else { 1.0 })],
+            text_padding: mosaic_core.Edges.new(12.0, 14.0, 10.0, 14.0),
+        })
+        let disp = if composer.len_chars() == 0 && !composer_focused {
+            "Type a message and press Enter..."
+        } else {
+            composer.display_str(composer_focused)
+        }
+        let inp_sh = rt.text.shape(disp, mosaic_text.FontSpec.sans(14.0, 500), scale, 760.0)
+        rt.ui.set_shaped_text(
+            nodes.input_box,
+            mosaic_render.TextRun {
+                paint: .Solid(if composer.len_chars() == 0 && !composer_focused { pal.overlay0 } else { pal.text }),
+                glyphs: move inp_sh.glyphs,
+            },
+            inp_sh.size,
+        )
+
+        let send_sh = rt.text.shape("Send", mosaic_text.FontSpec.sans(14.0, 700), scale, 80.0)
+        rt.ui.set_visual(nodes.send_btn, mosaic_widgets.Visual {
+            fill: .Some(.Solid(pal.accent)),
+            hover_fill: .Some(.Solid(pal.accent_secondary)),
+            radii: mosaic_render.CornerRadii.all(12.0),
+            text_padding: mosaic_core.Edges.new(12.0, 24.0, 10.0, 26.0),
+        })
+        rt.ui.set_shaped_text(nodes.send_btn, mosaic_render.TextRun { paint: .Solid(pal.crust), glyphs: move send_sh.glyphs }, send_sh.size)
+
+        // Assemble scene: background + virtualized visible rows ONLY + chrome + scrollbar!
+        let scene = mosaic_render.Scene.new(pal.base)
+
+        // Paint ONLY the visible rows of the 100,000-message VirtualList inside viewport clip.
+        scene.push_clip(mosaic_render.ClipShape { rect: vp_rect })
+        for row in vis_start..vis_end {
+            let ry = vp_rect.y + 12.0 + vlist.row_y(row) - scroll.offset_y
+            let rh = vlist.row_height(row)
+            let card = mosaic_core.Rect.new(vp_rect.x + 18.0, ry, std.f32.max(vp_rect.width - 42.0, 120.0), rh)
+            let is_user = row >= INITIAL_MESSAGES
+            let author = if is_user {
+                sent[row - INITIAL_MESSAGES].author
+            } else {
+                author_for_row(row)
+            }
+            let body = if is_user {
+                sent[row - INITIAL_MESSAGES].body
+            } else {
+                message_body_for_row(tabs.active, row)
+            }
+            scene.push_shape(mosaic_render.Shape {
+                rect: card,
+                radii: mosaic_render.CornerRadii.all(14.0),
+                exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+                fill: .Some(.Solid(if is_user { pal.accent.with_alpha(0.16) } else { pal.surface0.with_alpha(0.62) })),
+                strokes: [mosaic_render.Stroke.inset(if is_user { pal.accent.with_alpha(0.45) } else { pal.border }, 1.0)],
+            })
+            let _ = rt.text.draw_text(
+                mut scene,
+                "$author  •  #${row + 1}",
+                mosaic_core.Point.new(card.x + 14.0, card.y + 10.0),
+                mosaic_text.FontSpec.sans(13.0, 700),
+                .Solid(if is_user { pal.accent } else { pal.accent_secondary }),
+                scale,
+                card.width - 28.0,
+            )
+            let _ = rt.text.draw_text(
+                mut scene,
+                body,
+                mosaic_core.Point.new(card.x + 14.0, card.y + 32.0),
+                mosaic_text.FontSpec.sans(14.0, 400),
+                .Solid(pal.text),
+                scale,
+                card.width - 28.0,
+            )
+        }
+        scroll.paint_scrollbar(vp_rect, pal.overlay0.with_alpha(0.65), mut scene)
+        scene.pop_clip()
+
+        // Paint retained sidebar, header, and frosted Liquid Glass composer bar.
+        rt.ui.paint(nodes.root, mut scene)
+        rt.present(mut scene)
+        continue()
+    }
+
+    mosaic_runtime.Runtime.close(move rt)
+    0
+}

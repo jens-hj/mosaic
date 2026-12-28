@@ -1,4 +1,5 @@
-/// Interactive widget models & painters: `Slider`, `Toggle` (spring-driven), `ScrollView`, and `EditBuffer`.
+/// Interactive widget models & painters: `Slider`, `Toggle` (spring-driven),
+/// `ScrollState` (with overlay scrollbar), and `EditBuffer` (selection, word jump, undo/redo, IME preedit).
 namespace mosaic_widgets
 
 /// Continuous range slider model with pointer scrub and step snapping.
@@ -60,7 +61,6 @@ pub fn Slider.paint(
     let track_x = rect.x + pad
     let track_y = cy - track_h * 0.5
 
-    // Background track.
     scene.push_shape(mosaic_render.Shape {
         rect: mosaic_core.Rect.new(track_x, track_y, track_w, track_h),
         radii: mosaic_render.CornerRadii.all(3.0),
@@ -68,7 +68,6 @@ pub fn Slider.paint(
         fill: .Some(.Solid(mosaic_core.COLOR_WHITE.with_alpha(0.16))),
     })
 
-    // Active filled segment.
     let frac = s.fraction()
     let fill_w = std.f32.max(track_w * frac, 6.0)
     scene.push_shape(mosaic_render.Shape {
@@ -78,7 +77,6 @@ pub fn Slider.paint(
         fill: .Some(.Solid(accent)),
     })
 
-    // Thumb knob.
     let thumb_r = if s.dragging { 10.5 } else if hovered { 9.5 } else { 8.5 }
     let thumb_cx = track_x + track_w * frac
     scene.push_shape(mosaic_render.Shape {
@@ -157,7 +155,7 @@ pub fn Toggle.paint(t: Toggle, rect: mosaic_core.Rect, accent: mosaic_core.Color
     })
 }
 
-/// Clamped vertical/horizontal scroll state with spring-smoothed wheel scrolling.
+/// Clamped vertical scroll state with spring-smoothed wheel scrolling and scrollbar painting.
 @derive(Copy, Eq)
 pub struct ScrollState {
     pub offset_y: f32 = 0.0
@@ -176,6 +174,13 @@ pub fn ScrollState.scroll_by(mut s: ScrollState, delta_y: f32) {
     s.target_y = std.f32.clamp(s.target_y - delta_y, 0.0, max_y)
 }
 
+pub fn ScrollState.jump_to(mut s: ScrollState, y: f32) {
+    let clamped = std.f32.clamp(y, 0.0, s.max_scroll())
+    s.target_y = clamped
+    s.offset_y = clamped
+    s.motion = mosaic_core.SpringMotion.at(clamped)
+}
+
 pub fn ScrollState.step(mut s: ScrollState, dt: f32) -> bool {
     let max_y = s.max_scroll()
     s.target_y = std.f32.clamp(s.target_y, 0.0, max_y)
@@ -190,10 +195,52 @@ pub fn ScrollState.step(mut s: ScrollState, dt: f32) -> bool {
     true
 }
 
-/// UTF-8 single-line / multi-line text editing buffer with cursor & selection.
+/// Paints a slim overlay vertical scrollbar thumb along the right edge of `viewport`.
+pub fn ScrollState.paint_scrollbar(
+    s: ScrollState,
+    viewport: mosaic_core.Rect,
+    thumb_color: mosaic_core.Color,
+    mut scene: mosaic_render.Scene,
+) {
+    let max_y = s.max_scroll()
+    if max_y <= 1.0 || s.content_height <= 1.0 || viewport.height <= 20.0 {
+        return
+    }
+    let pad = 4.0
+    let track_h = std.f32.max(viewport.height - pad * 2.0, 20.0)
+    let ratio = std.f32.clamp(s.viewport_height / s.content_height, 0.04, 1.0)
+    let thumb_h = std.f32.max(track_h * ratio, 28.0)
+    let travel = std.f32.max(track_h - thumb_h, 0.0)
+    let frac = std.f32.clamp(s.offset_y / max_y, 0.0, 1.0)
+    let thumb_w = 6.0
+    let thumb_x = viewport.max_x() - thumb_w - pad
+    let thumb_y = viewport.y + pad + travel * frac
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(thumb_x, thumb_y, thumb_w, thumb_h),
+        radii: mosaic_render.CornerRadii.all(thumb_w * 0.5),
+        exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+        fill: .Some(.Solid(thumb_color)),
+    })
+}
+
+priv struct EditSnapshot {
+    chars: Vec<u32>
+    cursor: u64
+    anchor: u64
+}
+
+priv fn is_word_char(cp: u32) -> bool {
+    (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95
+}
+
+/// UTF-8 text editing buffer with cursor, selection range, word navigation, undo/redo, and IME preedit.
 pub struct EditBuffer {
     priv chars: Vec<u32>
     pub cursor: u64 = 0
+    pub anchor: u64 = 0
+    pub preedit: str = ""
+    priv undo_stack: Vec<EditSnapshot> = []
+    priv redo_stack: Vec<EditSnapshot> = []
 }
 
 pub fn EditBuffer.from_str(s: str) -> EditBuffer {
@@ -211,16 +258,141 @@ pub fn EditBuffer.from_str(s: str) -> EditBuffer {
         continue(at + d.len)
     }
     let len = chars.len()
-    EditBuffer { chars: move chars, cursor: len }
+    EditBuffer { chars: move chars, cursor: len, anchor: len }
 }
 
 pub fn EditBuffer.len_chars(b: EditBuffer) -> u64 {
     b.chars.len()
 }
 
+pub fn EditBuffer.has_selection(b: EditBuffer) -> bool {
+    b.cursor != b.anchor
+}
+
+pub fn EditBuffer.selection_range(b: EditBuffer) -> (u64, u64) {
+    let len = b.chars.len()
+    let c = if b.cursor > len { len } else { b.cursor }
+    let a = if b.anchor > len { len } else { b.anchor }
+    if c < a { (c, a) } else { (a, c) }
+}
+
+pub fn EditBuffer.selected_str(b: EditBuffer) -> str {
+    let (lo, hi) = b.selection_range()
+    let out = ""
+    for i in lo..hi {
+        std.text.push_scalar(mut out, b.chars[i])
+    }
+    out
+}
+
+pub fn EditBuffer.select_all(mut b: EditBuffer) {
+    b.anchor = 0
+    b.cursor = b.chars.len()
+}
+
+pub fn EditBuffer.set_preedit(mut b: EditBuffer, text: str) {
+    b.preedit = text.clone()
+}
+
+pub fn EditBuffer.clear_preedit(mut b: EditBuffer) {
+    b.preedit = ""
+}
+
+priv fn EditBuffer.push_undo(mut b: EditBuffer) {
+    b.undo_stack.push(EditSnapshot {
+        chars: b.chars.clone(),
+        cursor: b.cursor,
+        anchor: b.anchor,
+    })
+    if b.undo_stack.len() > 64 {
+        let kept: Vec<EditSnapshot> = []
+        for i in 1..b.undo_stack.len() {
+            kept.push(EditSnapshot {
+                chars: b.undo_stack[i].chars.clone(),
+                cursor: b.undo_stack[i].cursor,
+                anchor: b.undo_stack[i].anchor,
+            })
+        }
+        b.undo_stack = move kept
+    }
+    b.redo_stack.clear()
+}
+
+pub fn EditBuffer.undo(mut b: EditBuffer) -> bool {
+    if b.undo_stack.is_empty() {
+        return false
+    }
+    b.redo_stack.push(EditSnapshot {
+        chars: b.chars.clone(),
+        cursor: b.cursor,
+        anchor: b.anchor,
+    })
+    let last_idx = b.undo_stack.len() - 1
+    let snap_chars = b.undo_stack[last_idx].chars.clone()
+    let snap_cur = b.undo_stack[last_idx].cursor
+    let snap_anc = b.undo_stack[last_idx].anchor
+    let _ = b.undo_stack.pop() ?? EditSnapshot { chars: [], cursor: 0, anchor: 0 }
+    b.chars = move snap_chars
+    b.cursor = snap_cur
+    b.anchor = snap_anc
+    true
+}
+
+pub fn EditBuffer.redo(mut b: EditBuffer) -> bool {
+    if b.redo_stack.is_empty() {
+        return false
+    }
+    b.undo_stack.push(EditSnapshot {
+        chars: b.chars.clone(),
+        cursor: b.cursor,
+        anchor: b.anchor,
+    })
+    let last_idx = b.redo_stack.len() - 1
+    let snap_chars = b.redo_stack[last_idx].chars.clone()
+    let snap_cur = b.redo_stack[last_idx].cursor
+    let snap_anc = b.redo_stack[last_idx].anchor
+    let _ = b.redo_stack.pop() ?? EditSnapshot { chars: [], cursor: 0, anchor: 0 }
+    b.chars = move snap_chars
+    b.cursor = snap_cur
+    b.anchor = snap_anc
+    true
+}
+
+priv fn EditBuffer.remove_range_no_undo(mut b: EditBuffer, lo: u64, hi: u64) {
+    if lo >= hi || lo >= b.chars.len() {
+        return
+    }
+    let hi_c = if hi > b.chars.len() { b.chars.len() } else { hi }
+    let next: Vec<u32> = Vec.with_capacity(b.chars.len() - (hi_c - lo))
+    for i in 0..lo {
+        next.push(b.chars[i])
+    }
+    for i in hi_c..b.chars.len() {
+        next.push(b.chars[i])
+    }
+    b.chars = move next
+    b.cursor = lo
+    b.anchor = lo
+}
+
+pub fn EditBuffer.delete_selection(mut b: EditBuffer) -> bool {
+    if !b.has_selection() {
+        return false
+    }
+    b.push_undo()
+    let (lo, hi) = b.selection_range()
+    b.remove_range_no_undo(lo, hi)
+    true
+}
+
 pub fn EditBuffer.insert_char(mut b: EditBuffer, cp: u32) {
     if cp < 32 && cp != 10 {
         return
+    }
+    b.push_undo()
+    if b.has_selection() {
+        let (lo, hi) = b.selection_range()
+        b.remove_range_no_undo(lo, hi)
     }
     let next: Vec<u32> = Vec.with_capacity(b.chars.len() + 1)
     let cur = if b.cursor > b.chars.len() { b.chars.len() } else { b.cursor }
@@ -233,58 +405,161 @@ pub fn EditBuffer.insert_char(mut b: EditBuffer, cp: u32) {
     }
     b.chars = move next
     b.cursor = cur + 1
+    b.anchor = b.cursor
 }
 
-pub fn EditBuffer.backspace(mut b: EditBuffer) -> bool {
-    if b.cursor == 0 || b.chars.is_empty() {
-        return false
+pub fn EditBuffer.insert_str(mut b: EditBuffer, text: str) {
+    if text.is_empty() {
+        return
+    }
+    b.push_undo()
+    if b.has_selection() {
+        let (lo, hi) = b.selection_range()
+        b.remove_range_no_undo(lo, hi)
+    }
+    let ins: Vec<u32> = []
+    let n = text.len()
+    loop (at: u64 = 0) {
+        if at >= n {
+            break
+        }
+        let d = std.text.decode_char_bounded(text, at, n)
+        if d.len == 0 {
+            break
+        }
+        let cp = std.text.scalar_at(text, at)
+        if cp >= 32 || cp == 10 {
+            ins.push(cp)
+        }
+        continue(at + d.len)
     }
     let cur = if b.cursor > b.chars.len() { b.chars.len() } else { b.cursor }
-    let next: Vec<u32> = Vec.with_capacity(b.chars.len() - 1)
-    for i in 0..(cur - 1) {
+    let next: Vec<u32> = Vec.with_capacity(b.chars.len() + ins.len())
+    for i in 0..cur {
         next.push(b.chars[i])
+    }
+    for cp in ins {
+        next.push(cp)
     }
     for i in cur..b.chars.len() {
         next.push(b.chars[i])
     }
     b.chars = move next
-    b.cursor = cur - 1
+    b.cursor = cur + ins.len()
+    b.anchor = b.cursor
+}
+
+pub fn EditBuffer.clear(mut b: EditBuffer) {
+    if b.chars.is_empty() {
+        return
+    }
+    b.push_undo()
+    b.chars.clear()
+    b.cursor = 0
+    b.anchor = 0
+    b.preedit = ""
+}
+
+pub fn EditBuffer.backspace(mut b: EditBuffer) -> bool {
+    if b.has_selection() {
+        return b.delete_selection()
+    }
+    if b.cursor == 0 || b.chars.is_empty() {
+        return false
+    }
+    b.push_undo()
+    let cur = if b.cursor > b.chars.len() { b.chars.len() } else { b.cursor }
+    b.remove_range_no_undo(cur - 1, cur)
     true
 }
 
 pub fn EditBuffer.delete_forward(mut b: EditBuffer) -> bool {
+    if b.has_selection() {
+        return b.delete_selection()
+    }
     if b.cursor >= b.chars.len() {
         return false
     }
-    let next: Vec<u32> = Vec.with_capacity(b.chars.len() - 1)
-    for i in 0..b.cursor {
-        next.push(b.chars[i])
-    }
-    for i in (b.cursor + 1)..b.chars.len() {
-        next.push(b.chars[i])
-    }
-    b.chars = move next
+    b.push_undo()
+    b.remove_range_no_undo(b.cursor, b.cursor + 1)
     true
 }
 
 pub fn EditBuffer.move_left(mut b: EditBuffer) {
+    if b.has_selection() {
+        let (lo, _) = b.selection_range()
+        b.cursor = lo
+        b.anchor = lo
+    } else if b.cursor > 0 {
+        b.cursor = b.cursor - 1
+        b.anchor = b.cursor
+    }
+}
+
+pub fn EditBuffer.move_right(mut b: EditBuffer) {
+    if b.has_selection() {
+        let (_, hi) = b.selection_range()
+        b.cursor = hi
+        b.anchor = hi
+    } else if b.cursor < b.chars.len() {
+        b.cursor = b.cursor + 1
+        b.anchor = b.cursor
+    }
+}
+
+pub fn EditBuffer.select_left(mut b: EditBuffer) {
     if b.cursor > 0 {
         b.cursor = b.cursor - 1
     }
 }
 
-pub fn EditBuffer.move_right(mut b: EditBuffer) {
+pub fn EditBuffer.select_right(mut b: EditBuffer) {
     if b.cursor < b.chars.len() {
         b.cursor = b.cursor + 1
     }
 }
 
+pub fn EditBuffer.move_word_left(mut b: EditBuffer) {
+    let p = b.cursor
+    loop () {
+        if p == 0 || is_word_char(b.chars[p - 1]) { break }
+        p = p - 1
+        continue()
+    }
+    loop () {
+        if p == 0 || !is_word_char(b.chars[p - 1]) { break }
+        p = p - 1
+        continue()
+    }
+    b.cursor = p
+    b.anchor = p
+}
+
+pub fn EditBuffer.move_word_right(mut b: EditBuffer) {
+    let p = b.cursor
+    let n = b.chars.len()
+    loop () {
+        if p >= n || !is_word_char(b.chars[p]) { break }
+        p = p + 1
+        continue()
+    }
+    loop () {
+        if p >= n || is_word_char(b.chars[p]) { break }
+        p = p + 1
+        continue()
+    }
+    b.cursor = p
+    b.anchor = p
+}
+
 pub fn EditBuffer.move_home(mut b: EditBuffer) {
     b.cursor = 0
+    b.anchor = 0
 }
 
 pub fn EditBuffer.move_end(mut b: EditBuffer) {
     b.cursor = b.chars.len()
+    b.anchor = b.cursor
 }
 
 pub fn EditBuffer.to_str(b: EditBuffer) -> str {
@@ -295,17 +570,27 @@ pub fn EditBuffer.to_str(b: EditBuffer) -> str {
     out
 }
 
-/// Renders text with a visible caret marker (`|`) when focused.
+/// Renders text with IME preedit and a visible caret marker (`|`) or selection brackets when focused.
 pub fn EditBuffer.display_str(b: EditBuffer, show_caret: bool) -> str {
     let out = ""
     let cur = if b.cursor > b.chars.len() { b.chars.len() } else { b.cursor }
     for i in 0..b.chars.len() {
         if show_caret && i == cur {
+            if !b.preedit.is_empty() {
+                out.push("[")
+                out.push(b.preedit)
+                out.push("]")
+            }
             out.push("|")
         }
         std.text.push_scalar(mut out, b.chars[i])
     }
     if show_caret && cur == b.chars.len() {
+        if !b.preedit.is_empty() {
+            out.push("[")
+            out.push(b.preedit)
+            out.push("]")
+        }
         out.push("|")
     }
     out

@@ -1,0 +1,432 @@
+/// Complete widget suite, keyed child reconciler, 100k-row `VirtualList`,
+/// and semantic accessibility tree projection.
+namespace mosaic_widgets
+
+/// Keyed child reconciler: preserves surviving `ElementId` instances across list updates,
+/// creates elements for newly appearing keys, and disposes removed subtrees cleanly.
+pub struct Reconciler {
+    priv keys: Vec<u64>
+    priv elements: Vec<ElementId>
+}
+
+pub fn Reconciler.new() -> Reconciler {
+    Reconciler { keys: [], elements: [] }
+}
+
+pub fn Reconciler.len(r: Reconciler) -> u64 {
+    r.keys.len()
+}
+
+pub fn Reconciler.element_for_key(r: Reconciler, key: u64) -> Option<ElementId> {
+    for i in 0..r.keys.len() {
+        if r.keys[i] == key {
+            return .Some(r.elements[i])
+        }
+    }
+    .None
+}
+
+/// Reconciles `parent`'s children against `next_keys`, returning the ordered `ElementId` list.
+/// Newly inserted keys receive elements created with `default_style`, `default_visual`, and `interaction`.
+pub fn Reconciler.reconcile(
+    mut r: Reconciler,
+    mut ui: UiTree,
+    parent: ElementId,
+    next_keys: Vec<u64>,
+    default_style: mosaic_layout.Style,
+    default_visual: Visual,
+    interaction: Interaction,
+) -> Vec<ElementId> {
+    let old_keys = std.mem.take(mut r.keys)
+    let old_elems = std.mem.take(mut r.elements)
+    let kept_flags: Vec<bool> = Vec.filled(old_keys.len(), false)
+
+    let new_keys: Vec<u64> = Vec.with_capacity(next_keys.len())
+    let new_elems: Vec<ElementId> = Vec.with_capacity(next_keys.len())
+
+    for k in next_keys {
+        let reused: Option<ElementId> = .None
+        for j in 0..old_keys.len() {
+            if !kept_flags[j] && old_keys[j] == k && ui.alive(old_elems[j]) {
+                kept_flags[j] = true
+                reused = .Some(old_elems[j])
+                break
+            }
+        }
+        let elem = match reused {
+            .Some(id) => id,
+            .None => ui.add_element(default_style.clone(), default_visual.clone(), interaction),
+        }
+        new_keys.push(k)
+        new_elems.push(elem)
+    }
+
+    // Dispose elements whose keys disappeared.
+    for j in 0..old_elems.len() {
+        if !kept_flags[j] {
+            ui.remove_element(old_elems[j])
+        }
+    }
+
+    let ordered = new_elems.clone()
+    ui.set_children(parent, move new_elems)
+    r.keys = move new_keys
+    r.elements = ordered.clone()
+    ordered
+}
+
+/// High-scale virtualized list (`O(visible)` rendering for 100,000+ rows).
+/// Supports uniform default row height plus optional per-row measured height overrides.
+pub struct VirtualList {
+    pub item_count: u64 = 0
+    pub default_row_height: f32 = 44.0
+    pub gap: f32 = 0.0
+    priv overrides: Map<u64, f32>
+    priv override_delta_sum: f32 = 0.0
+}
+
+pub fn VirtualList.new(item_count: u64, default_row_height: f32, gap: f32) -> VirtualList {
+    VirtualList {
+        item_count,
+        default_row_height: std.f32.max(default_row_height, 1.0),
+        gap: std.f32.max(gap, 0.0),
+        overrides: Map.new(),
+        override_delta_sum: 0.0,
+    }
+}
+
+pub fn VirtualList.set_count(mut vl: VirtualList, count: u64) {
+    vl.item_count = count
+}
+
+pub fn VirtualList.row_height(vl: VirtualList, index: u64) -> f32 {
+    match vl.overrides.lookup(index) {
+        .Some(h) => h,
+        .None => vl.default_row_height,
+    }
+}
+
+pub fn VirtualList.set_measured_height(mut vl: VirtualList, index: u64, height: f32) {
+    let clamped = std.f32.max(height, 1.0)
+    let prev = vl.row_height(index)
+    if std.f32.abs(clamped - prev) <= 0.1 {
+        return
+    }
+    vl.override_delta_sum = vl.override_delta_sum + (clamped - prev)
+    vl.overrides.insert(index, clamped)
+}
+
+pub fn VirtualList.total_height(vl: VirtualList) -> f32 {
+    if vl.item_count == 0 {
+        return 0.0
+    }
+    let gaps = (vl.item_count - 1).to_f32() * vl.gap
+    let base = vl.item_count.to_f32() * vl.default_row_height + gaps
+    std.f32.max(base + vl.override_delta_sum, 0.0)
+}
+
+/// Returns the y-offset of row `index` in `O(1)` when uniform, or `O(#overrides)` when sparse overrides exist.
+pub fn VirtualList.row_y(vl: VirtualList, index: u64) -> f32 {
+    let stride = vl.default_row_height + vl.gap
+    let base = index.to_f32() * stride
+    if vl.overrides.len() == 0 {
+        return base
+    }
+    let delta = 0.0
+    for k in vl.overrides.keys_view() {
+        if k < index {
+            let h = vl.overrides.lookup(k) ?? vl.default_row_height
+            delta = delta + (h - vl.default_row_height)
+        }
+    }
+    std.f32.max(base + delta, 0.0)
+}
+
+/// Computes the half-open `[start, end)` row range visible inside `[scroll_y, scroll_y + viewport_h]`,
+/// padded by `overscan` rows on each side. Runs in `O(1)` for uniform lists and `O(visible)` overall.
+pub fn VirtualList.visible_range(
+    vl: VirtualList,
+    scroll_y: f32,
+    viewport_h: f32,
+    overscan: u64,
+) -> (u64, u64) {
+    if vl.item_count == 0 || viewport_h <= 0.0 {
+        return (0, 0)
+    }
+    let stride = std.f32.max(vl.default_row_height + vl.gap, 1.0)
+    let est_start = std.f32.floor(std.f32.max(scroll_y, 0.0) / stride).to_u64()
+    let clamped_start = std.num.min(est_start, vl.item_count - 1)
+    let start = if clamped_start > overscan { clamped_start - overscan } else { 0 }
+
+    let end_y = scroll_y + viewport_h
+    let y = vl.row_y(start)
+    let idx = start
+    loop () {
+        if idx >= vl.item_count {
+            break
+        }
+        if y > end_y {
+            break
+        }
+        y = y + vl.row_height(idx) + vl.gap
+        idx = idx + 1
+        continue()
+    }
+    let end = std.num.min(idx + overscan, vl.item_count)
+    (start, end)
+}
+
+/// Checkbox widget model & painter.
+@derive(Copy, Eq)
+pub struct Checkbox {
+    pub checked: bool = false
+}
+
+pub fn Checkbox.new(initial: bool) -> Checkbox {
+    Checkbox { checked: initial }
+}
+
+pub fn Checkbox.toggle(mut c: Checkbox) {
+    c.checked = !c.checked
+}
+
+pub fn Checkbox.paint(
+    c: Checkbox,
+    rect: mosaic_core.Rect,
+    accent: mosaic_core.Color,
+    border: mosaic_core.Color,
+    mut scene: mosaic_render.Scene,
+) {
+    let box_sz = std.f32.min(rect.width, rect.height)
+    let bx = rect.x + (rect.width - box_sz) * 0.5
+    let by = rect.y + (rect.height - box_sz) * 0.5
+    let box_rect = mosaic_core.Rect.new(bx, by, box_sz, box_sz)
+    scene.push_shape(mosaic_render.Shape {
+        rect: box_rect,
+        radii: mosaic_render.CornerRadii.all(6.0),
+        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+        fill: .Some(.Solid(if c.checked { accent } else { mosaic_core.COLOR_TRANSPARENT })),
+        strokes: [mosaic_render.Stroke.inset(if c.checked { accent } else { border }, 1.5)],
+    })
+    if c.checked {
+        scene.push_shape(mosaic_render.Shape {
+            rect: box_rect,
+            geometry: .Path {
+                points: [
+                    mosaic_core.Point.new(-box_sz * 0.24, 0.0),
+                    mosaic_core.Point.new(-box_sz * 0.05, box_sz * 0.20),
+                    mosaic_core.Point.new(box_sz * 0.26, -box_sz * 0.20),
+                ],
+                closed: false,
+                cap: .Round,
+                join: .Round,
+                miter_limit: 4.0,
+            },
+            strokes: [mosaic_render.Stroke.solid(mosaic_core.COLOR_WHITE, 2.2)],
+        })
+    }
+}
+
+/// Mutually exclusive radio selection group.
+@derive(Copy, Eq)
+pub struct RadioGroup {
+    pub count: u64
+    pub selected: u64 = 0
+}
+
+pub fn RadioGroup.new(count: u64, selected: u64) -> RadioGroup {
+    let sel = if count == 0 { 0 } else { std.num.min(selected, count - 1) }
+    RadioGroup { count, selected: sel }
+}
+
+pub fn RadioGroup.select(mut r: RadioGroup, index: u64) -> bool {
+    if index >= r.count || index == r.selected {
+        return false
+    }
+    r.selected = index
+    true
+}
+
+pub fn RadioGroup.paint_item(
+    r: RadioGroup,
+    index: u64,
+    rect: mosaic_core.Rect,
+    accent: mosaic_core.Color,
+    border: mosaic_core.Color,
+    mut scene: mosaic_render.Scene,
+) {
+    let d = std.f32.min(rect.width, rect.height)
+    let cx = rect.x + rect.width * 0.5
+    let cy = rect.y + rect.height * 0.5
+    let selected = index == r.selected
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.from_center_half(mosaic_core.Point.new(cx, cy), d * 0.5, d * 0.5),
+        geometry: .Ellipse {},
+        strokes: [mosaic_render.Stroke.inset(if selected { accent } else { border }, 2.0)],
+    })
+    if selected {
+        scene.push_shape(mosaic_render.Shape {
+            rect: mosaic_core.Rect.from_center_half(mosaic_core.Point.new(cx, cy), d * 0.26, d * 0.26),
+            geometry: .Ellipse {},
+            fill: .Some(.Solid(accent)),
+        })
+    }
+}
+
+/// Animated linear progress indicator (`0.0..=1.0`).
+@derive(Copy, Eq)
+pub struct ProgressBar {
+    pub value: f32 = 0.0
+    pub motion: mosaic_core.SpringMotion = mosaic_core.SpringMotion { value: 0.0, velocity: 0.0 }
+}
+
+pub fn ProgressBar.new(initial: f32) -> ProgressBar {
+    let v = std.f32.clamp(initial, 0.0, 1.0)
+    ProgressBar { value: v, motion: mosaic_core.SpringMotion.at(v) }
+}
+
+pub fn ProgressBar.set(mut p: ProgressBar, v: f32) {
+    p.value = std.f32.clamp(v, 0.0, 1.0)
+}
+
+pub fn ProgressBar.step(mut p: ProgressBar, dt: f32) -> bool {
+    if p.motion.settled(p.value, 0.001) {
+        p.motion.value = p.value
+        p.motion.velocity = 0.0
+        return false
+    }
+    p.motion.step(mosaic_core.Spring.smooth(), p.value, dt)
+    true
+}
+
+pub fn ProgressBar.paint(
+    p: ProgressBar,
+    rect: mosaic_core.Rect,
+    track: mosaic_core.Color,
+    fill: mosaic_core.Color,
+    mut scene: mosaic_render.Scene,
+) {
+    let r = rect.height * 0.5
+    scene.push_shape(mosaic_render.Shape {
+        rect,
+        radii: mosaic_render.CornerRadii.all(r),
+        exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+        fill: .Some(.Solid(track)),
+    })
+    let frac = std.f32.clamp(p.motion.value, 0.0, 1.0)
+    let w = rect.width * frac
+    if w > 0.5 {
+        scene.push_shape(mosaic_render.Shape {
+            rect: mosaic_core.Rect.new(rect.x, rect.y, w, rect.height),
+            radii: mosaic_render.CornerRadii.all(r),
+            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            fill: .Some(.Solid(fill)),
+        })
+    }
+}
+
+/// Tab bar state with spring-animated active indicator pill.
+pub struct Tabs {
+    pub labels: Vec<str>
+    pub active: u64 = 0
+    pub indicator: mosaic_core.SpringMotion = mosaic_core.SpringMotion { value: 0.0, velocity: 0.0 }
+}
+
+pub fn Tabs.new(move labels: Vec<str>, active: u64) -> Tabs {
+    let idx = if labels.is_empty() { 0 } else { std.num.min(active, labels.len() - 1) }
+    Tabs {
+        labels: move labels,
+        active: idx,
+        indicator: mosaic_core.SpringMotion.at(idx.to_f32()),
+    }
+}
+
+pub fn Tabs.select(mut t: Tabs, index: u64) -> bool {
+    if index >= t.labels.len() || index == t.active {
+        return false
+    }
+    t.active = index
+    true
+}
+
+pub fn Tabs.step(mut t: Tabs, dt: f32) -> bool {
+    let target = t.active.to_f32()
+    if t.indicator.settled(target, 0.002) {
+        t.indicator.value = target
+        t.indicator.velocity = 0.0
+        return false
+    }
+    t.indicator.step(mosaic_core.Spring.snappy(), target, dt)
+    true
+}
+
+/// Modal / Popover visibility + spring opacity state with strict hit-testing gating.
+@derive(Copy, Eq)
+pub struct ModalState {
+    pub open: bool = false
+    pub opacity: mosaic_core.SpringMotion = mosaic_core.SpringMotion { value: 0.0, velocity: 0.0 }
+}
+
+pub fn ModalState.closed() -> ModalState {
+    ModalState { open: false, opacity: mosaic_core.SpringMotion.at(0.0) }
+}
+
+pub fn ModalState.set_open(mut m: ModalState, open: bool) {
+    m.open = open
+}
+
+pub fn ModalState.step(mut m: ModalState, dt: f32) -> bool {
+    let target = if m.open { 1.0 } else { 0.0 }
+    if m.opacity.settled(target, 0.002) {
+        m.opacity.value = target
+        m.opacity.velocity = 0.0
+        return false
+    }
+    m.opacity.step(mosaic_core.Spring.snappy(), target, dt)
+    true
+}
+
+/// Synchronizes a retained modal backdrop element's visibility & `hit_testable` state
+/// so closed modals never swallow pointer clicks.
+pub fn ModalState.sync_element(m: ModalState, mut ui: UiTree, backdrop_id: ElementId) {
+    let visible = m.open || m.opacity.value > 0.01
+    ui.set_visible(backdrop_id, visible)
+    ui.set_hit_testable(backdrop_id, m.open)
+}
+
+/// Semantic accessibility roles matching AccessKit / platform screen readers.
+@derive(Copy, Eq)
+pub enum AccessibilityRole {
+    None
+    Window
+    Group
+    Button
+    Text
+    TextInput
+    Checkbox
+    RadioButton
+    Slider
+    Switch
+    List
+    ListItem
+    Tab
+    Dialog
+}
+
+/// Flattened semantic accessibility node exported from `UiTree`.
+@derive(Eq)
+pub struct AccessibilityNode {
+    pub id: ElementId
+    pub role: AccessibilityRole
+    pub label: str
+    pub bounds: mosaic_core.Rect
+    pub focused: bool
+    pub children: Vec<ElementId>
+}
+
+/// Semantic accessibility tree snapshot for assistive technologies (`accesskit_c`).
+pub struct AccessibilityTree {
+    pub root: ElementId
+    pub focused: Option<ElementId>
+    pub nodes: Vec<AccessibilityNode>
+}

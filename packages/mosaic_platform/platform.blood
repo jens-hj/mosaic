@@ -20,6 +20,34 @@ pub enum SystemTheme {
     Dark
 }
 
+/// Standard OS mouse cursor shapes.
+@derive(Copy, Eq)
+pub enum CursorKind {
+    Default
+    Pointer
+    Text
+    Grab
+    Grabbing
+    ResizeEW
+    ResizeNS
+    Crosshair
+    NotAllowed
+}
+
+pub fn CursorKind.code(c: CursorKind) -> u32 {
+    match c {
+        .Default => 0,
+        .Pointer => 1,
+        .Text => 2,
+        .Grab => 3,
+        .Grabbing => 4,
+        .ResizeEW => 5,
+        .ResizeNS => 6,
+        .Crosshair => 7,
+        .NotAllowed => 8,
+    }
+}
+
 /// Native surface handle passed to `mosaic_render_wgpu`.
 @repr(C)
 @derive(Copy, Eq)
@@ -113,6 +141,12 @@ pub enum Event {
     FocusChanged { focused: bool }
     RedrawRequested
     TextChar { codepoint: u32 }
+    /// IME composition updated; call `last_preedit()` to read the UTF-8 composition text.
+    TextEditing { cursor: u32, length: u32 }
+    /// Multi-touch finger events (`nx`, `ny` normalized `0..1`).
+    TouchDown { finger_id: u32, nx: f32, ny: f32, pressure: f32 }
+    TouchMove { finger_id: u32, nx: f32, ny: f32, pressure: f32 }
+    TouchUp { finger_id: u32, nx: f32, ny: f32, pressure: f32 }
 }
 
 /// Errors returned by window/surface creation.
@@ -137,8 +171,20 @@ pub extern service PlatformSys {
     fn window_destroy(win: u64) = "mosaic_window_destroy"
     fn window_set_title(win: u64, title: std.ffi.CStr) = "mosaic_window_set_title"
     fn window_set_text_input(win: u64, enabled: i32) = "mosaic_window_set_text_input"
+    fn window_set_text_input_area(
+        win: u64,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        cursor: i32,
+    ) = "mosaic_window_set_text_input_area"
+    fn window_set_cursor(win: u64, cursor_kind: u32) = "mosaic_window_set_cursor"
     fn window_surface(win: u64, mut out: SurfaceHandle) -> i32 = "mosaic_window_surface"
     fn window_metrics(win: u64, mut out: WindowMetrics) = "mosaic_window_metrics"
+    fn clipboard_set(utf8: std.ffi.CStr) = "mosaic_clipboard_set"
+    fn clipboard_get(@ptr mut buf: [u8], cap: u32) -> u32 = "mosaic_clipboard_get"
+    fn last_preedit(@ptr mut buf: [u8], cap: u32) -> u32 = "mosaic_platform_last_preedit"
     fn poll_event(mut out: RawEvent) -> i32 = "mosaic_platform_poll_event"
     fn wait_event(timeout_ms: i32, mut out: RawEvent) -> i32 = "mosaic_platform_wait_event"
     fn now_ns() -> u64 = "mosaic_platform_now_ns"
@@ -177,6 +223,21 @@ pub fn Window.set_text_input(w: Window, enabled: bool) needs { PlatformSys } {
     PlatformSys.window_set_text_input(w.raw, if enabled { 1 } else { 0 })
 }
 
+pub fn Window.set_text_input_area(w: Window, rect: mosaic_core.Rect, cursor_x: f32) needs { PlatformSys } {
+    PlatformSys.window_set_text_input_area(
+        w.raw,
+        rect.x.to_i32(),
+        rect.y.to_i32(),
+        rect.width.to_i32(),
+        rect.height.to_i32(),
+        cursor_x.to_i32(),
+    )
+}
+
+pub fn Window.set_cursor(w: Window, cursor: CursorKind) needs { PlatformSys } {
+    PlatformSys.window_set_cursor(w.raw, cursor.code())
+}
+
 pub fn Window.metrics(w: Window) -> WindowMetrics needs { PlatformSys } {
     let out = WindowMetrics {}
     PlatformSys.window_metrics(w.raw, mut out)
@@ -190,6 +251,44 @@ pub fn Window.surface(w: Window) -> SurfaceHandle needs { PlatformSys } fails { 
         fail .SurfaceUnavailable
     }
     out
+}
+
+/// Writes UTF-8 text into the system clipboard.
+pub fn set_clipboard(text: str) needs { PlatformSys } {
+    provide { std.mem.Arena } {
+        let cstr = try { std.ffi.CStr.from_str(text)? } catch {
+            std.Malformed { .. } => c""
+        }
+        PlatformSys.clipboard_set(cstr)
+    }
+}
+
+/// Reads UTF-8 text from the system clipboard, or `.None` if empty or invalid UTF-8.
+pub fn get_clipboard() -> Option<str> needs { PlatformSys } {
+    let empty: Vec<u8> = []
+    let len = PlatformSys.clipboard_get(mut empty.items.slice_mut(0, 0), 0)
+    if len == 0 {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled(len.to_u64(), 0u8)
+    let cap = buf.len().to_u32()
+    let got = PlatformSys.clipboard_get(mut buf.items.slice_mut(0, buf.len()), cap)
+    let n = std.num.min(got.to_u64(), buf.len())
+    (try std.text.from_utf8_slice(buf.view_of()[0..n])).ok()
+}
+
+/// Reads the UTF-8 IME composition string from the most recent `Event.TextEditing`.
+pub fn last_preedit() -> Option<str> needs { PlatformSys } {
+    let empty: Vec<u8> = []
+    let len = PlatformSys.last_preedit(mut empty.items.slice_mut(0, 0), 0)
+    if len == 0 {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled(len.to_u64(), 0u8)
+    let cap = buf.len().to_u32()
+    let got = PlatformSys.last_preedit(mut buf.items.slice_mut(0, buf.len()), cap)
+    let n = std.num.min(got.to_u64(), buf.len())
+    (try std.text.from_utf8_slice(buf.view_of()[0..n])).ok()
 }
 
 priv fn decode_event(raw: RawEvent) -> Option<Event> {
@@ -228,6 +327,10 @@ priv fn decode_event(raw: RawEvent) -> Option<Event> {
         10 => .Some(.FocusChanged { focused: raw.u0 != 0 }),
         11 => .Some(.RedrawRequested),
         12 => .Some(.TextChar { codepoint: raw.u0 }),
+        13 => .Some(.TextEditing { cursor: raw.u0, length: raw.u1 }),
+        14 => .Some(.TouchDown { finger_id: raw.u0, nx: raw.a, ny: raw.b, pressure: raw.c }),
+        15 => .Some(.TouchMove { finger_id: raw.u0, nx: raw.a, ny: raw.b, pressure: raw.c }),
+        16 => .Some(.TouchUp { finger_id: raw.u0, nx: raw.a, ny: raw.b, pressure: raw.c }),
         _ => .None,
     }
 }
@@ -252,9 +355,11 @@ pub fn now_ns() -> u64 needs { PlatformSys } {
     PlatformSys.now_ns()
 }
 
-test "surface handle kind decoding" {
+test "surface handle kind and cursor code decoding" {
     let wl = SurfaceHandle { kind: 1, pad: 0, handle_a: 10, handle_b: 20 }
     assert wl.surface_kind() is .Wayland
     let ml = SurfaceHandle { kind: 3, pad: 0, handle_a: 30, handle_b: 0 }
     assert ml.surface_kind() is .Metal
+    assert CursorKind.Pointer.code() == 1
+    assert CursorKind.Text.code() == 2
 }

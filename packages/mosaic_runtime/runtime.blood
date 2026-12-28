@@ -1,0 +1,203 @@
+/// Unified Mosaic desktop/mobile runtime (`Runtime`):
+/// owns the native window, `wgpu-native` v29 renderer, HarfBuzz/FreeType text engine,
+/// retained `UiTree`, live Catppuccin `Theme` cross-fader, cursor cache, clipboard, and frame clock.
+namespace mosaic_runtime
+
+/// Errors that can occur while booting `Runtime`.
+@derive(Copy, Eq, Show)
+pub enum RuntimeError {
+    Platform(mosaic_platform.PlatformError)
+    Renderer(mosaic_render_wgpu.RenderError)
+    Text(mosaic_text.TextError)
+}
+
+/// Frame timing snapshot updated each `Runtime.begin_frame()`.
+@derive(Copy, Eq)
+pub struct FrameClock {
+    pub dt: f32 = 0.016
+    pub elapsed_s: f32 = 0.0
+    pub frame_count: u64 = 0
+}
+
+/// Complete live Mosaic application host. Must be shut down with `Runtime.close(move r)`.
+pub linear struct Runtime {
+    pub window: mosaic_platform.Window
+    pub renderer: mosaic_render_wgpu.WgpuRenderer
+    pub text: mosaic_text.TextEngine
+    pub ui: mosaic_widgets.UiTree
+    pub metrics: mosaic_platform.WindowMetrics
+    pub clock: FrameClock
+    pub running: bool
+    pub dark_mode: bool
+    pub theme_blend: mosaic_core.AnimatedF32
+    priv current_cursor: mosaic_platform.CursorKind
+    priv start_ns: u64
+    priv prev_ns: u64
+}
+
+/// Opens a native window, initializes `wgpu-native` v29 + HarfBuzz/FreeType + `UiTree`,
+/// and synchronizes initial theme and HiDPI metrics.
+pub fn Runtime.open(
+    title: std.ffi.CStr,
+    cfg: mosaic_platform.WindowConfig,
+) -> Runtime needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+    mosaic_text.TextSys,
+} fails { RuntimeError } {
+    let window = try { mosaic_platform.Window.open(title, cfg)? } catch {
+        e => fail .Platform(e)
+    }
+    let metrics = window.metrics()
+    let surface = try { window.surface()? } catch {
+        e => {
+            mosaic_platform.Window.close(move window)
+            fail .Platform(e)
+        }
+    }
+    let renderer = try {
+        mosaic_render_wgpu.WgpuRenderer.for_surface(
+            surface,
+            metrics.physical_width,
+            metrics.physical_height,
+        )?
+    } catch {
+        e => {
+            mosaic_platform.Window.close(move window)
+            fail .Renderer(e)
+        }
+    }
+    let text = try { mosaic_text.TextEngine.new()? } catch {
+        e => {
+            mosaic_render_wgpu.WgpuRenderer.close(move renderer)
+            mosaic_platform.Window.close(move window)
+            fail .Text(e)
+        }
+    }
+
+    let dark_mode = match metrics.system_theme() {
+        .Light => false,
+        _ => true,
+    }
+    let now = mosaic_platform.now_ns()
+    Runtime {
+        window: move window,
+        renderer: move renderer,
+        text: move text,
+        ui: mosaic_widgets.UiTree.new(),
+        metrics,
+        clock: FrameClock {},
+        running: true,
+        dark_mode,
+        theme_blend: mosaic_core.AnimatedF32.at(if dark_mode { 0.0 } else { 1.0 }),
+        current_cursor: .Default,
+        start_ns: now,
+        prev_ns: now,
+    }
+}
+
+/// Gracefully releases text, GPU renderer, and native window in reverse initialization order.
+pub fn Runtime.close(move r: Runtime) needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+    mosaic_text.TextSys,
+} {
+    let Runtime {
+        window,
+        renderer,
+        text,
+        ui: _,
+        metrics: _,
+        clock: _,
+        running: _,
+        dark_mode: _,
+        theme_blend: _,
+        current_cursor: _,
+        start_ns: _,
+        prev_ns: _,
+    } = r
+    mosaic_text.TextEngine.close(move text)
+    mosaic_render_wgpu.WgpuRenderer.close(move renderer)
+    mosaic_platform.Window.close(move window)
+}
+
+/// Returns the active smoothly cross-faded Catppuccin `Theme` (Mocha dark <-> Latte light).
+pub fn Runtime.theme(r: Runtime) -> mosaic_core.Theme {
+    let t = std.f32.clamp(r.theme_blend.current, 0.0, 1.0)
+    if t <= 0.001 {
+        mosaic_core.Theme.dark()
+    } else if t >= 0.999 {
+        mosaic_core.Theme.light()
+    } else {
+        mosaic_core.Theme.mix(mosaic_core.Theme.dark(), mosaic_core.Theme.light(), t)
+    }
+}
+
+/// Smoothly transitions between dark (Mocha) and light (Latte) theme over 260ms in Oklab space.
+pub fn Runtime.set_dark_mode(mut r: Runtime, dark: bool) {
+    r.dark_mode = dark
+    let target = if dark { 0.0 } else { 1.0 }
+    r.theme_blend.set_target(target, mosaic_core.Transition.timed(0.26, .EaseInOut))
+}
+
+pub fn Runtime.toggle_theme(mut r: Runtime) {
+    r.set_dark_mode(!r.dark_mode)
+}
+
+/// Updates the OS mouse cursor only when the requested shape actually changes.
+pub fn Runtime.set_cursor(mut r: Runtime, cursor: mosaic_platform.CursorKind) needs { mosaic_platform.PlatformSys } {
+    if r.current_cursor != cursor {
+        r.current_cursor = cursor
+        r.window.set_cursor(cursor)
+    }
+}
+
+/// Polls the next platform event and handles automatic window resize, quit, and system theme sync.
+pub fn Runtime.poll_event(mut r: Runtime) -> Option<mosaic_platform.Event> needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+} {
+    let ev = mosaic_platform.poll_event()
+    if ev is .Some(e) {
+        match e {
+            .Quit => { r.running = false }
+            .Resized { logical, physical_width, physical_height, scale } => {
+                r.metrics.logical_width = logical.width
+                r.metrics.logical_height = logical.height
+                r.metrics.physical_width = physical_width
+                r.metrics.physical_height = physical_height
+                r.metrics.scale = scale
+                r.renderer.resize(physical_width, physical_height)
+            }
+            .ThemeChanged { theme } => {
+                match theme {
+                    .Light => r.set_dark_mode(false),
+                    .Dark => r.set_dark_mode(true),
+                    .Unknown => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    ev
+}
+
+/// Steps the frame clock and built-in theme transition, returning `dt` in seconds.
+pub fn Runtime.begin_frame(mut r: Runtime) -> f32 needs { mosaic_platform.PlatformSys } {
+    let now = mosaic_platform.now_ns()
+    let dt = std.f32.clamp(((now - r.prev_ns).to_f64() / 1_000_000_000.0).to_f32(), 0.001, 0.05)
+    r.prev_ns = now
+    r.clock.dt = dt
+    r.clock.elapsed_s = ((now - r.start_ns).to_f64() / 1_000_000_000.0).to_f32()
+    let _ = r.theme_blend.step(dt)
+    dt
+}
+
+/// Flushes pending glyph atlas uploads and presents `scene` to the window surface.
+pub fn Runtime.present(mut r: Runtime, mut scene: mosaic_render.Scene) needs {
+    mosaic_render_wgpu.WgpuSys,
+} {
+    r.text.flush_uploads(mut scene)
+    let _ = r.renderer.render_surface(scene, r.metrics.logical_size(), r.metrics.scale)
+    r.clock.frame_count = r.clock.frame_count + 1
+}

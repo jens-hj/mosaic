@@ -8,6 +8,8 @@
 #include <SDL3/SDL_metal.h>
 #endif
 
+#define MOSAIC_CURSOR_COUNT 9
+
 typedef struct MosaicWindowSlot {
     SDL_Window *window;
 #ifdef __APPLE__
@@ -16,12 +18,38 @@ typedef struct MosaicWindowSlot {
 } MosaicWindowSlot;
 
 static int g_sdl_refcount = 0;
+static SDL_Cursor *g_cursors[MOSAIC_CURSOR_COUNT] = {0};
+static char g_last_preedit[512] = {0};
+static uint32_t g_last_preedit_len = 0;
 
 static uint32_t translate_theme(SDL_SystemTheme t) {
     switch (t) {
         case SDL_SYSTEM_THEME_LIGHT: return MOSAIC_THEME_LIGHT;
         case SDL_SYSTEM_THEME_DARK: return MOSAIC_THEME_DARK;
         default: return MOSAIC_THEME_UNKNOWN;
+    }
+}
+
+static SDL_SystemCursor sdl_cursor_for(uint32_t kind) {
+    switch (kind) {
+        case MOSAIC_CURSOR_POINTER: return SDL_SYSTEM_CURSOR_POINTER;
+        case MOSAIC_CURSOR_TEXT: return SDL_SYSTEM_CURSOR_TEXT;
+        case MOSAIC_CURSOR_GRAB: return SDL_SYSTEM_CURSOR_MOVE;
+        case MOSAIC_CURSOR_GRABBING: return SDL_SYSTEM_CURSOR_MOVE;
+        case MOSAIC_CURSOR_RESIZE_EW: return SDL_SYSTEM_CURSOR_EW_RESIZE;
+        case MOSAIC_CURSOR_RESIZE_NS: return SDL_SYSTEM_CURSOR_NS_RESIZE;
+        case MOSAIC_CURSOR_CROSSHAIR: return SDL_SYSTEM_CURSOR_CROSSHAIR;
+        case MOSAIC_CURSOR_NOT_ALLOWED: return SDL_SYSTEM_CURSOR_NOT_ALLOWED;
+        default: return SDL_SYSTEM_CURSOR_DEFAULT;
+    }
+}
+
+static void destroy_cached_cursors(void) {
+    for (int i = 0; i < MOSAIC_CURSOR_COUNT; i++) {
+        if (g_cursors[i]) {
+            SDL_DestroyCursor(g_cursors[i]);
+            g_cursors[i] = NULL;
+        }
     }
 }
 
@@ -91,6 +119,7 @@ void mosaic_window_destroy(uint64_t handle) {
     if (g_sdl_refcount > 0) {
         g_sdl_refcount--;
         if (g_sdl_refcount == 0) {
+            destroy_cached_cursors();
             SDL_Quit();
         }
     }
@@ -119,6 +148,60 @@ void mosaic_window_set_text_input(uint64_t handle, int32_t enabled) {
     } else {
         SDL_StopTextInput(slot->window);
     }
+}
+
+void mosaic_window_set_text_input_area(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t h, int32_t cursor) {
+    if (handle == 0) {
+        return;
+    }
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    if (!slot->window) {
+        return;
+    }
+    SDL_Rect r = {x, y, w > 0 ? w : 1, h > 0 ? h : 1};
+    SDL_SetTextInputArea(slot->window, &r, cursor);
+}
+
+void mosaic_window_set_cursor(uint64_t handle, uint32_t cursor_kind) {
+    (void)handle;
+    if (cursor_kind >= MOSAIC_CURSOR_COUNT) {
+        cursor_kind = MOSAIC_CURSOR_DEFAULT;
+    }
+    if (!g_cursors[cursor_kind]) {
+        g_cursors[cursor_kind] = SDL_CreateSystemCursor(sdl_cursor_for(cursor_kind));
+    }
+    if (g_cursors[cursor_kind]) {
+        SDL_SetCursor(g_cursors[cursor_kind]);
+    }
+}
+
+void mosaic_clipboard_set(const char *utf8) {
+    SDL_SetClipboardText(utf8 ? utf8 : "");
+}
+
+uint32_t mosaic_clipboard_get(uint8_t *buf, uint32_t cap) {
+    if (!SDL_HasClipboardText()) {
+        return 0;
+    }
+    char *txt = SDL_GetClipboardText();
+    if (!txt) {
+        return 0;
+    }
+    size_t len = strlen(txt);
+    if (buf && cap > 0 && len > 0) {
+        size_t copy_n = len < (size_t)cap ? len : (size_t)cap;
+        memcpy(buf, txt, copy_n);
+    }
+    SDL_free(txt);
+    return (uint32_t)len;
+}
+
+uint32_t mosaic_platform_last_preedit(uint8_t *buf, uint32_t cap) {
+    if (buf && cap > 0 && g_last_preedit_len > 0) {
+        uint32_t n = g_last_preedit_len < cap ? g_last_preedit_len : cap;
+        memcpy(buf, g_last_preedit, n);
+    }
+    return g_last_preedit_len;
 }
 
 int32_t mosaic_window_surface(uint64_t handle, MosaicSurfaceHandle *out) {
@@ -338,6 +421,32 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
                 return 1;
             }
             return 0;
+
+        case SDL_EVENT_TEXT_EDITING: {
+            const char *txt = ev->edit.text ? ev->edit.text : "";
+            size_t len = strlen(txt);
+            if (len >= sizeof(g_last_preedit)) len = sizeof(g_last_preedit) - 1;
+            memcpy(g_last_preedit, txt, len);
+            g_last_preedit[len] = '\0';
+            g_last_preedit_len = (uint32_t)len;
+            out->kind = MOSAIC_EVENT_TEXT_EDITING;
+            out->u0 = (uint32_t)(ev->edit.start >= 0 ? ev->edit.start : 0);
+            out->u1 = (uint32_t)(ev->edit.length >= 0 ? ev->edit.length : 0);
+            return 1;
+        }
+
+        case SDL_EVENT_FINGER_DOWN:
+        case SDL_EVENT_FINGER_MOTION:
+        case SDL_EVENT_FINGER_UP: {
+            out->kind = (ev->type == SDL_EVENT_FINGER_DOWN) ? MOSAIC_EVENT_TOUCH_DOWN
+                      : (ev->type == SDL_EVENT_FINGER_MOTION) ? MOSAIC_EVENT_TOUCH_MOVE
+                      : MOSAIC_EVENT_TOUCH_UP;
+            out->u0 = (uint32_t)(ev->tfinger.fingerID & 0xFFFFFFFFu);
+            out->a = ev->tfinger.x;
+            out->b = ev->tfinger.y;
+            out->c = ev->tfinger.pressure;
+            return 1;
+        }
 
         default:
             return 0;

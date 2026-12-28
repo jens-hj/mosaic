@@ -11,6 +11,7 @@
 #include <string.h>
 
 #define MOSAIC_MAX_FONTS 64
+#define MOSAIC_MAX_FALLBACKS 8
 
 typedef struct CachedFont {
     char family[128];
@@ -18,6 +19,8 @@ typedef struct CachedFont {
     FT_Face ft_face;
     hb_font_t *hb_font;
     uint32_t current_px_size;
+    uint32_t fallbacks[MOSAIC_MAX_FALLBACKS];
+    uint32_t fallback_count;
 } CachedFont;
 
 typedef struct MosaicTextCtx {
@@ -140,8 +143,48 @@ uint32_t mosaic_text_resolve_font(uint64_t handle, const char *family, uint32_t 
     slot->ft_face = face;
     slot->hb_font = hb_font;
     slot->current_px_size = 16;
+    slot->fallback_count = 0;
+    uint32_t primary_id = ctx->font_count + 1;
     ctx->font_count++;
-    return ctx->font_count;
+
+    /* Populate up to MOSAIC_MAX_FALLBACKS distinct fallback faces via FcFontSort. */
+    if (ctx->fc) {
+        FcPattern *pat = FcPatternCreate();
+        if (pat) {
+            FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)fam);
+            FcPatternAddInteger(pat, FC_WEIGHT, fc_weight_from_css(weight));
+            FcConfigSubstitute(ctx->fc, pat, FcMatchPattern);
+            FcDefaultSubstitute(pat);
+            FcResult res = FcResultNoMatch;
+            FcFontSet *fs = FcFontSort(ctx->fc, pat, FcTrue, NULL, &res);
+            if (fs) {
+                for (int fi = 0; fi < fs->nfont && slot->fallback_count < MOSAIC_MAX_FALLBACKS && ctx->font_count < MOSAIC_MAX_FONTS; fi++) {
+                    FcChar8 *fb_file = NULL;
+                    int fb_idx = 0;
+                    if (FcPatternGetString(fs->fonts[fi], FC_FILE, 0, &fb_file) != FcResultMatch || !fb_file) continue;
+                    if (strcmp((const char *)fb_file, path) == 0) continue;
+                    if (FcPatternGetInteger(fs->fonts[fi], FC_INDEX, 0, &fb_idx) != FcResultMatch) fb_idx = 0;
+                    FT_Face fb_face = NULL;
+                    if (FT_New_Face(ctx->ft, (const char *)fb_file, fb_idx, &fb_face) != 0) continue;
+                    FT_Set_Pixel_Sizes(fb_face, 0, 16);
+                    hb_font_t *fb_hb = hb_ft_font_create_referenced(fb_face);
+                    if (!fb_hb) { FT_Done_Face(fb_face); continue; }
+                    CachedFont *fb_slot = &ctx->fonts[ctx->font_count];
+                    fb_slot->family[0] = '\0';
+                    fb_slot->weight = weight;
+                    fb_slot->ft_face = fb_face;
+                    fb_slot->hb_font = fb_hb;
+                    fb_slot->current_px_size = 16;
+                    fb_slot->fallback_count = 0;
+                    ctx->font_count++;
+                    slot->fallbacks[slot->fallback_count++] = ctx->font_count;
+                }
+                FcFontSetDestroy(fs);
+            }
+            FcPatternDestroy(pat);
+        }
+    }
+    return primary_id;
 }
 
 static void set_font_px_size(CachedFont *font, uint32_t px_size) {
@@ -198,12 +241,44 @@ static void emit_line_glyphs(
     float pen_x_px = 0.0f;
     for (unsigned int i = 0; i < count; i++) {
         uint32_t gid = infos[i].codepoint;
+        uint32_t active_font_id = font_id;
+        CachedFont *active_font = font;
         float x_off = (float)positions[i].x_offset / 64.0f;
         float y_off = (float)positions[i].y_offset / 64.0f;
         float x_adv = (float)positions[i].x_advance / 64.0f;
 
-        if (FT_Load_Glyph(font->ft_face, gid, FT_LOAD_DEFAULT) == 0) {
-            FT_GlyphSlot slot = font->ft_face->glyph;
+        /* If primary font lacks the glyph (gid == 0), walk Fontconfig fallbacks for the UTF-8 scalar. */
+        if (gid == 0 && infos[i].cluster < len && font->fallback_count > 0) {
+            const unsigned char *s = (const unsigned char *)(line + infos[i].cluster);
+            uint32_t rem = len - infos[i].cluster;
+            uint32_t cp = s[0];
+            if ((cp & 0xE0) == 0xC0 && rem >= 2) {
+                cp = ((cp & 0x1Fu) << 6) | (s[1] & 0x3Fu);
+            } else if ((cp & 0xF0) == 0xE0 && rem >= 3) {
+                cp = ((cp & 0x0Fu) << 12) | ((s[1] & 0x3Fu) << 6) | (s[2] & 0x3Fu);
+            } else if ((cp & 0xF8) == 0xF0 && rem >= 4) {
+                cp = ((cp & 0x07u) << 18) | ((s[1] & 0x3Fu) << 12) | ((s[2] & 0x3Fu) << 6) | (s[3] & 0x3Fu);
+            }
+            for (uint32_t fb_i = 0; fb_i < font->fallback_count; fb_i++) {
+                uint32_t fb_id = font->fallbacks[fb_i];
+                if (fb_id == 0 || fb_id > ctx->font_count) continue;
+                CachedFont *fb = &ctx->fonts[fb_id - 1];
+                FT_UInt fb_gid = FT_Get_Char_Index(fb->ft_face, cp);
+                if (fb_gid != 0) {
+                    set_font_px_size(fb, px_size);
+                    gid = (uint32_t)fb_gid;
+                    active_font_id = fb_id;
+                    active_font = fb;
+                    if (FT_Load_Glyph(fb->ft_face, gid, FT_LOAD_DEFAULT) == 0) {
+                        x_adv = (float)fb->ft_face->glyph->advance.x / 64.0f;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if (FT_Load_Glyph(active_font->ft_face, gid, FT_LOAD_DEFAULT) == 0) {
+            FT_GlyphSlot slot = active_font->ft_face->glyph;
             /* Use rendered metrics so bitmap width/height and bearings are exact. */
             if (slot->format != FT_GLYPH_FORMAT_BITMAP) {
                 FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
@@ -215,12 +290,12 @@ static void emit_line_glyphs(
                 float gy_px = roundf(baseline_px - y_off) - (float)slot->bitmap_top;
                 if (out_glyphs && *out_count < out_cap) {
                     MosaicShapedGlyph *g = &out_glyphs[*out_count];
-                    g->key = make_glyph_key(font_id, gid, px_size);
+                    g->key = make_glyph_key(active_font_id, gid, px_size);
                     g->x = gx_px / scale;
                     g->y = gy_px / scale;
                     g->width = (float)bw / scale;
                     g->height = (float)bh / scale;
-                    g->font_id = font_id;
+                    g->font_id = active_font_id;
                     g->glyph_id = gid;
                     g->px_size = px_size;
                     g->_pad = 0;

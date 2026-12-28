@@ -77,6 +77,8 @@ priv struct ElementNode {
     hit_testable: bool
     focusable: bool
     visible: bool
+    a11y_role: AccessibilityRole
+    a11y_label: str
 }
 
 /// Retained UI tree owning reactive scopes, incremental layout, pointer state, and focus.
@@ -179,6 +181,8 @@ pub fn UiTree.add_element(
             hit_testable: interaction.hit_testable,
             focusable: interaction.focusable,
             visible: true,
+            a11y_role: if interaction.focusable { .Button } else { .Group },
+            a11y_label: "",
         }
         ElementId { index: idx, gen }
     } else {
@@ -195,6 +199,8 @@ pub fn UiTree.add_element(
             hit_testable: interaction.hit_testable,
             focusable: interaction.focusable,
             visible: true,
+            a11y_role: if interaction.focusable { .Button } else { .Group },
+            a11y_label: "",
         })
         ElementId { index: idx, gen: 1 }
     }
@@ -335,6 +341,49 @@ pub fn UiTree.set_hit_testable(mut ui: UiTree, id: ElementId, hit_testable: bool
     ui.elements[id.index.to_u64()].hit_testable = hit_testable
 }
 
+pub fn UiTree.set_accessibility(mut ui: UiTree, id: ElementId, role: AccessibilityRole, label: str) {
+    if !ui.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    ui.elements[idx].a11y_role = role
+    ui.elements[idx].a11y_label = label.clone()
+}
+
+priv fn UiTree.collect_a11y(ui: UiTree, id: ElementId, mut out: Vec<AccessibilityNode>) {
+    if !ui.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    if !ui.elements[idx].visible {
+        return
+    }
+    let visible_children: Vec<ElementId> = []
+    for c in ui.elements[idx].children {
+        if ui.alive(c) && ui.elements[c.index.to_u64()].visible {
+            visible_children.push(c)
+        }
+    }
+    out.push(AccessibilityNode {
+        id,
+        role: ui.elements[idx].a11y_role,
+        label: ui.elements[idx].a11y_label.clone(),
+        bounds: ui.layout_rect(id),
+        focused: ui.is_focused(id),
+        children: visible_children.clone(),
+    })
+    for c in visible_children {
+        ui.collect_a11y(c, mut out)
+    }
+}
+
+/// Projects the visible retained tree into a flat `AccessibilityTree` snapshot.
+pub fn UiTree.build_accessibility_tree(ui: UiTree, root: ElementId) -> AccessibilityTree {
+    let nodes: Vec<AccessibilityNode> = []
+    ui.collect_a11y(root, mut nodes)
+    AccessibilityTree { root, focused: ui.focused, nodes: move nodes }
+}
+
 /// Attaches a pre-shaped `TextRun` and updates the element's intrinsic layout size.
 pub fn UiTree.set_shaped_text(
     mut ui: UiTree,
@@ -363,6 +412,22 @@ pub fn UiTree.compute_layout(mut ui: UiTree, root: ElementId, viewport: mosaic_c
         return
     }
     ui.layout.compute_layout(ui.elements[root.index.to_u64()].layout_node, viewport)
+}
+
+pub fn UiTree.compute_layout_with_safe_area(
+    mut ui: UiTree,
+    root: ElementId,
+    viewport: mosaic_core.Size,
+    safe_area: mosaic_core.Edges,
+) {
+    if !ui.alive(root) {
+        return
+    }
+    ui.layout.compute_layout_with_safe_area(
+        ui.elements[root.index.to_u64()].layout_node,
+        viewport,
+        safe_area,
+    )
 }
 
 pub fn UiTree.layout_rect(ui: UiTree, id: ElementId) -> mosaic_core.Rect {

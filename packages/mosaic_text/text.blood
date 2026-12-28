@@ -304,3 +304,102 @@ pub fn TextEngine.draw_text(
     })
     sz
 }
+
+/// One inline styled span inside a multi-span rich text line.
+@derive(Eq)
+pub struct RichSpan {
+    pub text: str
+    pub spec: FontSpec
+    pub paint: mosaic_render.Paint
+}
+
+/// Shapes and draws multiple inline styled spans left-to-right along a shared row.
+pub fn TextEngine.draw_rich_text(
+    mut t: TextEngine,
+    mut scene: mosaic_render.Scene,
+    spans: Vec<RichSpan>,
+    origin: mosaic_core.Point,
+    scale: f32,
+) -> mosaic_core.Size needs { TextSys } {
+    let cursor_x = origin.x
+    let max_h = 0.0
+    for sp in spans {
+        let shaped = t.shape(sp.text, sp.spec, scale, 0.0)
+        t.flush_uploads(mut scene)
+        scene.push_text(mosaic_render.TextRun {
+            origin: mosaic_core.Point.new(cursor_x, origin.y),
+            paint: sp.paint.clone(),
+            rotation: 0.0,
+            glyphs: move shaped.glyphs,
+        })
+        cursor_x = cursor_x + shaped.size.width
+        max_h = std.f32.max(max_h, shaped.size.height)
+    }
+    mosaic_core.Size.new(cursor_x - origin.x, max_h)
+}
+
+/// Computes the horizontal logical x-offset of the caret at `char_index` in `text`.
+pub fn TextEngine.caret_x(
+    mut t: TextEngine,
+    text: str,
+    spec: FontSpec,
+    scale: f32,
+    char_index: u64,
+) -> f32 needs { TextSys } {
+    if char_index == 0 || text.is_empty() {
+        return 0.0
+    }
+    let n = text.len()
+    let byte_pos: u64 = 0
+    let seen: u64 = 0
+    loop (at: u64 = 0) {
+        if at >= n || seen >= char_index {
+            byte_pos = at
+            break
+        }
+        let d = std.text.decode_char_bounded(text, at, n)
+        if d.len == 0 {
+            byte_pos = at
+            break
+        }
+        seen = seen + 1
+        continue(at + d.len)
+    }
+    let prefix = text[0..byte_pos].clone()
+    t.measure(prefix, spec, scale, 0.0).width
+}
+
+/// Maps a local horizontal pixel offset `x` to the nearest UTF-8 character index in `text`.
+pub fn TextEngine.hit_test_x(
+    mut t: TextEngine,
+    text: str,
+    spec: FontSpec,
+    scale: f32,
+    x: f32,
+) -> u64 needs { TextSys } {
+    if x <= 0.0 || text.is_empty() {
+        return 0
+    }
+    let n = text.len()
+    let prev_x = 0.0
+    let idx: u64 = 0
+    loop (at: u64 = 0) {
+        if at >= n {
+            break
+        }
+        let d = std.text.decode_char_bounded(text, at, n)
+        if d.len == 0 {
+            break
+        }
+        let next_at = at + d.len
+        let next_x = t.measure(text[0..next_at].clone(), spec, scale, 0.0).width
+        let mid = (prev_x + next_x) * 0.5
+        if x < mid {
+            return idx
+        }
+        prev_x = next_x
+        idx = idx + 1
+        continue(next_at)
+    }
+    idx
+}
