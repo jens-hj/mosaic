@@ -382,11 +382,11 @@ static void emit_line_glyphs(
             }
         }
 
-        if (FT_Load_Glyph(active_font->ft_face, gid, FT_LOAD_DEFAULT) == 0) {
+        if (FT_Load_Glyph(active_font->ft_face, gid, FT_LOAD_TARGET_LIGHT) == 0) {
             FT_GlyphSlot slot = active_font->ft_face->glyph;
             /* Use rendered metrics so bitmap width/height and bearings are exact. */
             if (slot->format != FT_GLYPH_FORMAT_BITMAP) {
-                FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
+                FT_Render_Glyph(slot, FT_RENDER_MODE_LIGHT);
             }
             uint32_t bw = slot->bitmap.width;
             uint32_t bh = slot->bitmap.rows;
@@ -672,7 +672,7 @@ void mosaic_text_rasterize(
     CachedFont *font = &ctx->fonts[font_id - 1];
     set_font_px_size(font, px_size);
 
-    if (FT_Load_Glyph(font->ft_face, glyph_id, FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL) != 0) {
+    if (FT_Load_Glyph(font->ft_face, glyph_id, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT) != 0) {
         return;
     }
     FT_Bitmap *bm = &font->ft_face->glyph->bitmap;

@@ -55,7 +55,13 @@ static void destroy_cached_cursors(void) {
 
 uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, uint32_t flags) {
     if (g_sdl_refcount == 0) {
-        SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_SCALE_TO_DISPLAY, "1");
+        /* Prefer native Wayland over XWayland when WAYLAND_DISPLAY is active so HiDPI / fractional
+         * scaling compositors (Niri, Hyprland, Sway, GNOME, KDE) provide native physical buffers
+         * instead of bilinearly upscaling a 1x XWayland surface. */
+        if (getenv("WAYLAND_DISPLAY") && !getenv("SDL_VIDEO_DRIVER")) {
+            SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
+        }
+        SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_SCALE_TO_DISPLAY, "0");
         if (!SDL_Init(SDL_INIT_VIDEO)) {
             return 0;
         }
@@ -291,17 +297,24 @@ void mosaic_window_metrics(uint64_t handle, MosaicWindowMetrics *out) {
     int pw = 0, ph = 0;
     SDL_GetWindowSize(slot->window, &lw, &lh);
     SDL_GetWindowSizeInPixels(slot->window, &pw, &ph);
-    float scale = SDL_GetWindowDisplayScale(slot->window);
+    float scale = SDL_GetWindowPixelDensity(slot->window);
+    if (scale <= 0.0f && lw > 0 && pw > 0) {
+        scale = (float)pw / (float)lw;
+    }
     if (scale <= 0.0f) {
-        scale = (lw > 0 && pw > 0) ? ((float)pw / (float)lw) : 1.0f;
+        scale = SDL_GetWindowDisplayScale(slot->window);
+    }
+    if (scale <= 0.0f) {
+        scale = 1.0f;
     }
     if (pw <= 0) pw = lw > 0 ? lw : 1;
     if (ph <= 0) ph = lh > 0 ? lh : 1;
     if (lw <= 0) lw = pw;
     if (lh <= 0) lh = ph;
 
-    out->logical_width = (float)lw;
-    out->logical_height = (float)lh;
+    /* Match logical viewport to exact physical_size / scale so 1 logical unit * scale == 1 physical pixel. */
+    out->logical_width = (float)pw / scale;
+    out->logical_height = (float)ph / scale;
     out->physical_width = (uint32_t)pw;
     out->physical_height = (uint32_t)ph;
     out->scale = scale;
@@ -339,18 +352,24 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
             if (win) {
                 SDL_GetWindowSize(win, &lw, &lh);
                 SDL_GetWindowSizeInPixels(win, &pw, &ph);
-                scale = SDL_GetWindowDisplayScale(win);
+                scale = SDL_GetWindowPixelDensity(win);
                 if (scale <= 0.0f && lw > 0 && pw > 0) {
                     scale = (float)pw / (float)lw;
                 }
+                if (scale <= 0.0f) {
+                    scale = SDL_GetWindowDisplayScale(win);
+                }
             }
+            if (scale <= 0.0f) scale = 1.0f;
+            uint32_t upw = (uint32_t)(pw > 0 ? pw : (lw > 0 ? lw : 1));
+            uint32_t uph = (uint32_t)(ph > 0 ? ph : (lh > 0 ? lh : 1));
             out->kind = MOSAIC_EVENT_RESIZED;
             out->window_id = (uint32_t)ev->window.windowID;
-            out->a = (float)lw;
-            out->b = (float)lh;
-            out->c = scale > 0.0f ? scale : 1.0f;
-            out->u0 = (uint32_t)(pw > 0 ? pw : 1);
-            out->u1 = (uint32_t)(ph > 0 ? ph : 1);
+            out->a = (float)upw / scale;
+            out->b = (float)uph / scale;
+            out->c = scale;
+            out->u0 = upw;
+            out->u1 = uph;
             return 1;
         }
 

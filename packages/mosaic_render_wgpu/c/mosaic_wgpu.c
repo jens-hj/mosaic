@@ -1818,9 +1818,9 @@ static int32_t encode_frame_impl(
     }
 
     FrameUniformsGpu u = {0};
-    u.viewport[0] = frame->logical_width > 0.0f ? frame->logical_width : 1.0f;
-    u.viewport[1] = frame->logical_height > 0.0f ? frame->logical_height : 1.0f;
     u.scale = frame->scale > 0.0f ? frame->scale : 1.0f;
+    u.viewport[0] = phys_w > 0 ? ((float)phys_w / u.scale) : (frame->logical_width > 0.0f ? frame->logical_width : 1.0f);
+    u.viewport[1] = phys_h > 0 ? ((float)phys_h / u.scale) : (frame->logical_height > 0.0f ? frame->logical_height : 1.0f);
     u.region[0] = 0.0f;
     u.region[1] = 0.0f;
     u.region[2] = u.viewport[0];
@@ -1863,6 +1863,13 @@ static int32_t encode_frame_impl(
                 dst->uv[1] = entry->v0;
                 dst->uv[2] = entry->u1;
                 dst->uv[3] = entry->v1;
+                /* Snap unrotated glyph quads to whole physical pixels for 1:1 texel sharpness. */
+                if (fabsf(src->quad_rot[1]) < 1e-4f) {
+                    float left_px = roundf((dst->bounds[0] - dst->bounds[2]) * u.scale);
+                    float top_px  = roundf((dst->bounds[1] - dst->bounds[3]) * u.scale);
+                    dst->bounds[0] = left_px / u.scale + dst->bounds[2];
+                    dst->bounds[1] = top_px  / u.scale + dst->bounds[3];
+                }
             } else {
                 dst->bounds[2] = dst->bounds[3] = 0.0f;
                 dst->uv[0] = dst->uv[1] = dst->uv[2] = dst->uv[3] = 0.0f;
