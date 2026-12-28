@@ -193,6 +193,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = sample_paint(paint_index, in.world, in.pos.xy + u.region.xy * u.scale);
     }
 
+    // Perceptual sRGB coverage gamma compensation for linear-space sRGB render targets:
+    // prevents the bright-edge halo on light-on-dark text and washed-out stems on dark-on-light text.
+    let fg_luma = dot(color.rgb / max(color.a, 1e-4), vec3<f32>(0.2126, 0.7152, 0.0722));
+    let gamma = mix(0.85, 1.45, clamp(sqrt(max(fg_luma, 0.0)), 0.0, 1.0));
+    cov = pow(clamp(cov, 0.0, 1.0), gamma);
+
     // Color is premultiplied; scaling by coverage keeps it premultiplied.
     return color * cov;
 }

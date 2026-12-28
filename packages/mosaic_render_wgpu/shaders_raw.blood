@@ -1293,6 +1293,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = sample_paint(paint_index, in.world, in.pos.xy + u.region.xy * u.scale);
     }
 
+    // Perceptual sRGB coverage gamma compensation for linear-space sRGB render targets:
+    // prevents the bright-edge halo on light-on-dark text and washed-out stems on dark-on-light text.
+    let fg_luma = dot(color.rgb / max(color.a, 1e-4), vec3<f32>(0.2126, 0.7152, 0.0722));
+    let gamma = mix(0.85, 1.45, clamp(sqrt(max(fg_luma, 0.0)), 0.0, 1.0));
+    cov = pow(clamp(cov, 0.0, 1.0), gamma);
+
     // Color is premultiplied; scaling by coverage keeps it premultiplied.
     return color * cov;
 }
@@ -1733,7 +1739,10 @@ fn pnorm(v: vec2<f32>, n: f32) -> f32 {
     return pow(pow(v.x, n) + pow(v.y, n), 1.0 / n);
 }
 
-fn field(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, exps: vec4<f32>) -> f32 {
+// Analytic signed distance + unit outward normal for superellipse rounded boxes,
+// matching `shape.wgsl`'s `sd_shape` 1:1 so corners never suffer 2x2-quad `dpdx/dpdy`
+// blockiness or un-normalized squircle gradient errors.
+fn field_grad(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, exps: vec4<f32>) -> vec3<f32> {
     var r: f32;
     var n: f32;
     if (p.x >= 0.0) {
@@ -1742,8 +1751,44 @@ fn field(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, exps: vec4<f32>) 
         if (p.y >= 0.0) { r = radii.w; n = exps.w; } else { r = radii.x; n = exps.x; }
     }
     r = min(r, min(half_size.x, half_size.y));
+    let sp = vec2<f32>(select(-1.0, 1.0, p.x >= 0.0), select(-1.0, 1.0, p.y >= 0.0));
     let q = abs(p) - half_size + vec2<f32>(r);
-    return pnorm(max(q, vec2<f32>(0.0)), n) - r + min(max(q.x, q.y), 0.0);
+    let m = max(q, vec2<f32>(0.0));
+
+    var raw: f32;
+    var g_abs: vec2<f32>;
+    if (m.x > 0.0 && m.y > 0.0) {
+        if (abs(n - 2.0) < 0.0001) {
+            let p_norm = length(m);
+            raw = p_norm - r;
+            g_abs = m / max(p_norm, 1e-6);
+        } else {
+            let e = select(0.0, 0.5, n < 1.0);
+            let p_norm = pnorm(m, n);
+            let inv = pow(max(p_norm, 1e-6), 1.0 - n);
+            raw = p_norm - r;
+            g_abs = vec2<f32>(inv * pow(max(m.x, e), n - 1.0), inv * pow(max(m.y, e), n - 1.0));
+        }
+    } else {
+        raw = (m.x + m.y) - r + min(max(q.x, q.y), 0.0);
+        if (m.x > 0.0) {
+            g_abs = vec2<f32>(1.0, 0.0);
+        } else if (m.y > 0.0) {
+            g_abs = vec2<f32>(0.0, 1.0);
+        } else if (q.x > q.y) {
+            g_abs = vec2<f32>(1.0, 0.0);
+        } else {
+            g_abs = vec2<f32>(0.0, 1.0);
+        }
+    }
+    let glen = max(length(g_abs), 1e-6);
+    let dist = raw / glen;
+    let normal_local = (g_abs / glen) * sp;
+    return vec3<f32>(dist, normal_local.x, normal_local.y);
+}
+
+fn field(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, exps: vec4<f32>) -> f32 {
+    return field_grad(p, half_size, radii, exps).x;
 }
 
 // Snell deflection tangent without inverse trig:
@@ -1875,12 +1920,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let s = params.rotation.y;
     let local = vec2<f32>(c * rel.x + s * rel.y, -s * rel.x + c * rel.y);
     let inset = 0.0; // CONTOUR_FIELD
-    let d = field(local, half_size, params.radii, params.exps) + inset;
-    // The SDF's screen-space gradient, taken here — outside any non-uniform
-    // branch, where derivatives are defined — and shared by anti-aliasing,
-    // refraction, displacement, and lighting.
-    let grad_d = vec2<f32>(dpdx(d), dpdy(d));
-    let aa = max(length(grad_d), 1e-5);
+    let fg = field_grad(local, half_size, params.radii, params.exps);
+    let d = fg.x + inset;
+    // Rotate analytic local unit outward normal back into screen space:
+    // smooth per-pixel normal with zero 2x2-quad `dpdx/dpdy` stair-stepping!
+    let grad_d = vec2<f32>(c * fg.y - s * fg.z, s * fg.y + c * fg.z);
+    let aa = 1.0 / max(u.scale, 1e-4);
     if (d > aa) { return vec4<f32>(0.0); }
     var mask = clamp(0.5 - d / aa, 0.0, 1.0);
     // The clip SDF, only where there is a clip. It used to be evaluated on
@@ -1903,10 +1948,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let factor = max(params.transform.x, 1e-5);
     // Positive translation moves the visible sampled image in the same
     // direction as normal translation, hence subtracting it from the lookup.
-    let in_bezel = params.refraction.x > 0.0 && d <= 0.0 /* RIM_LIMIT */ && d >= -params.refraction.x;
-    // 0 at the outer rim, 1 at the inner edge — and held at 1 across the flat
-    // interior, which is the profile's own plateau and lights like one.
-    let bezel_x = clamp(-d / max(params.refraction.x, 1e-5), 0.0, 1.0);
+    let in_bezel = params.refraction.x > 0.0 && d <= max(0.0 /* RIM_LIMIT */, aa) && d >= -params.refraction.x;
+    // Average the profile slope across one physical pixel footprint `[d - 0.5*aa, d + 0.5*aa]`
+    // so the quartic dome's near-vertical tangent at `x = 0` never aliases into bright 1px dots
+    // around curved corners!
+    let bz = max(params.refraction.x, 1e-5);
+    let dx_px = 0.5 * aa / bz;
+    let bezel_x = clamp(-d / bz, dx_px, 1.0);
     var surface_slope = 0.0;
     if (in_bezel) {
         var slope = 0.0;
@@ -1917,14 +1965,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 vec4<f32>(params.uniform2.zw, 0.0, 0.0),
                 vec4<f32>(params.uniform3.zw, 0.0, 0.0),
             );
-            let eps = 1.0 / 1024.0;
+            let eps = max(1.0 / 1024.0, dx_px);
             let h1 = surface_program(clamp(bezel_x + eps, 0.0, 1.0), surface_uniforms);
             let h0 = surface_program(clamp(bezel_x - eps, 0.0, 1.0), surface_uniforms);
             slope = (h1 - h0) / (2.0 * eps);
         } else {
-            slope = profile_slope(bezel_x, params.refraction.w);
+            let x_a = clamp(bezel_x - 0.5 * dx_px, dx_px, 1.0);
+            let x_b = clamp(bezel_x + 0.5 * dx_px, dx_px, 1.0);
+            slope = 0.5 * (profile_slope(x_a, params.refraction.w) + profile_slope(x_b, params.refraction.w));
         }
-        surface_slope = slope * params.refraction.y / max(params.refraction.x, 1e-5);
+        surface_slope = slope * params.refraction.y / bz;
     }
     var refract_offset = vec2<f32>(0.0);
     var refract_offset_r = vec2<f32>(0.0);
@@ -2006,15 +2056,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // halfway vector against this fixed orthographic view can only ever reach
     // normals tilted 45° or less, which on a typical bezel is a sub-pixel
     // sliver at the inner edge — height would appear to do nothing.
-    if (params.lighting.x > 0.5 && params.refraction.x > 0.0 && d <= 0.0) {
+    if (params.lighting.x > 0.5 && params.refraction.x > 0.0 && d <= aa) {
         let x = bezel_x;
         let slope = surface_slope;
-        // The bezel's surface normal, split into the two terms `wrap` needs to
-        // treat differently. `out` is the SDF gradient — the compass direction
-        // the rim faces, in screen space — and the profile's slope tilts the
-        // normal off the z axis by `tilt`, giving the normal
-        // `(out * sin(tilt), cos(tilt))`.
-        let out = grad_d / aa;
+        // Smooth per-pixel analytic outward normal (`grad_d` is already unit length).
+        let out = grad_d;
         let cos_tilt = inverseSqrt(slope * slope + 1.0);
         let sin_tilt = slope * cos_tilt;
         let exponent = exp2(mix(GLOSS_EXP_MIN, GLOSS_EXP_MAX, params.lighting.y));
