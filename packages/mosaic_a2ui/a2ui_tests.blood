@@ -1,0 +1,43 @@
+/// Headless unit tests for `mosaic_a2ui` JSONL protocol, JSON Pointer data model, and UiTree mounting.
+namespace mosaic_a2ui
+
+test "ingests A2UI JSONL stream, resolves JSON Pointer bindings, dispatches actions, and mounts UiTree" {
+    let stream = """
+{"surfaceUpdate":{"surfaceId":"main","components":[{"id":"root","component":{"Card":{"children":{"explicitList":["title","status","btn"]}}}},{"id":"title","component":{"Text":{"text":{"literalString":"Agent Control Panel"}}}},{"id":"status","component":{"Text":{"text":{"path":"/agent/status"}}}},{"id":"btn","component":{"Button":{"text":{"literalString":"Deploy"},"action":{"name":"deploy_now"}}}}]}}
+{"dataModelUpdate":{"surfaceId":"main","path":"/agent/status","value":"Ready to deploy"}}
+{"beginRendering":{"surfaceId":"main","root":"root"}}
+"""
+    let host = A2uiHost.new()
+    let n = host.ingest_jsonl(stream)
+    assert n == 3
+
+    assert host.resolve_text("main", "title") == "Agent Control Panel"
+    assert host.resolve_text("main", "status") == "Ready to deploy"
+
+    // Live dataModelUpdate mutates bound text immediately.
+    assert host.ingest_line(r#"{"dataModelUpdate":{"surfaceId":"main","path":"/agent/status","value":"Deployed v2"}}"#)
+    assert host.resolve_text("main", "status") == "Deployed v2"
+
+    // Mount into retained UiTree and verify accessibility labels.
+    let ui = mosaic_widgets.UiTree.new()
+    let mounted = host.mount_surface("main", mut ui, mosaic_core.Palette.mocha())
+    assert mounted is .Some(_)
+    if mounted is .Some(root) {
+        ui.compute_layout(root, mosaic_core.Size.new(480.0, 320.0))
+        let a11y = ui.build_accessibility_tree(root)
+        assert a11y.nodes.len() == 4
+        assert a11y.nodes[2].label == "Deployed v2"
+        assert a11y.nodes[3].label == "Deploy"
+    }
+
+    // Action dispatch captures surface_id, component_id, action_name, and current data_model.
+    host.emit_action("main", "btn")
+    let acts = host.take_actions()
+    assert acts.len() == 1
+    assert acts[0].action_name == "deploy_now"
+    assert json_pointer_get(acts[0].context, "/agent/status") == .Some(.Str("Deployed v2"))
+
+    // deleteSurface cleans up cleanly.
+    assert host.ingest_line(r#"{"deleteSurface":{"surfaceId":"main"}}"#)
+    assert host.mount_surface("main", mut ui, mosaic_core.Palette.mocha()) is .None
+}

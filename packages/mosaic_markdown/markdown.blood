@@ -1,0 +1,640 @@
+/// CommonMark + GFM Markdown parser, inline spans, code syntax highlighter, and UiTree builder.
+namespace mosaic_markdown
+
+/// Inline formatted span inside a heading, paragraph, list item, or table cell.
+@derive(Eq)
+pub enum Inline {
+    Text(str)
+    Strong(str)
+    Emphasis(str)
+    Strike(str)
+    Code(str)
+    Link { label: str, url: str }
+}
+
+/// One list entry (bullet, numbered, or GFM task checkbox).
+@derive(Eq)
+pub struct ListItem {
+    pub checked: Option<bool> = .None
+    pub inlines: Vec<Inline> = []
+}
+
+/// Top-level Markdown block AST node.
+@derive(Eq)
+pub enum Block {
+    Heading { level: u8, inlines: Vec<Inline> }
+    Paragraph(Vec<Inline>)
+    CodeBlock { lang: str, code: str }
+    Blockquote(Vec<Block>)
+    List { ordered: bool, items: Vec<ListItem> }
+    Table { headers: Vec<str>, rows: Vec<Vec<str>> }
+    Rule
+}
+
+/// Parsed Markdown document.
+pub struct MarkdownDoc {
+    pub blocks: Vec<Block>
+}
+
+/// Syntax token category for fenced code blocks.
+@derive(Copy, Eq)
+pub enum CodeTokenKind {
+    Plain
+    Keyword
+    StringLit
+    Comment
+    Number
+    TypeName
+}
+
+@derive(Eq)
+pub struct CodeToken {
+    pub kind: CodeTokenKind
+    pub text: str
+}
+
+/// Color theme for rendering Markdown documents.
+@derive(Eq)
+pub struct MarkdownTheme {
+    pub text: mosaic_core.Color
+    pub muted: mosaic_core.Color
+    pub accent: mosaic_core.Color
+    pub code_bg: mosaic_core.Color
+    pub code_border: mosaic_core.Color
+    pub quote_bar: mosaic_core.Color
+    pub table_header: mosaic_core.Color
+    pub kw_color: mosaic_core.Color
+    pub str_color: mosaic_core.Color
+    pub comment_color: mosaic_core.Color
+    pub num_color: mosaic_core.Color
+    pub type_color: mosaic_core.Color
+}
+
+pub fn MarkdownTheme.from_palette(p: mosaic_core.Palette) -> MarkdownTheme {
+    MarkdownTheme {
+        text: p.text,
+        muted: p.subtext0,
+        accent: p.accent,
+        code_bg: p.mantle,
+        code_border: p.border_strong,
+        quote_bar: p.accent,
+        table_header: p.surface0,
+        kw_color: p.accent_secondary,
+        str_color: p.success,
+        comment_color: p.overlay1,
+        num_color: p.warning,
+        type_color: p.info,
+    }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn is_alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+priv fn is_alnum(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+
+priv fn is_code_keyword(w: str) -> bool {
+    w == "fn" || w == "pub" || w == "priv" || w == "let" || w == "mut" || w == "move"
+        || w == "struct" || w == "enum" || w == "match" || w == "if" || w == "else"
+        || w == "for" || w == "in" || w == "loop" || w == "break" || w == "continue"
+        || w == "return" || w == "const" || w == "true" || w == "false" || w == "use"
+        || w == "impl" || w == "trait" || w == "needs" || w == "fails" || w == "provide"
+        || w == "namespace" || w == "linear" || w == "var" || w == "import" || w == "def"
+}
+
+/// Tokenizes a line or block of source code for syntax highlighting.
+pub fn highlight_code(code: str) -> Vec<CodeToken> {
+    let tokens: Vec<CodeToken> = []
+    let n = code.len()
+    let i: u64 = 0
+    loop () {
+        if i >= n { break }
+        let b = code.byte(i)
+        // Line comment (`//` or `#`).
+        if (b == 47 && i + 1 < n && code.byte(i + 1) == 47) || b == 35 {
+            let start = i
+            loop () {
+                if i >= n || code.byte(i) == 10 { break }
+                i = i + 1
+                continue()
+            }
+            tokens.push(CodeToken { kind: .Comment, text: code[start..i].clone() })
+            continue()
+        }
+        // String literal.
+        if b == 34 || b == 39 {
+            let quote = b
+            let start = i
+            i = i + 1
+            loop () {
+                if i >= n { break }
+                let c = code.byte(i)
+                if c == 92 && i + 1 < n {
+                    i = i + 2
+                    continue()
+                }
+                i = i + 1
+                if c == quote { break }
+                continue()
+            }
+            tokens.push(CodeToken { kind: .StringLit, text: code[start..i].clone() })
+            continue()
+        }
+        // Number literal.
+        if is_digit(b) {
+            let start = i
+            loop () {
+                if i >= n { break }
+                let c = code.byte(i)
+                if is_alnum(c) || c == 46 {
+                    i = i + 1
+                    continue()
+                }
+                break
+            }
+            tokens.push(CodeToken { kind: .Number, text: code[start..i].clone() })
+            continue()
+        }
+        // Identifier / keyword / capitalized type.
+        if is_alpha(b) {
+            let start = i
+            loop () {
+                if i >= n || !is_alnum(code.byte(i)) { break }
+                i = i + 1
+                continue()
+            }
+            let word = code[start..i].clone()
+            let kind: CodeTokenKind = if is_code_keyword(word) {
+                .Keyword
+            } else if word.len() > 0 && word.byte(0) >= 65 && word.byte(0) <= 90 {
+                .TypeName
+            } else {
+                .Plain
+            }
+            tokens.push(CodeToken { kind, text: move word })
+            continue()
+        }
+        // Other single-char or whitespace run.
+        let start = i
+        i = i + 1
+        loop () {
+            if i >= n { break }
+            let c = code.byte(i)
+            if is_alnum(c) || c == 34 || c == 39 || c == 47 || c == 35 { break }
+            i = i + 1
+            continue()
+        }
+        tokens.push(CodeToken { kind: .Plain, text: code[start..i].clone() })
+        continue()
+    }
+    tokens
+}
+
+/// Parses inline Markdown spans (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, `[label](url)`).
+pub fn parse_inlines(s: str) -> Vec<Inline> {
+    let out: Vec<Inline> = []
+    let n = s.len()
+    let i: u64 = 0
+    let buf = ""
+
+    loop () {
+        if i >= n { break }
+        let b = s.byte(i)
+
+        // Inline code: `...`
+        if b == 96 {
+            let close = (try s.find_from("`", i + 1)).ok()
+            if close is .Some(end_i) {
+                if !buf.is_empty() { out.push(.Text(buf.clone())); buf = "" }
+                out.push(.Code(s[(i + 1)..end_i].clone()))
+                i = end_i + 1
+                continue()
+            }
+        }
+        // Strong: **...**
+        if b == 42 && i + 1 < n && s.byte(i + 1) == 42 {
+            let close = (try s.find_from("**", i + 2)).ok()
+            if close is .Some(end_i) {
+                if !buf.is_empty() { out.push(.Text(buf.clone())); buf = "" }
+                out.push(.Strong(s[(i + 2)..end_i].clone()))
+                i = end_i + 2
+                continue()
+            }
+        }
+        // Strikethrough: ~~...~~
+        if b == 126 && i + 1 < n && s.byte(i + 1) == 126 {
+            let close = (try s.find_from("~~", i + 2)).ok()
+            if close is .Some(end_i) {
+                if !buf.is_empty() { out.push(.Text(buf.clone())); buf = "" }
+                out.push(.Strike(s[(i + 2)..end_i].clone()))
+                i = end_i + 2
+                continue()
+            }
+        }
+        // Emphasis: *...*
+        if b == 42 {
+            let close = (try s.find_from("*", i + 1)).ok()
+            if close is .Some(end_i) {
+                if !buf.is_empty() { out.push(.Text(buf.clone())); buf = "" }
+                out.push(.Emphasis(s[(i + 1)..end_i].clone()))
+                i = end_i + 1
+                continue()
+            }
+        }
+        // Link: [label](url)
+        if b == 91 {
+            let close_b = (try s.find_from("](", i + 1)).ok()
+            if close_b is .Some(mid) {
+                let close_p = (try s.find_from(")", mid + 2)).ok()
+                if close_p is .Some(end_p) {
+                    if !buf.is_empty() { out.push(.Text(buf.clone())); buf = "" }
+                    out.push(.Link {
+                        label: s[(i + 1)..mid].clone(),
+                        url: s[(mid + 2)..end_p].clone(),
+                    })
+                    i = end_p + 1
+                    continue()
+                }
+            }
+        }
+
+        let d = std.text.decode_char_bounded(s, i, n)
+        let step = if d.len == 0 { 1u64 } else { d.len }
+        buf.push(s[i..(i + step)])
+        i = i + step
+        continue()
+    }
+
+    if !buf.is_empty() {
+        out.push(.Text(move buf))
+    }
+    out
+}
+
+priv fn split_table_row(line: str) -> Vec<str> {
+    let trimmed = line.trim()
+    let s = trimmed
+    if s.starts_with("|") { s = s[1..s.len()].clone() }
+    if s.ends_with("|") && s.len() > 0 { s = s[0..(s.len() - 1)].clone() }
+    let raw = s.split("|")
+    let out: Vec<str> = []
+    for cell in raw {
+        out.push(cell.trim())
+    }
+    out
+}
+
+priv fn is_table_sep(line: str) -> bool {
+    let t = line.trim()
+    if !t.contains("-") { return false }
+    let cells = split_table_row(t)
+    if cells.is_empty() { return false }
+    for c in cells {
+        let ct = c.trim()
+        if ct.is_empty() { return false }
+        for i in 0..ct.len() {
+            let b = ct.byte(i)
+            if b != 45 && b != 58 { return false }
+        }
+    }
+    true
+}
+
+priv fn is_ordered_item(trimmed: str) -> Option<u64> {
+    let n = trimmed.len()
+    let i: u64 = 0
+    loop () {
+        if i >= n || !is_digit(trimmed.byte(i)) { break }
+        i = i + 1
+        continue()
+    }
+    if i > 0 && i + 1 < n && (trimmed.byte(i) == 46 || trimmed.byte(i) == 41) && trimmed.byte(i + 1) == 32 {
+        .Some(i + 2)
+    } else {
+        .None
+    }
+}
+
+priv fn is_rule(trimmed: str) -> bool {
+    if trimmed.len() < 3 { return false }
+    let ch = trimmed.byte(0)
+    if ch != 45 && ch != 42 && ch != 95 { return false }
+    let count: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ch { count = count + 1 }
+        else if b != 32 { return false }
+    }
+    count >= 3
+}
+
+/// Parses CommonMark + GFM Markdown text into a structured `MarkdownDoc`.
+pub fn parse_markdown(src: str) -> MarkdownDoc {
+    let lines = src.lines()
+    let blocks: Vec<Block> = []
+    let n = lines.len()
+    let i: u64 = 0
+
+    loop () {
+        if i >= n { break }
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            i = i + 1
+            continue()
+        }
+
+        // Fenced code block (```lang ... ```).
+        if trimmed.starts_with("```") {
+            let lang = trimmed[3..trimmed.len()].trim()
+            let code = ""
+            i = i + 1
+            loop () {
+                if i >= n { break }
+                if lines[i].trim().starts_with("```") {
+                    i = i + 1
+                    break
+                }
+                if !code.is_empty() { code.push("\n") }
+                code.push(lines[i])
+                i = i + 1
+                continue()
+            }
+            blocks.push(.CodeBlock { lang: move lang, code: move code })
+            continue()
+        }
+
+        // Horizontal rule.
+        if is_rule(trimmed) {
+            blocks.push(.Rule)
+            i = i + 1
+            continue()
+        }
+
+        // Heading (# .. ######).
+        if trimmed.starts_with("#") {
+            let lvl: u8 = 0
+            loop () {
+                if lvl.to_u64() >= trimmed.len() || lvl >= 6 || trimmed.byte(lvl.to_u64()) != 35 { break }
+                lvl = lvl + 1
+                continue()
+            }
+            if lvl > 0 && lvl.to_u64() < trimmed.len() && trimmed.byte(lvl.to_u64()) == 32 {
+                let text = trimmed[(lvl.to_u64() + 1)..trimmed.len()].trim()
+                blocks.push(.Heading { level: lvl, inlines: parse_inlines(text) })
+                i = i + 1
+                continue()
+            }
+        }
+
+        // Blockquote (> ...).
+        if trimmed.starts_with(">") {
+            let qsrc = ""
+            loop () {
+                if i >= n { break }
+                let qt = lines[i].trim()
+                if !qt.starts_with(">") { break }
+                let body = if qt.len() > 1 && qt.byte(1) == 32 {
+                    qt[2..qt.len()].clone()
+                } else if qt.len() > 1 {
+                    qt[1..qt.len()].clone()
+                } else {
+                    ""
+                }
+                if !qsrc.is_empty() { qsrc.push("\n") }
+                qsrc.push(body)
+                i = i + 1
+                continue()
+            }
+            let inner = parse_markdown(qsrc)
+            blocks.push(.Blockquote(move inner.blocks))
+            continue()
+        }
+
+        // GFM Table (header | sep | rows...).
+        if trimmed.contains("|") && i + 1 < n && is_table_sep(lines[i + 1]) {
+            let headers = split_table_row(trimmed)
+            i = i + 2
+            let rows: Vec<Vec<str>> = []
+            loop () {
+                if i >= n { break }
+                let rt = lines[i].trim()
+                if rt.is_empty() || !rt.contains("|") { break }
+                rows.push(split_table_row(rt))
+                i = i + 1
+                continue()
+            }
+            blocks.push(.Table { headers: move headers, rows: move rows })
+            continue()
+        }
+
+        // Unordered or task list (- / * / +).
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+            let items: Vec<ListItem> = []
+            loop () {
+                if i >= n { break }
+                let lt = lines[i].trim()
+                if !(lt.starts_with("- ") || lt.starts_with("* ") || lt.starts_with("+ ")) { break }
+                let rest = lt[2..lt.len()].clone()
+                let (checked, body): (Option<bool>, str) = if rest.starts_with("[ ] ") {
+                    (.Some(false), rest[4..rest.len()].clone())
+                } else if rest.starts_with("[x] ") || rest.starts_with("[X] ") {
+                    (.Some(true), rest[4..rest.len()].clone())
+                } else {
+                    (.None, rest)
+                }
+                items.push(ListItem { checked, inlines: parse_inlines(body) })
+                i = i + 1
+                continue()
+            }
+            blocks.push(.List { ordered: false, items: move items })
+            continue()
+        }
+
+        // Ordered list (1. ...).
+        if is_ordered_item(trimmed) is .Some(_) {
+            let items: Vec<ListItem> = []
+            loop () {
+                if i >= n { break }
+                let lt = lines[i].trim()
+                let .Some(body_off) = is_ordered_item(lt) else { break }
+                items.push(ListItem { checked: .None, inlines: parse_inlines(lt[body_off..lt.len()].clone()) })
+                i = i + 1
+                continue()
+            }
+            blocks.push(.List { ordered: true, items: move items })
+            continue()
+        }
+
+        // Paragraph (accumulates contiguous plain lines).
+        let para = trimmed.clone()
+        i = i + 1
+        loop () {
+            if i >= n { break }
+            let nt = lines[i].trim()
+            if nt.is_empty() || nt.starts_with("#") || nt.starts_with("```") || nt.starts_with(">")
+                || nt.starts_with("- ") || nt.starts_with("* ") || is_rule(nt) || is_ordered_item(nt) is .Some(_)
+            {
+                break
+            }
+            para.push(" ")
+            para.push(nt)
+            i = i + 1
+            continue()
+        }
+        blocks.push(.Paragraph(parse_inlines(para)))
+        continue()
+    }
+
+    MarkdownDoc { blocks: move blocks }
+}
+
+/// Flattens a slice of `Inline` spans into plain UTF-8 text.
+pub fn inlines_plain_text(inlines: Vec<Inline>) -> str {
+    let out = ""
+    for span in inlines {
+        match span {
+            .Text(t) | .Strong(t) | .Emphasis(t) | .Strike(t) | .Code(t) => out.push(t),
+            .Link { label, url: _ } => out.push(label),
+        }
+    }
+    out
+}
+
+/// Mounts a parsed `MarkdownDoc` as a retained `mosaic_widgets.UiTree` subtree.
+pub fn build_markdown_tree(
+    doc: MarkdownDoc,
+    mut ui: mosaic_widgets.UiTree,
+    theme: MarkdownTheme,
+) -> mosaic_widgets.ElementId {
+    let root = ui.container(mosaic_layout.Style {
+        direction: .Col,
+        gap: 12.0,
+        width: .Fill,
+        height: .Auto,
+    })
+    for b in doc.blocks {
+        let child = match b {
+            .Heading { level, inlines } => {
+                let sz = match level {
+                    1 => 26.0,
+                    2 => 22.0,
+                    3 => 18.0,
+                    _ => 15.0,
+                }
+                let el = ui.add_element(
+                    mosaic_layout.Style { width: .Fill, height: .Px(sz * 1.45) },
+                    mosaic_widgets.Visual.none(),
+                    mosaic_widgets.INTERACTION_NONE,
+                )
+                ui.set_text_style(el, mosaic_widgets.InheritedTextStyle {
+                    font_size: .Some(sz),
+                    font_weight: .Some(800),
+                    font_color: .Some(theme.text),
+                })
+                ui.set_accessibility(el, .Text, inlines_plain_text(inlines))
+                el
+            }
+            .Paragraph(inlines) => {
+                let el = ui.add_element(
+                    mosaic_layout.Style { width: .Fill, height: .Px(24.0) },
+                    mosaic_widgets.Visual.none(),
+                    mosaic_widgets.INTERACTION_NONE,
+                )
+                ui.set_accessibility(el, .Text, inlines_plain_text(inlines))
+                el
+            }
+            .CodeBlock { lang: _, code } => {
+                let line_c = std.num.max(code.lines().len(), 1)
+                let el = ui.add_element(
+                    mosaic_layout.Style {
+                        width: .Fill,
+                        height: .Px(line_c.to_f32() * 20.0 + 24.0),
+                        padding: mosaic_core.Edges.all(12.0),
+                    },
+                    mosaic_widgets.Visual {
+                        fill: .Some(.Solid(theme.code_bg)),
+                        radii: mosaic_render.CornerRadii.all(10.0),
+                        strokes: [mosaic_render.Stroke.inset(theme.code_border, 1.0)],
+                    },
+                    mosaic_widgets.INTERACTION_NONE,
+                )
+                ui.set_text_style(el, mosaic_widgets.InheritedTextStyle {
+                    font_family: .Some("monospace"),
+                    font_size: .Some(13.0),
+                })
+                ui.set_accessibility(el, .Text, code)
+                el
+            }
+            .Blockquote(inner) => {
+                let q = ui.add_element(
+                    mosaic_layout.Style {
+                        direction: .Col,
+                        width: .Fill,
+                        height: .Auto,
+                        padding: mosaic_core.Edges.new(6.0, 12.0, 6.0, 14.0),
+                        gap: 6.0,
+                    },
+                    mosaic_widgets.Visual {
+                        fill: .Some(.Solid(theme.code_bg.with_alpha(0.45))),
+                        radii: mosaic_render.CornerRadii.all(6.0),
+                        strokes: [mosaic_render.Stroke {
+                            paint: .Solid(theme.quote_bar),
+                            width: 3.0,
+                            offset: -1.5,
+                            edge_mask: 8,
+                        }],
+                    },
+                    mosaic_widgets.INTERACTION_NONE,
+                )
+                let sub = build_markdown_tree(MarkdownDoc { blocks: inner.clone() }, mut ui, theme)
+                ui.append_child(q, sub)
+                q
+            }
+            .List { ordered: _, items } => {
+                let list_el = ui.container(mosaic_layout.Style {
+                    direction: .Col,
+                    width: .Fill,
+                    height: .Auto,
+                    gap: 4.0,
+                    padding: mosaic_core.Edges.new(0.0, 0.0, 0.0, 16.0),
+                })
+                ui.set_accessibility(list_el, .List, "List")
+                for it in items {
+                    let row = ui.add_element(
+                        mosaic_layout.Style { width: .Fill, height: .Px(22.0) },
+                        mosaic_widgets.Visual.none(),
+                        mosaic_widgets.INTERACTION_NONE,
+                    )
+                    ui.set_accessibility(row, .ListItem, inlines_plain_text(it.inlines))
+                    ui.append_child(list_el, row)
+                }
+                list_el
+            }
+            .Table { headers, rows } => {
+                let tbl = ui.add_element(
+                    mosaic_layout.Style {
+                        direction: .Col,
+                        width: .Fill,
+                        height: .Px(((rows.len() + 1).to_f32()) * 32.0),
+                    },
+                    mosaic_widgets.Visual {
+                        fill: .Some(.Solid(theme.code_bg.with_alpha(0.35))),
+                        radii: mosaic_render.CornerRadii.all(8.0),
+                        strokes: [mosaic_render.Stroke.inset(theme.code_border, 1.0)],
+                    },
+                    mosaic_widgets.INTERACTION_NONE,
+                )
+                ui.set_accessibility(tbl, .Group, "Table (${headers.len()} cols)")
+                tbl
+            }
+            .Rule => {
+                ui.add_element(
+                    mosaic_layout.Style { width: .Fill, height: .Px(1.0) },
+                    mosaic_widgets.Visual { fill: .Some(.Solid(theme.code_border)) },
+                    mosaic_widgets.INTERACTION_NONE,
+                )
+            }
+        }
+        ui.append_child(root, child)
+    }
+    root
+}

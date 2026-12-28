@@ -1,0 +1,110 @@
+/// Live A2UI Streaming Agent UI Demo (`examples/a2ui_demo`):
+/// Streams real A2UI JSONL protocol messages (`surfaceUpdate`, `dataModelUpdate`, `beginRendering`),
+/// resolves RFC 6901 JSON Pointer bindings, and dispatches live action events back to the agent!
+namespace a2ui_demo
+
+const INITIAL_JSONL: str = """
+{"surfaceUpdate":{"surfaceId":"agent","components":[{"id":"card","component":{"Card":{"children":{"explicitList":["heading","subtitle","metric_row","divider","action_btn"]}}}},{"id":"heading","component":{"Text":{"text":{"literalString":"Autonomous Build Agent (A2UI)"}}}},{"id":"subtitle","component":{"Text":{"text":{"path":"/cluster/status"}}}},{"id":"metric_row","component":{"Row":{"children":{"explicitList":["m_builds","m_latency"]}}}},{"id":"m_builds","component":{"Text":{"text":{"path":"/cluster/builds"}}}},{"id":"m_latency","component":{"Text":{"text":{"path":"/cluster/latency"}}}},{"id":"divider","component":{"Divider":{}}},{"id":"action_btn","component":{"Button":{"text":{"literalString":"Trigger Canary Deploy"},"action":{"name":"trigger_canary"}}}}]}}
+{"dataModelUpdate":{"surfaceId":"agent","path":"/cluster/status","value":"Cluster healthy — 14 nodes online (click Deploy to emit A2UI action)"}}
+{"dataModelUpdate":{"surfaceId":"agent","path":"/cluster/builds","value":"Builds Passed: 128"}}
+{"dataModelUpdate":{"surfaceId":"agent","path":"/cluster/latency","value":"P99 Encode: 0.42ms"}}
+{"beginRendering":{"surfaceId":"agent","root":"card"}}
+"""
+
+pub fn main() -> u8 {
+    provide {
+        mosaic_platform.PlatformSys,
+        mosaic_render_wgpu.WgpuSys,
+        mosaic_text.TextSys,
+    } {
+        run_app()
+    }
+}
+
+priv fn run_app() -> u8 needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+    mosaic_text.TextSys,
+} {
+    let rt = match try mosaic_runtime.AppConfig.new("Mosaic — A2UI Streaming Host").size(880, 560).open() {
+        .Ok(r) => move r,
+        .Err(_) => return 1,
+    }
+    let host = mosaic_a2ui.A2uiHost.new()
+    let _ = host.ingest_jsonl(INITIAL_JSONL)
+    let deploy_count: u64 = 0
+    let last_event_log = "Waiting for user action..."
+    let active = true
+
+    loop () {
+        if !rt.running { break }
+        let ev_opt = rt.wait_event_if_idle(active)
+        loop () {
+            let .Some(ev) = ev_opt else { break }
+            let vp = rt.metrics.logical_size()
+            let btn_rect = mosaic_core.Rect.new(64.0, 260.0, 220.0, 42.0)
+            let _ = vp
+            match ev {
+                .PointerDown { pos, button } => {
+                    if button == 1 && btn_rect.contains(pos) {
+                        host.emit_action("agent", "action_btn")
+                        let acts = host.take_actions()
+                        for act in acts {
+                            deploy_count = deploy_count + 1
+                            last_event_log = "A2UI Action -> surface=${act.surface_id} action=${act.action_name} (#${deploy_count})"
+                            let _ = host.ingest_line("{\"dataModelUpdate\":{\"surfaceId\":\"agent\",\"path\":\"/cluster/status\",\"value\":\"Canary #${deploy_count} rolled out cleanly via A2UI!\"}}")
+                            let _ = host.ingest_line("{\"dataModelUpdate\":{\"surfaceId\":\"agent\",\"path\":\"/cluster/builds\",\"value\":\"Builds Passed: ${128 + deploy_count}\"}}")
+                        }
+                    }
+                }
+                .KeyDown { keycode, scancode: _, mods: _, repeat: _ } => {
+                    if keycode == 27 { rt.running = false }
+                    else if keycode == 116 { rt.toggle_theme() }
+                }
+                _ => {}
+            }
+            ev_opt = rt.poll_event()
+            continue()
+        }
+        if !rt.running { break }
+
+        let (_, rt_anim) = rt.tick_frame()
+        active = rt_anim
+
+        let vp = rt.metrics.logical_size()
+        let scale = rt.metrics.scale
+        let pal = rt.theme().palette
+        let scene = mosaic_render.Scene.new(pal.base)
+
+        let card = mosaic_core.Rect.new(40.0, 40.0, vp.width - 80.0, 290.0)
+        scene.push_shape(mosaic_render.Shape {
+            rect: card,
+            radii: mosaic_render.CornerRadii.all(18.0),
+            fill: .Some(.Solid(pal.surface0)),
+            strokes: [mosaic_render.Stroke.inset(pal.border_strong, 1.0)],
+        })
+
+        let _ = rt.text.draw_text(mut scene, host.resolve_text("agent", "heading"), mosaic_core.Point.new(64.0, 68.0), mosaic_text.FontSpec.sans(22.0, 800), .Solid(pal.text), scale, card.width - 48.0)
+        let _ = rt.text.draw_text(mut scene, host.resolve_text("agent", "subtitle"), mosaic_core.Point.new(64.0, 108.0), mosaic_text.FontSpec.sans(14.5, 500), .Solid(pal.subtext0), scale, card.width - 48.0)
+
+        let pill1 = mosaic_core.Rect.new(64.0, 152.0, 220.0, 44.0)
+        let pill2 = mosaic_core.Rect.new(300.0, 152.0, 220.0, 44.0)
+        scene.push_shape(mosaic_render.Shape.squircle(pill1, 10.0, .Solid(pal.surface1)))
+        scene.push_shape(mosaic_render.Shape.squircle(pill2, 10.0, .Solid(pal.surface1)))
+        let _ = rt.text.draw_text(mut scene, host.resolve_text("agent", "m_builds"), mosaic_core.Point.new(pill1.x + 14.0, pill1.y + 12.0), mosaic_text.FontSpec.mono(13.0, 700), .Solid(pal.success), scale, 0.0)
+        let _ = rt.text.draw_text(mut scene, host.resolve_text("agent", "m_latency"), mosaic_core.Point.new(pill2.x + 14.0, pill2.y + 12.0), mosaic_text.FontSpec.mono(13.0, 700), .Solid(pal.info), scale, 0.0)
+
+        scene.push_shape(mosaic_render.Shape.rect_solid(mosaic_core.Rect.new(64.0, 224.0, card.width - 48.0, 1.0), pal.border_strong))
+
+        let btn_rect = mosaic_core.Rect.new(64.0, 260.0, 220.0, 42.0)
+        scene.push_shape(mosaic_render.Shape.squircle(btn_rect, 12.0, .Solid(pal.accent)))
+        let _ = rt.text.draw_text(mut scene, host.resolve_text("agent", "action_btn"), mosaic_core.Point.new(btn_rect.x + 22.0, btn_rect.y + 11.0), mosaic_text.FontSpec.sans(14.0, 800), .Solid(pal.crust), scale, 0.0)
+
+        let _ = rt.text.draw_text(mut scene, last_event_log, mosaic_core.Point.new(44.0, 360.0), mosaic_text.FontSpec.mono(13.0, 600), .Solid(pal.accent), scale, vp.width - 88.0)
+
+        rt.present(mut scene)
+        continue()
+    }
+    mosaic_runtime.Runtime.close(move rt)
+    0
+}

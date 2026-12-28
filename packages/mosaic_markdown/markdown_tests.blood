@@ -1,0 +1,81 @@
+/// Headless unit tests for `mosaic_markdown` CommonMark/GFM parsing, syntax highlighting, and UiTree mounting.
+namespace mosaic_markdown
+
+test "parses headings, formatted inlines, code blocks, quotes, task lists, tables, and rules" {
+    let sample = """
+# Mosaic Markdown
+
+Hello **Blood** with *italic*, ~~old~~, `inline()`, and [Mosaic](https://mosaic.dev).
+
+```blood
+pub fn greet(name: str) -> u32 {
+    // Say hi
+    let n = 42
+    "hi"
+}
+```
+
+> Quoted line
+
+- [x] Ship GPU renderer
+- [ ] Celebrate
+
+1. First
+2. Second
+
+| Crate | Language |
+| --- | --- |
+| mosaic_core | Blood |
+| mosaic_render | Blood |
+
+---
+"""
+    let doc = parse_markdown(sample)
+    assert doc.blocks.len() == 8
+
+    assert doc.blocks[0] is .Heading { level: 1, .. }
+    if doc.blocks[1] is .Paragraph(spans) {
+        assert spans.len() >= 9
+    } else {
+        assert false
+    }
+    if doc.blocks[2] is .CodeBlock { lang, code } {
+        assert lang == "blood"
+        let toks = highlight_code(code)
+        let has_kw = for t in toks { if t.kind is .Keyword && t.text == "pub" { break true } } else { false }
+        let has_comment = for t in toks { if t.kind is .Comment { break true } } else { false }
+        let has_str = for t in toks { if t.kind is .StringLit { break true } } else { false }
+        let has_num = for t in toks { if t.kind is .Number && t.text == "42" { break true } } else { false }
+        assert has_kw && has_comment && has_str && has_num
+    } else {
+        assert false
+    }
+    assert doc.blocks[3] is .Blockquote(_)
+    if doc.blocks[4] is .List { ordered, items } {
+        assert !ordered && items.len() == 2
+        assert items[0].checked == .Some(true)
+        assert items[1].checked == .Some(false)
+    } else {
+        assert false
+    }
+    if doc.blocks[5] is .List { ordered, items } {
+        assert ordered && items.len() == 2
+    } else {
+        assert false
+    }
+    if doc.blocks[6] is .Table { headers, rows } {
+        assert headers.len() == 2 && headers[0] == "Crate"
+        assert rows.len() == 2 && rows[0][0] == "mosaic_core"
+    } else {
+        assert false
+    }
+    assert doc.blocks[7] is .Rule
+
+    // Mount into UiTree and verify accessibility projection.
+    let ui = mosaic_widgets.UiTree.new()
+    let theme = MarkdownTheme.from_palette(mosaic_core.Palette.mocha())
+    let root = build_markdown_tree(doc, mut ui, theme)
+    ui.compute_layout(root, mosaic_core.Size.new(720.0, 900.0))
+    let a11y = ui.build_accessibility_tree(root)
+    assert a11y.nodes.len() >= 10
+}

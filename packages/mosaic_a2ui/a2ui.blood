@@ -1,0 +1,646 @@
+/// A2UI streaming JSONL protocol parser, RFC 6901 JSON Pointer data model,
+/// component catalog, action event dispatcher, and retained `UiTree` mounter.
+namespace mosaic_a2ui
+
+/// Dynamic JSON value supporting arbitrary A2UI payloads and data models.
+@derive(Eq)
+pub enum JsonVal {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    Array(Vec<JsonVal>)
+    Object(Vec<(str, JsonVal)>)
+}
+
+pub fn JsonVal.as_str(v: JsonVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn JsonVal.as_f64(v: JsonVal) -> Option<f64> {
+    match v {
+        .Num(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+pub fn JsonVal.as_bool(v: JsonVal) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn JsonVal.field(v: JsonVal, key: str) -> Option<JsonVal> {
+    match v {
+        .Object(pairs) => {
+            for pair in pairs {
+                let (k, val) = pair
+                if k == key {
+                    return .Some(val.clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn JsonVal.to_display_str(v: JsonVal) -> str {
+    match v {
+        .Null => "",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => {
+            let rounded = std.f64.round(n)
+            if std.f64.abs(n - rounded) < 1e-6 {
+                "${rounded.to_i64()}"
+            } else {
+                let tenths = std.f64.round(n * 10.0).to_i64()
+                let rem = tenths % 10
+                let abs_rem = if rem < 0 { -rem } else { rem }
+                "${tenths / 10}.${abs_rem}"
+            }
+        }
+        .Str(s) => s.clone(),
+        .Array(xs) => "[${xs.len()} items]",
+        .Object(ps) => "{${ps.len()} fields}",
+    }
+}
+
+priv fn skip_ws(s: str, start: u64) -> u64 {
+    let p = start
+    let n = s.len()
+    loop () {
+        if p >= n { break }
+        let b = s.byte(p)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p = p + 1
+            continue()
+        }
+        break
+    }
+    p
+}
+
+priv fn parse_json_str(s: str, start: u64) -> Option<(str, u64)> {
+    let n = s.len()
+    if start >= n || s.byte(start) != 34 { return .None }
+    let p = start + 1
+    let out = ""
+    loop () {
+        if p >= n { return .None }
+        let b = s.byte(p)
+        if b == 34 {
+            return .Some((move out, p + 1))
+        }
+        if b == 92 && p + 1 < n {
+            let esc = s.byte(p + 1)
+            match esc {
+                110 => out.push("\n"),
+                116 => out.push("\t"),
+                114 => out.push("\r"),
+                34 => out.push("\""),
+                92 => out.push("\\"),
+                47 => out.push("/"),
+                _ => out.push(s[(p + 1)..(p + 2)]),
+            }
+            p = p + 2
+            continue()
+        }
+        let d = std.text.decode_char_bounded(s, p, n)
+        let step = if d.len == 0 { 1u64 } else { d.len }
+        out.push(s[p..(p + step)])
+        p = p + step
+        continue()
+    }
+}
+
+priv fn parse_json_val(s: str, start: u64) -> Option<(JsonVal, u64)> {
+    let p = skip_ws(s, start)
+    let n = s.len()
+    if p >= n { return .None }
+    let b = s.byte(p)
+
+    if b == 34 {
+        let .Some((str_v, next_p)) = parse_json_str(s, p) else { return .None }
+        return .Some((.Str(move str_v), next_p))
+    }
+    if b == 123 {
+        // Object `{ ... }`
+        let cur = skip_ws(s, p + 1)
+        let pairs: Vec<(str, JsonVal)> = []
+        if cur < n && s.byte(cur) == 125 {
+            return .Some((.Object(move pairs), cur + 1))
+        }
+        loop () {
+            cur = skip_ws(s, cur)
+            let .Some((k, after_k)) = parse_json_str(s, cur) else { return .None }
+            cur = skip_ws(s, after_k)
+            if cur >= n || s.byte(cur) != 58 { return .None }
+            let .Some((val, after_v)) = parse_json_val(s, cur + 1) else { return .None }
+            pairs.push((move k, move val))
+            cur = skip_ws(s, after_v)
+            if cur < n && s.byte(cur) == 44 {
+                cur = cur + 1
+                continue()
+            }
+            if cur < n && s.byte(cur) == 125 {
+                return .Some((.Object(move pairs), cur + 1))
+            }
+            return .None
+        }
+    }
+    if b == 91 {
+        // Array `[ ... ]`
+        let cur = skip_ws(s, p + 1)
+        let items: Vec<JsonVal> = []
+        if cur < n && s.byte(cur) == 93 {
+            return .Some((.Array(move items), cur + 1))
+        }
+        loop () {
+            let .Some((val, after_v)) = parse_json_val(s, cur) else { return .None }
+            items.push(move val)
+            cur = skip_ws(s, after_v)
+            if cur < n && s.byte(cur) == 44 {
+                cur = cur + 1
+                continue()
+            }
+            if cur < n && s.byte(cur) == 93 {
+                return .Some((.Array(move items), cur + 1))
+            }
+            return .None
+        }
+    }
+    if p + 4 <= n && s[p..(p + 4)] == "true" {
+        return .Some((.Bool(true), p + 4))
+    }
+    if p + 5 <= n && s[p..(p + 5)] == "false" {
+        return .Some((.Bool(false), p + 5))
+    }
+    if p + 4 <= n && s[p..(p + 4)] == "null" {
+        return .Some((.Null, p + 4))
+    }
+    // Number
+    let num_start = p
+    if b == 45 { p = p + 1 }
+    loop () {
+        if p >= n { break }
+        let c = s.byte(p)
+        if (c >= 48 && c <= 57) || c == 46 || c == 101 || c == 69 || c == 43 || c == 45 {
+            p = p + 1
+            continue()
+        }
+        break
+    }
+    if p == num_start { return .None }
+    let parsed = (try std.num.parse_f64(s[num_start..p].clone())).ok()
+    match parsed {
+        .Some(v) => .Some((.Num(v), p)),
+        .None => .None,
+    }
+}
+
+/// Parses a UTF-8 JSON document into a `JsonVal`.
+pub fn parse_json(src: str) -> Option<JsonVal> {
+    match parse_json_val(src, 0) {
+        .Some((v, _)) => .Some(move v),
+        .None => .None,
+    }
+}
+
+/// Resolves an RFC 6901 JSON Pointer (`/user/name` or `/items/0`) against `root`.
+pub fn json_pointer_get(root: JsonVal, pointer: str) -> Option<JsonVal> {
+    if pointer.is_empty() || pointer == "/" {
+        return .Some(root.clone())
+    }
+    let clean = if pointer.starts_with("/") { pointer[1..pointer.len()].clone() } else { pointer.clone() }
+    let parts = clean.split("/")
+    let cur = root.clone()
+    for seg in parts {
+        let unescaped = seg.replace("~1", "/").replace("~0", "~")
+        match cur {
+            .Object(pairs) => {
+                let found: Option<JsonVal> = .None
+                for pair in pairs {
+                    let (k, v) = pair
+                    if k == unescaped {
+                        found = .Some(v.clone())
+                        break
+                    }
+                }
+                let .Some(nv) = found else { return .None }
+                cur = move nv
+            }
+            .Array(items) => {
+                let idx_opt = (try std.num.parse_u64(unescaped)).ok()
+                let .Some(idx) = idx_opt else { return .None }
+                if idx >= items.len() { return .None }
+                cur = items[idx].clone()
+            }
+            _ => return .None,
+        }
+    }
+    .Some(move cur)
+}
+
+priv fn object_set_rec(root: JsonVal, parts: Vec<str>, depth: u64, value: JsonVal) -> JsonVal {
+    if depth >= parts.len() {
+        return value.clone()
+    }
+    let key = parts[depth].replace("~1", "/").replace("~0", "~")
+    let pairs: Vec<(str, JsonVal)> = match root {
+        .Object(existing) => existing.clone(),
+        _ => [],
+    }
+    let updated = for i in 0..pairs.len() {
+        let (k, old_v) = pairs[i].clone()
+        if k == key {
+            let next_v = object_set_rec(old_v, parts, depth + 1, value)
+            pairs[i] = (k, move next_v)
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        let next_v = object_set_rec(.Object([]), parts, depth + 1, value)
+        pairs.push((move key, move next_v))
+    }
+    .Object(move pairs)
+}
+
+/// Sets a value at an RFC 6901 JSON Pointer path, creating intermediate objects as needed.
+pub fn json_pointer_set(root: JsonVal, pointer: str, value: JsonVal) -> JsonVal {
+    if pointer.is_empty() || pointer == "/" {
+        return value.clone()
+    }
+    let clean = if pointer.starts_with("/") { pointer[1..pointer.len()].clone() } else { pointer.clone() }
+    let parts = clean.split("/")
+    object_set_rec(root, parts, 0, value)
+}
+
+/// Built-in A2UI component catalog kinds (matching Rust Mosaic `mosaic_a2ui::catalog`).
+@derive(Copy, Eq)
+pub enum A2uiComponentKind {
+    Column
+    Row
+    Card
+    Text
+    Button
+    TextField
+    Slider
+    CheckBox
+    Tabs
+    Modal
+    Image
+    List
+    Divider
+}
+
+/// One component node in an A2UI surface graph.
+@derive(Eq)
+pub struct A2uiComponent {
+    pub id: str
+    pub kind: A2uiComponentKind
+    pub children: Vec<str> = []
+    pub text: str = ""
+    pub text_path: Option<str> = .None
+    pub label: str = ""
+    pub action_name: Option<str> = .None
+    pub value_path: Option<str> = .None
+    pub min: f32 = 0.0
+    pub max: f32 = 100.0
+}
+
+/// User interaction action emitted back to the A2UI agent.
+@derive(Eq)
+pub struct A2uiActionEvent {
+    pub surface_id: str
+    pub component_id: str
+    pub action_name: str
+    pub context: JsonVal
+}
+
+/// One live A2UI surface owning its component map, root id, and JSON data model.
+pub struct A2uiSurface {
+    pub id: str
+    pub root_id: Option<str> = .None
+    pub components: Map<str, A2uiComponent>
+    pub data_model: JsonVal
+}
+
+pub fn A2uiSurface.new(id: str) -> A2uiSurface {
+    A2uiSurface {
+        id: id.clone(),
+        root_id: .None,
+        components: Map.new(),
+        data_model: .Object([]),
+    }
+}
+
+/// Streaming A2UI host managing surfaces, JSONL message ingestion, data bindings, and action queue.
+pub struct A2uiHost {
+    pub surfaces: Map<str, A2uiSurface>
+    priv actions: Vec<A2uiActionEvent>
+}
+
+pub fn A2uiHost.new() -> A2uiHost {
+    A2uiHost { surfaces: Map.new(), actions: [] }
+}
+
+priv fn parse_bound_text(v: JsonVal) -> (str, Option<str>) {
+    match v {
+        .Str(s) => (s.clone(), .None),
+        .Object(_) => {
+            if v.field("literalString") is .Some(.Str(lit)) {
+                return (lit, .None)
+            }
+            if v.field("path") is .Some(.Str(p)) {
+                return ("", .Some(p))
+            }
+            ("", .None)
+        }
+        _ => ("", .None),
+    }
+}
+
+priv fn parse_children(props: JsonVal) -> Vec<str> {
+    let out: Vec<str> = []
+    let ch = match props.field("children") {
+        .Some(c) => c,
+        .None => match props.field("child") {
+            .Some(.Str(single)) => return [single],
+            _ => return out,
+        },
+    }
+    match ch {
+        .Array(arr) => {
+            for item in arr {
+                if item is .Str(cid) { out.push(cid.clone()) }
+            }
+        }
+        .Object(_) => {
+            if ch.field("explicitList") is .Some(.Array(arr)) {
+                for item in arr {
+                    if item is .Str(cid) { out.push(cid.clone()) }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn parse_component(obj: JsonVal) -> Option<A2uiComponent> {
+    let .Some(id) = obj.field("id")?.as_str() else { return .None }
+    let .Some(.Object(comp_map)) = obj.field("component") else { return .None }
+    if comp_map.is_empty() { return .None }
+    let (type_name, props) = comp_map[0].clone()
+    let kind: A2uiComponentKind = if type_name == "Column" { .Column }
+        else if type_name == "Row" { .Row }
+        else if type_name == "Card" { .Card }
+        else if type_name == "Text" { .Text }
+        else if type_name == "Button" { .Button }
+        else if type_name == "TextField" { .TextField }
+        else if type_name == "Slider" { .Slider }
+        else if type_name == "CheckBox" { .CheckBox }
+        else if type_name == "Tabs" { .Tabs }
+        else if type_name == "Modal" { .Modal }
+        else if type_name == "Image" { .Image }
+        else if type_name == "List" { .List }
+        else { .Divider }
+
+    let (text, text_path): (str, Option<str>) = match props.field("text") {
+        .Some(tv) => parse_bound_text(tv),
+        .None => match props.field("label") {
+            .Some(lv) => parse_bound_text(lv),
+            .None => ("", .None),
+        },
+    }
+    let label = match props.field("label") {
+        .Some(lv) => { let (l, _) = parse_bound_text(lv); l }
+        .None => text.clone(),
+    }
+    let action_name: Option<str> = match props.field("action") {
+        .Some(act) => match act.field("name") {
+            .Some(.Str(nm)) => .Some(nm),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let value_path: Option<str> = match props.field("value") {
+        .Some(vv) => match vv.field("path") {
+            .Some(.Str(vp)) => .Some(vp),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let min_v = match props.field("min") { .Some(.Num(n)) => n.to_f32(), _ => 0.0 }
+    let max_v = match props.field("max") { .Some(.Num(n)) => n.to_f32(), _ => 100.0 }
+    .Some(A2uiComponent {
+        id: move id,
+        kind,
+        children: parse_children(props),
+        text: move text,
+        text_path,
+        label: move label,
+        action_name,
+        value_path,
+        min: min_v,
+        max: max_v,
+    })
+}
+
+/// Ingests one JSONL line (`surfaceUpdate`, `dataModelUpdate`, `beginRendering`, `deleteSurface`).
+pub fn A2uiHost.ingest_line(mut host: A2uiHost, line: str) -> bool {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return false }
+    let .Some(msg) = parse_json(trimmed) else { return false }
+
+    if msg.field("surfaceUpdate") is .Some(su) {
+        let .Some(.Str(sid)) = su.field("surfaceId") else { return false }
+        let surf = match host.surfaces.remove(sid) {
+            .Some(s) => move s,
+            .None => A2uiSurface.new(sid),
+        }
+        if su.field("components") is .Some(.Array(comps)) {
+            for c_val in comps {
+                if parse_component(c_val) is .Some(comp) {
+                    let cid = comp.id.clone()
+                    surf.components.insert(move cid, move comp)
+                }
+            }
+        }
+        host.surfaces.insert(sid, move surf)
+        return true
+    }
+
+    if msg.field("dataModelUpdate") is .Some(dm) {
+        let .Some(.Str(sid)) = dm.field("surfaceId") else { return false }
+        let path = match dm.field("path") { .Some(.Str(p)) => p, _ => "/" }
+        let surf = match host.surfaces.remove(sid) {
+            .Some(s) => move s,
+            .None => A2uiSurface.new(sid),
+        }
+        if dm.field("contents") is .Some(contents) {
+            surf.data_model = json_pointer_set(surf.data_model, path, contents)
+        } else if dm.field("value") is .Some(val) {
+            surf.data_model = json_pointer_set(surf.data_model, path, val)
+        }
+        host.surfaces.insert(sid, move surf)
+        return true
+    }
+
+    if msg.field("beginRendering") is .Some(br) {
+        let .Some(.Str(sid)) = br.field("surfaceId") else { return false }
+        let .Some(.Str(root)) = br.field("root") else { return false }
+        let surf = match host.surfaces.remove(sid) {
+            .Some(s) => move s,
+            .None => A2uiSurface.new(sid),
+        }
+        surf.root_id = .Some(move root)
+        host.surfaces.insert(sid, move surf)
+        return true
+    }
+
+    if msg.field("deleteSurface") is .Some(ds) {
+        if ds.field("surfaceId") is .Some(.Str(sid)) {
+            let _ = host.surfaces.remove(sid)
+            return true
+        }
+    }
+    false
+}
+
+/// Ingests an entire multi-line JSONL stream, returning the count of applied messages.
+pub fn A2uiHost.ingest_jsonl(mut host: A2uiHost, stream: str) -> u64 {
+    let applied: u64 = 0
+    for line in stream.lines() {
+        if host.ingest_line(line) {
+            applied = applied + 1
+        }
+    }
+    applied
+}
+
+/// Resolves a component's displayed text from its literal string or live JSON Pointer binding.
+pub fn A2uiHost.resolve_text(host: A2uiHost, surface_id: str, comp_id: str) -> str {
+    let .Some(surf) = host.surfaces.get_view(surface_id) else { return "" }
+    let .Some(comp) = surf.components.get_view(comp_id) else { return "" }
+    match comp.text_path {
+        .Some(path) => match json_pointer_get(surf.data_model, path) {
+            .Some(v) => v.to_display_str(),
+            .None => comp.text.clone(),
+        },
+        .None => comp.text.clone(),
+    }
+}
+
+/// Records an A2UI user action event to send back to the driving agent.
+pub fn A2uiHost.emit_action(mut host: A2uiHost, surface_id: str, component_id: str) {
+    let act_name = match host.surfaces.get_view(surface_id) {
+        .Some(surf) => match surf.components.get_view(component_id) {
+            .Some(comp) => comp.action_name.clone() ?? "click",
+            .None => "click",
+        },
+        .None => "click",
+    }
+    let ctx: JsonVal = match host.surfaces.get_view(surface_id) {
+        .Some(surf) => surf.data_model.clone(),
+        .None => .Null,
+    }
+    host.actions.push(A2uiActionEvent {
+        surface_id: surface_id.clone(),
+        component_id: component_id.clone(),
+        action_name: move act_name,
+        context: move ctx,
+    })
+}
+
+pub fn A2uiHost.take_actions(mut host: A2uiHost) -> Vec<A2uiActionEvent> {
+    std.mem.take(mut host.actions)
+}
+
+priv fn mount_a2ui_node(
+    host: A2uiHost,
+    surface_id: str,
+    comp_id: str,
+    mut ui: mosaic_widgets.UiTree,
+    pal: mosaic_core.Palette,
+    depth: u32,
+) -> Option<mosaic_widgets.ElementId> {
+    if depth > 32 { return .None }
+    let .Some(surf) = host.surfaces.get_view(surface_id) else { return .None }
+    let .Some(comp) = surf.components.get_view(comp_id) else { return .None }
+    let text = host.resolve_text(surface_id, comp_id)
+    let el = match comp.kind {
+        .Column => ui.container(mosaic_layout.Style { direction: .Col, gap: 10.0, width: .Fill, height: .Auto }),
+        .Row => ui.container(mosaic_layout.Style { direction: .Row, gap: 10.0, width: .Fill, height: .Auto }),
+        .Card => ui.add_element(
+            mosaic_layout.Style { direction: .Col, gap: 10.0, padding: mosaic_core.Edges.all(16.0), width: .Fill, height: .Auto },
+            mosaic_widgets.Visual {
+                fill: .Some(.Solid(pal.surface0)),
+                radii: mosaic_render.CornerRadii.all(14.0),
+                strokes: [mosaic_render.Stroke.inset(pal.border_strong, 1.0)],
+            },
+            mosaic_widgets.INTERACTION_NONE,
+        ),
+        .Button => {
+            let b = ui.button(
+                mosaic_layout.Style { width: .Px(160.0), height: .Px(38.0) },
+                mosaic_widgets.Visual {
+                    fill: .Some(.Solid(pal.accent)),
+                    hover_fill: .Some(.Solid(pal.accent_secondary)),
+                    radii: mosaic_render.CornerRadii.all(10.0),
+                },
+            )
+            ui.set_accessibility(b, .Button, text)
+            b
+        }
+        .Text => {
+            let t = ui.add_element(
+                mosaic_layout.Style { width: .Fill, height: .Px(24.0) },
+                mosaic_widgets.Visual.none(),
+                mosaic_widgets.INTERACTION_NONE,
+            )
+            ui.set_accessibility(t, .Text, text)
+            t
+        }
+        .Divider => ui.add_element(
+            mosaic_layout.Style { width: .Fill, height: .Px(1.0) },
+            mosaic_widgets.Visual { fill: .Some(.Solid(pal.border_strong)) },
+            mosaic_widgets.INTERACTION_NONE,
+        ),
+        _ => {
+            let g = ui.add_element(
+                mosaic_layout.Style { width: .Fill, height: .Px(36.0) },
+                mosaic_widgets.Visual.card(.Solid(pal.surface1), 10.0),
+                mosaic_widgets.INTERACTION_BUTTON,
+            )
+            ui.set_accessibility(g, .Group, text)
+            g
+        }
+    }
+    let children = comp.children.clone()
+    for cid in children {
+        if mount_a2ui_node(host, surface_id, cid, mut ui, pal, depth + 1) is .Some(child_el) {
+            ui.append_child(el, child_el)
+        }
+    }
+    .Some(el)
+}
+
+/// Mounts an A2UI surface into a live `mosaic_widgets.UiTree`.
+pub fn A2uiHost.mount_surface(
+    host: A2uiHost,
+    surface_id: str,
+    mut ui: mosaic_widgets.UiTree,
+    pal: mosaic_core.Palette,
+) -> Option<mosaic_widgets.ElementId> {
+    let .Some(surf) = host.surfaces.get_view(surface_id) else { return .None }
+    let .Some(root_id) = surf.root_id.clone() else { return .None }
+    mount_a2ui_node(host, surface_id, root_id, mut ui, pal, 0)
+}

@@ -25,6 +25,14 @@ run-chat *ARGS:
 run-components *ARGS:
     blood run components_demo.main -- {{ARGS}}
 
+# Run the live CommonMark/GFM Markdown viewer demo
+run-markdown *ARGS:
+    blood run markdown_demo.main -- {{ARGS}}
+
+# Run the live A2UI streaming agent UI demo
+run-a2ui *ARGS:
+    blood run a2ui_demo.main -- {{ARGS}}
+
 # Build all native binaries (demos + .mosaic DSL compiler)
 build:
     mkdir -p build
@@ -32,6 +40,8 @@ build:
     blood build liquid_glass.main -o build/liquid_glass
     blood build chat_demo.main -o build/chat_demo
     blood build components_demo.main -o build/components_demo
+    blood build markdown_demo.main -o build/markdown_demo
+    blood build a2ui_demo.main -o build/a2ui_demo
     blood build mosaic_compile.main -o build/mosaic_compile
 
 # Build WebAssembly (`wasm32-unknown-unknown`) module for browser host
