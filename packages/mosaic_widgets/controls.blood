@@ -1,0 +1,312 @@
+/// Interactive widget models & painters: `Slider`, `Toggle` (spring-driven), `ScrollView`, and `EditBuffer`.
+namespace mosaic_widgets
+
+/// Continuous range slider model with pointer scrub and step snapping.
+@derive(Copy, Eq)
+pub struct Slider {
+    pub min: f32 = 0.0
+    pub max: f32 = 1.0
+    pub step: f32 = 0.0
+    pub value: f32 = 0.0
+    pub dragging: bool = false
+}
+
+pub fn Slider.new(min: f32, max: f32, step: f32, initial: f32) -> Slider {
+    let clamped = std.f32.clamp(initial, min, max)
+    Slider { min, max, step, value: clamped, dragging: false }
+}
+
+pub fn Slider.fraction(s: Slider) -> f32 {
+    let span = s.max - s.min
+    if span <= 1e-6 {
+        0.0
+    } else {
+        std.f32.clamp((s.value - s.min) / span, 0.0, 1.0)
+    }
+}
+
+/// Maps a pointer x-coordinate inside `track_rect` to a clamped, step-snapped value.
+pub fn Slider.set_from_x(mut s: Slider, track_rect: mosaic_core.Rect, pointer_x: f32) -> bool {
+    let pad = 10.0
+    let usable = std.f32.max(track_rect.width - pad * 2.0, 1.0)
+    let t = std.f32.clamp((pointer_x - (track_rect.x + pad)) / usable, 0.0, 1.0)
+    let raw = s.min + (s.max - s.min) * t
+    let snapped = if s.step > 0.0 {
+        let steps = std.f32.round((raw - s.min) / s.step)
+        std.f32.clamp(s.min + steps * s.step, s.min, s.max)
+    } else {
+        std.f32.clamp(raw, s.min, s.max)
+    }
+    if std.f32.abs(snapped - s.value) > 1e-5 {
+        s.value = snapped
+        true
+    } else {
+        false
+    }
+}
+
+/// Paints a crisp pill slider track, filled progress bar, and thumb into `scene`.
+pub fn Slider.paint(
+    s: Slider,
+    rect: mosaic_core.Rect,
+    accent: mosaic_core.Color,
+    hovered: bool,
+    mut scene: mosaic_render.Scene,
+) {
+    let track_h = 6.0
+    let pad = 10.0
+    let cy = rect.y + rect.height * 0.5
+    let track_w = std.f32.max(rect.width - pad * 2.0, 4.0)
+    let track_x = rect.x + pad
+    let track_y = cy - track_h * 0.5
+
+    // Background track.
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(track_x, track_y, track_w, track_h),
+        radii: mosaic_render.CornerRadii.all(3.0),
+        exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+        fill: .Some(.Solid(mosaic_core.COLOR_WHITE.with_alpha(0.16))),
+    })
+
+    // Active filled segment.
+    let frac = s.fraction()
+    let fill_w = std.f32.max(track_w * frac, 6.0)
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(track_x, track_y, fill_w, track_h),
+        radii: mosaic_render.CornerRadii.all(3.0),
+        exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+        fill: .Some(.Solid(accent)),
+    })
+
+    // Thumb knob.
+    let thumb_r = if s.dragging { 10.5 } else if hovered { 9.5 } else { 8.5 }
+    let thumb_cx = track_x + track_w * frac
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.from_center_half(mosaic_core.Point.new(thumb_cx, cy), thumb_r, thumb_r),
+        radii: mosaic_render.CornerRadii.all(thumb_r),
+        exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+        fill: .Some(.Solid(mosaic_core.COLOR_WHITE)),
+        shadows: [
+            mosaic_render.Shadow {
+                color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.45),
+                offset: mosaic_core.Vec2.new(0.0, 2.0),
+                blur: 6.0,
+            },
+        ],
+    })
+}
+
+/// Spring-driven boolean switch widget.
+@derive(Copy, Eq)
+pub struct Toggle {
+    pub on: bool = false
+    pub motion: mosaic_core.SpringMotion = mosaic_core.SpringMotion { value: 0.0, velocity: 0.0 }
+}
+
+pub fn Toggle.new(initial: bool) -> Toggle {
+    let v = if initial { 1.0 } else { 0.0 }
+    Toggle { on: initial, motion: mosaic_core.SpringMotion.at(v) }
+}
+
+pub fn Toggle.flip(mut t: Toggle) {
+    t.on = !t.on
+}
+
+pub fn Toggle.step(mut t: Toggle, dt: f32) -> bool {
+    let target = if t.on { 1.0 } else { 0.0 }
+    if t.motion.settled(target, 0.001) {
+        t.motion.value = target
+        t.motion.velocity = 0.0
+        return false
+    }
+    t.motion.step(mosaic_core.Spring.bouncy(), target, dt)
+    true
+}
+
+pub fn Toggle.paint(t: Toggle, rect: mosaic_core.Rect, accent: mosaic_core.Color, mut scene: mosaic_render.Scene) {
+    let p = std.f32.clamp(t.motion.value, 0.0, 1.0)
+    let off_col = mosaic_core.COLOR_WHITE.with_alpha(0.20)
+    let track_col = mosaic_core.Color.mix_linear(off_col, accent, p)
+    let radius = rect.height * 0.5
+    scene.push_shape(mosaic_render.Shape {
+        rect,
+        radii: mosaic_render.CornerRadii.all(radius),
+        exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+        fill: .Some(.Solid(track_col)),
+        strokes: [mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.25), 1.0)],
+    })
+
+    let inset = 3.0
+    let thumb_d = std.f32.max(rect.height - inset * 2.0, 8.0)
+    let thumb_r = thumb_d * 0.5
+    let travel = std.f32.max(rect.width - thumb_d - inset * 2.0, 0.0)
+    let cx = rect.x + inset + thumb_r + travel * p
+    let cy = rect.y + rect.height * 0.5
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.from_center_half(mosaic_core.Point.new(cx, cy), thumb_r, thumb_r),
+        radii: mosaic_render.CornerRadii.all(thumb_r),
+        exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+        fill: .Some(.Solid(mosaic_core.COLOR_WHITE)),
+        shadows: [
+            mosaic_render.Shadow {
+                color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.38),
+                offset: mosaic_core.Vec2.new(0.0, 2.0),
+                blur: 5.0,
+            },
+        ],
+    })
+}
+
+/// Clamped vertical/horizontal scroll state with spring-smoothed wheel scrolling.
+@derive(Copy, Eq)
+pub struct ScrollState {
+    pub offset_y: f32 = 0.0
+    pub target_y: f32 = 0.0
+    pub content_height: f32 = 0.0
+    pub viewport_height: f32 = 0.0
+    pub motion: mosaic_core.SpringMotion = mosaic_core.SpringMotion { value: 0.0, velocity: 0.0 }
+}
+
+pub fn ScrollState.max_scroll(s: ScrollState) -> f32 {
+    std.f32.max(s.content_height - s.viewport_height, 0.0)
+}
+
+pub fn ScrollState.scroll_by(mut s: ScrollState, delta_y: f32) {
+    let max_y = s.max_scroll()
+    s.target_y = std.f32.clamp(s.target_y - delta_y, 0.0, max_y)
+}
+
+pub fn ScrollState.step(mut s: ScrollState, dt: f32) -> bool {
+    let max_y = s.max_scroll()
+    s.target_y = std.f32.clamp(s.target_y, 0.0, max_y)
+    if s.motion.settled(s.target_y, 0.1) {
+        s.motion.value = s.target_y
+        s.motion.velocity = 0.0
+        s.offset_y = s.target_y
+        return false
+    }
+    s.motion.step(mosaic_core.Spring.snappy(), s.target_y, dt)
+    s.offset_y = std.f32.clamp(s.motion.value, 0.0, max_y)
+    true
+}
+
+/// UTF-8 single-line / multi-line text editing buffer with cursor & selection.
+pub struct EditBuffer {
+    priv chars: Vec<u32>
+    pub cursor: u64 = 0
+}
+
+pub fn EditBuffer.from_str(s: str) -> EditBuffer {
+    let chars: Vec<u32> = []
+    let n = s.len()
+    loop (at: u64 = 0) {
+        if at >= n {
+            break
+        }
+        let d = std.text.decode_char_bounded(s, at, n)
+        if d.len == 0 {
+            break
+        }
+        chars.push(std.text.scalar_at(s, at))
+        continue(at + d.len)
+    }
+    let len = chars.len()
+    EditBuffer { chars: move chars, cursor: len }
+}
+
+pub fn EditBuffer.len_chars(b: EditBuffer) -> u64 {
+    b.chars.len()
+}
+
+pub fn EditBuffer.insert_char(mut b: EditBuffer, cp: u32) {
+    if cp < 32 && cp != 10 {
+        return
+    }
+    let next: Vec<u32> = Vec.with_capacity(b.chars.len() + 1)
+    let cur = if b.cursor > b.chars.len() { b.chars.len() } else { b.cursor }
+    for i in 0..cur {
+        next.push(b.chars[i])
+    }
+    next.push(cp)
+    for i in cur..b.chars.len() {
+        next.push(b.chars[i])
+    }
+    b.chars = move next
+    b.cursor = cur + 1
+}
+
+pub fn EditBuffer.backspace(mut b: EditBuffer) -> bool {
+    if b.cursor == 0 || b.chars.is_empty() {
+        return false
+    }
+    let cur = if b.cursor > b.chars.len() { b.chars.len() } else { b.cursor }
+    let next: Vec<u32> = Vec.with_capacity(b.chars.len() - 1)
+    for i in 0..(cur - 1) {
+        next.push(b.chars[i])
+    }
+    for i in cur..b.chars.len() {
+        next.push(b.chars[i])
+    }
+    b.chars = move next
+    b.cursor = cur - 1
+    true
+}
+
+pub fn EditBuffer.delete_forward(mut b: EditBuffer) -> bool {
+    if b.cursor >= b.chars.len() {
+        return false
+    }
+    let next: Vec<u32> = Vec.with_capacity(b.chars.len() - 1)
+    for i in 0..b.cursor {
+        next.push(b.chars[i])
+    }
+    for i in (b.cursor + 1)..b.chars.len() {
+        next.push(b.chars[i])
+    }
+    b.chars = move next
+    true
+}
+
+pub fn EditBuffer.move_left(mut b: EditBuffer) {
+    if b.cursor > 0 {
+        b.cursor = b.cursor - 1
+    }
+}
+
+pub fn EditBuffer.move_right(mut b: EditBuffer) {
+    if b.cursor < b.chars.len() {
+        b.cursor = b.cursor + 1
+    }
+}
+
+pub fn EditBuffer.move_home(mut b: EditBuffer) {
+    b.cursor = 0
+}
+
+pub fn EditBuffer.move_end(mut b: EditBuffer) {
+    b.cursor = b.chars.len()
+}
+
+pub fn EditBuffer.to_str(b: EditBuffer) -> str {
+    let out = ""
+    for cp in b.chars {
+        std.text.push_scalar(mut out, cp)
+    }
+    out
+}
+
+/// Renders text with a visible caret marker (`|`) when focused.
+pub fn EditBuffer.display_str(b: EditBuffer, show_caret: bool) -> str {
+    let out = ""
+    let cur = if b.cursor > b.chars.len() { b.chars.len() } else { b.cursor }
+    for i in 0..b.chars.len() {
+        if show_caret && i == cur {
+            out.push("|")
+        }
+        std.text.push_scalar(mut out, b.chars[i])
+    }
+    if show_caret && cur == b.chars.len() {
+        out.push("|")
+    }
+    out
+}

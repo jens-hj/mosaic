@@ -1205,7 +1205,7 @@ static int32_t encode_frame_impl(
             float s = fabsf(bp->rotation[1]);
             float ex = c * bp->bounds[2] + s * bp->bounds[3];
             float ey = s * bp->bounds[2] + c * bp->bounds[3];
-            float refract_pad = bp->refraction[1] * 2.0f + bp->refraction[0] + 8.0f;
+            float refract_pad = bp->refraction[1] * 2.0f + bp->refraction[0] + bp->displacement[0] * 1.5f + 12.0f;
             float px_scale = u.scale / (float)red_u;
             float sigma_lvl = sigma_phys / (float)red_u;
             float v_halo = ceilf(3.0f * sigma_lvl) + 2.0f;

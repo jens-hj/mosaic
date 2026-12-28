@@ -106,6 +106,21 @@ void mosaic_window_set_title(uint64_t handle, const char *title) {
     }
 }
 
+void mosaic_window_set_text_input(uint64_t handle, int32_t enabled) {
+    if (handle == 0) {
+        return;
+    }
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    if (!slot->window) {
+        return;
+    }
+    if (enabled) {
+        SDL_StartTextInput(slot->window);
+    } else {
+        SDL_StopTextInput(slot->window);
+    }
+}
+
 int32_t mosaic_window_surface(uint64_t handle, MosaicSurfaceHandle *out) {
     if (!out) {
         return 0;
@@ -306,6 +321,23 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
             out->u2 = (uint32_t)ev->key.mod;
             out->u3 = 0u;
             return 1;
+
+        case SDL_EVENT_TEXT_INPUT:
+            if (ev->text.text && ev->text.text[0] != '\0') {
+                const unsigned char *s = (const unsigned char *)ev->text.text;
+                uint32_t cp = s[0];
+                if ((cp & 0xE0) == 0xC0 && s[1]) {
+                    cp = ((cp & 0x1Fu) << 6) | (s[1] & 0x3Fu);
+                } else if ((cp & 0xF0) == 0xE0 && s[1] && s[2]) {
+                    cp = ((cp & 0x0Fu) << 12) | ((s[1] & 0x3Fu) << 6) | (s[2] & 0x3Fu);
+                } else if ((cp & 0xF8) == 0xF0 && s[1] && s[2] && s[3]) {
+                    cp = ((cp & 0x07u) << 18) | ((s[1] & 0x3Fu) << 12) | ((s[2] & 0x3Fu) << 6) | (s[3] & 0x3Fu);
+                }
+                out->kind = MOSAIC_EVENT_TEXT_CHAR;
+                out->u0 = cp;
+                return 1;
+            }
+            return 0;
 
         default:
             return 0;

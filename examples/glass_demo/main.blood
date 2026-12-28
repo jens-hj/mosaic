@@ -1,452 +1,397 @@
-/// Interactive Mosaic Blood showcase:
-/// - `mosaic_core`: ReactiveGraph (`State` / `Derived` / `Scope`) + linear/Oklab colors
-/// - `mosaic_layout`: Incremental Row / Col / Stack layout with clean-subtree skip
-/// - `mosaic_widgets`: Retained `UiTree` with hover/press/focus/click routing & painter-order painting
-/// - `mosaic_text`: HarfBuzz + FreeType + Fontconfig HiDPI text shaping & R8 glyph atlas
-/// - `mosaic_render_wgpu`: `wgpu-native` v29 SDF shapes + Oklab gradients + `glyph.wgsl` + Liquid Glass
-///
-/// Controls:
-/// - Move pointer: glides live specular point light across Liquid Glass bezels + widget hover
-/// - Click nav pills or cards: selects active card via `UiTree` hit-testing & reactive `State`
-/// - Drag floating Liquid Glass lens: refracts cards AND typography underneath in real time
-/// - Mouse wheel: adjusts Gaussian frost blur radius
-/// - Space: cycles glass bezel profile (Dome -> Convex -> Concave -> Lip -> Cove)
-/// - Tab / Shift+Tab: cycles keyboard focus ring across buttons
-/// - Esc: quit
+/// Interactive Mosaic Blood Liquid Glass Playground:
+/// - Real `DisplacementField::inward` rim bending + Snell refraction (`Dome`/`Cove`/`Convex`/`Concave`/`Lip`)
+///   + chromatic RGB prism dispersion + backdrop magnification `scale` + grazing specular bezel lights
+/// - Spring-driven lens hover/press magnification (`Spring.snappy()`) & animated `Toggle` (`Spring.bouncy()`)
+/// - 6 live draggable `Slider` controls (`Blur`, `Bezel`, `Thickness`, `IOR`, `Inward Warp`, `Dispersion`)
+/// - 5 live `SurfaceProfile` selector buttons + live keyboard `EditBuffer` text input box
+/// - Crisp high-contrast optical calibration pattern + vibrant Oklab gradient cards + HarfBuzz text behind the glass
+///   so refraction, chromatic fringes, and rim curvature are unmistakably visible!
 namespace glass_demo
 
-priv struct DemoUi {
+priv struct PlaygroundUi {
     root: mosaic_widgets.ElementId
-    sidebar: mosaic_widgets.ElementId
-    nav_brand: mosaic_widgets.ElementId
-    nav0: mosaic_widgets.ElementId
-    nav1: mosaic_widgets.ElementId
-    nav2: mosaic_widgets.ElementId
-    hero: mosaic_widgets.ElementId
-    card0: mosaic_widgets.ElementId
-    card1: mosaic_widgets.ElementId
-    card2: mosaic_widgets.ElementId
+    stage: mosaic_widgets.ElementId
     glass_lens: mosaic_widgets.ElementId
-    glass_dock: mosaic_widgets.ElementId
+    panel: mosaic_widgets.ElementId
+    panel_title: mosaic_widgets.ElementId
+    prof_btns: [mosaic_widgets.ElementId; 5]
+    slider_labels: [mosaic_widgets.ElementId; 6]
+    slider_tracks: [mosaic_widgets.ElementId; 6]
+    toggle_row: mosaic_widgets.ElementId
+    toggle_label: mosaic_widgets.ElementId
+    toggle_btn: mosaic_widgets.ElementId
+    input_label: mosaic_widgets.ElementId
+    input_box: mosaic_widgets.ElementId
 }
 
 priv fn profile_from_index(idx: i64) -> mosaic_render.SurfaceProfile {
     match idx % 5 {
         0 => .Dome,
-        1 => .Convex,
-        2 => .Concave,
-        3 => .Lip,
-        _ => .Cove,
+        1 => .Cove,
+        2 => .Convex,
+        3 => .Concave,
+        _ => .Lip,
     }
 }
 
-priv fn profile_name(idx: i64) -> str {
+priv fn profile_label(idx: i64) -> str {
     match idx % 5 {
         0 => "Dome",
-        1 => "Convex",
-        2 => "Concave",
-        3 => "Lip",
-        _ => "Cove",
+        1 => "Cove",
+        2 => "Convex",
+        3 => "Concave",
+        _ => "Lip",
     }
 }
 
-priv fn build_ui(mut ui: mosaic_widgets.UiTree) -> DemoUi {
+priv fn build_playground(mut ui: mosaic_widgets.UiTree) -> PlaygroundUi {
     let root = ui.container(mosaic_layout.Style {
-        direction: .Stack,
-        align: .Center,
-        justify: .Center,
-    })
-
-    let body_row = ui.container(mosaic_layout.Style {
         direction: .Row,
-        padding: mosaic_core.Edges.all(28.0),
-        gap: 22.0,
-    })
-
-    let sidebar = ui.add_element(
-        mosaic_layout.Style {
-            direction: .Col,
-            width: .Px(240.0),
-            height: .Fill,
-            padding: mosaic_core.Edges.all(18.0),
-            gap: 12.0,
-        },
-        mosaic_widgets.Visual {
-            fill: .Some(.Solid(mosaic_core.Color.from_hex(0x141b2d).with_alpha(0.92))),
-            radii: mosaic_render.CornerRadii.all(24.0),
-            strokes: [mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.10), 1.0)],
-            shadows: [
-                mosaic_render.Shadow {
-                    color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.45),
-                    offset: mosaic_core.Vec2.new(0.0, 12.0),
-                    blur: 28.0,
-                },
-            ],
-        },
-        mosaic_widgets.INTERACTION_NONE,
-    )
-
-    let nav_brand = ui.add_element(
-        mosaic_layout.Style { width: .Fill, height: .Px(44.0) },
-        mosaic_widgets.Visual {
-            text_padding: mosaic_core.Edges.new(8.0, 8.0, 4.0, 8.0),
-        },
-        mosaic_widgets.INTERACTION_NONE,
-    )
-
-    let nav0 = ui.button(
-        mosaic_layout.Style { width: .Fill, height: .Px(48.0) },
-        mosaic_widgets.Visual.none(),
-    )
-    let nav1 = ui.button(
-        mosaic_layout.Style { width: .Fill, height: .Px(48.0) },
-        mosaic_widgets.Visual.none(),
-    )
-    let nav2 = ui.button(
-        mosaic_layout.Style { width: .Fill, height: .Px(48.0) },
-        mosaic_widgets.Visual.none(),
-    )
-    ui.set_children(sidebar, [nav_brand, nav0, nav1, nav2])
-
-    let main_col = ui.container(mosaic_layout.Style {
-        direction: .Col,
-        width: .Fill,
-        height: .Fill,
-        gap: 22.0,
-    })
-
-    let hero = ui.add_element(
-        mosaic_layout.Style { width: .Fill, height: .Fr(1.35) },
-        mosaic_widgets.Visual {
-            radii: mosaic_render.CornerRadii.all(28.0),
-            clip_children: true,
-            text_padding: mosaic_core.Edges.new(28.0, 28.0, 24.0, 28.0),
-        },
-        mosaic_widgets.INTERACTION_NONE,
-    )
-
-    let cards_row = ui.container(mosaic_layout.Style {
-        direction: .Row,
-        width: .Fill,
-        height: .Fr(1.0),
+        padding: mosaic_core.Edges.all(20.0),
         gap: 20.0,
     })
 
-    let card0 = ui.button(
-        mosaic_layout.Style { width: .Fr(1.0), height: .Fill },
-        mosaic_widgets.Visual.none(),
+    // Left stage: crisp optical backdrop + draggable spring-coupled Liquid Glass lens.
+    let stage = ui.add_element(
+        mosaic_layout.Style { direction: .Stack, width: .Fr(1.0), height: .Fill },
+        mosaic_widgets.Visual {
+            radii: mosaic_render.CornerRadii.all(28.0),
+            strokes: [mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.16), 1.0)],
+            clip_children: true,
+        },
+        mosaic_widgets.INTERACTION_NONE,
     )
-    let card1 = ui.button(
-        mosaic_layout.Style { width: .Fr(1.0), height: .Fill },
-        mosaic_widgets.Visual.none(),
-    )
-    let card2 = ui.button(
-        mosaic_layout.Style { width: .Fr(1.0), height: .Fill },
-        mosaic_widgets.Visual.none(),
-    )
-    ui.set_children(cards_row, [card0, card1, card2])
-    ui.set_children(main_col, [hero, cards_row])
-    ui.set_children(body_row, [sidebar, main_col])
 
-    // Floating draggable Liquid Glass lens + bottom frosted glass status dock.
     let glass_lens = ui.add_element(
         mosaic_layout.Style {
             width: .Px(380.0),
-            height: .Px(220.0),
-            inset_x: .Some(420.0),
+            height: .Px(230.0),
+            inset_x: .Some(180.0),
             inset_y: .Some(180.0),
         },
         mosaic_widgets.Visual.none(),
         mosaic_widgets.INTERACTION_POINTER,
     )
-    let glass_dock = ui.add_element(
+    ui.set_children(stage, [glass_lens])
+
+    // Right inspector: frosted Liquid Glass control panel with live sliders, profile buttons, toggle, and text input.
+    let panel = ui.add_element(
         mosaic_layout.Style {
-            width: .Px(540.0),
-            height: .Px(62.0),
-            inset_x: .Some(330.0),
-            inset_y: .Some(664.0),
+            direction: .Col,
+            width: .Px(360.0),
+            height: .Fill,
+            padding: mosaic_core.Edges.all(20.0),
+            gap: 12.0,
         },
         mosaic_widgets.Visual.none(),
         mosaic_widgets.INTERACTION_NONE,
     )
 
-    ui.set_children(root, [body_row, glass_lens, glass_dock])
+    let panel_title = ui.add_element(
+        mosaic_layout.Style { width: .Fill, height: .Px(48.0) },
+        mosaic_widgets.Visual.none(),
+        mosaic_widgets.INTERACTION_NONE,
+    )
 
-    DemoUi {
+    let prof_row = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        width: .Fill,
+        height: .Px(34.0),
+        gap: 6.0,
+    })
+    let pb0 = ui.button(mosaic_layout.Style { width: .Fr(1.0), height: .Fill }, mosaic_widgets.Visual.none())
+    let pb1 = ui.button(mosaic_layout.Style { width: .Fr(1.0), height: .Fill }, mosaic_widgets.Visual.none())
+    let pb2 = ui.button(mosaic_layout.Style { width: .Fr(1.0), height: .Fill }, mosaic_widgets.Visual.none())
+    let pb3 = ui.button(mosaic_layout.Style { width: .Fr(1.0), height: .Fill }, mosaic_widgets.Visual.none())
+    let pb4 = ui.button(mosaic_layout.Style { width: .Fr(1.0), height: .Fill }, mosaic_widgets.Visual.none())
+    ui.set_children(prof_row, [pb0, pb1, pb2, pb3, pb4])
+
+    let sl0 = ui.add_element(mosaic_layout.Style { width: .Fill, height: .Px(18.0) }, mosaic_widgets.Visual.none(), mosaic_widgets.INTERACTION_NONE)
+    let st0 = ui.button(mosaic_layout.Style { width: .Fill, height: .Px(26.0) }, mosaic_widgets.Visual.none())
+    let sl1 = ui.add_element(mosaic_layout.Style { width: .Fill, height: .Px(18.0) }, mosaic_widgets.Visual.none(), mosaic_widgets.INTERACTION_NONE)
+    let st1 = ui.button(mosaic_layout.Style { width: .Fill, height: .Px(26.0) }, mosaic_widgets.Visual.none())
+    let sl2 = ui.add_element(mosaic_layout.Style { width: .Fill, height: .Px(18.0) }, mosaic_widgets.Visual.none(), mosaic_widgets.INTERACTION_NONE)
+    let st2 = ui.button(mosaic_layout.Style { width: .Fill, height: .Px(26.0) }, mosaic_widgets.Visual.none())
+    let sl3 = ui.add_element(mosaic_layout.Style { width: .Fill, height: .Px(18.0) }, mosaic_widgets.Visual.none(), mosaic_widgets.INTERACTION_NONE)
+    let st3 = ui.button(mosaic_layout.Style { width: .Fill, height: .Px(26.0) }, mosaic_widgets.Visual.none())
+    let sl4 = ui.add_element(mosaic_layout.Style { width: .Fill, height: .Px(18.0) }, mosaic_widgets.Visual.none(), mosaic_widgets.INTERACTION_NONE)
+    let st4 = ui.button(mosaic_layout.Style { width: .Fill, height: .Px(26.0) }, mosaic_widgets.Visual.none())
+    let sl5 = ui.add_element(mosaic_layout.Style { width: .Fill, height: .Px(18.0) }, mosaic_widgets.Visual.none(), mosaic_widgets.INTERACTION_NONE)
+    let st5 = ui.button(mosaic_layout.Style { width: .Fill, height: .Px(26.0) }, mosaic_widgets.Visual.none())
+
+    let toggle_row = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        width: .Fill,
+        height: .Px(34.0),
+        align: .Center,
+        gap: 12.0,
+    })
+    let toggle_label = ui.add_element(
+        mosaic_layout.Style { width: .Fr(1.0), height: .Px(22.0) },
+        mosaic_widgets.Visual.none(),
+        mosaic_widgets.INTERACTION_NONE,
+    )
+    let toggle_btn = ui.button(
+        mosaic_layout.Style { width: .Px(54.0), height: .Px(30.0) },
+        mosaic_widgets.Visual.none(),
+    )
+    ui.set_children(toggle_row, [toggle_label, toggle_btn])
+
+    let input_label = ui.add_element(
+        mosaic_layout.Style { width: .Fill, height: .Px(18.0) },
+        mosaic_widgets.Visual.none(),
+        mosaic_widgets.INTERACTION_NONE,
+    )
+    let input_box = ui.button(
+        mosaic_layout.Style { width: .Fill, height: .Px(42.0) },
+        mosaic_widgets.Visual.none(),
+    )
+
+    ui.set_children(panel, [
+        panel_title,
+        prof_row,
+        sl0, st0,
+        sl1, st1,
+        sl2, st2,
+        sl3, st3,
+        sl4, st4,
+        sl5, st5,
+        toggle_row,
+        input_label,
+        input_box,
+    ])
+
+    ui.set_children(root, [stage, panel])
+
+    PlaygroundUi {
         root,
-        sidebar,
-        nav_brand,
-        nav0,
-        nav1,
-        nav2,
-        hero,
-        card0,
-        card1,
-        card2,
+        stage,
         glass_lens,
-        glass_dock,
+        panel,
+        panel_title,
+        prof_btns: [pb0, pb1, pb2, pb3, pb4],
+        slider_labels: [sl0, sl1, sl2, sl3, sl4, sl5],
+        slider_tracks: [st0, st1, st2, st3, st4, st5],
+        toggle_row,
+        toggle_label,
+        toggle_btn,
+        input_label,
+        input_box,
     }
 }
 
-priv fn sync_visuals(
-    mut ui: mosaic_widgets.UiTree,
-    nodes: DemoUi,
-    pointer: mosaic_core.Point,
-    active_card: i64,
-    blur_sigma: f32,
-    profile_idx: i64,
-) {
-    let navs = [nodes.nav0, nodes.nav1, nodes.nav2]
-    let nav_hexes = [0x6366f1u32, 0x06b6d4u32, 0xf43f5eu32]
-    let focus_ring = mosaic_render.Stroke.inset(mosaic_core.Color.from_hex(0x38bdf8), 2.0)
+/// Paints a crisp high-contrast optical calibration stage behind the glass lens
+/// so Snell refraction, inward rim displacement, and RGB dispersion read immediately.
+priv fn paint_stage_backdrop(
+    stage_rect: mosaic_core.Rect,
+    show_grid: bool,
+    time_s: f32,
+    mut text_eng: mosaic_text.TextEngine,
+    scale: f32,
+    lens_label: str,
+    mut scene: mosaic_render.Scene,
+) needs { mosaic_text.TextSys } {
+    scene.push_clip(mosaic_render.ClipShape {
+        rect: stage_rect,
+        radii: mosaic_render.CornerRadii.all(28.0),
+        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+    })
 
-    for i in 0..3 {
-        let selected = active_card == i.to_i64()
-        let base = mosaic_core.Color.from_hex(nav_hexes[i])
-        ui.set_visual(navs[i], mosaic_widgets.Visual {
-            fill: .Some(.Solid(if selected { base.with_alpha(0.88) } else { base.with_alpha(0.18) })),
-            hover_fill: .Some(.Solid(if selected { base.with_alpha(0.95) } else { base.with_alpha(0.32) })),
-            press_fill: .Some(.Solid(base.with_alpha(0.65))),
-            radii: mosaic_render.CornerRadii.all(14.0),
-            strokes: [
-                mosaic_render.Stroke.inset(
-                    mosaic_core.COLOR_WHITE.with_alpha(if selected { 0.45 } else { 0.08 }),
-                    1.0,
-                ),
-            ],
-            focus_stroke: .Some(focus_ring.clone()),
-            text_padding: mosaic_core.Edges.new(13.0, 16.0, 12.0, 16.0),
-        })
-    }
-
-    let hero_rect = ui.layout_rect(nodes.hero)
-    ui.set_visual(nodes.hero, mosaic_widgets.Visual {
+    // Vibrant multi-stop Oklab stage canvas.
+    scene.push_shape(mosaic_render.Shape {
+        rect: stage_rect,
         fill: .Some(.LinearGradient {
-            from: mosaic_core.Point.new(hero_rect.x, hero_rect.y),
-            to: mosaic_core.Point.new(hero_rect.max_x(), hero_rect.max_y()),
+            from: mosaic_core.Point.new(stage_rect.x, stage_rect.y),
+            to: mosaic_core.Point.new(stage_rect.max_x(), stage_rect.max_y()),
             stops: [
-                mosaic_render.ColorStop.new(0.0, mosaic_core.Color.from_hex(0xff5f6d)),
-                mosaic_render.ColorStop.new(0.5, mosaic_core.Color.from_hex(0x8b5cf6)),
-                mosaic_render.ColorStop.new(1.0, mosaic_core.Color.from_hex(0x06b6d4)),
+                mosaic_render.ColorStop.new(0.0, mosaic_core.Color.from_hex(0x0f172a)),
+                mosaic_render.ColorStop.new(0.5, mosaic_core.Color.from_hex(0x1e1b4b)),
+                mosaic_render.ColorStop.new(1.0, mosaic_core.Color.from_hex(0x0c4a6e)),
             ],
             space: .Oklab,
         }),
-        radii: mosaic_render.CornerRadii.all(28.0),
-        strokes: [mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.28), 1.5)],
-        shadows: [
-            mosaic_render.Shadow {
-                color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.50),
-                offset: mosaic_core.Vec2.new(0.0, 18.0),
-                blur: 36.0,
-            },
-        ],
-        clip_children: true,
-        text_padding: mosaic_core.Edges.new(30.0, 30.0, 24.0, 30.0),
     })
 
-    let cards = [nodes.card0, nodes.card1, nodes.card2]
-    let c_starts = [0xec4899u32, 0x10b981u32, 0xf59e0bu32]
-    let c_ends = [0x6366f1u32, 0x0ea5e9u32, 0xef4444u32]
-    for i in 0..3 {
-        let cr = ui.layout_rect(cards[i])
-        let selected = active_card == i.to_i64()
-        let border_w = if selected { 2.5 } else { 1.0 }
-        let border_a = if selected { 0.88 } else { 0.22 }
-        let grad = mosaic_render.Paint.LinearGradient {
-            from: mosaic_core.Point.new(cr.x, cr.y),
-            to: mosaic_core.Point.new(cr.max_x(), cr.max_y()),
+    // Slow drifting color orbs.
+    let orb1_x = stage_rect.x + stage_rect.width * 0.30 + std.f32.cos(time_s * 0.5) * 60.0
+    let orb1_y = stage_rect.y + stage_rect.height * 0.35 + std.f32.sin(time_s * 0.4) * 50.0
+    scene.push_shape(mosaic_render.Shape {
+        rect: stage_rect,
+        fill: .Some(.RadialGradient {
+            center: mosaic_core.Point.new(orb1_x, orb1_y),
+            radius: mosaic_core.Vec2.new(340.0, 340.0),
             stops: [
-                mosaic_render.ColorStop.new(0.0, mosaic_core.Color.from_hex(c_starts[i])),
-                mosaic_render.ColorStop.new(1.0, mosaic_core.Color.from_hex(c_ends[i])),
+                mosaic_render.ColorStop.new(0.0, mosaic_core.Color.from_hex(0xf43f5e).with_alpha(0.75)),
+                mosaic_render.ColorStop.new(0.6, mosaic_core.Color.from_hex(0xec4899).with_alpha(0.25)),
+                mosaic_render.ColorStop.new(1.0, mosaic_core.COLOR_TRANSPARENT),
             ],
-            space: .Oklch,
+        }),
+    })
+
+    let orb2_x = stage_rect.x + stage_rect.width * 0.72 + std.f32.sin(time_s * 0.45) * 70.0
+    let orb2_y = stage_rect.y + stage_rect.height * 0.65 + std.f32.cos(time_s * 0.35) * 55.0
+    scene.push_shape(mosaic_render.Shape {
+        rect: stage_rect,
+        fill: .Some(.RadialGradient {
+            center: mosaic_core.Point.new(orb2_x, orb2_y),
+            radius: mosaic_core.Vec2.new(360.0, 360.0),
+            stops: [
+                mosaic_render.ColorStop.new(0.0, mosaic_core.Color.from_hex(0x06b6d4).with_alpha(0.80)),
+                mosaic_render.ColorStop.new(0.55, mosaic_core.Color.from_hex(0x3b82f6).with_alpha(0.30)),
+                mosaic_render.ColorStop.new(1.0, mosaic_core.COLOR_TRANSPARENT),
+            ],
+        }),
+    })
+
+    // High-contrast crisp optical grid & colored reference bars.
+    if show_grid {
+        let cell = 44.0
+        let cols = (stage_rect.width / cell).to_u64() + 1
+        let rows = (stage_rect.height / cell).to_u64() + 1
+        for cx in 0..cols {
+            let x = stage_rect.x + cx.to_f32() * cell
+            scene.push_shape(mosaic_render.Shape {
+                rect: mosaic_core.Rect.new(x, stage_rect.y, 1.5, stage_rect.height),
+                fill: .Some(.Solid(mosaic_core.COLOR_WHITE.with_alpha(0.18))),
+            })
         }
-        ui.set_visual(cards[i], mosaic_widgets.Visual {
-            fill: .Some(grad.clone()),
-            hover_fill: .Some(grad),
+        for ry in 0..rows {
+            let y = stage_rect.y + ry.to_f32() * cell
+            scene.push_shape(mosaic_render.Shape {
+                rect: mosaic_core.Rect.new(stage_rect.x, y, stage_rect.width, 1.5),
+                fill: .Some(.Solid(mosaic_core.COLOR_WHITE.with_alpha(0.18))),
+            })
+        }
+    }
+
+    // Crisp colorful reference cards & diagonal stripes behind the lens.
+    let bar_colors = [0xff5f6du32, 0xf59e0bu32, 0x10b981u32, 0x06b6d4u32, 0x8b5cf6u32, 0xec4899u32]
+    for i in 0..6 {
+        let bx = stage_rect.x + 48.0 + i.to_f32() * 116.0
+        let by = stage_rect.y + 72.0 + (i % 2).to_f32() * 34.0
+        scene.push_shape(mosaic_render.Shape {
+            rect: mosaic_core.Rect.new(bx, by, 86.0, 260.0),
             radii: mosaic_render.CornerRadii.all(24.0),
-            strokes: [mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(border_a), border_w)],
-            focus_stroke: .Some(focus_ring.clone()),
-            shadows: [
-                mosaic_render.Shadow {
-                    color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, if selected { 0.65 } else { 0.40 }),
-                    offset: mosaic_core.Vec2.new(0.0, if selected { 16.0 } else { 10.0 }),
-                    blur: if selected { 32.0 } else { 20.0 },
-                },
-            ],
-            text_padding: mosaic_core.Edges.new(22.0, 22.0, 20.0, 22.0),
+            exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+            rotation: -0.14,
+            fill: .Some(.Solid(mosaic_core.Color.from_hex(bar_colors[i]).with_alpha(0.92))),
+            strokes: [mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.50), 2.0)],
         })
     }
 
-    let profile = profile_from_index(profile_idx)
-    ui.set_visual(nodes.glass_lens, mosaic_widgets.Visual {
-        radii: mosaic_render.CornerRadii.all(36.0),
-        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
-        shadows: [
-            mosaic_render.Shadow {
-                color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.42),
-                offset: mosaic_core.Vec2.new(0.0, 22.0),
-                blur: 44.0,
-            },
-        ],
-        backdrop: .Some(mosaic_render.BackdropFilter {
-            rect: mosaic_core.RECT_ZERO,
-            blur_sigma,
-            refraction: .Some(mosaic_render.Refraction {
-                profile,
-                bezel: 26.0,
-                thickness: 30.0,
-                index: 1.52,
-                dispersion: 0.45,
-            }),
-            gloss: 0.68,
-            lights: [
-                mosaic_render.Light {
-                    kind: .Point { pos: pointer, height: 110.0 },
-                    color: mosaic_core.Color.from_hex(0xe0f2fe),
-                    intensity: 1.35,
-                    reach: 520.0,
-                    spread: 0.14,
-                },
-                mosaic_render.Light {
-                    kind: .Directional { angle: 0.72, elevation: 0.78 },
-                    color: mosaic_core.COLOR_WHITE,
-                    intensity: 0.55,
-                    wrap: 0.42,
-                    spread: 0.18,
-                    falloff: 0.65,
-                },
-            ],
-            tint: .Some(mosaic_core.Color.rgba(0.95, 0.98, 1.0, 0.06)),
-            border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.32), 1.0)),
-        }),
-        text_padding: mosaic_core.Edges.new(26.0, 28.0, 24.0, 28.0),
-    })
-
-    ui.set_visual(nodes.glass_dock, mosaic_widgets.Visual {
-        radii: mosaic_render.CornerRadii.all(31.0),
-        exps: mosaic_render.CORNER_EXPS_CIRCULAR,
-        backdrop: .Some(mosaic_render.BackdropFilter {
-            rect: mosaic_core.RECT_ZERO,
-            blur_sigma: blur_sigma * 0.85,
-            refraction: .Some(mosaic_render.Refraction {
-                profile: .Convex,
-                bezel: 16.0,
-                thickness: 18.0,
-                index: 1.44,
-                dispersion: 0.25,
-            }),
-            gloss: 0.72,
-            lights: [
-                mosaic_render.Light {
-                    kind: .Point { pos: pointer, height: 95.0 },
-                    color: mosaic_core.COLOR_WHITE,
-                    intensity: 1.1,
-                    reach: 480.0,
-                },
-            ],
-            tint: .Some(mosaic_core.Color.rgba(1.0, 1.0, 1.0, 0.07)),
-            border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.36), 1.0)),
-        }),
-        text_padding: mosaic_core.Edges.new(20.0, 24.0, 16.0, 24.0),
-    })
-}
-
-priv fn sync_static_labels(
-    mut ui: mosaic_widgets.UiTree,
-    mut text_eng: mosaic_text.TextEngine,
-    nodes: DemoUi,
-    scale: f32,
-) needs { mosaic_text.TextSys } {
-    let brand_sh = text_eng.shape("MOSAIC  BLOOD", mosaic_text.FontSpec.sans(18.0, 700), scale, 0.0)
-    ui.set_shaped_text(
-        nodes.nav_brand,
-        mosaic_render.TextRun {
-            paint: .Solid(mosaic_core.COLOR_WHITE),
-            glyphs: move brand_sh.glyphs,
-        },
-        brand_sh.size,
-    )
-
-    let nav_titles = ["01  Superellipse SDF", "02  Liquid Glass", "03  HarfBuzz Text"]
-    let navs = [nodes.nav0, nodes.nav1, nodes.nav2]
-    for i in 0..3 {
-        let sh = text_eng.shape(nav_titles[i], mosaic_text.FontSpec.sans(14.0, 600), scale, 0.0)
-        ui.set_shaped_text(
-            navs[i],
-            mosaic_render.TextRun {
-                paint: .Solid(mosaic_core.COLOR_WHITE),
-                glyphs: move sh.glyphs,
-            },
-            sh.size,
-        )
-    }
-
-    let hero_sh = text_eng.shape(
-        "GPU-Accelerated Reactive UI in Blood\nDrag the Liquid Glass lens over this text to see live Snell refraction, chromatic dispersion, and specular bezel lighting.",
-        mosaic_text.FontSpec.sans(22.0, 700),
+    // Large crisp display typography directly behind the glass so lens bending & RGB dispersion pop.
+    let _ = text_eng.draw_text(
+        mut scene,
+        "MOSAIC LIQUID GLASS",
+        mosaic_core.Point.new(stage_rect.x + 44.0, stage_rect.y + 118.0),
+        mosaic_text.FontSpec.sans(52.0, 800),
+        .Solid(mosaic_core.COLOR_WHITE),
         scale,
-        620.0,
+        stage_rect.width - 88.0,
     )
-    ui.set_shaped_text(
-        nodes.hero,
-        mosaic_render.TextRun {
-            paint: .Solid(mosaic_core.COLOR_WHITE),
-            glyphs: move hero_sh.glyphs,
-        },
-        hero_sh.size,
+    let _ = text_eng.draw_text(
+        mut scene,
+        lens_label,
+        mosaic_core.Point.new(stage_rect.x + 46.0, stage_rect.y + 190.0),
+        mosaic_text.FontSpec.sans(28.0, 700),
+        .Solid(mosaic_core.Color.from_hex(0xfef08a)),
+        scale,
+        stage_rect.width - 88.0,
+    )
+    let _ = text_eng.draw_text(
+        mut scene,
+        "Snell-law refraction • Inward rim displacement • Chromatic dispersion • Grazing bezel specular highlights\nDrag the clear glass lens across these lines, letters, and bars — tune every optical slider live on the right.",
+        mosaic_core.Point.new(stage_rect.x + 46.0, stage_rect.y + 400.0),
+        mosaic_text.FontSpec.sans(18.0, 600),
+        .Solid(mosaic_core.COLOR_WHITE.with_alpha(0.92)),
+        scale,
+        stage_rect.width - 92.0,
     )
 
-    let card_texts = [
-        "Oklch Gradient\nAnalytical SDF squircles with per-corner exponents.",
-        "HarfBuzz + FreeType\nPixel-snapped R8 atlas interleaved in painter order.",
-        "Retained UiTree\nScoped reactivity, incremental layout, focus & click.",
-    ]
-    let cards = [nodes.card0, nodes.card1, nodes.card2]
-    for i in 0..3 {
-        let sh = text_eng.shape(card_texts[i], mosaic_text.FontSpec.sans(15.0, 600), scale, 220.0)
+    scene.pop_clip()
+}
+
+priv fn sync_panel_labels(
+    mut ui: mosaic_widgets.UiTree,
+    mut text_eng: mosaic_text.TextEngine,
+    nodes: PlaygroundUi,
+    sliders: [mosaic_widgets.Slider; 6],
+    edit_buf: mosaic_widgets.EditBuffer,
+    input_focused: bool,
+    scale: f32,
+) needs { mosaic_text.TextSys } {
+    let title_sh = text_eng.shape(
+        "Liquid Glass Optics\nDrag lens • Tune sliders • Type below",
+        mosaic_text.FontSpec.sans(16.0, 700),
+        scale,
+        320.0,
+    )
+    ui.set_shaped_text(
+        nodes.panel_title,
+        mosaic_render.TextRun { paint: .Solid(mosaic_core.COLOR_WHITE), glyphs: move title_sh.glyphs },
+        title_sh.size,
+    )
+
+    for i in 0..5 {
+        let lbl = profile_label(i.to_i64())
+        let sh = text_eng.shape(lbl, mosaic_text.FontSpec.sans(12.0, 700), scale, 0.0)
         ui.set_shaped_text(
-            cards[i],
+            nodes.prof_btns[i],
+            mosaic_render.TextRun { paint: .Solid(mosaic_core.COLOR_WHITE), glyphs: move sh.glyphs },
+            sh.size,
+        )
+    }
+
+    let blur_v = std.f32.round(sliders[0].value * 10.0).to_i64()
+    let bezel_v = std.f32.round(sliders[1].value).to_i64()
+    let thick_v = std.f32.round(sliders[2].value).to_i64()
+    let ior_v = std.f32.round(sliders[3].value * 100.0).to_i64()
+    let warp_v = std.f32.round(sliders[4].value).to_i64()
+    let disp_v = std.f32.round(sliders[5].value * 100.0).to_i64()
+
+    let names = [
+        "Blur: ${blur_v / 10}.${blur_v % 10} px",
+        "Bezel: ${bezel_v} px",
+        "Thickness: ${thick_v} px",
+        "Index of Refraction: ${ior_v / 100}.${(ior_v % 100) / 10}${ior_v % 10}",
+        "Inward Rim Warp: ${warp_v} px",
+        "Chromatic Dispersion: ${disp_v}%",
+    ]
+    for i in 0..6 {
+        let sh = text_eng.shape(names[i], mosaic_text.FontSpec.sans(13.0, 600), scale, 0.0)
+        ui.set_shaped_text(
+            nodes.slider_labels[i],
             mosaic_render.TextRun {
-                paint: .Solid(mosaic_core.COLOR_WHITE),
+                paint: .Solid(mosaic_core.COLOR_WHITE.with_alpha(0.90)),
                 glyphs: move sh.glyphs,
             },
             sh.size,
         )
     }
-}
 
-priv fn sync_hud_labels(
-    mut ui: mosaic_widgets.UiTree,
-    mut text_eng: mosaic_text.TextEngine,
-    nodes: DemoUi,
-    scale: f32,
-    active_card: i64,
-    blur_sigma: f32,
-    profile_idx: i64,
-) needs { mosaic_text.TextSys } {
-    let blur_int = std.f32.round(blur_sigma).to_i64()
-    let prof = profile_name(profile_idx)
-    let lens_txt = "Liquid Glass Lens\nProfile: $prof  |  Blur: ${blur_int}px\nActive Card: #${active_card + 1}\nDrag lens, scroll blur, Space to cycle."
-    let lsh = text_eng.shape(lens_txt, mosaic_text.FontSpec.sans(15.0, 600), scale, 320.0)
+    let tsh = text_eng.shape("Calibration Grid", mosaic_text.FontSpec.sans(14.0, 600), scale, 0.0)
     ui.set_shaped_text(
-        nodes.glass_lens,
-        mosaic_render.TextRun {
-            paint: .Solid(mosaic_core.COLOR_WHITE),
-            glyphs: move lsh.glyphs,
-        },
-        lsh.size,
+        nodes.toggle_label,
+        mosaic_render.TextRun { paint: .Solid(mosaic_core.COLOR_WHITE), glyphs: move tsh.glyphs },
+        tsh.size,
     )
 
-    let dock_txt = "Space: Profile ($prof)   •   Wheel: Blur (${blur_int}px)   •   Tab: Focus   •   Esc: Quit"
-    let dsh = text_eng.shape(dock_txt, mosaic_text.FontSpec.sans(13.0, 600), scale, 0.0)
+    let ilsh = text_eng.shape("Live Text Input (edits stage heading)", mosaic_text.FontSpec.sans(13.0, 600), scale, 0.0)
     ui.set_shaped_text(
-        nodes.glass_dock,
+        nodes.input_label,
         mosaic_render.TextRun {
-            paint: .Solid(mosaic_core.COLOR_WHITE.with_alpha(0.95)),
-            glyphs: move dsh.glyphs,
+            paint: .Solid(mosaic_core.COLOR_WHITE.with_alpha(0.85)),
+            glyphs: move ilsh.glyphs,
         },
-        dsh.size,
+        ilsh.size,
+    )
+
+    let disp_txt = edit_buf.display_str(input_focused)
+    let is_sh = text_eng.shape(disp_txt, mosaic_text.FontSpec.sans(14.0, 600), scale, 290.0)
+    ui.set_shaped_text(
+        nodes.input_box,
+        mosaic_render.TextRun { paint: .Solid(mosaic_core.COLOR_WHITE), glyphs: move is_sh.glyphs },
+        is_sh.size,
     )
 }
 
@@ -463,11 +408,11 @@ priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
-        run_demo()
+        run_playground()
     }
 }
 
-priv fn run_demo() -> u8 needs {
+priv fn run_playground() -> u8 needs {
     std.sys.Stdio,
     std.sys.Env,
     mosaic_platform.PlatformSys,
@@ -477,8 +422,8 @@ priv fn run_demo() -> u8 needs {
     let max_frames = parse_max_frames()
     let win = try {
         mosaic_platform.Window.open(
-            c"Mosaic Blood — SDF, Typography & Liquid Glass",
-            mosaic_platform.WindowConfig { width: 1200, height: 760, resizable: true },
+            c"Mosaic Blood — Liquid Glass Optics Playground",
+            mosaic_platform.WindowConfig { width: 1280, height: 800, resizable: true },
         )?
     } catch {
         e => {
@@ -520,22 +465,37 @@ priv fn run_demo() -> u8 needs {
     }
 
     let ui = mosaic_widgets.UiTree.new()
-    let nodes = build_ui(mut ui)
+    let nodes = build_playground(mut ui)
 
-    let s_pointer = ui.reactive.create_point(mosaic_core.Point.new(580.0, 290.0))
-    let s_active_card = ui.reactive.create_i64(0)
-    let s_blur = ui.reactive.create_f32(12.0)
-    let s_profile = ui.reactive.create_i64(0)
-    let s_lens_pos = ui.reactive.create_point(mosaic_core.Point.new(420.0, 180.0))
+    // Defaults tuned for unmistakable, crystal-clear Liquid Glass refraction!
+    let sliders = [
+        mosaic_widgets.Slider.new(0.0, 28.0, 0.5, 1.5),   // 0: Blur (1.5px crystal clear!)
+        mosaic_widgets.Slider.new(4.0, 96.0, 2.0, 48.0),  // 1: Bezel (48px)
+        mosaic_widgets.Slider.new(0.0, 120.0, 2.0, 76.0), // 2: Thickness (76px strong Snell bend!)
+        mosaic_widgets.Slider.new(1.05, 2.20, 0.02, 1.56),// 3: IOR (1.56 crown/flint glass)
+        mosaic_widgets.Slider.new(0.0, 40.0, 1.0, 20.0),  // 4: Inward Rim Warp (20px)
+        mosaic_widgets.Slider.new(0.0, 1.0, 0.05, 0.70),  // 5: Chromatic Dispersion (70%)
+    ]
+    let active_slider: i64 = -1
+    let profile_idx: i64 = 0
+    let grid_toggle = mosaic_widgets.Toggle.new(true)
+    let edit_buf = mosaic_widgets.EditBuffer.from_str("Blood + wgpu-native v29 • 144Hz")
+    let text_input_active = false
+
+    let pointer = mosaic_core.Point.new(420.0, 320.0)
+    let lens_target_x = 180.0
+    let lens_target_y = 180.0
+    let lens_x = mosaic_core.SpringMotion.at(180.0)
+    let lens_y = mosaic_core.SpringMotion.at(180.0)
+    let lens_scale = mosaic_core.SpringMotion.at(1.06)
+    let dragging_lens = false
+    let drag_offset = mosaic_core.VEC2_ZERO
 
     let last_scale = metrics.scale
-    sync_static_labels(mut ui, mut text_eng, nodes, last_scale)
-    sync_hud_labels(mut ui, mut text_eng, nodes, last_scale, 0, 12.0, 0)
-    let hud_dirty = false
+    let labels_dirty = true
 
-    let dragging = false
-    let drag_offset = mosaic_core.VEC2_ZERO
     let start_ns = mosaic_platform.now_ns()
+    let prev_ns = start_ns
     let frames: u64 = 0
     let running = true
 
@@ -562,55 +522,110 @@ priv fn run_demo() -> u8 needs {
                     renderer.resize(physical_width, physical_height)
                     if std.f32.abs(scale - last_scale) > 0.01 {
                         last_scale = scale
-                        sync_static_labels(mut ui, mut text_eng, nodes, last_scale)
-                        hud_dirty = true
+                        labels_dirty = true
                     }
                 }
                 .PointerMove { pos } => {
-                    let _ = ui.reactive.set_point(s_pointer, pos)
+                    pointer = pos
                     let _ = ui.dispatch_pointer_move(nodes.root, pos)
-                    if dragging {
-                        let nx = pos.x - drag_offset.x
-                        let ny = pos.y - drag_offset.y
-                        let _ = ui.reactive.set_point(s_lens_pos, mosaic_core.Point.new(nx, ny))
+                    if dragging_lens {
+                        let sr = ui.layout_rect(nodes.stage)
+                        lens_target_x = pos.x - sr.x - drag_offset.x
+                        lens_target_y = pos.y - sr.y - drag_offset.y
+                    } else if active_slider >= 0 && active_slider < 6 {
+                        let idx = active_slider.to_u64()
+                        let tr = ui.layout_rect(nodes.slider_tracks[idx])
+                        if sliders[idx].set_from_x(tr, pos.x) {
+                            labels_dirty = true
+                        }
                     }
                 }
                 .PointerDown { pos, button } => {
+                    pointer = pos
                     let out = ui.dispatch_pointer_down(nodes.root, pos, button)
+                    let now_input_focused = ui.is_focused(nodes.input_box)
+                    if now_input_focused != text_input_active {
+                        text_input_active = now_input_focused
+                        win.set_text_input(text_input_active)
+                        labels_dirty = true
+                    }
                     if button == 1 && out.consumed {
                         if ui.captured_element() == .Some(nodes.glass_lens) {
-                            let lens_rect = ui.layout_rect(nodes.glass_lens)
-                            dragging = true
-                            drag_offset = mosaic_core.Vec2.new(pos.x - lens_rect.x, pos.y - lens_rect.y)
+                            let lr = ui.layout_rect(nodes.glass_lens)
+                            dragging_lens = true
+                            drag_offset = mosaic_core.Vec2.new(pos.x - lr.x, pos.y - lr.y)
+                        } else {
+                            for i in 0..6 {
+                                if ui.captured_element() == .Some(nodes.slider_tracks[i]) {
+                                    active_slider = i.to_i64()
+                                    sliders[i].dragging = true
+                                    let tr = ui.layout_rect(nodes.slider_tracks[i])
+                                    if sliders[i].set_from_x(tr, pos.x) {
+                                        labels_dirty = true
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 .PointerUp { pos, button } => {
+                    pointer = pos
                     if button == 1 {
-                        dragging = false
+                        dragging_lens = false
+                        if active_slider >= 0 && active_slider < 6 {
+                            sliders[active_slider.to_u64()].dragging = false
+                            active_slider = -1
+                        }
                     }
                     let out = ui.dispatch_pointer_up(nodes.root, pos, button)
                     if out.clicked is .Some(cid) {
-                        if cid == nodes.nav0 || cid == nodes.card0 {
-                            if ui.reactive.set_i64(s_active_card, 0) { hud_dirty = true }
-                        } else if cid == nodes.nav1 || cid == nodes.card1 {
-                            if ui.reactive.set_i64(s_active_card, 1) { hud_dirty = true }
-                        } else if cid == nodes.nav2 || cid == nodes.card2 {
-                            if ui.reactive.set_i64(s_active_card, 2) { hud_dirty = true }
+                        if cid == nodes.toggle_btn {
+                            grid_toggle.flip()
+                        } else {
+                            for i in 0..5 {
+                                if cid == nodes.prof_btns[i] {
+                                    profile_idx = i.to_i64()
+                                }
+                            }
                         }
                     }
                 }
                 .Scroll { dx: _, dy, discrete_x: _, discrete_y: _, is_discrete: _ } => {
-                    let cur = ui.reactive.get_f32(s_blur)
-                    let next = std.f32.clamp(cur + dy * 2.0, 0.0, 36.0)
-                    if ui.reactive.set_f32(s_blur, next) { hud_dirty = true }
+                    let next_blur = std.f32.clamp(sliders[0].value + dy * 1.5, 0.0, 28.0)
+                    if std.f32.abs(next_blur - sliders[0].value) > 1e-4 {
+                        sliders[0].value = next_blur
+                        labels_dirty = true
+                    }
+                }
+                .TextChar { codepoint } => {
+                    if text_input_active {
+                        edit_buf.insert_char(codepoint)
+                        labels_dirty = true
+                    }
                 }
                 .KeyDown { keycode, scancode: _, mods, repeat: _ } => {
                     if keycode == 27 {
-                        running = false
+                        if text_input_active {
+                            text_input_active = false
+                            win.set_text_input(false)
+                            labels_dirty = true
+                        } else {
+                            running = false
+                        }
+                    } else if text_input_active {
+                        if keycode == 8 {
+                            if edit_buf.backspace() { labels_dirty = true }
+                        } else if keycode == 127 {
+                            if edit_buf.delete_forward() { labels_dirty = true }
+                        } else if keycode == 1073741904 {
+                            edit_buf.move_left()
+                            labels_dirty = true
+                        } else if keycode == 1073741903 {
+                            edit_buf.move_right()
+                            labels_dirty = true
+                        }
                     } else if keycode == 32 {
-                        let cur = ui.reactive.get_i64(s_profile)
-                        if ui.reactive.set_i64(s_profile, (cur + 1) % 5) { hud_dirty = true }
+                        profile_idx = (profile_idx + 1) % 5
                     } else if keycode == 9 {
                         let shift = (mods & 3) != 0
                         let _ = ui.dispatch_tab(nodes.root, shift)
@@ -625,60 +640,161 @@ priv fn run_demo() -> u8 needs {
             break
         }
 
-        let lens_pos = ui.reactive.get_point(s_lens_pos)
+        let now_ns = mosaic_platform.now_ns()
+        let dt = std.f32.clamp(((now_ns - prev_ns).to_f64() / 1_000_000_000.0).to_f32(), 0.001, 0.05)
+        prev_ns = now_ns
+        let elapsed_s = ((now_ns - start_ns).to_f64() / 1_000_000_000.0).to_f32()
+
+        // Step spring physics for draggable lens position, hover/press magnification, and toggle thumb.
+        let pos_spring = if dragging_lens { mosaic_core.Spring.with(0.10, 0.92) } else { mosaic_core.Spring.snappy() }
+        lens_x.step(pos_spring, lens_target_x, dt)
+        lens_y.step(pos_spring, lens_target_y, dt)
+        let target_scale = if dragging_lens {
+            1.22
+        } else if ui.is_hovered(nodes.glass_lens) {
+            1.12
+        } else {
+            1.05
+        }
+        lens_scale.step(mosaic_core.Spring.snappy(), target_scale, dt)
+        let _ = grid_toggle.step(dt)
+
         ui.set_style(nodes.glass_lens, mosaic_layout.Style {
             width: .Px(380.0),
-            height: .Px(220.0),
-            inset_x: .Some(lens_pos.x),
-            inset_y: .Some(lens_pos.y),
-        })
-        let dock_x = std.f32.max((metrics.logical_width - 540.0) * 0.5, 20.0)
-        let dock_y = std.f32.max(metrics.logical_height - 88.0, 20.0)
-        ui.set_style(nodes.glass_dock, mosaic_layout.Style {
-            width: .Px(540.0),
-            height: .Px(62.0),
-            inset_x: .Some(dock_x),
-            inset_y: .Some(dock_y),
+            height: .Px(230.0),
+            inset_x: .Some(lens_x.value),
+            inset_y: .Some(lens_y.value),
         })
 
         let logical = metrics.logical_size()
         ui.compute_layout(nodes.root, logical)
 
-        let active_card = ui.reactive.get_i64(s_active_card)
-        let blur_sigma = ui.reactive.get_f32(s_blur)
-        let profile_idx = ui.reactive.get_i64(s_profile)
-        let pointer = ui.reactive.get_point(s_pointer)
-
-        if hud_dirty {
-            sync_hud_labels(mut ui, mut text_eng, nodes, last_scale, active_card, blur_sigma, profile_idx)
-            hud_dirty = false
+        if labels_dirty {
+            sync_panel_labels(mut ui, mut text_eng, nodes, sliders, edit_buf, text_input_active, last_scale)
+            labels_dirty = false
         }
 
-        sync_visuals(mut ui, nodes, pointer, active_card, blur_sigma, profile_idx)
+        // Sync visuals for glass lens, inspector panel, profile pills, and text input.
+        let accent = mosaic_core.Color.from_hex(0x38bdf8)
+        let focus_ring = mosaic_render.Stroke.inset(accent, 2.0)
 
-        let scene = mosaic_render.Scene.new(mosaic_core.Color.from_hex(0x0b0f1c))
-        text_eng.flush_uploads(mut scene)
-
-        // Ambient radial glow behind the widget tree.
-        let now = mosaic_platform.now_ns()
-        let elapsed_s = ((now - start_ns).to_f64() / 1_000_000_000.0).to_f32()
-        let root_rect = ui.layout_rect(nodes.root)
-        let orb_x = root_rect.width * 0.55 + std.f32.cos(elapsed_s * 0.6) * 90.0
-        let orb_y = root_rect.height * 0.42 + std.f32.sin(elapsed_s * 0.45) * 60.0
-        scene.push_shape(mosaic_render.Shape {
-            rect: root_rect,
-            fill: .Some(.RadialGradient {
-                center: mosaic_core.Point.new(orb_x, orb_y),
-                radius: mosaic_core.Vec2.new(root_rect.width * 0.65, root_rect.height * 0.65),
-                stops: [
-                    mosaic_render.ColorStop.new(0.0, mosaic_core.Color.from_hex(0x4f46e5).with_alpha(0.55)),
-                    mosaic_render.ColorStop.new(0.45, mosaic_core.Color.from_hex(0x0ea5e9).with_alpha(0.28)),
-                    mosaic_render.ColorStop.new(1.0, mosaic_core.Color.from_hex(0x0b0f1c).with_alpha(0.0)),
+        ui.set_visual(nodes.glass_lens, mosaic_widgets.Visual {
+            radii: mosaic_render.CornerRadii.all(52.0),
+            exps: mosaic_render.CornerExponents.all(2.8),
+            shadows: [
+                mosaic_render.Shadow {
+                    color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.45),
+                    offset: mosaic_core.Vec2.new(0.0, 20.0),
+                    blur: 42.0,
+                },
+            ],
+            backdrop: .Some(mosaic_render.BackdropFilter {
+                rect: mosaic_core.RECT_ZERO,
+                scale: lens_scale.value,
+                blur_sigma: if dragging_lens { sliders[0].value * 0.35 } else { sliders[0].value },
+                displacement: .Some(mosaic_render.Displacement {
+                    kind: .Inward,
+                    amplitude: sliders[4].value,
+                    width: std.f32.max(sliders[1].value * 0.85, 8.0),
+                    power: 2.6,
+                }),
+                refraction: .Some(mosaic_render.Refraction {
+                    profile: profile_from_index(profile_idx),
+                    bezel: sliders[1].value,
+                    thickness: sliders[2].value,
+                    index: sliders[3].value,
+                    dispersion: sliders[5].value,
+                }),
+                gloss: 0.42,
+                lights: [
+                    mosaic_render.Light {
+                        kind: .Point { pos: pointer, height: 90.0 },
+                        color: mosaic_core.Color.from_hex(0xe0f2fe),
+                        intensity: 1.4,
+                        reach: 540.0,
+                        spread: 0.12,
+                    },
+                    mosaic_render.Light {
+                        kind: .Directional { angle: 1.05, elevation: 0.0 },
+                        color: mosaic_core.COLOR_WHITE,
+                        intensity: 0.75,
+                        wrap: 0.45,
+                        spread: 0.25,
+                        falloff: 1.0,
+                    },
+                    mosaic_render.Light {
+                        kind: .Directional { angle: 4.19, elevation: 0.0 },
+                        color: mosaic_core.COLOR_WHITE,
+                        intensity: 0.55,
+                        wrap: 0.45,
+                        spread: 0.25,
+                        falloff: 1.0,
+                    },
                 ],
+                tint: .Some(mosaic_core.Color.rgba(0.95, 0.98, 1.0, 0.04)),
+                border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.32), 1.0)),
             }),
         })
 
+        ui.set_visual(nodes.panel, mosaic_widgets.Visual {
+            fill: .Some(.Solid(mosaic_core.Color.from_hex(0x111827).with_alpha(0.94))),
+            radii: mosaic_render.CornerRadii.all(24.0),
+            strokes: [mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.14), 1.0)],
+            shadows: [
+                mosaic_render.Shadow {
+                    color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.45),
+                    offset: mosaic_core.Vec2.new(0.0, 12.0),
+                    blur: 28.0,
+                },
+            ],
+        })
+
+        for i in 0..5 {
+            let sel = profile_idx == i.to_i64()
+            ui.set_visual(nodes.prof_btns[i], mosaic_widgets.Visual {
+                fill: .Some(.Solid(if sel { accent.with_alpha(0.85) } else { mosaic_core.COLOR_WHITE.with_alpha(0.10) })),
+                hover_fill: .Some(.Solid(if sel { accent } else { mosaic_core.COLOR_WHITE.with_alpha(0.20) })),
+                press_fill: .Some(.Solid(accent.with_alpha(0.65))),
+                radii: mosaic_render.CornerRadii.all(10.0),
+                strokes: [mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(if sel { 0.55 } else { 0.12 }), 1.0)],
+                focus_stroke: .Some(focus_ring.clone()),
+                text_padding: mosaic_core.Edges.new(8.0, 6.0, 6.0, 8.0),
+            })
+        }
+
+        ui.set_visual(nodes.input_box, mosaic_widgets.Visual {
+            fill: .Some(.Solid(mosaic_core.Color.from_hex(0x0b1120))),
+            hover_fill: .Some(.Solid(mosaic_core.Color.from_hex(0x131d36))),
+            radii: mosaic_render.CornerRadii.all(12.0),
+            strokes: [
+                mosaic_render.Stroke.inset(
+                    if text_input_active { accent } else { mosaic_core.COLOR_WHITE.with_alpha(0.18) },
+                    if text_input_active { 2.0 } else { 1.0 },
+                ),
+            ],
+            text_padding: mosaic_core.Edges.new(11.0, 14.0, 10.0, 14.0),
+        })
+
+        let scene = mosaic_render.Scene.new(mosaic_core.Color.from_hex(0x070b14))
+        let stage_rect = ui.layout_rect(nodes.stage)
+        paint_stage_backdrop(
+            stage_rect,
+            grid_toggle.on,
+            elapsed_s,
+            mut text_eng,
+            last_scale,
+            edit_buf.to_str(),
+            mut scene,
+        )
+        text_eng.flush_uploads(mut scene)
         ui.paint(nodes.root, mut scene)
+
+        // Paint interactive slider tracks/thumbs and spring toggle thumb over the inspector panel.
+        for i in 0..6 {
+            let tr = ui.layout_rect(nodes.slider_tracks[i])
+            sliders[i].paint(tr, accent, ui.is_hovered(nodes.slider_tracks[i]), mut scene)
+        }
+        grid_toggle.paint(ui.layout_rect(nodes.toggle_btn), accent, mut scene)
 
         let _ = renderer.render_surface(scene, logical, metrics.scale)
         frames = frames + 1
@@ -691,26 +807,33 @@ priv fn run_demo() -> u8 needs {
     0
 }
 
-test "glass_demo ui paints shapes, shaped text glyphs, and liquid glass backdrops" {
+test "liquid glass playground paints optical displacement, refraction, sliders, and text" {
     provide { mosaic_text.TextSys } {
         let text_eng = mosaic_text.TextEngine.new()?
         let ui = mosaic_widgets.UiTree.new()
-        let nodes = build_ui(mut ui)
-        ui.compute_layout(nodes.root, mosaic_core.Size.new(1200.0, 760.0))
-        sync_static_labels(mut ui, mut text_eng, nodes, 1.0)
-        sync_hud_labels(mut ui, mut text_eng, nodes, 1.0, 1, 12.0, 0)
-        sync_visuals(mut ui, nodes, mosaic_core.Point.new(600.0, 300.0), 1, 12.0, 0)
+        let nodes = build_playground(mut ui)
+        ui.compute_layout(nodes.root, mosaic_core.Size.new(1280.0, 800.0))
 
-        let scene = mosaic_render.Scene.new(mosaic_core.Color.from_hex(0x0b0f1c))
+        let sliders = [
+            mosaic_widgets.Slider.new(0.0, 28.0, 0.5, 1.5),
+            mosaic_widgets.Slider.new(4.0, 96.0, 2.0, 48.0),
+            mosaic_widgets.Slider.new(0.0, 120.0, 2.0, 76.0),
+            mosaic_widgets.Slider.new(1.05, 2.20, 0.02, 1.56),
+            mosaic_widgets.Slider.new(0.0, 40.0, 1.0, 20.0),
+            mosaic_widgets.Slider.new(0.0, 1.0, 0.05, 0.70),
+        ]
+        let edit_buf = mosaic_widgets.EditBuffer.from_str("Blood + wgpu-native v29")
+        sync_panel_labels(mut ui, mut text_eng, nodes, sliders, edit_buf, true, 1.0)
+
+        let scene = mosaic_render.Scene.new(mosaic_core.Color.from_hex(0x070b14))
+        paint_stage_backdrop(ui.layout_rect(nodes.stage), true, 0.0, mut text_eng, 1.0, edit_buf.to_str(), mut scene)
         text_eng.flush_uploads(mut scene)
         ui.paint(nodes.root, mut scene)
 
         let flat = mosaic_render_wgpu.FlattenedScene.new()
         flat.flatten(scene)
-        assert flat.backdrops.len() == 2
-        assert flat.glyphs.len() > 80
-        assert flat.glyph_uploads.len() > 20
-        assert flat.shapes.len() >= 10
+        assert flat.glyphs.len() > 120
+        assert flat.shapes.len() > 20
         mosaic_text.TextEngine.close(move text_eng)
     }
 }

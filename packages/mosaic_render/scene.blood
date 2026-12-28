@@ -220,15 +220,52 @@ pub struct Light {
     pub falloff: f32 = 0.5
 }
 
-/// Offscreen backdrop filter pass: Gaussian frosted blur + Snell Liquid Glass refraction + specular bezel lighting.
+/// Procedural backdrop displacement field preset (matching Rust Mosaic's `DisplacementField`).
+@derive(Copy, Eq)
+pub enum DisplacementKind {
+    None
+    /// Pulls samples inward near the outline (`-p.normal * pow(clamp(1 + sdf/width, 0, 1), power)`).
+    Inward
+    /// Pushes samples outward near the outline.
+    Outward
+}
+
+pub fn DisplacementKind.code(k: DisplacementKind) -> f32 {
+    match k {
+        .None => 0.0,
+        .Inward => 1.0,
+        .Outward => 2.0,
+    }
+}
+
+/// Procedural displacement parameters for Liquid Glass rim warping.
+@derive(Copy, Eq)
+pub struct Displacement {
+    pub kind: DisplacementKind = .Inward
+    /// Peak displacement in logical pixels at the outer rim.
+    pub amplitude: f32 = 18.0
+    /// Rim band width in logical pixels over which displacement decays inward.
+    pub width: f32 = 24.0
+    /// Falloff exponent (`2.6` matches Apple Liquid Glass rim curvature).
+    pub power: f32 = 2.6
+}
+
+/// Offscreen backdrop filter pass: Gaussian frosted blur + scale/translate +
+/// procedural displacement + Snell Liquid Glass refraction + chromatic dispersion + specular bezel lighting.
 @derive(Eq)
 pub struct BackdropFilter {
     pub rect: mosaic_core.Rect
     pub radii: CornerRadii = CORNER_RADII_ZERO
     pub exps: CornerExponents = CORNER_EXPS_SQUIRCLE
     pub rotation: f32 = 0.0
+    /// Backdrop magnification factor (`1.0` = identity, `> 1.0` magnifies content behind the lens).
+    pub scale: f32 = 1.0
+    /// Backdrop sample translation offset in logical pixels.
+    pub translate: mosaic_core.Vec2 = mosaic_core.VEC2_ZERO
     /// Gaussian blur sigma in logical pixels (`0.0` skips blur passes).
-    pub blur_sigma: f32 = 12.0
+    pub blur_sigma: f32 = 2.0
+    /// Optional procedural rim displacement field (`DisplacementField::inward`).
+    pub displacement: Option<Displacement> = .None
     /// Optional refractive glass bezel lens.
     pub refraction: Option<Refraction> = .None
     /// Specular gloss (`0.0..=1.0`), mapped onto `exp2(mix(3, 10, gloss))`.

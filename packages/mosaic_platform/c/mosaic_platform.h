@@ -34,7 +34,8 @@ typedef enum MosaicEventKind {
     MOSAIC_EVENT_KEY_UP = 8,
     MOSAIC_EVENT_THEME_CHANGED = 9,
     MOSAIC_EVENT_FOCUS_CHANGED = 10,
-    MOSAIC_EVENT_REDRAW_REQUESTED = 11
+    MOSAIC_EVENT_REDRAW_REQUESTED = 11,
+    MOSAIC_EVENT_TEXT_CHAR = 12
 } MosaicEventKind;
 
 typedef struct MosaicSurfaceHandle {
@@ -77,6 +78,7 @@ typedef struct MosaicEvent {
 uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, uint32_t flags);
 void mosaic_window_destroy(uint64_t win);
 void mosaic_window_set_title(uint64_t win, const char *title);
+void mosaic_window_set_text_input(uint64_t win, int32_t enabled);
 int32_t mosaic_window_surface(uint64_t win, MosaicSurfaceHandle *out);
 void mosaic_window_metrics(uint64_t win, MosaicWindowMetrics *out);
 

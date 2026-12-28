@@ -112,6 +112,7 @@ pub enum Event {
     ThemeChanged { theme: SystemTheme }
     FocusChanged { focused: bool }
     RedrawRequested
+    TextChar { codepoint: u32 }
 }
 
 /// Errors returned by window/surface creation.
@@ -135,6 +136,7 @@ pub extern service PlatformSys {
     fn window_create(title: std.ffi.CStr, width: i32, height: i32, flags: u32) -> u64 = "mosaic_window_create"
     fn window_destroy(win: u64) = "mosaic_window_destroy"
     fn window_set_title(win: u64, title: std.ffi.CStr) = "mosaic_window_set_title"
+    fn window_set_text_input(win: u64, enabled: i32) = "mosaic_window_set_text_input"
     fn window_surface(win: u64, mut out: SurfaceHandle) -> i32 = "mosaic_window_surface"
     fn window_metrics(win: u64, mut out: WindowMetrics) = "mosaic_window_metrics"
     fn poll_event(mut out: RawEvent) -> i32 = "mosaic_platform_poll_event"
@@ -169,6 +171,10 @@ pub fn Window.close(move w: Window) needs { PlatformSys } {
 
 pub fn Window.set_title(w: Window, title: std.ffi.CStr) needs { PlatformSys } {
     PlatformSys.window_set_title(w.raw, title)
+}
+
+pub fn Window.set_text_input(w: Window, enabled: bool) needs { PlatformSys } {
+    PlatformSys.window_set_text_input(w.raw, if enabled { 1 } else { 0 })
 }
 
 pub fn Window.metrics(w: Window) -> WindowMetrics needs { PlatformSys } {
@@ -221,6 +227,7 @@ priv fn decode_event(raw: RawEvent) -> Option<Event> {
         }),
         10 => .Some(.FocusChanged { focused: raw.u0 != 0 }),
         11 => .Some(.RedrawRequested),
+        12 => .Some(.TextChar { codepoint: raw.u0 }),
         _ => .None,
     }
 }
