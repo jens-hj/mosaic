@@ -538,7 +538,15 @@ priv fn pack_light_slots(light: mosaic_render.Light) -> [[f32; 4]; 4] {
 }
 
 /// Flattens `scene` into reusable GPU arrays without allocating new buffers when capacity suffices.
+pub fn FlattenedScene.flatten_scaled(mut f: FlattenedScene, scene: mosaic_render.Scene, scale: f32) {
+    f.flatten_with_scale(scene, if scale > 0.0 { scale } else { 1.0 })
+}
+
 pub fn FlattenedScene.flatten(mut f: FlattenedScene, scene: mosaic_render.Scene) {
+    f.flatten_with_scale(scene, 1.0)
+}
+
+priv fn FlattenedScene.flatten_with_scale(mut f: FlattenedScene, scene: mosaic_render.Scene, scale: f32) {
     f.shapes.clear()
     f.path_points.clear()
     f.glyphs.clear()
@@ -682,7 +690,7 @@ pub fn FlattenedScene.flatten(mut f: FlattenedScene, scene: mosaic_render.Scene)
                 f.flatten_shape(sh)
             }
             .Text(run) => {
-                f.flatten_text(run)
+                f.flatten_text(run, scale)
             }
             .Image(img) => {
                 f.flatten_image(img)
@@ -703,18 +711,23 @@ pub fn FlattenedScene.flatten(mut f: FlattenedScene, scene: mosaic_render.Scene)
     }
 }
 
-priv fn FlattenedScene.flatten_text(mut f: FlattenedScene, run: mosaic_render.TextRun) {
+priv fn FlattenedScene.flatten_text(mut f: FlattenedScene, run: mosaic_render.TextRun, sc: f32) {
     if run.glyphs.is_empty() {
         return
     }
     let ep = f.encode_paint(run.paint)
     let (sin_r, cos_r) = std.f32.sin_cos(run.rotation)
+    // Snap unrotated run origin ONCE per run to whole physical pixels so every glyph
+    // preserves its exact 0.25px subpixel kerning without per-glyph `.5` rounding flips.
+    let unrot = std.f32.abs(sin_r) < 1e-4
+    let ox = if unrot { std.f32.round(run.origin.x * sc) / sc } else { run.origin.x }
+    let oy = if unrot { std.f32.round(run.origin.y * sc) / sc } else { run.origin.y }
     for pg in run.glyphs {
         if pg.rect.width <= 0.0 || pg.rect.height <= 0.0 {
             continue
         }
-        let cx = run.origin.x + pg.rect.x + pg.rect.width * 0.5
-        let cy = run.origin.y + pg.rect.y + pg.rect.height * 0.5
+        let cx = ox + pg.rect.x + pg.rect.width * 0.5
+        let cy = oy + pg.rect.y + pg.rect.height * 0.5
         let g = GlyphDrawGpu {
             key: pg.key,
             bounds: [cx, cy, pg.rect.width * 0.5, pg.rect.height * 0.5],

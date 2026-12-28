@@ -33,9 +33,10 @@ typedef struct MosaicTextCtx {
     uint32_t font_count;
 } MosaicTextCtx;
 
-static uint64_t make_glyph_key(uint32_t font_id, uint32_t glyph_id, uint32_t px_size) {
-    /* 12-bit font_id | 20-bit px_size | 32-bit glyph_id */
-    return (((uint64_t)(font_id & 0xFFFu)) << 52)
+static uint64_t make_glyph_key(uint32_t font_id, uint32_t glyph_id, uint32_t px_size, uint32_t sub_x) {
+    /* 10-bit font_id | 2-bit sub_x (0.25px bins) | 20-bit px_size | 32-bit glyph_id */
+    return (((uint64_t)(font_id & 0x3FFu)) << 54)
+         | (((uint64_t)(sub_x & 0x3u)) << 52)
          | (((uint64_t)(px_size & 0xFFFFFu)) << 32)
          | (uint64_t)glyph_id;
 }
@@ -143,6 +144,7 @@ uint32_t mosaic_text_resolve_font_ex(uint64_t handle, const char *family, uint32
         FT_Done_Face(face);
         return 0;
     }
+    hb_ft_font_set_load_flags(hb_font, FT_LOAD_TARGET_LIGHT);
 
     CachedFont *slot = &ctx->fonts[ctx->font_count];
     strncpy(slot->family, fam, sizeof(slot->family) - 1);
@@ -179,6 +181,7 @@ uint32_t mosaic_text_resolve_font_ex(uint64_t handle, const char *family, uint32
                     FT_Set_Pixel_Sizes(fb_face, 0, 16);
                     hb_font_t *fb_hb = hb_ft_font_create_referenced(fb_face);
                     if (!fb_hb) { FT_Done_Face(fb_face); continue; }
+                    hb_ft_font_set_load_flags(fb_hb, FT_LOAD_TARGET_LIGHT);
                     CachedFont *fb_slot = &ctx->fonts[ctx->font_count];
                     fb_slot->family[0] = '\0';
                     fb_slot->weight = weight;
@@ -228,6 +231,7 @@ uint32_t mosaic_text_load_font_bytes(
         free(copy);
         return 0;
     }
+    hb_ft_font_set_load_flags(hb_font, FT_LOAD_TARGET_LIGHT);
 
     CachedFont *slot = &ctx->fonts[ctx->font_count];
     memset(slot, 0, sizeof(*slot));
@@ -374,7 +378,7 @@ static void emit_line_glyphs(
                     gid = (uint32_t)fb_gid;
                     active_font_id = fb_id;
                     active_font = fb;
-                    if (FT_Load_Glyph(fb->ft_face, gid, FT_LOAD_DEFAULT) == 0) {
+                    if (FT_Load_Glyph(fb->ft_face, gid, FT_LOAD_TARGET_LIGHT) == 0) {
                         x_adv = (float)fb->ft_face->glyph->advance.x / 64.0f;
                     }
                     break;
@@ -382,27 +386,36 @@ static void emit_line_glyphs(
             }
         }
 
-        if (FT_Load_Glyph(active_font->ft_face, gid, FT_LOAD_TARGET_LIGHT) == 0) {
+        /* 4-bin horizontal subpixel positioning (0.00, 0.25, 0.50, 0.75 px) so glyph kerning
+         * stays even across fractional advances instead of jittering by +/-1 full pixel. */
+        float raw_x = pen_x_px + x_off;
+        float floor_x = floorf(raw_x);
+        uint32_t sub_x = (uint32_t)floorf((raw_x - floor_x) * 4.0f + 0.5f);
+        if (sub_x >= 4u) {
+            sub_x = 0u;
+            floor_x += 1.0f;
+        }
+        FT_Vector sub_delta = { (FT_Pos)(sub_x * 16u), 0 };
+        FT_Set_Transform(active_font->ft_face, NULL, &sub_delta);
+        int loaded = FT_Load_Glyph(active_font->ft_face, gid, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT);
+        FT_Set_Transform(active_font->ft_face, NULL, NULL);
+        if (loaded == 0) {
             FT_GlyphSlot slot = active_font->ft_face->glyph;
-            /* Use rendered metrics so bitmap width/height and bearings are exact. */
-            if (slot->format != FT_GLYPH_FORMAT_BITMAP) {
-                FT_Render_Glyph(slot, FT_RENDER_MODE_LIGHT);
-            }
             uint32_t bw = slot->bitmap.width;
             uint32_t bh = slot->bitmap.rows;
             if (bw > 0 && bh > 0) {
-                float gx_px = roundf(pen_x_px + x_off) + (float)slot->bitmap_left;
+                float gx_px = floor_x + (float)slot->bitmap_left;
                 float gy_px = roundf(baseline_px - y_off) - (float)slot->bitmap_top;
                 if (out_glyphs && *out_count < out_cap) {
                     MosaicShapedGlyph *g = &out_glyphs[*out_count];
-                    g->key = make_glyph_key(active_font_id, gid, px_size);
+                    g->key = make_glyph_key(active_font_id, gid, px_size, sub_x);
                     g->x = gx_px / scale;
                     g->y = gy_px / scale;
                     g->width = (float)bw / scale;
                     g->height = (float)bh / scale;
                     g->font_id = active_font_id;
                     g->glyph_id = gid;
-                    g->px_size = px_size;
+                    g->px_size = (sub_x << 16) | (px_size & 0xFFFFu);
                     g->_pad = 0;
                 }
                 (*out_count)++;
@@ -635,6 +648,7 @@ void mosaic_text_shape_ex(
             float dx = (align == 1u)
                 ? (box_w - line_spans[si].width_logical) * 0.5f
                 : (box_w - line_spans[si].width_logical);
+            dx = roundf(dx * scale) / scale;
             if (dx != 0.0f) {
                 uint32_t end_g = line_spans[si].glyph_end < out_cap ? line_spans[si].glyph_end : out_cap;
                 for (uint32_t gi = line_spans[si].glyph_start; gi < end_g; gi++) {
@@ -670,9 +684,15 @@ void mosaic_text_rasterize(
     MosaicTextCtx *ctx = (MosaicTextCtx *)(uintptr_t)handle;
     if (font_id > ctx->font_count) return;
     CachedFont *font = &ctx->fonts[font_id - 1];
-    set_font_px_size(font, px_size);
+    uint32_t sub_x = (px_size >> 16) & 3u;
+    uint32_t real_px = px_size & 0xFFFFu;
+    set_font_px_size(font, real_px);
 
-    if (FT_Load_Glyph(font->ft_face, glyph_id, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT) != 0) {
+    FT_Vector sub_delta = { (FT_Pos)(sub_x * 16u), 0 };
+    FT_Set_Transform(font->ft_face, NULL, &sub_delta);
+    int rc = FT_Load_Glyph(font->ft_face, glyph_id, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT);
+    FT_Set_Transform(font->ft_face, NULL, NULL);
+    if (rc != 0) {
         return;
     }
     FT_Bitmap *bm = &font->ft_face->glyph->bitmap;
