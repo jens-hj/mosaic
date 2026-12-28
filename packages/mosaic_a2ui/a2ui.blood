@@ -296,6 +296,7 @@ pub enum A2uiComponentKind {
     Tabs
     Modal
     Image
+    Icon
     List
     Divider
 }
@@ -308,6 +309,8 @@ pub struct A2uiComponent {
     pub children: Vec<str> = []
     pub text: str = ""
     pub text_path: Option<str> = .None
+    pub text_expr: Option<JsonVal> = .None
+    pub icon_name: str = ""
     pub label: str = ""
     pub action_name: Option<str> = .None
     pub value_path: Option<str> = .None
@@ -410,8 +413,18 @@ priv fn parse_component(obj: JsonVal) -> Option<A2uiComponent> {
         else if type_name == "Tabs" { .Tabs }
         else if type_name == "Modal" { .Modal }
         else if type_name == "Image" { .Image }
+        else if type_name == "Icon" { .Icon }
         else if type_name == "List" { .List }
         else { .Divider }
+
+    let text_expr: Option<JsonVal> = match props.field("text") {
+        .Some(tv) if tv.field("call") is .Some(_) => .Some(tv.clone()),
+        _ => .None,
+    }
+    let icon_name = match props.field("name") {
+        .Some(.Str(nm)) => nm,
+        _ => match props.field("icon") { .Some(.Str(nm)) => nm, _ => "" },
+    }
 
     let (text, text_path): (str, Option<str>) = match props.field("text") {
         .Some(tv) => parse_bound_text(tv),
@@ -446,6 +459,8 @@ priv fn parse_component(obj: JsonVal) -> Option<A2uiComponent> {
         children: parse_children(props),
         text: move text,
         text_path,
+        text_expr,
+        icon_name: move icon_name,
         label: move label,
         action_name,
         value_path,
@@ -526,16 +541,19 @@ pub fn A2uiHost.ingest_jsonl(mut host: A2uiHost, stream: str) -> u64 {
     applied
 }
 
-/// Resolves a component's displayed text from its literal string or live JSON Pointer binding.
+/// Resolves a component's displayed text from a function expression, JSON Pointer binding, or literal.
 pub fn A2uiHost.resolve_text(host: A2uiHost, surface_id: str, comp_id: str) -> str {
     let .Some(surf) = host.surfaces.get_view(surface_id) else { return "" }
     let .Some(comp) = surf.components.get_view(comp_id) else { return "" }
+    if comp.text_expr is .Some(expr) {
+        return host.eval_expr(surface_id, expr).to_display_str()
+    }
     match comp.text_path {
         .Some(path) => match json_pointer_get(surf.data_model, path) {
             .Some(v) => v.to_display_str(),
             .None => comp.text.clone(),
         },
-        .None => comp.text.clone(),
+        .None => interpolate_template(comp.text, surf.data_model),
     }
 }
 
@@ -681,6 +699,16 @@ priv fn mount_a2ui_node(
                 mosaic_layout.Style.fixed(24.0, 24.0),
             )
         }
+        .Icon => {
+            match standard_icon(comp.icon_name) {
+                .Some(svg) => ui.icon(20.0, move svg, pal.text),
+                .None => ui.mount_label(
+                    comp.icon_name,
+                    mosaic_layout.Style { width: .Auto, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle { font_size: .Some(14.0), font_color: .Some(pal.text) },
+                ),
+            }
+        }
         .Divider => ui.add_element(
             mosaic_layout.Style { width: .Fill, height: .Px(1.0) },
             mosaic_widgets.Visual { fill: .Some(.Solid(pal.border_strong)) },
@@ -763,6 +791,47 @@ pub fn A2uiHost.sync_mounted(
             _ => {}
         }
     }
+}
+
+/// Applies a live `UiEvent` (2-way binding for `TextField`, `Slider`, `CheckBox`, plus `Button` actions)
+/// back into the A2UI surface's `data_model` and refreshes all bound `UiTree` nodes!
+pub fn A2uiHost.apply_ui_event(
+    mut host: A2uiHost,
+    mounted: MountedA2uiSurface,
+    ev: mosaic_widgets.UiEvent,
+    mut ui: mosaic_widgets.UiTree,
+) -> bool {
+    let (eid, new_val, is_click): (mosaic_widgets.ElementId, Option<JsonVal>, bool) = match ev {
+        .Click(id) => (id, .None, true),
+        .ChangedText { id, text } => (id, .Some(.Str(text.clone())), false),
+        .ChangedF32 { id, value } => (id, .Some(.Num(value.to_f64())), false),
+        .ChangedBool { id, value } => (id, .Some(.Bool(value)), false),
+        _ => return false,
+    }
+    let .Some(cid) = mounted.component_id(eid) else { return false }
+    if is_click {
+        host.emit_action(mounted.surface_id, cid)
+        return true
+    }
+    let .Some(val) = new_val else { return false }
+    let bind_path: Option<str> = match host.surfaces.get_view(mounted.surface_id) {
+        .Some(surf) => match surf.components.get_view(cid) {
+            .Some(comp) => match comp.value_path {
+                .Some(vp) => .Some(vp.clone()),
+                .None => comp.text_path.clone(),
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let .Some(path) = bind_path else { return false }
+    if host.surfaces.remove(mounted.surface_id) is .Some(surf) {
+        let next_surf = surf
+        next_surf.data_model = json_pointer_set(next_surf.data_model, path, val)
+        host.surfaces.insert(mounted.surface_id.clone(), move next_surf)
+    }
+    host.sync_mounted(mounted, mut ui)
+    true
 }
 
 /// Mounts an A2UI surface into a live `mosaic_widgets.UiTree`.

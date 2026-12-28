@@ -1,11 +1,49 @@
 /// Pure-Blood WebAssembly (`wasm32-unknown-unknown`) exports for Mosaic's browser WebGPU host.
 ///
-/// Packs painted `mosaic_render.Scene` shapes and Liquid Glass backdrops into a flat
-/// `f32` command stream (16 floats per command) so `web/mosaic_web.js` uploads them
-/// directly into browser WebGPU storage buffers running Mosaic's WGSL SDF & Liquid Glass shaders.
+/// Packs painted `mosaic_render.Scene` shapes (solid/gradient fills, ellipses, strokes, shadows)
+/// and refractive Liquid Glass backdrops into a 24-float (`6 x vec4<f32>`) command stream so
+/// `web/mosaic_web.js` executes authentic multi-shader WebGPU passes (`SHAPE_WGSL` + 2-pass
+/// `GAUSSIAN_WGSL` + Snell chromatic `BACKDROP_WGSL` + `BLIT_WGSL`).
 namespace mosaic_web
 
-const FLOATS_PER_CMD: u64 = 16
+const FLOATS_PER_CMD: u64 = 24
+
+priv fn write_cmd(
+    mut out: [f32],
+    slot: u64,
+    rect: mosaic_core.Rect,
+    c0: mosaic_core.Color,
+    c1: mosaic_core.Color,
+    geom: [f32; 4],
+    effect: [f32; 4],
+    extra: [f32; 4],
+) {
+    let base = slot * FLOATS_PER_CMD
+    out[base + 0] = rect.x
+    out[base + 1] = rect.y
+    out[base + 2] = rect.width
+    out[base + 3] = rect.height
+    out[base + 4] = c0.r
+    out[base + 5] = c0.g
+    out[base + 6] = c0.b
+    out[base + 7] = c0.a
+    out[base + 8] = c1.r
+    out[base + 9] = c1.g
+    out[base + 10] = c1.b
+    out[base + 11] = c1.a
+    out[base + 12] = geom[0]
+    out[base + 13] = geom[1]
+    out[base + 14] = geom[2]
+    out[base + 15] = geom[3]
+    out[base + 16] = effect[0]
+    out[base + 17] = effect[1]
+    out[base + 18] = effect[2]
+    out[base + 19] = effect[3]
+    out[base + 20] = extra[0]
+    out[base + 21] = extra[1]
+    out[base + 22] = extra[2]
+    out[base + 23] = extra[3]
+}
 
 priv fn emit_scene_stream(scene: mosaic_render.Scene, mut out: [f32]) -> u32 {
     let cap = out.len() / FLOATS_PER_CMD
@@ -16,31 +54,59 @@ priv fn emit_scene_stream(scene: mosaic_render.Scene, mut out: [f32]) -> u32 {
         }
         match cmd {
             .Shape(sh) => {
-                let col = match sh.fill {
-                    .Some(.Solid(c)) => c,
-                    .Some(.LinearGradient { from: _, to: _, stops, space: _, extend: _ }) => {
-                        if !stops.is_empty() { stops[0].color } else { mosaic_core.COLOR_WHITE }
-                    }
-                    _ => mosaic_core.COLOR_TRANSPARENT,
+                let geom_kind: f32 = match sh.geometry {
+                    .Ellipse { .. } => 1.0,
+                    _ => 0.0,
                 }
-                if col.a > 0.001 {
-                    let base = count * FLOATS_PER_CMD
-                    out[base + 0] = 0.0
-                    out[base + 1] = sh.rect.x
-                    out[base + 2] = sh.rect.y
-                    out[base + 3] = sh.rect.width
-                    out[base + 4] = sh.rect.height
-                    out[base + 5] = col.r
-                    out[base + 6] = col.g
-                    out[base + 7] = col.b
-                    out[base + 8] = col.a
-                    out[base + 9] = sh.radii.tl
-                    out[base + 10] = sh.exps.tl
-                    out[base + 11] = 0.0
-                    out[base + 12] = 0.0
-                    out[base + 13] = 0.0
-                    out[base + 14] = 1.0
-                    out[base + 15] = 0.0
+                let (c0, c1, grad_mode): (mosaic_core.Color, mosaic_core.Color, f32) = match sh.fill {
+                    .Some(.Solid(c)) => (c, c, 0.0),
+                    .Some(.LinearGradient { from: _, to: _, stops, space: _, extend: _ }) => {
+                        let a = if !stops.is_empty() { stops[0].color } else { mosaic_core.COLOR_WHITE }
+                        let b = if stops.len() > 1 { stops[stops.len() - 1].color } else { a }
+                        (a, b, 1.0)
+                    }
+                    .Some(.RadialGradient { center: _, radius: _, stops, space: _, extend: _ }) => {
+                        let a = if !stops.is_empty() { stops[0].color } else { mosaic_core.COLOR_WHITE }
+                        let b = if stops.len() > 1 { stops[stops.len() - 1].color } else { a }
+                        (a, b, 2.0)
+                    }
+                    .Some(.AngularGradient { center: _, from_angle: _, stops, space: _ }) => {
+                        let a = if !stops.is_empty() { stops[0].color } else { mosaic_core.COLOR_WHITE }
+                        let b = if stops.len() > 1 { stops[stops.len() - 1].color } else { a }
+                        (a, b, 3.0)
+                    }
+                    _ => (mosaic_core.COLOR_TRANSPARENT, mosaic_core.COLOR_TRANSPARENT, 0.0),
+                }
+                let (stroke_w, stroke_col): (f32, mosaic_core.Color) = if !sh.strokes.is_empty() {
+                    let st = sh.strokes[0].clone()
+                    let sc = match st.paint {
+                        .Solid(c) => c,
+                        _ => mosaic_core.COLOR_WHITE,
+                    }
+                    (st.width, sc)
+                } else {
+                    (0.0, mosaic_core.COLOR_TRANSPARENT)
+                }
+                let (shadow_blur, shadow_dy, shadow_alpha): (f32, f32, f32) = if !sh.shadows.is_empty() {
+                    let s0 = sh.shadows[0]
+                    (s0.blur, s0.offset.y, s0.color.a)
+                } else {
+                    (0.0, 0.0, 0.0)
+                }
+
+                if c0.a > 0.001 || stroke_w > 0.0 || shadow_blur > 0.0 {
+                    // When solid + stroke, pack stroke color into c1 and mark grad_mode = 0.
+                    let packed_c1 = if grad_mode == 0.0 && stroke_w > 0.0 { stroke_col } else { c1 }
+                    write_cmd(
+                        mut out,
+                        count,
+                        sh.rect,
+                        c0,
+                        packed_c1,
+                        [sh.radii.tl, sh.exps.tl, geom_kind, grad_mode],
+                        [shadow_dy, shadow_alpha, 0.0, 1.0],
+                        [0.0, stroke_w, shadow_blur, 0.0],
+                    )
                     count = count + 1
                 }
             }
@@ -50,23 +116,20 @@ priv fn emit_scene_stream(scene: mosaic_render.Scene, mut out: [f32]) -> u32 {
                     .Some(r) => (r.bezel, r.thickness, r.index, r.dispersion),
                     .None => (0.0, 0.0, 1.48, 0.0),
                 }
-                let base = count * FLOATS_PER_CMD
-                out[base + 0] = 1.0
-                out[base + 1] = bd.rect.x
-                out[base + 2] = bd.rect.y
-                out[base + 3] = bd.rect.width
-                out[base + 4] = bd.rect.height
-                out[base + 5] = tint.r
-                out[base + 6] = tint.g
-                out[base + 7] = tint.b
-                out[base + 8] = tint.a
-                out[base + 9] = bd.radii.tl
-                out[base + 10] = bd.exps.tl
-                out[base + 11] = bd.blur_sigma
-                out[base + 12] = bezel
-                out[base + 13] = thickness
-                out[base + 14] = ior
-                out[base + 15] = dispersion
+                let border_col = match bd.border {
+                    .Some(st) => match st.paint { .Solid(c) => c, _ => mosaic_core.COLOR_WHITE.with_alpha(0.35) },
+                    .None => mosaic_core.COLOR_WHITE.with_alpha(0.28),
+                }
+                write_cmd(
+                    mut out,
+                    count,
+                    bd.rect,
+                    tint,
+                    border_col,
+                    [bd.radii.tl, bd.exps.tl, 0.0, bd.gloss],
+                    [bd.blur_sigma, bezel, thickness, ior],
+                    [dispersion, 1.0, 0.0, 1.0],
+                )
                 count = count + 1
             }
             _ => {}
@@ -99,12 +162,29 @@ pub fn render_demo_frame(
         grid_rows: [.Fr(1.0), .Fr(1.0)],
         gap: 18.0,
     })
-    let colors = [pal.accent, pal.accent_secondary, pal.success, pal.warning, pal.danger, pal.info]
+    let c_a = [pal.accent, pal.accent_secondary, pal.success, pal.warning, pal.danger, pal.info]
+    let c_b = [pal.info, pal.accent, pal.info, pal.danger, pal.accent_secondary, pal.success]
     let cards: Vec<mosaic_widgets.ElementId> = []
     for i in 0..6 {
         let card = ui.add_element(
             mosaic_layout.Style {},
-            mosaic_widgets.Visual.card(.Solid(colors[i].with_alpha(0.85)), 24.0),
+            mosaic_widgets.Visual {
+                fill: .Some(.LinearGradient {
+                    from: mosaic_core.POINT_ZERO,
+                    to: mosaic_core.Point.new(300.0, 240.0),
+                    stops: [
+                        mosaic_render.ColorStop.new(0.0, c_a[i].with_alpha(0.90)),
+                        mosaic_render.ColorStop.new(1.0, c_b[i].with_alpha(0.82)),
+                    ],
+                }),
+                radii: mosaic_render.CornerRadii.all(24.0),
+                strokes: [mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.22), 1.5)],
+                shadows: [mosaic_render.Shadow {
+                    color: pal.shadow,
+                    offset: mosaic_core.Vec2.new(0.0, 8.0),
+                    blur: 18.0,
+                }],
+            },
             mosaic_widgets.INTERACTION_NONE,
         )
         cards.push(card)
@@ -124,7 +204,7 @@ pub fn render_demo_frame(
             radii: mosaic_render.CornerRadii.all(42.0),
             backdrop: .Some(mosaic_render.BackdropFilter {
                 rect: mosaic_core.RECT_ZERO,
-                blur_sigma: 2.0,
+                blur_sigma: 3.5,
                 refraction: .Some(mosaic_render.Refraction {
                     profile: .Dome,
                     bezel: 42.0,
@@ -132,6 +212,7 @@ pub fn render_demo_frame(
                     index: 1.54,
                     dispersion: 0.65,
                 }),
+                gloss: 0.45,
                 tint: .Some(pal.glass_tint),
             }),
         },
@@ -164,7 +245,7 @@ pub fn eval_dsl_frame(src_bytes: [u8], width: f32, height: f32, mut out: [f32]) 
 
 @export("mosaic_web_version")
 pub fn mosaic_web_version() -> u32 {
-    2
+    3
 }
 
 @export("mosaic_web_cmd_stride")
@@ -190,19 +271,27 @@ pub fn mosaic_web_eval_dsl(src: [u8], width: f32, height: f32, mut out: [f32]) -
     eval_dsl_frame(src, width, height, mut out)
 }
 
-test "wasm host emits 16-float SDF shape and refractive liquid glass commands" {
-    let buf: Vec<f32> = Vec.filled(16 * 32, 0.0)
-    let n = render_demo_frame(960.0, 600.0, 480.0, 300.0, 1.0, true, mut buf.items.slice_mut(0, 16 * 32))
+test "wasm host emits 24-float gradient SDF shapes and blurred chromatic liquid glass commands" {
+    let buf: Vec<f32> = Vec.filled(24 * 32, 0.0)
+    let n = render_demo_frame(960.0, 600.0, 480.0, 300.0, 1.0, true, mut buf.items.slice_mut(0, 24 * 32))
     assert n == 7
-    assert buf[0] == 0.0
-    assert buf[6 * 16] == 1.0
-    assert buf[6 * 16 + 12] == 42.0
-    assert buf[6 * 16 + 13] == 64.0
-    assert std.f32.abs(buf[6 * 16 + 14] - 1.54) < 1e-4
+    // Card 0: kind=0 (shape), grad_mode=1 (linear gradient), stroke_w=1.5, shadow_blur=18.0.
+    assert buf[23] == 0.0
+    assert buf[15] == 1.0
+    assert std.f32.abs(buf[21] - 1.5) < 1e-4
+    assert std.f32.abs(buf[22] - 18.0) < 1e-4
+    // Lens 6: kind=1 (backdrop), blur=3.5, bezel=42.0, thickness=64.0, ior=1.54, dispersion=0.65.
+    let lb: u64 = 6 * 24
+    assert buf[lb + 23] == 1.0
+    assert std.f32.abs(buf[lb + 16] - 3.5) < 1e-4
+    assert buf[lb + 17] == 42.0
+    assert buf[lb + 18] == 64.0
+    assert std.f32.abs(buf[lb + 19] - 1.54) < 1e-4
+    assert std.f32.abs(buf[lb + 20] - 0.65) < 1e-4
 
     let dsl = std.bytes.of_str("row pad: 10 gap: 8 { el w: 120px h: 60px bg: #38bdf8 radius: 12 }")
-    let dn = eval_dsl_frame(dsl.view_of(), 640.0, 480.0, mut buf.items.slice_mut(0, 16 * 32))
+    let dn = eval_dsl_frame(dsl.view_of(), 640.0, 480.0, mut buf.items.slice_mut(0, 24 * 32))
     assert dn == 1
-    assert buf[3] == 120.0
-    assert buf[4] == 60.0
+    assert buf[2] == 120.0
+    assert buf[3] == 60.0
 }

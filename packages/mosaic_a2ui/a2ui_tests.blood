@@ -41,3 +41,44 @@ test "ingests A2UI JSONL stream, resolves JSON Pointer bindings, dispatches acti
     assert host.ingest_line(r#"{"deleteSurface":{"surfaceId":"main"}}"#)
     assert host.mount_surface("main", mut ui, mosaic_core.Palette.mocha()) is .None
 }
+
+test "A2UI function engine, validators, 18-icon catalog, and 2-way interactive UiTree binding" {
+    let stream = """
+{"surfaceUpdate":{"surfaceId":"form","components":[{"id":"root","component":{"Column":{"children":{"explicitList":["ico","greeting","name_in","vol","agree"]}}}},{"id":"ico","component":{"Icon":{"name":"check"}}},{"id":"greeting","component":{"Text":{"text":{"call":"formatString","args":{"value":"Hello $${/user/name} ($${/audio/vol}%)"}}}}},{"id":"name_in","component":{"TextField":{"label":{"literalString":"Name"},"value":{"path":"/user/name"}}}},{"id":"vol","component":{"Slider":{"min":0,"max":100,"value":{"path":"/audio/vol"}}}},{"id":"agree","component":{"CheckBox":{"value":{"path":"/user/agree"}}}}]}}
+{"dataModelUpdate":{"surfaceId":"form","path":"/user/name","value":"Jens"}}
+{"dataModelUpdate":{"surfaceId":"form","path":"/audio/vol","value":40}}
+{"dataModelUpdate":{"surfaceId":"form","path":"/user/agree","value":false}}
+{"beginRendering":{"surfaceId":"form","root":"root"}}
+"""
+    let host = A2uiHost.new()
+    assert host.ingest_jsonl(stream) == 5
+    assert host.resolve_text("form", "greeting") == "Hello Jens (40%)"
+
+    // Standard function & validator engine.
+    let .Some(e_email_ok) = parse_json(r#"{"call":"email","args":{"value":"jens@mosaic.dev"}}"#) else { assert false; return }
+    let .Some(e_email_bad) = parse_json(r#"{"call":"email","args":{"value":"not-an-email"}}"#) else { assert false; return }
+    let .Some(e_num) = parse_json(r#"{"call":"formatNumber","args":{"value":{"path":"/audio/vol"},"decimals":1,"suffix":"%"}}"#) else { assert false; return }
+    let .Some(e_if) = parse_json(r#"{"call":"if","args":{"cond":{"call":"gt","args":{"a":{"path":"/audio/vol"},"b":20}},"then":"Loud","else":"Quiet"}}"#) else { assert false; return }
+    assert host.eval_expr("form", e_email_ok) == .Bool(true)
+    assert host.eval_expr("form", e_email_bad) == .Bool(false)
+    assert host.eval_expr("form", e_num) == .Str("40.0%")
+    assert host.eval_expr("form", e_if) == .Str("Loud")
+
+    // Standard 18-icon SVG catalog.
+    assert standard_icon("check") is .Some(_)
+    assert standard_icon("settings") is .Some(_)
+    assert standard_icon("heart") is .Some(_)
+    assert standard_icon("nonexistent_icon") is .None
+
+    // 2-way interactive binding: UiEvent on TextField & Slider mutates data_model & updates bound greeting!
+    let ui = mosaic_widgets.UiTree.new()
+    let .Some(mounted) = host.mount_surface_tracked("form", mut ui, mosaic_core.Palette.mocha()) else { assert false; return }
+    let .Some(name_el) = mounted.element_id("name_in") else { assert false; return }
+    let .Some(vol_el) = mounted.element_id("vol") else { assert false; return }
+    let .Some(greet_el) = mounted.element_id("greeting") else { assert false; return }
+
+    assert host.apply_ui_event(mounted, .ChangedText { id: name_el, text: "Blood" }, mut ui)
+    assert host.apply_ui_event(mounted, .ChangedF32 { id: vol_el, value: 85.0 }, mut ui)
+    assert host.resolve_text("form", "greeting") == "Hello Blood (85%)"
+    assert ui.text_of(greet_el) == .Some("Hello Blood (85%)")
+}
