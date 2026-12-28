@@ -1,0 +1,436 @@
+/// Advanced built-in widget models & painters:
+/// `SelectState` (dropdown), `TooltipState` (hover-delay anchored overlay),
+/// `PopoverState`, `SplitPaneState`, and `ReorderListState` (spring-animated drag reorder).
+namespace mosaic_widgets
+
+/// Dropdown / Select widget state with keyboard and pointer navigation.
+pub struct SelectState {
+    pub options: Vec<str>
+    pub selected: u64 = 0
+    pub highlighted: u64 = 0
+    pub open: bool = false
+    pub item_height: f32 = 34.0
+    pub opacity: mosaic_core.SpringMotion = mosaic_core.SpringMotion { value: 0.0, velocity: 0.0 }
+}
+
+pub fn SelectState.new(move options: Vec<str>, selected: u64) -> SelectState {
+    let sel = if options.is_empty() { 0 } else { std.num.min(selected, options.len() - 1) }
+    SelectState {
+        options: move options,
+        selected: sel,
+        highlighted: sel,
+        open: false,
+        item_height: 34.0,
+        opacity: mosaic_core.SpringMotion.at(0.0),
+    }
+}
+
+pub fn SelectState.selected_label(s: SelectState) -> str {
+    if s.selected < s.options.len() { s.options[s.selected].clone() } else { "" }
+}
+
+pub fn SelectState.toggle(mut s: SelectState) {
+    s.open = !s.open
+    if s.open {
+        s.highlighted = s.selected
+    }
+}
+
+pub fn SelectState.close(mut s: SelectState) {
+    s.open = false
+}
+
+pub fn SelectState.move_highlight(mut s: SelectState, delta: i32) {
+    let n = s.options.len()
+    if n == 0 { return }
+    if delta < 0 {
+        s.highlighted = if s.highlighted == 0 { n - 1 } else { s.highlighted - 1 }
+    } else if delta > 0 {
+        s.highlighted = (s.highlighted + 1) % n
+    }
+}
+
+pub fn SelectState.confirm(mut s: SelectState) -> bool {
+    if !s.open || s.options.is_empty() { return false }
+    let changed = s.selected != s.highlighted
+    s.selected = s.highlighted
+    s.open = false
+    changed
+}
+
+pub fn SelectState.step(mut s: SelectState, dt: f32) -> bool {
+    let target = if s.open { 1.0 } else { 0.0 }
+    if s.opacity.settled(target, 0.002) {
+        s.opacity.value = target
+        s.opacity.velocity = 0.0
+        return false
+    }
+    s.opacity.step(mosaic_core.Spring.snappy(), target, dt)
+    true
+}
+
+/// Computes the anchored dropdown menu rect with automatic viewport flipping.
+pub fn SelectState.menu_rect(
+    s: SelectState,
+    anchor: mosaic_core.Rect,
+    viewport: mosaic_core.Size,
+) -> mosaic_core.Rect {
+    let h = s.options.len().to_f32() * s.item_height + 12.0
+    mosaic_layout.place_anchored_overlay(
+        anchor,
+        mosaic_core.Size.new(anchor.width, h),
+        viewport,
+        mosaic_layout.AnchorPlacement { side: .Bottom, align: .Start, offset: 6.0, margin: 8.0, auto_flip: true },
+    )
+}
+
+/// Returns the option index at `pos` inside `menu_rect`, if any.
+pub fn SelectState.hit_test_option(
+    s: SelectState,
+    menu_rect: mosaic_core.Rect,
+    pos: mosaic_core.Point,
+) -> Option<u64> {
+    if !s.open || !menu_rect.contains(pos) {
+        return .None
+    }
+    let rel_y = pos.y - (menu_rect.y + 6.0)
+    if rel_y < 0.0 { return .None }
+    let idx = std.f32.floor(rel_y / s.item_height).to_u64()
+    if idx < s.options.len() { .Some(idx) } else { .None }
+}
+
+/// Paints the Select trigger box (chevron included).
+pub fn SelectState.paint_trigger(
+    s: SelectState,
+    rect: mosaic_core.Rect,
+    bg: mosaic_core.Color,
+    border: mosaic_core.Color,
+    chevron: mosaic_core.Color,
+    mut scene: mosaic_render.Scene,
+) {
+    scene.push_shape(mosaic_render.Shape {
+        rect,
+        radii: mosaic_render.CornerRadii.all(10.0),
+        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+        fill: .Some(.Solid(bg)),
+        strokes: [mosaic_render.Stroke.inset(border, 1.0)],
+    })
+    let cx = rect.max_x() - 18.0
+    let cy = rect.y + rect.height * 0.5
+    let dy = if s.open { -2.5 } else { 2.5 }
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.from_center_half(mosaic_core.Point.new(cx, cy), 8.0, 8.0),
+        geometry: .Path {
+            points: [
+                mosaic_core.Point.new(-4.5, -dy),
+                mosaic_core.Point.new(0.0, dy),
+                mosaic_core.Point.new(4.5, -dy),
+            ],
+            closed: false,
+            cap: .Round,
+            join: .Round,
+            miter_limit: 4.0,
+        },
+        strokes: [mosaic_render.Stroke.solid(chevron, 1.8)],
+    })
+}
+
+/// Hover-delay anchored tooltip state with smooth spring fade-in.
+pub struct TooltipState {
+    pub delay_s: f32 = 0.45
+    pub hover_elapsed: f32 = 0.0
+    pub target: Option<ElementId> = .None
+    pub text: str = ""
+    pub visible: bool = false
+    pub placement: mosaic_layout.AnchorPlacement = mosaic_layout.AnchorPlacement {
+        side: .Top,
+        align: .Center,
+        offset: 8.0,
+        margin: 8.0,
+        auto_flip: true,
+    }
+    pub opacity: mosaic_core.SpringMotion = mosaic_core.SpringMotion { value: 0.0, velocity: 0.0 }
+}
+
+pub fn TooltipState.new(delay_s: f32) -> TooltipState {
+    TooltipState { delay_s: std.f32.max(delay_s, 0.0) }
+}
+
+/// Advances the tooltip hover timer and fade spring; returns `true` while animating/counting.
+pub fn TooltipState.step(
+    mut tt: TooltipState,
+    hovered: Option<ElementId>,
+    tooltip_text: Option<str>,
+    dt: f32,
+) -> bool {
+    let active = match (hovered, tooltip_text) {
+        (.Some(id), .Some(txt)) => {
+            if tt.target != .Some(id) {
+                tt.target = .Some(id)
+                tt.text = txt.clone()
+                tt.hover_elapsed = dt
+                tt.visible = tt.hover_elapsed >= tt.delay_s
+            } else {
+                tt.hover_elapsed = tt.hover_elapsed + dt
+                if tt.hover_elapsed >= tt.delay_s {
+                    tt.visible = true
+                }
+            }
+            !tt.visible
+        }
+        _ => {
+            tt.target = .None
+            tt.hover_elapsed = 0.0
+            tt.visible = false
+            false
+        }
+    }
+    let goal = if tt.visible { 1.0 } else { 0.0 }
+    let animating = if tt.opacity.settled(goal, 0.002) {
+        tt.opacity.value = goal
+        tt.opacity.velocity = 0.0
+        false
+    } else {
+        tt.opacity.step(mosaic_core.Spring.snappy(), goal, dt)
+        true
+    }
+    active || animating
+}
+
+/// Computes the on-screen tooltip bubble rect anchored to `anchor_rect`.
+pub fn TooltipState.bubble_rect(
+    tt: TooltipState,
+    anchor_rect: mosaic_core.Rect,
+    text_size: mosaic_core.Size,
+    viewport: mosaic_core.Size,
+) -> mosaic_core.Rect {
+    let bubble = mosaic_core.Size.new(text_size.width + 20.0, text_size.height + 12.0)
+    mosaic_layout.place_anchored_overlay(anchor_rect, bubble, viewport, tt.placement)
+}
+
+/// Anchored popover / context menu state.
+@derive(Copy, Eq)
+pub struct PopoverState {
+    pub open: bool = false
+    pub placement: mosaic_layout.AnchorPlacement = mosaic_layout.AnchorPlacement {
+        side: .Bottom,
+        align: .Start,
+        offset: 8.0,
+        margin: 8.0,
+        auto_flip: true,
+    }
+    pub opacity: mosaic_core.SpringMotion = mosaic_core.SpringMotion { value: 0.0, velocity: 0.0 }
+}
+
+pub fn PopoverState.closed() -> PopoverState {
+    PopoverState {}
+}
+
+pub fn PopoverState.toggle(mut p: PopoverState) {
+    p.open = !p.open
+}
+
+pub fn PopoverState.dismiss(mut p: PopoverState) {
+    p.open = false
+}
+
+pub fn PopoverState.step(mut p: PopoverState, dt: f32) -> bool {
+    let goal = if p.open { 1.0 } else { 0.0 }
+    if p.opacity.settled(goal, 0.002) {
+        p.opacity.value = goal
+        p.opacity.velocity = 0.0
+        return false
+    }
+    p.opacity.step(mosaic_core.Spring.snappy(), goal, dt)
+    true
+}
+
+pub fn PopoverState.overlay_rect(
+    p: PopoverState,
+    anchor: mosaic_core.Rect,
+    content_size: mosaic_core.Size,
+    viewport: mosaic_core.Size,
+) -> mosaic_core.Rect {
+    mosaic_layout.place_anchored_overlay(anchor, content_size, viewport, p.placement)
+}
+
+/// Resizable split pane (`horizontal` left/right or `vertical` top/bottom).
+@derive(Copy, Eq)
+pub struct SplitPaneState {
+    pub vertical: bool = false
+    pub ratio: f32 = 0.5
+    pub min_ratio: f32 = 0.15
+    pub max_ratio: f32 = 0.85
+    pub handle_size: f32 = 8.0
+    pub dragging: bool = false
+}
+
+pub fn SplitPaneState.horizontal(ratio: f32) -> SplitPaneState {
+    SplitPaneState { vertical: false, ratio: std.f32.clamp(ratio, 0.15, 0.85) }
+}
+
+pub fn SplitPaneState.vertical(ratio: f32) -> SplitPaneState {
+    SplitPaneState { vertical: true, ratio: std.f32.clamp(ratio, 0.15, 0.85) }
+}
+
+/// Splits `bounds` into `(first_pane, divider_handle, second_pane)`.
+pub fn SplitPaneState.pane_rects(
+    sp: SplitPaneState,
+    bounds: mosaic_core.Rect,
+) -> (mosaic_core.Rect, mosaic_core.Rect, mosaic_core.Rect) {
+    let r = std.f32.clamp(sp.ratio, sp.min_ratio, sp.max_ratio)
+    let hs = sp.handle_size
+    if sp.vertical {
+        let avail = std.f32.max(bounds.height - hs, 0.0)
+        let h1 = avail * r
+        let h2 = avail - h1
+        (
+            mosaic_core.Rect.new(bounds.x, bounds.y, bounds.width, h1),
+            mosaic_core.Rect.new(bounds.x, bounds.y + h1, bounds.width, hs),
+            mosaic_core.Rect.new(bounds.x, bounds.y + h1 + hs, bounds.width, h2),
+        )
+    } else {
+        let avail = std.f32.max(bounds.width - hs, 0.0)
+        let w1 = avail * r
+        let w2 = avail - w1
+        (
+            mosaic_core.Rect.new(bounds.x, bounds.y, w1, bounds.height),
+            mosaic_core.Rect.new(bounds.x + w1, bounds.y, hs, bounds.height),
+            mosaic_core.Rect.new(bounds.x + w1 + hs, bounds.y, w2, bounds.height),
+        )
+    }
+}
+
+pub fn SplitPaneState.begin_drag(mut sp: SplitPaneState, bounds: mosaic_core.Rect, pos: mosaic_core.Point) -> bool {
+    let (_, handle, _) = sp.pane_rects(bounds)
+    if handle.contains(pos) {
+        sp.dragging = true
+        true
+    } else {
+        false
+    }
+}
+
+pub fn SplitPaneState.update_drag(mut sp: SplitPaneState, bounds: mosaic_core.Rect, pos: mosaic_core.Point) -> bool {
+    if !sp.dragging { return false }
+    let next = if sp.vertical {
+        (pos.y - bounds.y) / std.f32.max(bounds.height, 1.0)
+    } else {
+        (pos.x - bounds.x) / std.f32.max(bounds.width, 1.0)
+    }
+    let clamped = std.f32.clamp(next, sp.min_ratio, sp.max_ratio)
+    if std.f32.abs(clamped - sp.ratio) > 1e-4 {
+        sp.ratio = clamped
+        true
+    } else {
+        false
+    }
+}
+
+pub fn SplitPaneState.end_drag(mut sp: SplitPaneState) {
+    sp.dragging = false
+}
+
+/// Draggable / reorderable vertical list with spring-animated sibling displacement.
+pub struct ReorderListState {
+    pub order: Vec<u64>
+    pub item_height: f32 = 44.0
+    pub gap: f32 = 8.0
+    pub dragging_slot: Option<u64> = .None
+    pub drag_start_y: f32 = 0.0
+    pub drag_offset_y: f32 = 0.0
+    priv offsets: Vec<mosaic_core.SpringMotion>
+}
+
+pub fn ReorderListState.new(move keys: Vec<u64>, item_height: f32, gap: f32) -> ReorderListState {
+    let n = keys.len()
+    let offs: Vec<mosaic_core.SpringMotion> = Vec.filled(n, mosaic_core.SpringMotion.at(0.0))
+    ReorderListState {
+        order: move keys,
+        item_height: std.f32.max(item_height, 8.0),
+        gap: std.f32.max(gap, 0.0),
+        offsets: move offs,
+    }
+}
+
+pub fn ReorderListState.stride(rl: ReorderListState) -> f32 {
+    rl.item_height + rl.gap
+}
+
+pub fn ReorderListState.begin_drag(mut rl: ReorderListState, slot: u64, pointer_y: f32) {
+    if slot >= rl.order.len() { return }
+    rl.dragging_slot = .Some(slot)
+    rl.drag_start_y = pointer_y
+    rl.drag_offset_y = 0.0
+}
+
+/// Updates pointer position during drag; swaps siblings live with spring displacement!
+pub fn ReorderListState.update_drag(mut rl: ReorderListState, pointer_y: f32) -> bool {
+    let .Some(slot) = rl.dragging_slot else { return false }
+    let stride = rl.stride()
+    rl.drag_offset_y = pointer_y - rl.drag_start_y
+    let swapped = false
+
+    loop () {
+        let cur = rl.dragging_slot ?? 0
+        if rl.drag_offset_y > stride * 0.5 && cur + 1 < rl.order.len() {
+            let tmp = rl.order[cur]
+            rl.order[cur] = rl.order[cur + 1]
+            rl.order[cur + 1] = tmp
+            // Displaced sibling springs up from below (`+stride` -> `0`).
+            rl.offsets[cur] = mosaic_core.SpringMotion.at(stride)
+            rl.dragging_slot = .Some(cur + 1)
+            rl.drag_start_y = rl.drag_start_y + stride
+            rl.drag_offset_y = rl.drag_offset_y - stride
+            swapped = true
+            continue()
+        }
+        if rl.drag_offset_y < -stride * 0.5 && cur > 0 {
+            let tmp = rl.order[cur]
+            rl.order[cur] = rl.order[cur - 1]
+            rl.order[cur - 1] = tmp
+            // Displaced sibling springs down from above (`-stride` -> `0`).
+            rl.offsets[cur] = mosaic_core.SpringMotion.at(-stride)
+            rl.dragging_slot = .Some(cur - 1)
+            rl.drag_start_y = rl.drag_start_y - stride
+            rl.drag_offset_y = rl.drag_offset_y + stride
+            swapped = true
+            continue()
+        }
+        break
+    }
+    swapped
+}
+
+pub fn ReorderListState.end_drag(mut rl: ReorderListState) {
+    if rl.dragging_slot is .Some(slot) {
+        if slot < rl.offsets.len() {
+            rl.offsets[slot] = mosaic_core.SpringMotion.at(rl.drag_offset_y)
+        }
+    }
+    rl.dragging_slot = .None
+    rl.drag_offset_y = 0.0
+}
+
+pub fn ReorderListState.step(mut rl: ReorderListState, dt: f32) -> bool {
+    let active = rl.dragging_slot is .Some(_)
+    for i in 0..rl.offsets.len() {
+        if !rl.offsets[i].settled(0.0, 0.25) {
+            rl.offsets[i].step(mosaic_core.Spring.snappy(), 0.0, dt)
+            active = true
+        } else {
+            rl.offsets[i].value = 0.0
+            rl.offsets[i].velocity = 0.0
+        }
+    }
+    active
+}
+
+/// Visual y-offset of slot `slot` relative to list origin (includes drag offset or spring displacement).
+pub fn ReorderListState.slot_y(rl: ReorderListState, slot: u64) -> f32 {
+    let base = slot.to_f32() * rl.stride()
+    match rl.dragging_slot {
+        .Some(ds) if ds == slot => base + rl.drag_offset_y,
+        _ => base + (if slot < rl.offsets.len() { rl.offsets[slot].value } else { 0.0 }),
+    }
+}

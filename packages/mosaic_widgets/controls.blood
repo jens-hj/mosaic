@@ -155,7 +155,7 @@ pub fn Toggle.paint(t: Toggle, rect: mosaic_core.Rect, accent: mosaic_core.Color
     })
 }
 
-/// Clamped vertical scroll state with spring-smoothed wheel scrolling and scrollbar painting.
+/// Clamped vertical scroll state with spring-smoothed wheel scrolling and draggable scrollbar.
 @derive(Copy, Eq)
 pub struct ScrollState {
     pub offset_y: f32 = 0.0
@@ -163,6 +163,8 @@ pub struct ScrollState {
     pub content_height: f32 = 0.0
     pub viewport_height: f32 = 0.0
     pub motion: mosaic_core.SpringMotion = mosaic_core.SpringMotion { value: 0.0, velocity: 0.0 }
+    pub dragging_thumb: bool = false
+    pub drag_grab_offset: f32 = 0.0
 }
 
 pub fn ScrollState.max_scroll(s: ScrollState) -> f32 {
@@ -195,16 +197,11 @@ pub fn ScrollState.step(mut s: ScrollState, dt: f32) -> bool {
     true
 }
 
-/// Paints a slim overlay vertical scrollbar thumb along the right edge of `viewport`.
-pub fn ScrollState.paint_scrollbar(
-    s: ScrollState,
-    viewport: mosaic_core.Rect,
-    thumb_color: mosaic_core.Color,
-    mut scene: mosaic_render.Scene,
-) {
+/// Computes the overlay scrollbar thumb rect for hit-testing and painting.
+pub fn ScrollState.scrollbar_thumb_rect(s: ScrollState, viewport: mosaic_core.Rect) -> Option<mosaic_core.Rect> {
     let max_y = s.max_scroll()
     if max_y <= 1.0 || s.content_height <= 1.0 || viewport.height <= 20.0 {
-        return
+        return .None
     }
     let pad = 4.0
     let track_h = std.f32.max(viewport.height - pad * 2.0, 20.0)
@@ -215,9 +212,48 @@ pub fn ScrollState.paint_scrollbar(
     let thumb_w = 6.0
     let thumb_x = viewport.max_x() - thumb_w - pad
     let thumb_y = viewport.y + pad + travel * frac
+    .Some(mosaic_core.Rect.new(thumb_x, thumb_y, thumb_w, thumb_h))
+}
+
+pub fn ScrollState.begin_thumb_drag(mut s: ScrollState, viewport: mosaic_core.Rect, pos: mosaic_core.Point) -> bool {
+    let .Some(thumb) = s.scrollbar_thumb_rect(viewport) else { return false }
+    let hit = mosaic_core.Rect.new(thumb.x - 4.0, thumb.y, thumb.width + 8.0, thumb.height)
+    if hit.contains(pos) {
+        s.dragging_thumb = true
+        s.drag_grab_offset = pos.y - thumb.y
+        true
+    } else {
+        false
+    }
+}
+
+pub fn ScrollState.update_thumb_drag(mut s: ScrollState, viewport: mosaic_core.Rect, pointer_y: f32) -> bool {
+    if !s.dragging_thumb { return false }
+    let .Some(thumb) = s.scrollbar_thumb_rect(viewport) else { return false }
+    let pad = 4.0
+    let track_h = std.f32.max(viewport.height - pad * 2.0, 20.0)
+    let travel = std.f32.max(track_h - thumb.height, 1.0)
+    let next_top = pointer_y - s.drag_grab_offset - (viewport.y + pad)
+    let frac = std.f32.clamp(next_top / travel, 0.0, 1.0)
+    s.jump_to(frac * s.max_scroll())
+    true
+}
+
+pub fn ScrollState.end_thumb_drag(mut s: ScrollState) {
+    s.dragging_thumb = false
+}
+
+/// Paints a slim overlay vertical scrollbar thumb along the right edge of `viewport`.
+pub fn ScrollState.paint_scrollbar(
+    s: ScrollState,
+    viewport: mosaic_core.Rect,
+    thumb_color: mosaic_core.Color,
+    mut scene: mosaic_render.Scene,
+) {
+    let .Some(thumb) = s.scrollbar_thumb_rect(viewport) else { return }
     scene.push_shape(mosaic_render.Shape {
-        rect: mosaic_core.Rect.new(thumb_x, thumb_y, thumb_w, thumb_h),
-        radii: mosaic_render.CornerRadii.all(thumb_w * 0.5),
+        rect: thumb,
+        radii: mosaic_render.CornerRadii.all(thumb.width * 0.5),
         exps: mosaic_render.CORNER_EXPS_CIRCULAR,
         fill: .Some(.Solid(thumb_color)),
     })
@@ -560,6 +596,106 @@ pub fn EditBuffer.move_home(mut b: EditBuffer) {
 pub fn EditBuffer.move_end(mut b: EditBuffer) {
     b.cursor = b.chars.len()
     b.anchor = b.cursor
+}
+
+/// Positions the caret at `index` (clamped), optionally extending the selection for pointer drag.
+pub fn EditBuffer.set_cursor(mut b: EditBuffer, index: u64, extend_selection: bool) {
+    let clamped = std.num.min(index, b.chars.len())
+    b.cursor = clamped
+    if !extend_selection {
+        b.anchor = clamped
+    }
+}
+
+/// Double-click word selection around `char_index`.
+pub fn EditBuffer.select_word_at(mut b: EditBuffer, char_index: u64) {
+    let n = b.chars.len()
+    if n == 0 { return }
+    let idx = std.num.min(char_index, n - 1)
+    let is_w = is_word_char(b.chars[idx])
+    let lo = idx
+    loop () {
+        if lo == 0 || is_word_char(b.chars[lo - 1]) != is_w { break }
+        lo = lo - 1
+        continue()
+    }
+    let hi = idx + 1
+    loop () {
+        if hi >= n || is_word_char(b.chars[hi]) != is_w { break }
+        hi = hi + 1
+        continue()
+    }
+    b.anchor = lo
+    b.cursor = hi
+}
+
+/// Returns total logical lines (1 + number of `'\n'` characters).
+pub fn EditBuffer.line_count(b: EditBuffer) -> u64 {
+    let lines: u64 = 1
+    for cp in b.chars {
+        if cp == 10 { lines = lines + 1 }
+    }
+    lines
+}
+
+/// Converts a flat character index to 0-based `(line, column)`.
+pub fn EditBuffer.line_col(b: EditBuffer, index: u64) -> (u64, u64) {
+    let clamped = std.num.min(index, b.chars.len())
+    let line: u64 = 0
+    let col: u64 = 0
+    for i in 0..clamped {
+        if b.chars[i] == 10 {
+            line = line + 1
+            col = 0
+        } else {
+            col = col + 1
+        }
+    }
+    (line, col)
+}
+
+/// Converts 0-based `(target_line, target_col)` back into a flat character index.
+pub fn EditBuffer.index_from_line_col(b: EditBuffer, target_line: u64, target_col: u64) -> u64 {
+    let line: u64 = 0
+    let col: u64 = 0
+    for i in 0..b.chars.len() {
+        if line == target_line && col == target_col {
+            return i
+        }
+        if b.chars[i] == 10 {
+            if line == target_line {
+                return i
+            }
+            line = line + 1
+            col = 0
+        } else {
+            col = col + 1
+        }
+    }
+    b.chars.len()
+}
+
+/// Moves caret up one line (multi-line editor ArrowUp).
+pub fn EditBuffer.move_up(mut b: EditBuffer, extend_selection: bool) {
+    let (line, col) = b.line_col(b.cursor)
+    if line == 0 {
+        b.set_cursor(0, extend_selection)
+    } else {
+        let next = b.index_from_line_col(line - 1, col)
+        b.set_cursor(next, extend_selection)
+    }
+}
+
+/// Moves caret down one line (multi-line editor ArrowDown).
+pub fn EditBuffer.move_down(mut b: EditBuffer, extend_selection: bool) {
+    let (line, col) = b.line_col(b.cursor)
+    let total = b.line_count()
+    if line + 1 >= total {
+        b.set_cursor(b.chars.len(), extend_selection)
+    } else {
+        let next = b.index_from_line_col(line + 1, col)
+        b.set_cursor(next, extend_selection)
+    }
 }
 
 pub fn EditBuffer.to_str(b: EditBuffer) -> str {

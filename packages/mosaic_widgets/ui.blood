@@ -9,6 +9,78 @@ pub struct ElementId {
     pub gen: u32
 }
 
+/// Cursor shape requested when an element is hovered or captured.
+@derive(Copy, Eq)
+pub enum ElementCursor {
+    Default
+    Pointer
+    Text
+    Grab
+    Grabbing
+    ResizeH
+    ResizeV
+    NotAllowed
+}
+
+/// Inheritable typography properties cascading down `UiTree` (1:1 Rust Mosaic `text_style` cascade).
+@derive(Eq)
+pub struct InheritedTextStyle {
+    pub font_family: Option<str> = .None
+    pub font_size: Option<f32> = .None
+    pub font_weight: Option<u16> = .None
+    pub font_italic: Option<bool> = .None
+    pub font_color: Option<mosaic_core.Color> = .None
+    pub letter_spacing: Option<f32> = .None
+}
+
+/// Resolved typography values after walking an element's ancestor chain.
+@derive(Eq)
+pub struct ResolvedTextStyle {
+    pub font_family: str = "sans-serif"
+    pub font_size: f32 = 15.0
+    pub font_weight: u16 = 400
+    pub font_italic: bool = false
+    pub font_color: mosaic_core.Color = mosaic_core.COLOR_WHITE
+    pub letter_spacing: f32 = 0.0
+}
+
+/// Automatic property transition configuration for a retained element.
+@derive(Eq)
+pub struct ElementTransition {
+    pub opacity: Option<mosaic_core.Transition> = .None
+    pub translate: Option<mosaic_core.Transition> = .None
+    pub fill: Option<mosaic_core.Transition> = .None
+}
+
+pub fn ElementTransition.all(t: mosaic_core.Transition) -> ElementTransition {
+    ElementTransition { opacity: .Some(t), translate: .Some(t), fill: .Some(t) }
+}
+
+/// Event dispatch context supporting pointer claim, click suppression, and bubble stop.
+@derive(Copy, Eq)
+pub struct EventCtx {
+    pub target: ElementId
+    pub current: ElementId
+    pub position: mosaic_core.Point
+    pub local_position: mosaic_core.Point
+    pub button: u32
+    pub claimed_pointer: bool = false
+    pub suppressed_click: bool = false
+    pub propagation_stopped: bool = false
+}
+
+pub fn EventCtx.claim_pointer(mut ctx: EventCtx) {
+    ctx.claimed_pointer = true
+}
+
+pub fn EventCtx.suppress_click(mut ctx: EventCtx) {
+    ctx.suppressed_click = true
+}
+
+pub fn EventCtx.stop_propagation(mut ctx: EventCtx) {
+    ctx.propagation_stopped = true
+}
+
 /// Visual styling for a retained element.
 @derive(Eq)
 pub struct Visual {
@@ -25,6 +97,12 @@ pub struct Visual {
     pub backdrop: Option<mosaic_render.BackdropFilter> = .None
     /// Optional image texture painted inside this element's layout rect.
     pub image: Option<mosaic_render.ImageDraw> = .None
+    /// Optional vector SVG icon painted inside this element's layout rect.
+    pub icon: Option<mosaic_render.SvgIcon> = .None
+    pub icon_color: Option<mosaic_core.Color> = .None
+    pub icon_padding: f32 = 0.0
+    /// Optional analytic paint mask applied to this element's isolated layer.
+    pub mask: Option<mosaic_render.MaskSpec> = .None
     /// Offscreen group opacity (`< 1.0` engages an isolated `PushLayer` / `PopLayer`).
     pub opacity: f32 = 1.0
     /// Clips descendant shapes, text, and hit-testing to this element's rounded outline.
@@ -73,15 +151,28 @@ priv struct ElementNode {
     parent: Option<ElementId>
     children: Vec<ElementId>
     visual: Visual
+    text_style: InheritedTextStyle
     text_run: Option<mosaic_render.TextRun>
     hit_testable: bool
     focusable: bool
     visible: bool
+    cursor: ElementCursor
+    tooltip: Option<str>
+    z_index: i32
+    transition: ElementTransition
+    anim_opacity: mosaic_core.AnimatedF32
+    anim_tx: mosaic_core.AnimatedF32
+    anim_ty: mosaic_core.AnimatedF32
+    anim_fill: mosaic_core.AnimatedColor
+    has_anim_fill: bool
+    prev_layout_rect: mosaic_core.Rect
+    has_prev_layout_rect: bool
     a11y_role: AccessibilityRole
     a11y_label: str
+    a11y_state: AccessibilityState
 }
 
-/// Retained UI tree owning reactive scopes, incremental layout, pointer state, and focus.
+/// Retained UI tree owning reactive scopes, incremental layout, pointer state, transitions, and focus.
 pub struct UiTree {
     pub reactive: mosaic_core.ReactiveGraph
     pub layout: mosaic_layout.LayoutTree
@@ -91,6 +182,7 @@ pub struct UiTree {
     priv captured: Option<ElementId>
     priv focused: Option<ElementId>
     priv pointer: mosaic_core.Point
+    priv resized: Vec<(ElementId, mosaic_core.Rect)>
     priv dirty: bool
 }
 
@@ -104,6 +196,7 @@ pub fn UiTree.new() -> UiTree {
         captured: .None,
         focused: .None,
         pointer: mosaic_core.POINT_ZERO,
+        resized: [],
         dirty: true,
     }
 }
@@ -164,8 +257,17 @@ pub fn UiTree.add_element(
     interaction: Interaction,
 ) -> ElementId {
     let scope = ui.reactive.create_scope()
+    let z = style.z_index
+    let init_tx = style.translate.x
+    let init_ty = style.translate.y
+    let init_op = visual.opacity
+    let (has_af, init_af) = match visual.fill {
+        .Some(.Solid(c)) => (true, mosaic_core.AnimatedColor.at(c)),
+        _ => (false, mosaic_core.AnimatedColor.at(mosaic_core.COLOR_TRANSPARENT)),
+    }
     let layout_node = ui.layout.add_node(move style)
     ui.dirty = true
+    let init_cursor: ElementCursor = if interaction.focusable { .Pointer } else { .Default }
     if ui.free_list.len() > 0 {
         let idx = ui.free_list.pop() ?? 0
         let gen = ui.elements[idx.to_u64()].gen
@@ -177,12 +279,25 @@ pub fn UiTree.add_element(
             parent: .None,
             children: [],
             visual: move visual,
+            text_style: InheritedTextStyle {},
             text_run: .None,
             hit_testable: interaction.hit_testable,
             focusable: interaction.focusable,
             visible: true,
+            cursor: init_cursor,
+            tooltip: .None,
+            z_index: z,
+            transition: ElementTransition {},
+            anim_opacity: mosaic_core.AnimatedF32.at(init_op),
+            anim_tx: mosaic_core.AnimatedF32.at(init_tx),
+            anim_ty: mosaic_core.AnimatedF32.at(init_ty),
+            anim_fill: init_af,
+            has_anim_fill: has_af,
+            prev_layout_rect: mosaic_core.RECT_ZERO,
+            has_prev_layout_rect: false,
             a11y_role: if interaction.focusable { .Button } else { .Group },
             a11y_label: "",
+            a11y_state: AccessibilityState {},
         }
         ElementId { index: idx, gen }
     } else {
@@ -195,15 +310,42 @@ pub fn UiTree.add_element(
             parent: .None,
             children: [],
             visual: move visual,
+            text_style: InheritedTextStyle {},
             text_run: .None,
             hit_testable: interaction.hit_testable,
             focusable: interaction.focusable,
             visible: true,
+            cursor: init_cursor,
+            tooltip: .None,
+            z_index: z,
+            transition: ElementTransition {},
+            anim_opacity: mosaic_core.AnimatedF32.at(init_op),
+            anim_tx: mosaic_core.AnimatedF32.at(init_tx),
+            anim_ty: mosaic_core.AnimatedF32.at(init_ty),
+            anim_fill: init_af,
+            has_anim_fill: has_af,
+            prev_layout_rect: mosaic_core.RECT_ZERO,
+            has_prev_layout_rect: false,
             a11y_role: if interaction.focusable { .Button } else { .Group },
             a11y_label: "",
+            a11y_state: AccessibilityState {},
         })
         ElementId { index: idx, gen: 1 }
     }
+}
+
+/// Composable vector SVG icon element.
+pub fn UiTree.icon(
+    mut ui: UiTree,
+    size: f32,
+    move icon: mosaic_render.SvgIcon,
+    color: mosaic_core.Color,
+) -> ElementId {
+    ui.add_element(
+        mosaic_layout.Style.fixed(size, size),
+        Visual { icon: .Some(move icon), icon_color: .Some(color) },
+        INTERACTION_NONE,
+    )
 }
 
 /// Composable container element (non-hit-testable by default so overlays do not swallow clicks).
@@ -311,7 +453,21 @@ pub fn UiTree.set_style(mut ui: UiTree, id: ElementId, move style: mosaic_layout
     if !ui.alive(id) {
         return
     }
-    ui.layout.set_style(ui.elements[id.index.to_u64()].layout_node, move style)
+    let idx = id.index.to_u64()
+    ui.elements[idx].z_index = style.z_index
+    if ui.elements[idx].transition.translate is .Some(tr) {
+        let target_x = style.translate.x
+        let target_y = style.translate.y
+        ui.elements[idx].anim_tx.set_target(target_x, tr)
+        ui.elements[idx].anim_ty.set_target(target_y, tr)
+        let staged = style
+        staged.translate = mosaic_core.Vec2.new(ui.elements[idx].anim_tx.current, ui.elements[idx].anim_ty.current)
+        ui.layout.set_style(ui.elements[idx].layout_node, move staged)
+    } else {
+        ui.elements[idx].anim_tx = mosaic_core.AnimatedF32.at(style.translate.x)
+        ui.elements[idx].anim_ty = mosaic_core.AnimatedF32.at(style.translate.y)
+        ui.layout.set_style(ui.elements[idx].layout_node, move style)
+    }
     ui.dirty = true
 }
 
@@ -319,8 +475,146 @@ pub fn UiTree.set_visual(mut ui: UiTree, id: ElementId, move visual: Visual) {
     if !ui.alive(id) {
         return
     }
-    ui.elements[id.index.to_u64()].visual = move visual
+    let idx = id.index.to_u64()
+    if ui.elements[idx].transition.opacity is .Some(tr) {
+        ui.elements[idx].anim_opacity.set_target(visual.opacity, tr)
+    } else {
+        ui.elements[idx].anim_opacity = mosaic_core.AnimatedF32.at(visual.opacity)
+    }
+    if visual.fill is .Some(.Solid(c)) {
+        if ui.elements[idx].transition.fill is .Some(tr) && ui.elements[idx].has_anim_fill {
+            ui.elements[idx].anim_fill.set_target(c, tr)
+        } else {
+            ui.elements[idx].anim_fill = mosaic_core.AnimatedColor.at(c)
+            ui.elements[idx].has_anim_fill = true
+        }
+    } else {
+        ui.elements[idx].has_anim_fill = false
+    }
+    ui.elements[idx].visual = move visual
     ui.dirty = true
+}
+
+pub fn UiTree.set_transition(mut ui: UiTree, id: ElementId, move tr: ElementTransition) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].transition = move tr
+}
+
+pub fn UiTree.set_cursor(mut ui: UiTree, id: ElementId, cursor: ElementCursor) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].cursor = cursor
+}
+
+pub fn UiTree.active_cursor(ui: UiTree) -> ElementCursor {
+    let target: Option<ElementId> = match ui.captured {
+        .Some(c) => .Some(c),
+        .None => ui.hovered,
+    }
+    match target {
+        .Some(id) => if ui.alive(id) { ui.elements[id.index.to_u64()].cursor } else { .Default },
+        .None => .Default,
+    }
+}
+
+pub fn UiTree.set_tooltip(mut ui: UiTree, id: ElementId, text: Option<str>) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].tooltip = text.clone()
+}
+
+pub fn UiTree.hovered_tooltip(ui: UiTree) -> Option<str> {
+    let .Some(id) = ui.hovered else { return .None }
+    if !ui.alive(id) { return .None }
+    ui.elements[id.index.to_u64()].tooltip.clone()
+}
+
+/// Sets cascading inheritable text style overrides on an element.
+pub fn UiTree.set_text_style(mut ui: UiTree, id: ElementId, move style: InheritedTextStyle) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].text_style = move style
+    ui.dirty = true
+}
+
+/// Resolves cascading text styling by walking from `id` up to the root.
+pub fn UiTree.resolved_text_style(ui: UiTree, id: ElementId) -> ResolvedTextStyle {
+    let out = ResolvedTextStyle {}
+    let has_fam = false
+    let has_size = false
+    let has_weight = false
+    let has_italic = false
+    let has_color = false
+    let has_spacing = false
+    loop (cur: Option<ElementId> = .Some(id)) {
+        let .Some(eid) = cur else { break }
+        if !ui.alive(eid) { break }
+        let ts = ui.elements[eid.index.to_u64()].text_style.clone()
+        if !has_fam && ts.font_family is .Some(f) {
+            out.font_family = f
+            has_fam = true
+        }
+        if !has_size && ts.font_size is .Some(sz) {
+            out.font_size = sz
+            has_size = true
+        }
+        if !has_weight && ts.font_weight is .Some(w) {
+            out.font_weight = w
+            has_weight = true
+        }
+        if !has_italic && ts.font_italic is .Some(it) {
+            out.font_italic = it
+            has_italic = true
+        }
+        if !has_color && ts.font_color is .Some(c) {
+            out.font_color = c
+            has_color = true
+        }
+        if !has_spacing && ts.letter_spacing is .Some(ls) {
+            out.letter_spacing = ls
+            has_spacing = true
+        }
+        if has_fam && has_size && has_weight && has_italic && has_color && has_spacing {
+            break
+        }
+        continue(ui.elements[eid.index.to_u64()].parent)
+    }
+    out
+}
+
+/// Returns the bubbling ancestor chain `[id, parent, ..., root]`.
+pub fn UiTree.ancestors(ui: UiTree, id: ElementId) -> Vec<ElementId> {
+    let chain: Vec<ElementId> = []
+    loop (cur: Option<ElementId> = .Some(id)) {
+        let .Some(eid) = cur else { break }
+        if !ui.alive(eid) { break }
+        chain.push(eid)
+        continue(ui.elements[eid.index.to_u64()].parent)
+    }
+    chain
+}
+
+/// Advances all active per-element property transitions by `dt` seconds.
+/// Returns `true` iff any transition is still in flight (drives demand-driven redraws).
+pub fn UiTree.tick(mut ui: UiTree, dt: f32) -> bool {
+    let active = false
+    for i in 0..ui.elements.len() {
+        if !ui.elements[i].alive { continue }
+        if ui.elements[i].anim_opacity.step(dt) {
+            active = true
+            ui.dirty = true
+        }
+        let tx_moved = ui.elements[i].anim_tx.step(dt)
+        let ty_moved = ui.elements[i].anim_ty.step(dt)
+        if tx_moved || ty_moved {
+            active = true
+            ui.dirty = true
+            let nid = ui.elements[i].layout_node
+            ui.layout.mark_dirty(nid)
+        }
+        if ui.elements[i].has_anim_fill && ui.elements[i].anim_fill.step(dt) {
+            active = true
+            ui.dirty = true
+        }
+    }
+    active
 }
 
 pub fn UiTree.set_visible(mut ui: UiTree, id: ElementId, visible: bool) {
@@ -350,6 +644,13 @@ pub fn UiTree.set_accessibility(mut ui: UiTree, id: ElementId, role: Accessibili
     ui.elements[idx].a11y_label = label.clone()
 }
 
+pub fn UiTree.set_accessibility_state(mut ui: UiTree, id: ElementId, state: AccessibilityState) {
+    if !ui.alive(id) {
+        return
+    }
+    ui.elements[id.index.to_u64()].a11y_state = state
+}
+
 priv fn UiTree.collect_a11y(ui: UiTree, id: ElementId, mut out: Vec<AccessibilityNode>) {
     if !ui.alive(id) {
         return
@@ -364,12 +665,20 @@ priv fn UiTree.collect_a11y(ui: UiTree, id: ElementId, mut out: Vec<Accessibilit
             visible_children.push(c)
         }
     }
+    let st = ui.elements[idx].a11y_state
     out.push(AccessibilityNode {
         id,
         role: ui.elements[idx].a11y_role,
         label: ui.elements[idx].a11y_label.clone(),
         bounds: ui.layout_rect(id),
         focused: ui.is_focused(id),
+        disabled: st.disabled,
+        selected: st.selected,
+        toggled: st.toggled,
+        expanded: st.expanded,
+        value_num: st.value_num,
+        min_num: st.min_num,
+        max_num: st.max_num,
         children: visible_children.clone(),
     })
     for c in visible_children {
@@ -407,11 +716,32 @@ pub fn UiTree.set_shaped_text(
     ui.dirty = true
 }
 
+priv fn UiTree.record_resized(mut ui: UiTree, id: ElementId) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    let rect = ui.layout_rect(id)
+    if !ui.elements[idx].has_prev_layout_rect || ui.elements[idx].prev_layout_rect != rect {
+        ui.elements[idx].prev_layout_rect = rect
+        ui.elements[idx].has_prev_layout_rect = true
+        ui.resized.push((id, rect))
+    }
+    let kids = ui.elements[idx].children.clone()
+    for c in kids {
+        ui.record_resized(c)
+    }
+}
+
+/// Returns elements whose layout rect changed since the previous layout pass (`@layout` notification).
+pub fn UiTree.take_resized_elements(mut ui: UiTree) -> Vec<(ElementId, mosaic_core.Rect)> {
+    std.mem.take(mut ui.resized)
+}
+
 pub fn UiTree.compute_layout(mut ui: UiTree, root: ElementId, viewport: mosaic_core.Size) {
     if !ui.alive(root) {
         return
     }
     ui.layout.compute_layout(ui.elements[root.index.to_u64()].layout_node, viewport)
+    ui.record_resized(root)
 }
 
 pub fn UiTree.compute_layout_with_safe_area(
@@ -428,6 +758,7 @@ pub fn UiTree.compute_layout_with_safe_area(
         viewport,
         safe_area,
     )
+    ui.record_resized(root)
 }
 
 pub fn UiTree.layout_rect(ui: UiTree, id: ElementId) -> mosaic_core.Rect {
@@ -575,7 +906,50 @@ pub fn UiTree.dispatch_tab(mut ui: UiTree, root: ElementId, reverse: bool) -> In
     InputOutcome { consumed: true, clicked: .None, dirty: changed }
 }
 
-/// Emits shapes, Liquid Glass backdrops, shaped text runs, and clips in exact painter order.
+/// Keyboard activation (Enter / Space) synthesizes a click on the currently focused element.
+pub fn UiTree.dispatch_key_activate(mut ui: UiTree) -> InputOutcome {
+    if ui.focused is .Some(id) {
+        if ui.alive(id) && ui.elements[id.index.to_u64()].visible {
+            ui.dirty = true
+            return InputOutcome { consumed: true, clicked: .Some(id), dirty: true }
+        }
+    }
+    InputOutcome {}
+}
+
+priv fn UiTree.ordered_children(ui: UiTree, idx: u64) -> Vec<ElementId> {
+    let kids = ui.elements[idx].children.clone()
+    let has_z = for c in kids {
+        if ui.alive(c) && ui.elements[c.index.to_u64()].z_index != 0 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_z || kids.len() <= 1 {
+        return kids
+    }
+    // Stable insertion sort by z_index ascending.
+    let n = kids.len()
+    for i in 1..n {
+        let key = kids[i]
+        let kz = if ui.alive(key) { ui.elements[key.index.to_u64()].z_index } else { 0 }
+        let j = i
+        loop () {
+            if j == 0 { break }
+            let prev = kids[j - 1]
+            let pz = if ui.alive(prev) { ui.elements[prev.index.to_u64()].z_index } else { 0 }
+            if pz <= kz { break }
+            kids[j] = prev
+            j = j - 1
+            continue()
+        }
+        kids[j] = key
+    }
+    kids
+}
+
+/// Emits shapes, Liquid Glass backdrops, SVG icons, shaped text runs, masks, and clips in exact painter order.
 pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene) {
     if !ui.alive(root) {
         return
@@ -584,11 +958,35 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     if !ui.elements[idx].visible {
         return
     }
-    let rect = ui.layout_rect(root)
+    let base_rect = ui.layout_rect(root)
+    let anim_dx = if ui.elements[idx].transition.translate is .Some(_) {
+        ui.elements[idx].anim_tx.current
+    } else {
+        0.0
+    }
+    let anim_dy = if ui.elements[idx].transition.translate is .Some(_) {
+        ui.elements[idx].anim_ty.current
+    } else {
+        0.0
+    }
+    let rect = if ui.elements[idx].transition.translate is .Some(_) {
+        mosaic_core.Rect.new(base_rect.x + anim_dx, base_rect.y + anim_dy, base_rect.width, base_rect.height)
+    } else {
+        base_rect
+    }
     let vis = ui.elements[idx].visual.clone()
-    let has_layer = vis.opacity < 0.999
+    let eff_opacity = if ui.elements[idx].transition.opacity is .Some(_) {
+        ui.elements[idx].anim_opacity.current
+    } else {
+        vis.opacity
+    }
+    let has_layer = eff_opacity < 0.999 || vis.mask is .Some(_)
     if has_layer {
-        scene.push_layer(mosaic_render.LayerDesc { opacity: vis.opacity, bounds: .Some(rect) })
+        scene.push_layer(mosaic_render.LayerDesc {
+            opacity: eff_opacity,
+            bounds: .Some(rect),
+            mask: vis.mask.clone(),
+        })
     }
 
     // 1. Optional Liquid Glass backdrop (shadows first if any, then backdrop pass).
@@ -621,11 +1019,13 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
         }
         scene.push_backdrop(move positioned)
     } else {
-        // 2. Standard SDF shape with hover/press fill and optional focus ring.
+        // 2. Standard SDF shape with hover/press fill, transitioned solid fill, and optional focus ring.
         let active_fill: Option<mosaic_render.Paint> = if ui.is_pressed(root) && vis.press_fill is .Some(pf) {
             .Some(pf.clone())
         } else if ui.is_hovered(root) && vis.hover_fill is .Some(hf) {
             .Some(hf.clone())
+        } else if ui.elements[idx].transition.fill is .Some(_) && ui.elements[idx].has_anim_fill {
+            .Some(.Solid(ui.elements[idx].anim_fill.current))
         } else {
             vis.fill.clone()
         }
@@ -656,6 +1056,13 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
         })
     }
 
+    // 2c. Optional vector SVG icon.
+    if vis.icon is .Some(svg) {
+        let icon_rect = rect.inset(mosaic_core.Edges.all(vis.icon_padding))
+        let col = vis.icon_color ?? ui.resolved_text_style(root).font_color
+        svg.paint(icon_rect, col, mut scene)
+    }
+
     // 3. Optional shaped text run anchored to element's padded content origin.
     if ui.elements[idx].text_run is .Some(tr) {
         let inner = rect.inset(vis.text_padding)
@@ -668,7 +1075,7 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
         scene.push_text(move positioned_run)
     }
 
-    // 4. Descendants (with optional analytical SDF clip).
+    // 4. Descendants sorted by z_index (with optional analytical SDF clip).
     if vis.clip_children {
         scene.push_clip(mosaic_render.ClipShape {
             rect,
@@ -677,7 +1084,8 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
             rotation: vis.rotation,
         })
     }
-    for c in ui.elements[idx].children {
+    let ordered = ui.ordered_children(idx)
+    for c in ordered {
         ui.paint(c, mut scene)
     }
     if vis.clip_children {

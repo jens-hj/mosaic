@@ -212,3 +212,93 @@ test "checkbox, radio, progress, tabs, modal hit-test gating, and accessibility 
     let a11y_open = ui.build_accessibility_tree(root)
     assert a11y_open.nodes.len() == 3
 }
+
+test "cascading text styles, theme registry Oklab crossfade, element transitions, and keyboard activation" {
+    let reg = ThemeRegistry.default_dual()
+    assert reg.is_dark()
+    let dark_bg = reg.color("bg")
+    assert reg.set_active("light", 0.20)
+    assert !reg.is_dark()
+    let still = reg.step(0.10)
+    assert still
+    let mid_bg = reg.color("bg")
+    assert mid_bg != dark_bg
+    for _ in 0..30 { let _ = reg.step(0.02) }
+    assert !reg.step(0.02)
+
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.col())
+    ui.set_text_style(root, InheritedTextStyle {
+        font_family: .Some("Inter"),
+        font_size: .Some(16.0),
+        font_color: .Some(mosaic_core.Color.from_hex(0xe2e8f0)),
+    })
+    let child = ui.button(mosaic_layout.Style.fixed(120.0, 40.0), Visual.card(.Solid(mosaic_core.COLOR_BLACK), 10.0))
+    ui.set_text_style(child, InheritedTextStyle { font_weight: .Some(700) })
+    ui.set_transition(child, ElementTransition.all(mosaic_core.Transition.timed(0.20, .EaseOut)))
+    ui.set_tooltip(child, .Some("Click to submit"))
+    ui.append_child(root, child)
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+
+    let resolved = ui.resolved_text_style(child)
+    assert resolved.font_family == "Inter"
+    assert resolved.font_size == 16.0
+    assert resolved.font_weight == 700
+    assert ui.take_resized_elements().len() == 2
+
+    // Transitioning opacity animates over time via UiTree.tick.
+    ui.set_visual(child, Visual { opacity: 0.25, fill: .Some(.Solid(mosaic_core.COLOR_WHITE)) })
+    assert ui.tick(0.05)
+    for _ in 0..30 { let _ = ui.tick(0.02) }
+    assert !ui.tick(0.02)
+
+    // Tab focus + Enter/Space activation + cursor & tooltip sync.
+    let _ = ui.dispatch_tab(root, false)
+    let act = ui.dispatch_key_activate()
+    assert act.clicked == .Some(child)
+    let _ = ui.dispatch_pointer_move(root, mosaic_core.Point.new(20.0, 20.0))
+    assert ui.active_cursor() == .Pointer
+    assert ui.hovered_tooltip() == .Some("Click to submit")
+}
+
+test "select dropdown, tooltip delay, split pane, reorder list springs, and multiline editor" {
+    let sel = SelectState.new(["Vulkan", "Metal", "DX12", "WebGPU"], 0)
+    sel.toggle()
+    sel.move_highlight(1)
+    assert sel.confirm()
+    assert sel.selected_label() == "Metal"
+    assert !sel.open
+
+    let tt = TooltipState.new(0.40)
+    let id = ElementId { index: 1, gen: 1 }
+    assert tt.step(.Some(id), .Some("Tooltip"), 0.20)
+    assert !tt.visible
+    let _ = tt.step(.Some(id), .Some("Tooltip"), 0.25)
+    assert tt.visible
+
+    let sp = SplitPaneState.horizontal(0.5)
+    let bounds = mosaic_core.Rect.new(0.0, 0.0, 408.0, 200.0)
+    let (p1, handle, p2) = sp.pane_rects(bounds)
+    assert std.f32.abs(p1.width - 200.0) < 1e-3
+    assert std.f32.abs(p2.width - 200.0) < 1e-3
+    assert sp.begin_drag(bounds, handle.center())
+    assert sp.update_drag(bounds, mosaic_core.Point.new(102.0, 100.0))
+    assert sp.ratio < 0.30
+    sp.end_drag()
+
+    let rl = ReorderListState.new([10, 20, 30], 40.0, 10.0)
+    rl.begin_drag(0, 20.0)
+    assert rl.update_drag(80.0)
+    assert rl.order[0] == 20 && rl.order[1] == 10
+    rl.end_drag()
+    for _ in 0..90 { let _ = rl.step(1.0 / 60.0) }
+    assert !rl.step(1.0 / 60.0)
+
+    let eb = EditBuffer.from_str("first line\nsecond line\nthird")
+    assert eb.line_count() == 3
+    eb.move_up(false)
+    let (ln, _) = eb.line_col(eb.cursor)
+    assert ln == 1
+    eb.select_word_at(13)
+    assert eb.selected_str() == "second"
+}

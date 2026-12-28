@@ -1,0 +1,192 @@
+/// Reactive semantic theme registry (`ThemeScheme`, `ThemeRegistry`) with Oklab crossfade
+/// and built-in Catppuccin Mocha (dark) & Latte (light) palettes.
+namespace mosaic_widgets
+
+/// Named color & vector icon palette (mirrors Rust Mosaic's `scheme!` / `theme!` definitions).
+pub struct ThemeScheme {
+    pub name: str
+    pub dark: bool
+    pub colors: Map<str, mosaic_core.Color>
+    pub svgs: Map<str, mosaic_render.SvgIcon>
+}
+
+pub fn ThemeScheme.new(name: str, dark: bool) -> ThemeScheme {
+    ThemeScheme {
+        name: name.clone(),
+        dark,
+        colors: Map.new(),
+        svgs: Map.new(),
+    }
+}
+
+pub fn ThemeScheme.with_color(move s: ThemeScheme, token: str, color: mosaic_core.Color) -> ThemeScheme {
+    let next = s
+    next.colors.insert(token.clone(), color)
+    next
+}
+
+pub fn ThemeScheme.with_svg(move s: ThemeScheme, token: str, move icon: mosaic_render.SvgIcon) -> ThemeScheme {
+    let next = s
+    next.svgs.insert(token.clone(), move icon)
+    next
+}
+
+pub fn ThemeScheme.color(s: ThemeScheme, token: str) -> mosaic_core.Color {
+    s.colors.lookup(token) ?? FALLBACK_COLOR
+}
+
+/// Built-in dark Catppuccin Mocha semantic token scheme.
+pub fn ThemeScheme.catppuccin_mocha() -> ThemeScheme {
+    let p = mosaic_core.Palette.mocha()
+    ThemeScheme.new("dark", true)
+        .with_color("bg", p.base)
+        .with_color("mantle", p.mantle)
+        .with_color("surface", p.surface0)
+        .with_color("surface_elevated", p.surface1)
+        .with_color("text", p.text)
+        .with_color("text_muted", p.subtext0)
+        .with_color("accent", p.accent)
+        .with_color("accent_secondary", p.accent_secondary)
+        .with_color("border", p.border)
+        .with_color("border_strong", p.border_strong)
+        .with_color("success", p.success)
+        .with_color("warning", p.warning)
+        .with_color("danger", p.danger)
+        .with_color("glass_tint", p.glass_tint)
+        .with_color("glass_border", p.glass_border)
+}
+
+/// Built-in light Catppuccin Latte semantic token scheme.
+pub fn ThemeScheme.catppuccin_latte() -> ThemeScheme {
+    let p = mosaic_core.Palette.latte()
+    ThemeScheme.new("light", false)
+        .with_color("bg", p.base)
+        .with_color("mantle", p.mantle)
+        .with_color("surface", p.surface0)
+        .with_color("surface_elevated", p.surface1)
+        .with_color("text", p.text)
+        .with_color("text_muted", p.subtext0)
+        .with_color("accent", p.accent)
+        .with_color("accent_secondary", p.accent_secondary)
+        .with_color("border", p.border)
+        .with_color("border_strong", p.border_strong)
+        .with_color("success", p.success)
+        .with_color("warning", p.warning)
+        .with_color("danger", p.danger)
+        .with_color("glass_tint", p.glass_tint)
+        .with_color("glass_border", p.glass_border)
+}
+
+/// Fallback token color when an unknown color token is queried.
+priv const FALLBACK_COLOR: mosaic_core.Color = mosaic_core.Color { r: 1.0, g: 0.0, b: 1.0, a: 1.0 }
+
+/// Manages multiple named themes with smooth Oklab cross-fade transitions on theme switch.
+pub struct ThemeRegistry {
+    priv schemes: Vec<ThemeScheme>
+    priv from_idx: u64
+    priv active_idx: u64
+    priv blend: mosaic_core.AnimatedF32
+    pub version: u64
+}
+
+pub fn ThemeRegistry.default_dual() -> ThemeRegistry {
+    ThemeRegistry {
+        schemes: [ThemeScheme.catppuccin_mocha(), ThemeScheme.catppuccin_latte()],
+        from_idx: 0,
+        active_idx: 0,
+        blend: mosaic_core.AnimatedF32.at(1.0),
+        version: 1,
+    }
+}
+
+pub fn ThemeRegistry.new(move initial: ThemeScheme) -> ThemeRegistry {
+    ThemeRegistry {
+        schemes: [move initial],
+        from_idx: 0,
+        active_idx: 0,
+        blend: mosaic_core.AnimatedF32.at(1.0),
+        version: 1,
+    }
+}
+
+pub fn ThemeRegistry.register(mut reg: ThemeRegistry, move scheme: ThemeScheme) {
+    for i in 0..reg.schemes.len() {
+        if reg.schemes[i].name == scheme.name {
+            reg.schemes[i] = move scheme
+            reg.version = reg.version + 1
+            return
+        }
+    }
+    reg.schemes.push(move scheme)
+    reg.version = reg.version + 1
+}
+
+pub fn ThemeRegistry.active_name(reg: ThemeRegistry) -> str {
+    if reg.active_idx < reg.schemes.len() {
+        reg.schemes[reg.active_idx].name.clone()
+    } else {
+        ""
+    }
+}
+
+pub fn ThemeRegistry.is_dark(reg: ThemeRegistry) -> bool {
+    if reg.active_idx < reg.schemes.len() {
+        reg.schemes[reg.active_idx].dark
+    } else {
+        true
+    }
+}
+
+/// Smoothly switches to the named theme over `duration_s` seconds (0 = instant).
+pub fn ThemeRegistry.set_active(mut reg: ThemeRegistry, name: str, duration_s: f32) -> bool {
+    for i in 0..reg.schemes.len() {
+        if reg.schemes[i].name == name {
+            if i == reg.active_idx {
+                return false
+            }
+            reg.from_idx = reg.active_idx
+            reg.active_idx = i
+            if duration_s <= 0.001 {
+                reg.blend = mosaic_core.AnimatedF32.at(1.0)
+            } else {
+                reg.blend = mosaic_core.AnimatedF32.at(0.0)
+                reg.blend.set_target(1.0, mosaic_core.Transition.timed(duration_s, .EaseInOut))
+            }
+            reg.version = reg.version + 1
+            return true
+        }
+    }
+    false
+}
+
+/// Steps the active theme cross-fade; returns `true` while still transitioning.
+pub fn ThemeRegistry.step(mut reg: ThemeRegistry, dt: f32) -> bool {
+    if reg.blend.step(dt) {
+        reg.version = reg.version + 1
+        true
+    } else {
+        false
+    }
+}
+
+/// Resolves a semantic color token, smoothly blending in Oklab space during theme transitions.
+pub fn ThemeRegistry.color(reg: ThemeRegistry, token: str) -> mosaic_core.Color {
+    if reg.schemes.is_empty() {
+        return FALLBACK_COLOR
+    }
+    let to_c = reg.schemes[reg.active_idx].colors.lookup(token) ?? FALLBACK_COLOR
+    let t = std.f32.clamp(reg.blend.current, 0.0, 1.0)
+    if t >= 0.999 || reg.from_idx == reg.active_idx {
+        return to_c
+    }
+    let from_c = reg.schemes[reg.from_idx].colors.lookup(token) ?? to_c
+    mosaic_core.Color.mix_oklab(from_c, to_c, t)
+}
+
+/// Resolves a semantic SVG icon token from the active theme scheme.
+pub fn ThemeRegistry.svg(reg: ThemeRegistry, token: str) -> Option<mosaic_render.SvgIcon> {
+    if reg.active_idx >= reg.schemes.len() {
+        return .None
+    }
+    reg.schemes[reg.active_idx].svgs.lookup(token)
+}
