@@ -1,0 +1,83 @@
+/// Headless tests for `.mosaic` DSL lexing, parsing, formatting, Blood codegen, and live evaluation.
+namespace mosaic_syntax
+
+const SAMPLE_MOSAIC: str = """
+$$state show_badge = true
+$$state item_count = 3
+
+@component Badge {
+    el w: 80px h: 28px bg: #38bdf8 radius: 14 label: "Badge"
+}
+
+row pad: 16 gap: 12 bg: #1e1e2e {
+    col w: 220px h: fill gap: 8 {
+        if $$show_badge {
+            Badge
+        }
+        for i in 0..$$item_count {
+            button w: fill h: 40px bg: #313244 radius: 10 label: "Item" {
+                hover {
+                    bg: #45475a
+                }
+                pressed {
+                    bg: #89b4fa
+                }
+            }
+        }
+    }
+    el w: 1fr h: fill radius: 24 blur: 2.5 refract: (profile: dome, bezel: 36, thickness: 60, ior: 1.52, dispersion: 0.45)
+}
+"""
+
+test "parse and format round-trip is idempotent" {
+    let doc1 = parse(SAMPLE_MOSAIC)?
+    assert doc1.states.len() == 2
+    assert doc1.components.len() == 1
+    assert doc1.roots.len() == 1
+
+    let fmt1 = format_document(doc1)
+    let doc2 = parse(fmt1)?
+    let fmt2 = format_document(doc2)
+    assert fmt1 == fmt2
+}
+
+test "codegen emits valid Blood mosaic_widgets code" {
+    let doc = parse("row pad: 12 gap: 8 { button w: 120px h: 40px bg: #38bdf8 radius: 10 }")?
+    let blood_src = codegen_blood(doc, "my_app")
+    assert blood_src.contains("namespace my_app")
+    assert blood_src.contains("pub fn build_view(mut ui: mosaic_widgets.UiTree)")
+    assert blood_src.contains("mosaic_layout.Style { direction: .Row")
+    assert blood_src.contains("mosaic_widgets.INTERACTION_BUTTON")
+    assert blood_src.contains("ui.set_children(el_0, [el_1])")
+}
+
+test "live evaluator constructs interactive UiTree, expands components/if/for, and paints glass" {
+    let doc = parse(SAMPLE_MOSAIC)?
+    let ui = mosaic_widgets.UiTree.new()
+    let env = EvalEnv.new()
+    let root = eval_into_ui(doc, env, mut ui)
+    ui.compute_layout(root, mosaic_core.Size.new(800.0, 500.0))
+
+    // Accessibility tree should see root + sidebar + 1 Badge + 3 buttons + 1 glass panel = 7 nodes!
+    let a11y = ui.build_accessibility_tree(root)
+    assert a11y.nodes.len() == 7
+
+    // Painting into a Scene should produce a Backdrop command for the glass panel.
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    ui.paint(root, mut scene)
+    let has_backdrop = false
+    for cmd in scene.commands {
+        if cmd is .Backdrop(_) {
+            has_backdrop = true
+        }
+    }
+    assert has_backdrop
+
+    // Flip `$show_badge = false` -> 1 fewer node in live re-eval!
+    let ui2 = mosaic_widgets.UiTree.new()
+    let env2 = EvalEnv.new()
+    env2.set_bool("show_badge", false)
+    let root2 = eval_into_ui(doc, env2, mut ui2)
+    ui2.compute_layout(root2, mosaic_core.Size.new(800.0, 500.0))
+    assert ui2.build_accessibility_tree(root2).nodes.len() == 6
+}

@@ -1,0 +1,492 @@
+/// Recursive-descent parser and AST for the `.mosaic` declarative UI DSL.
+namespace mosaic_syntax
+
+/// Dimension or scalar unit suffix (`px`, `%`, `fr`, or unitless).
+@derive(Copy, Eq)
+pub enum Unit {
+    None
+    Px
+    Pct
+    Fr
+}
+
+/// Named field inside a composite record value, e.g. `stroke:(color:#fff, width:1.5)`.
+@derive(Eq)
+pub struct RecordField {
+    pub name: str
+    pub value: Expr
+}
+
+/// Attribute or control-flow expression in `.mosaic`.
+@derive(Eq)
+pub enum Expr {
+    Num { value: f32, unit: Unit }
+    Str(str)
+    Color(u32, u8)
+    Bool(bool)
+    Ident(str)
+    StateRef(str)
+    Record { fields: Vec<RecordField> }
+    List { items: Vec<Expr> }
+    Not { inner: Expr }
+    Binary { op: str, left: Expr, right: Expr }
+}
+
+/// Attribute on a view element (`width: 240px`, `fill: #1e1e2e`, `refract:(...)`).
+@derive(Eq)
+pub struct Attr {
+    pub name: str
+    pub value: Expr
+}
+
+/// Interactive pseudo-state block inside an element (`hover { fill: #334155 }`, `pressed { ... }`).
+@derive(Eq)
+pub struct StateStyleBlock {
+    pub state_name: str
+    pub attrs: Vec<Attr>
+}
+
+/// Declarative UI tree node.
+@derive(Eq)
+pub enum Node {
+    Element {
+        tag: str
+        text_arg: Option<Expr>
+        attrs: Vec<Attr>
+        state_blocks: Vec<StateStyleBlock>
+        children: Vec<Node>
+    }
+    If {
+        cond: Expr
+        then_nodes: Vec<Node>
+        else_nodes: Vec<Node>
+    }
+    ForRange {
+        var_name: str
+        start: Expr
+        end: Expr
+        body: Vec<Node>
+    }
+}
+
+/// Top-level reactive state binding (`$state count = 0`).
+@derive(Eq)
+pub struct StateDecl {
+    pub name: str
+    pub initial: Expr
+}
+
+/// Reusable `@component Name(p1, p2) { ... }` declaration.
+@derive(Eq)
+pub struct ComponentDecl {
+    pub name: str
+    pub params: Vec<str>
+    pub body: Vec<Node>
+}
+
+/// Parsed `.mosaic` source document.
+@derive(Eq)
+pub struct Document {
+    pub states: Vec<StateDecl>
+    pub components: Vec<ComponentDecl>
+    pub roots: Vec<Node>
+}
+
+@derive(Eq, Show)
+pub struct ParseError {
+    pub message: str
+    pub line: u32
+    pub col: u32
+}
+
+priv struct Parser {
+    tokens: Vec<Token>
+    pos: u64
+}
+
+priv fn Parser.peek(p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos].clone()
+    } else {
+        p.tokens[p.tokens.len() - 1].clone()
+    }
+}
+
+priv fn Parser.peek_at(p: Parser, offset: u64) -> Token {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() {
+        p.tokens[idx].clone()
+    } else {
+        p.tokens[p.tokens.len() - 1].clone()
+    }
+}
+
+priv fn Parser.bump(mut p: Parser) -> Token {
+    let t = p.peek()
+    if p.pos + 1 < p.tokens.len() {
+        p.pos = p.pos + 1
+    }
+    t
+}
+
+priv fn parse_hex_u32(hex: str) -> (u32, u8) {
+    let acc: u32 = 0
+    for i in 0..hex.len() {
+        let b = hex.byte(i)
+        let d: u32 = if b >= 48 && b <= 57 {
+            (b - 48).to_u32()
+        } else if b >= 65 && b <= 70 {
+            (b - 55).to_u32()
+        } else {
+            (b - 87).to_u32()
+        }
+        acc = (acc << 4) | d
+    }
+    if hex.len() == 8 {
+        ((acc >> 8) & 0xffffff, (acc & 0xff).to_u8())
+    } else {
+        (acc & 0xffffff, 255u8)
+    }
+}
+
+priv fn Parser.expect_ident(mut p: Parser) -> str fails { ParseError } {
+    let t = p.bump()
+    match t.kind {
+        .Ident(s) => s,
+        _ => fail ParseError { message: "expected identifier", line: t.span.line, col: t.span.col },
+    }
+}
+
+priv fn Parser.expect_lbrace(mut p: Parser) fails { ParseError } {
+    let t = p.bump()
+    if !(t.kind is .LBrace) {
+        fail ParseError { message: "expected `{`", line: t.span.line, col: t.span.col }
+    }
+}
+
+priv fn Parser.expect_rbrace(mut p: Parser) fails { ParseError } {
+    let t = p.bump()
+    if !(t.kind is .RBrace) {
+        fail ParseError { message: "expected `}`", line: t.span.line, col: t.span.col }
+    }
+}
+
+priv fn Parser.parse_expr(mut p: Parser) -> Expr fails { ParseError } {
+    let left = p.parse_unary()?
+    let t = p.peek()
+    match t.kind {
+        .EqEq => {
+            let _ = p.bump()
+            let right = p.parse_unary()?
+            .Binary { op: "==", left: move left, right: move right }
+        }
+        .BangEq => {
+            let _ = p.bump()
+            let right = p.parse_unary()?
+            .Binary { op: "!=", left: move left, right: move right }
+        }
+        .Plus => {
+            let _ = p.bump()
+            let right = p.parse_unary()?
+            .Binary { op: "+", left: move left, right: move right }
+        }
+        .Minus => {
+            let _ = p.bump()
+            let right = p.parse_unary()?
+            .Binary { op: "-", left: move left, right: move right }
+        }
+        _ => left,
+    }
+}
+
+priv fn Parser.parse_unary(mut p: Parser) -> Expr fails { ParseError } {
+    let t = p.peek()
+    match t.kind {
+        .Bang => {
+            let _ = p.bump()
+            let inner = p.parse_primary()?
+            .Not { inner: move inner }
+        }
+        .Minus => {
+            let _ = p.bump()
+            let inner = p.parse_primary()?
+            match inner {
+                .Num { value, unit } => .Num { value: -value, unit },
+                other => .Binary { op: "-", left: .Num { value: 0.0, unit: .None }, right: move other },
+            }
+        }
+        _ => p.parse_primary()?,
+    }
+}
+
+priv fn Parser.parse_primary(mut p: Parser) -> Expr fails { ParseError } {
+    let t = p.bump()
+    match t.kind {
+        .NumLit(s) => {
+            let v = (try std.num.parse_f64(s)).ok() ?? 0.0
+            let next = p.peek()
+            let unit: Unit = match next.kind {
+                .Percent => {
+                    let _ = p.bump()
+                    .Pct
+                }
+                .Ident(u) if u == "px" => {
+                    let _ = p.bump()
+                    .Px
+                }
+                .Ident(u) if u == "fr" => {
+                    let _ = p.bump()
+                    .Fr
+                }
+                _ => .None,
+            }
+            .Num { value: v.to_f32(), unit }
+        }
+        .StrLit(s) => .Str(move s),
+        .HexColor(h) => {
+            let (rgb, a) = parse_hex_u32(h)
+            .Color(rgb, a)
+        }
+        .DollarIdent(name) => .StateRef(move name),
+        .Ident(s) => {
+            if s == "true" {
+                .Bool(true)
+            } else if s == "false" {
+                .Bool(false)
+            } else {
+                .Ident(move s)
+            }
+        }
+        .LParen => {
+            // Composite record `(field: expr, ...)`
+            let fields: Vec<RecordField> = []
+            loop () {
+                if p.peek().kind is .RParen || p.peek().kind is .Eof {
+                    break
+                }
+                let fname = p.expect_ident()?
+                let colon = p.bump()
+                if !(colon.kind is .Colon) {
+                    fail ParseError { message: "expected `:` after record field", line: colon.span.line, col: colon.span.col }
+                }
+                let fval = p.parse_expr()?
+                fields.push(RecordField { name: move fname, value: move fval })
+                if p.peek().kind is .Comma {
+                    let _ = p.bump()
+                }
+                continue()
+            }
+            let close = p.bump()
+            if !(close.kind is .RParen) {
+                fail ParseError { message: "expected `)`", line: close.span.line, col: close.span.col }
+            }
+            .Record { fields: move fields }
+        }
+        .LBracket => {
+            let items: Vec<Expr> = []
+            loop () {
+                if p.peek().kind is .RBracket || p.peek().kind is .Eof {
+                    break
+                }
+                items.push(p.parse_expr()?)
+                if p.peek().kind is .Comma {
+                    let _ = p.bump()
+                }
+                continue()
+            }
+            let close = p.bump()
+            if !(close.kind is .RBracket) {
+                fail ParseError { message: "expected `]`", line: close.span.line, col: close.span.col }
+            }
+            .List { items: move items }
+        }
+        _ => fail ParseError { message: "expected expression", line: t.span.line, col: t.span.col },
+    }
+}
+
+priv fn Parser.parse_node_list(mut p: Parser) -> Vec<Node> fails { ParseError } {
+    let nodes: Vec<Node> = []
+    loop () {
+        if p.peek().kind is .RBrace || p.peek().kind is .Eof {
+            break
+        }
+        nodes.push(p.parse_node()?)
+        continue()
+    }
+    nodes
+}
+
+priv fn Parser.parse_node(mut p: Parser) -> Node fails { ParseError } {
+    let t = p.peek()
+    if t.kind is .Ident(kw) && kw == "if" {
+        let _ = p.bump()
+        let cond = p.parse_expr()?
+        p.expect_lbrace()?
+        let then_nodes = p.parse_node_list()?
+        p.expect_rbrace()?
+        let else_nodes: Vec<Node> = []
+        if p.peek().kind is .Ident(ek) && ek == "else" {
+            let _ = p.bump()
+            p.expect_lbrace()?
+            else_nodes = p.parse_node_list()?
+            p.expect_rbrace()?
+        }
+        return .If { cond: move cond, then_nodes: move then_nodes, else_nodes: move else_nodes }
+    }
+    if t.kind is .Ident(kw) && kw == "for" {
+        let _ = p.bump()
+        let var_name = p.expect_ident()?
+        let in_tok = p.expect_ident()?
+        if in_tok != "in" {
+            fail ParseError { message: "expected `in` in `for` loop", line: t.span.line, col: t.span.col }
+        }
+        let start = p.parse_primary()?
+        let dd = p.bump()
+        if !(dd.kind is .DotDot) {
+            fail ParseError { message: "expected `..` in `for` range", line: dd.span.line, col: dd.span.col }
+        }
+        let end = p.parse_primary()?
+        p.expect_lbrace()?
+        let body = p.parse_node_list()?
+        p.expect_rbrace()?
+        return .ForRange { var_name: move var_name, start: move start, end: move end, body: move body }
+    }
+
+    let tag = p.expect_ident()?
+    // Optional direct text/expression payload for `text "Hello"` or `button "Save"`.
+    let text_arg: Option<Expr> = match p.peek().kind {
+        .StrLit(_) | .DollarIdent(_) => .Some(p.parse_expr()?),
+        _ => .None,
+    }
+
+    let attrs: Vec<Attr> = []
+    let state_blocks: Vec<StateStyleBlock> = []
+    let children: Vec<Node> = []
+
+    // Header attributes before `{` or terminating at another node/brace.
+    loop () {
+        let pk = p.peek()
+        if pk.kind is .Ident(name) {
+            if p.peek_at(1).kind is .Colon {
+                let _ = p.bump()
+                let _ = p.bump()
+                let val = p.parse_expr()?
+                attrs.push(Attr { name: name.clone(), value: move val })
+                if p.peek().kind is .Comma {
+                    let _ = p.bump()
+                }
+                continue()
+            }
+        }
+        break
+    }
+
+    if p.peek().kind is .LBrace {
+        let _ = p.bump()
+        loop () {
+            let pk = p.peek()
+            if pk.kind is .RBrace || pk.kind is .Eof {
+                break
+            }
+            // Interactive state block: `hover { ... }` or `pressed { ... }`
+            if pk.kind is .Ident(sname) && (sname == "hover" || sname == "pressed") && p.peek_at(1).kind is .LBrace {
+                let _ = p.bump()
+                let _ = p.bump()
+                let sattrs: Vec<Attr> = []
+                loop () {
+                    if p.peek().kind is .RBrace || p.peek().kind is .Eof {
+                        break
+                    }
+                    let aname = p.expect_ident()?
+                    let col = p.bump()
+                    if !(col.kind is .Colon) {
+                        fail ParseError { message: "expected `:` in state block", line: col.span.line, col: col.span.col }
+                    }
+                    let aval = p.parse_expr()?
+                    sattrs.push(Attr { name: move aname, value: move aval })
+                    if p.peek().kind is .Comma { let _ = p.bump() }
+                    continue()
+                }
+                p.expect_rbrace()?
+                state_blocks.push(StateStyleBlock { state_name: sname.clone(), attrs: move sattrs })
+                continue()
+            }
+            // Attribute inside body: `name: value`
+            if pk.kind is .Ident(aname) && p.peek_at(1).kind is .Colon {
+                let _ = p.bump()
+                let _ = p.bump()
+                let aval = p.parse_expr()?
+                attrs.push(Attr { name: aname.clone(), value: move aval })
+                if p.peek().kind is .Comma { let _ = p.bump() }
+                continue()
+            }
+            children.push(p.parse_node()?)
+            continue()
+        }
+        p.expect_rbrace()?
+    }
+
+    .Element {
+        tag: move tag,
+        text_arg: move text_arg,
+        attrs: move attrs,
+        state_blocks: move state_blocks,
+        children: move children,
+    }
+}
+
+/// Parses `.mosaic` source text into a `Document` AST.
+pub fn parse(src: str) -> Document fails { ParseError } {
+    let tokens = try { tokenize(src)? } catch {
+        LexError { message, line, col } => fail ParseError { message, line, col }
+    }
+    let p = Parser { tokens: move tokens, pos: 0 }
+    let states: Vec<StateDecl> = []
+    let components: Vec<ComponentDecl> = []
+    let roots: Vec<Node> = []
+
+    loop () {
+        let t = p.peek()
+        if t.kind is .Eof {
+            break
+        }
+        if t.kind is .DollarIdent(kw) && kw == "state" {
+            let _ = p.bump()
+            let name = p.expect_ident()?
+            let eq = p.bump()
+            if !(eq.kind is .Eq) {
+                fail ParseError { message: "expected `=` in `$$state` declaration", line: eq.span.line, col: eq.span.col }
+            }
+            let init = p.parse_expr()?
+            states.push(StateDecl { name: move name, initial: move init })
+            continue()
+        }
+        if t.kind is .AtIdent(kw) && kw == "component" {
+            let _ = p.bump()
+            let name = p.expect_ident()?
+            let params: Vec<str> = []
+            if p.peek().kind is .LParen {
+                let _ = p.bump()
+                loop () {
+                    if p.peek().kind is .RParen || p.peek().kind is .Eof { break }
+                    params.push(p.expect_ident()?)
+                    if p.peek().kind is .Comma { let _ = p.bump() }
+                    continue()
+                }
+                let rp = p.bump()
+                if !(rp.kind is .RParen) {
+                    fail ParseError { message: "expected `)` after component params", line: rp.span.line, col: rp.span.col }
+                }
+            }
+            p.expect_lbrace()?
+            let body = p.parse_node_list()?
+            p.expect_rbrace()?
+            components.push(ComponentDecl { name: move name, params: move params, body: move body })
+            continue()
+        }
+        roots.push(p.parse_node()?)
+        continue()
+    }
+
+    Document { states: move states, components: move components, roots: move roots }
+}

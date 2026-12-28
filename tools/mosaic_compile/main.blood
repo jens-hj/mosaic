@@ -1,0 +1,86 @@
+/// CLI tool compiling or formatting `.mosaic` UI files into Blood `v0.0.25` code.
+///
+/// Usage:
+///   mosaic_compile [--fmt] [--namespace NAME] <input.mosaic> [-o out.blood]
+namespace mosaic_compile
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    let fmt_only = false
+    let ns = "generated_view"
+    let input_path = ""
+    let out_path = ""
+    let i: u64 = 0
+    loop () {
+        if i >= args.len() { break }
+        let a = args[i]
+        if a == "--fmt" {
+            fmt_only = true
+            i = i + 1
+        } else if a == "--namespace" && i + 1 < args.len() {
+            ns = args[i + 1].clone()
+            i = i + 2
+        } else if a == "-o" && i + 1 < args.len() {
+            out_path = args[i + 1].clone()
+            i = i + 2
+        } else {
+            input_path = a.clone()
+            i = i + 1
+        }
+        continue()
+    }
+
+    if input_path.is_empty() {
+        std.sys.Stdio.eprintln("usage: mosaic_compile [--fmt] [--namespace NAME] <input.mosaic> [-o out.blood]")
+        return 2
+    }
+
+    let src = try { std.sys.Fs.read_text(input_path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("mosaic_compile: I/O error reading $input_path")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("mosaic_compile: invalid UTF-8 in $input_path")
+            return 1
+        }
+    }
+
+    let doc = try { mosaic_syntax.parse(src)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("mosaic_compile: parse error in $input_path: $e")
+            return 1
+        }
+    }
+
+    let output = if fmt_only {
+        mosaic_syntax.format_document(doc)
+    } else {
+        mosaic_syntax.codegen_blood(doc, ns)
+    }
+
+    if out_path.is_empty() {
+        let ok = try {
+            std.sys.Stdio.write_out(std.bytes.of_str(output).view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("mosaic_compile: failed to write stdout")
+                false
+            }
+        }
+        if !ok { return 1 }
+    } else {
+        let ok = try {
+            std.sys.write_text(out_path, output)?
+            true
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("mosaic_compile: failed to write $out_path: $e")
+                false
+            }
+        }
+        if !ok { return 1 }
+    }
+    0
+}

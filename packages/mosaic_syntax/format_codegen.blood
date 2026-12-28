@@ -1,0 +1,367 @@
+/// Canonical `.mosaic` source formatter and Blood `v0.0.25` code generator.
+namespace mosaic_syntax
+
+priv fn push_indent(mut out: str, depth: u64) {
+    for _ in 0..depth {
+        out.push("    ")
+    }
+}
+
+priv fn push_hex_byte(mut out: str, b: u8) {
+    let digits = "0123456789abcdef"
+    let hi = ((b >> 4) & 0xf).to_u64()
+    let lo = (b & 0xf).to_u64()
+    std.text.push_scalar(mut out, digits.byte(hi).to_u32())
+    std.text.push_scalar(mut out, digits.byte(lo).to_u32())
+}
+
+priv fn format_num(v: f32) -> str {
+    let i = std.f32.round(v).to_i64()
+    if std.f32.abs(v - i.to_f32()) < 1e-4 {
+        "$i"
+    } else {
+        let scaled = std.f32.round(v * 100.0).to_i64()
+        let neg = scaled < 0
+        let abs_s = if neg { -scaled } else { scaled }
+        let whole = abs_s / 100
+        let frac = abs_s % 100
+        let prefix = if neg { "-" } else { "" }
+        if frac % 10 == 0 {
+            "${prefix}${whole}.${frac / 10}"
+        } else if frac < 10 {
+            "${prefix}${whole}.0${frac}"
+        } else {
+            "${prefix}${whole}.${frac}"
+        }
+    }
+}
+
+priv fn format_expr(e: Expr, mut out: str) {
+    match e {
+        .Num { value, unit } => {
+            out.push(format_num(value))
+            match unit {
+                .None => {}
+                .Px => out.push("px"),
+                .Pct => out.push("%"),
+                .Fr => out.push("fr"),
+            }
+        }
+        .Str(s) => {
+            out.push("\"")
+            out.push(s)
+            out.push("\"")
+        }
+        .Color(rgb, a) => {
+            out.push("#")
+            push_hex_byte(mut out, ((rgb >> 16) & 0xff).to_u8())
+            push_hex_byte(mut out, ((rgb >> 8) & 0xff).to_u8())
+            push_hex_byte(mut out, (rgb & 0xff).to_u8())
+            if a != 255 {
+                push_hex_byte(mut out, a)
+            }
+        }
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Ident(s) => out.push(s),
+        .StateRef(s) => {
+            out.push("$$")
+            out.push(s)
+        }
+        .Record { fields } => {
+            out.push("(")
+            for i in 0..fields.len() {
+                if i > 0 { out.push(", ") }
+                out.push(fields[i].name)
+                out.push(": ")
+                format_expr(fields[i].value, mut out)
+            }
+            out.push(")")
+        }
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                format_expr(items[i], mut out)
+            }
+            out.push("]")
+        }
+        .Not { inner } => {
+            out.push("!")
+            format_expr(inner, mut out)
+        }
+        .Binary { op, left, right } => {
+            format_expr(left, mut out)
+            out.push(" ")
+            out.push(op)
+            out.push(" ")
+            format_expr(right, mut out)
+        }
+    }
+}
+
+priv fn format_node(node: Node, depth: u64, mut out: str) {
+    match node {
+        .Element { tag, text_arg, attrs, state_blocks, children } => {
+            push_indent(mut out, depth)
+            out.push(tag)
+            if text_arg is .Some(ta) {
+                out.push(" ")
+                format_expr(ta, mut out)
+            }
+            for a in attrs {
+                out.push(" ")
+                out.push(a.name)
+                out.push(": ")
+                format_expr(a.value, mut out)
+            }
+            if !state_blocks.is_empty() || !children.is_empty() {
+                out.push(" {\n")
+                for sb in state_blocks {
+                    push_indent(mut out, depth + 1)
+                    out.push(sb.state_name)
+                    out.push(" {\n")
+                    for a in sb.attrs {
+                        push_indent(mut out, depth + 2)
+                        out.push(a.name)
+                        out.push(": ")
+                        format_expr(a.value, mut out)
+                        out.push("\n")
+                    }
+                    push_indent(mut out, depth + 1)
+                    out.push("}\n")
+                }
+                for c in children {
+                    format_node(c, depth + 1, mut out)
+                }
+                push_indent(mut out, depth)
+                out.push("}\n")
+            } else {
+                out.push("\n")
+            }
+        }
+        .If { cond, then_nodes, else_nodes } => {
+            push_indent(mut out, depth)
+            out.push("if ")
+            format_expr(cond, mut out)
+            out.push(" {\n")
+            for c in then_nodes {
+                format_node(c, depth + 1, mut out)
+            }
+            push_indent(mut out, depth)
+            out.push("}")
+            if !else_nodes.is_empty() {
+                out.push(" else {\n")
+                for c in else_nodes {
+                    format_node(c, depth + 1, mut out)
+                }
+                push_indent(mut out, depth)
+                out.push("}\n")
+            } else {
+                out.push("\n")
+            }
+        }
+        .ForRange { var_name, start, end, body } => {
+            push_indent(mut out, depth)
+            out.push("for ")
+            out.push(var_name)
+            out.push(" in ")
+            format_expr(start, mut out)
+            out.push("..")
+            format_expr(end, mut out)
+            out.push(" {\n")
+            for c in body {
+                format_node(c, depth + 1, mut out)
+            }
+            push_indent(mut out, depth)
+            out.push("}\n")
+        }
+    }
+}
+
+/// Formats a parsed `.mosaic` `Document` into canonical, idempotent source text.
+pub fn format_document(doc: Document) -> str {
+    let out = ""
+    for st in doc.states {
+        out.push("$$state ")
+        out.push(st.name)
+        out.push(" = ")
+        format_expr(st.initial, mut out)
+        out.push("\n")
+    }
+    if !doc.states.is_empty() { out.push("\n") }
+    for comp in doc.components {
+        out.push("@component ")
+        out.push(comp.name)
+        if !comp.params.is_empty() {
+            out.push("(")
+            for i in 0..comp.params.len() {
+                if i > 0 { out.push(", ") }
+                out.push(comp.params[i])
+            }
+            out.push(")")
+        }
+        out.push(" {\n")
+        for c in comp.body {
+            format_node(c, 1, mut out)
+        }
+        out.push("}\n\n")
+    }
+    for r in doc.roots {
+        format_node(r, 0, mut out)
+    }
+    out
+}
+
+priv fn format_f32_blood(v: f32) -> str {
+    let s = format_num(v)
+    if s.contains(".") { s } else { "${s}.0" }
+}
+
+priv fn emit_dim(e: Expr) -> str {
+    match e {
+        .Num { value, unit } => match unit {
+            .Px | .None => ".Px(${format_f32_blood(value)})",
+            .Pct => ".Pct(${format_f32_blood(value)})",
+            .Fr => ".Fr(${format_f32_blood(value)})",
+        },
+        .Ident(s) => if s == "fill" {
+            ".Fill"
+        } else if s == "auto" {
+            ".Auto"
+        } else {
+            ".MinContent"
+        },
+        _ => ".Fill",
+    }
+}
+
+priv fn emit_color(e: Expr) -> str {
+    match e {
+        .Color(rgb, a) => {
+            let hex = "0x"
+            push_hex_byte(mut hex, ((rgb >> 16) & 0xff).to_u8())
+            push_hex_byte(mut hex, ((rgb >> 8) & 0xff).to_u8())
+            push_hex_byte(mut hex, (rgb & 0xff).to_u8())
+            if a == 255 {
+                "mosaic_core.Color.from_hex($hex)"
+            } else {
+                let af = format_f32_blood(a.to_f32() / 255.0)
+                "mosaic_core.Color.from_hex($hex).with_alpha($af)"
+            }
+        }
+        _ => "mosaic_core.COLOR_WHITE",
+    }
+}
+
+priv fn emit_node_blood(node: Node, mut next_id: u64, depth: u64, mut out: str) -> str {
+    match node {
+        .Element { tag, text_arg: _, attrs, state_blocks: _, children } => {
+            let var_name = "el_$next_id"
+            next_id = next_id + 1
+            let dir = match tag {
+                "row" => ".Row",
+                "stack" => ".Stack",
+                "grid" => ".Grid",
+                _ => ".Col",
+            }
+            let interactive = tag == "button" || tag == "input" || tag == "toggle" || tag == "slider"
+            let w_expr = ".Fill"
+            let h_expr = ".Fill"
+            let gap_expr = "0.0"
+            let pad_expr = "mosaic_core.EDGES_ZERO"
+            let fill_expr = ".None"
+            let radius_expr = "mosaic_render.CORNER_RADII_ZERO"
+            let blur_val: Option<str> = .None
+
+            for a in attrs {
+                if a.name == "w" || a.name == "width" { w_expr = emit_dim(a.value) }
+                else if a.name == "h" || a.name == "height" { h_expr = emit_dim(a.value) }
+                else if a.name == "gap" {
+                    if a.value is .Num { value, unit: _ } { gap_expr = format_f32_blood(value) }
+                } else if a.name == "pad" || a.name == "padding" {
+                    if a.value is .Num { value, unit: _ } {
+                        pad_expr = "mosaic_core.Edges.all(${format_f32_blood(value)})"
+                    }
+                } else if a.name == "bg" || a.name == "fill" {
+                    fill_expr = ".Some(.Solid(${emit_color(a.value)}))"
+                } else if a.name == "radius" {
+                    if a.value is .Num { value, unit: _ } {
+                        radius_expr = "mosaic_render.CornerRadii.all(${format_f32_blood(value)})"
+                    }
+                } else if a.name == "blur" {
+                    if a.value is .Num { value, unit: _ } {
+                        blur_val = .Some(format_f32_blood(value))
+                    }
+                }
+            }
+
+            push_indent(mut out, depth)
+            out.push("let $var_name = ui.add_element(\n")
+            push_indent(mut out, depth + 1)
+            out.push("mosaic_layout.Style { direction: $dir, width: $w_expr, height: $h_expr, padding: $pad_expr, gap: $gap_expr },\n")
+            push_indent(mut out, depth + 1)
+            match blur_val {
+                .Some(bv) => {
+                    out.push("mosaic_widgets.Visual { radii: $radius_expr, backdrop: .Some(mosaic_render.BackdropFilter { rect: mosaic_core.RECT_ZERO, blur_sigma: $bv }) },\n")
+                }
+                .None => {
+                    out.push("mosaic_widgets.Visual { fill: $fill_expr, radii: $radius_expr },\n")
+                }
+            }
+            push_indent(mut out, depth + 1)
+            out.push(if interactive { "mosaic_widgets.INTERACTION_BUTTON,\n" } else { "mosaic_widgets.INTERACTION_NONE,\n" })
+            push_indent(mut out, depth)
+            out.push(")\n")
+
+            if !children.is_empty() {
+                let cnames: Vec<str> = []
+                for c in children {
+                    let cname = emit_node_blood(c, mut next_id, depth, mut out)
+                    if !cname.is_empty() {
+                        cnames.push(move cname)
+                    }
+                }
+                if !cnames.is_empty() {
+                    push_indent(mut out, depth)
+                    out.push("ui.set_children($var_name, [")
+                    for i in 0..cnames.len() {
+                        if i > 0 { out.push(", ") }
+                        out.push(cnames[i])
+                    }
+                    out.push("])\n")
+                }
+            }
+            var_name
+        }
+        _ => "",
+    }
+}
+
+/// Compiles a parsed `.mosaic` `Document` into idiomatic Blood `v0.0.25` source code.
+pub fn codegen_blood(doc: Document, target_ns: str) -> str {
+    let out = "/// Generated from `.mosaic` DSL by `mosaic_syntax.codegen_blood`.\n"
+    out.push("namespace $target_ns\n\n")
+    out.push("pub fn build_view(mut ui: mosaic_widgets.UiTree) -> mosaic_widgets.ElementId {\n")
+    let next_id: u64 = 0
+    if doc.roots.is_empty() {
+        out.push("    ui.container(mosaic_layout.Style.col())\n")
+    } else if doc.roots.len() == 1 {
+        let root_var = emit_node_blood(doc.roots[0], mut next_id, 1, mut out)
+        out.push("    $root_var\n")
+    } else {
+        out.push("    let root = ui.container(mosaic_layout.Style.col())\n")
+        let rnames: Vec<str> = []
+        for r in doc.roots {
+            let rv = emit_node_blood(r, mut next_id, 1, mut out)
+            if !rv.is_empty() { rnames.push(move rv) }
+        }
+        out.push("    ui.set_children(root, [")
+        for i in 0..rnames.len() {
+            if i > 0 { out.push(", ") }
+            out.push(rnames[i])
+        }
+        out.push("])\n    root\n")
+    }
+    out.push("}\n")
+    out
+}

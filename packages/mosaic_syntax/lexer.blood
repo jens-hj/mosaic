@@ -1,0 +1,310 @@
+/// Lexer for the `.mosaic` declarative UI DSL with exact byte/line/column source spans.
+namespace mosaic_syntax
+
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+    pub line: u32
+    pub col: u32
+}
+
+@derive(Eq)
+pub enum TokenKind {
+    Ident(str)
+    AtIdent(str)
+    DollarIdent(str)
+    StrLit(str)
+    NumLit(str)
+    HexColor(str)
+    LBrace
+    RBrace
+    LParen
+    RParen
+    LBracket
+    RBracket
+    Colon
+    Comma
+    DotDot
+    Dot
+    EqEq
+    BangEq
+    Eq
+    Bang
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Eof
+}
+
+@derive(Eq)
+pub struct Token {
+    pub kind: TokenKind
+    pub span: Span
+}
+
+@derive(Eq, Show)
+pub struct LexError {
+    pub message: str
+    pub line: u32
+    pub col: u32
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 45
+}
+
+priv fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+/// Tokenizes `.mosaic` source text into a vector ending with `TokenKind.Eof`.
+pub fn tokenize(src: str) -> Vec<Token> fails { LexError } {
+    let tokens: Vec<Token> = []
+    let n = src.len()
+    let i: u64 = 0
+    let line: u32 = 1
+    let col: u32 = 1
+
+    loop () {
+        if i >= n {
+            break
+        }
+        let b = src.byte(i)
+        if b == 32 || b == 9 || b == 13 {
+            i = i + 1
+            col = col + 1
+            continue()
+        }
+        if b == 10 {
+            i = i + 1
+            line = line + 1
+            col = 1
+            continue()
+        }
+        // Line comment `// ...`
+        if b == 47 && i + 1 < n && src.byte(i + 1) == 47 {
+            i = i + 2
+            col = col + 2
+            loop () {
+                if i >= n || src.byte(i) == 10 { break }
+                i = i + 1
+                col = col + 1
+                continue()
+            }
+            continue()
+        }
+
+        let start = i
+        let sline = line
+        let scol = col
+
+        // String literal `"..."`
+        if b == 34 {
+            i = i + 1
+            col = col + 1
+            let out = ""
+            let closed = false
+            loop () {
+                if i >= n { break }
+                let ch = src.byte(i)
+                if ch == 34 {
+                    i = i + 1
+                    col = col + 1
+                    closed = true
+                    break
+                }
+                if ch == 92 && i + 1 < n {
+                    let esc = src.byte(i + 1)
+                    if esc == 110 { out.push("\n") }
+                    else if esc == 116 { out.push("\t") }
+                    else if esc == 34 { out.push("\"") }
+                    else if esc == 92 { out.push("\\") }
+                    else { std.text.push_scalar(mut out, esc.to_u32()) }
+                    i = i + 2
+                    col = col + 2
+                    continue()
+                }
+                if ch == 10 {
+                    line = line + 1
+                    col = 1
+                } else {
+                    col = col + 1
+                }
+                let d = std.text.decode_char_bounded(src, i, n)
+                if d.len == 0 { break }
+                std.text.push_scalar(mut out, std.text.scalar_at(src, i))
+                i = i + d.len
+                continue()
+            }
+            if !closed {
+                fail LexError { message: "unterminated string literal", line: sline, col: scol }
+            }
+            tokens.push(Token {
+                kind: .StrLit(move out),
+                span: Span { start, end: i, line: sline, col: scol },
+            })
+            continue()
+        }
+
+        // Hex color `#rrggbb` or `#rrggbbaa`
+        if b == 35 {
+            i = i + 1
+            col = col + 1
+            let hstart = i
+            loop () {
+                if i >= n || !is_hex(src.byte(i)) { break }
+                i = i + 1
+                col = col + 1
+                continue()
+            }
+            let hlen = i - hstart
+            if hlen != 6 && hlen != 8 {
+                fail LexError { message: "hex color must have 6 or 8 hex digits", line: sline, col: scol }
+            }
+            tokens.push(Token {
+                kind: .HexColor(src[hstart..i].clone()),
+                span: Span { start, end: i, line: sline, col: scol },
+            })
+            continue()
+        }
+
+        // `@ident` directive (e.g., `@component`)
+        if b == 64 {
+            i = i + 1
+            col = col + 1
+            let istart = i
+            loop () {
+                if i >= n || !is_ident_cont(src.byte(i)) { break }
+                i = i + 1
+                col = col + 1
+                continue()
+            }
+            tokens.push(Token {
+                kind: .AtIdent(src[istart..i].clone()),
+                span: Span { start, end: i, line: sline, col: scol },
+            })
+            continue()
+        }
+
+        // `$ident` reactive state keyword/reference (`$state`, `$count`)
+        if b == 36 {
+            i = i + 1
+            col = col + 1
+            let istart = i
+            loop () {
+                if i >= n || !is_ident_cont(src.byte(i)) { break }
+                i = i + 1
+                col = col + 1
+                continue()
+            }
+            tokens.push(Token {
+                kind: .DollarIdent(src[istart..i].clone()),
+                span: Span { start, end: i, line: sline, col: scol },
+            })
+            continue()
+        }
+
+        // Number literal `123` or `12.34`
+        if is_digit(b) {
+            let saw_dot = false
+            loop () {
+                if i >= n { break }
+                let ch = src.byte(i)
+                if is_digit(ch) {
+                    i = i + 1
+                    col = col + 1
+                    continue()
+                }
+                if ch == 46 && !saw_dot && i + 1 < n && is_digit(src.byte(i + 1)) {
+                    saw_dot = true
+                    i = i + 1
+                    col = col + 1
+                    continue()
+                }
+                break
+            }
+            tokens.push(Token {
+                kind: .NumLit(src[start..i].clone()),
+                span: Span { start, end: i, line: sline, col: scol },
+            })
+            continue()
+        }
+
+        // Identifier
+        if is_alpha(b) {
+            loop () {
+                if i >= n || !is_ident_cont(src.byte(i)) { break }
+                i = i + 1
+                col = col + 1
+                continue()
+            }
+            tokens.push(Token {
+                kind: .Ident(src[start..i].clone()),
+                span: Span { start, end: i, line: sline, col: scol },
+            })
+            continue()
+        }
+
+        // Two-char punctuation
+        if b == 46 && i + 1 < n && src.byte(i + 1) == 46 {
+            i = i + 2
+            col = col + 2
+            tokens.push(Token { kind: .DotDot, span: Span { start, end: i, line: sline, col: scol } })
+            continue()
+        }
+        if b == 61 && i + 1 < n && src.byte(i + 1) == 61 {
+            i = i + 2
+            col = col + 2
+            tokens.push(Token { kind: .EqEq, span: Span { start, end: i, line: sline, col: scol } })
+            continue()
+        }
+        if b == 33 && i + 1 < n && src.byte(i + 1) == 61 {
+            i = i + 2
+            col = col + 2
+            tokens.push(Token { kind: .BangEq, span: Span { start, end: i, line: sline, col: scol } })
+            continue()
+        }
+
+        // Single-char punctuation
+        i = i + 1
+        col = col + 1
+        let kind: Option<TokenKind> = match b {
+            123 => .Some(.LBrace),
+            125 => .Some(.RBrace),
+            40 => .Some(.LParen),
+            41 => .Some(.RParen),
+            91 => .Some(.LBracket),
+            93 => .Some(.RBracket),
+            58 => .Some(.Colon),
+            44 => .Some(.Comma),
+            46 => .Some(.Dot),
+            61 => .Some(.Eq),
+            33 => .Some(.Bang),
+            43 => .Some(.Plus),
+            45 => .Some(.Minus),
+            42 => .Some(.Star),
+            47 => .Some(.Slash),
+            37 => .Some(.Percent),
+            _ => .None,
+        }
+        match kind {
+            .Some(k) => tokens.push(Token { kind: move k, span: Span { start, end: i, line: sline, col: scol } }),
+            .None => fail LexError { message: "unexpected character byte $b", line: sline, col: scol },
+        }
+        continue()
+    }
+
+    tokens.push(Token { kind: .Eof, span: Span { start: n, end: n, line, col } })
+    tokens
+}

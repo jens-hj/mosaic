@@ -1,0 +1,350 @@
+/// Live AST evaluator (`eval_into_ui`): interprets parsed `.mosaic` documents
+/// directly into a retained `mosaic_widgets.UiTree` (no recompilation needed).
+namespace mosaic_syntax
+
+/// Runtime variable environment passed into `eval_into_ui` (overrides or reads `$state` values).
+pub struct EvalEnv {
+    priv ints: Map<str, i64>
+    priv bools: Map<str, bool>
+    priv strings: Map<str, str>
+}
+
+pub fn EvalEnv.new() -> EvalEnv {
+    EvalEnv { ints: Map.new(), bools: Map.new(), strings: Map.new() }
+}
+
+pub fn EvalEnv.set_i64(mut env: EvalEnv, name: str, val: i64) {
+    env.ints.insert(name.clone(), val)
+}
+
+pub fn EvalEnv.set_bool(mut env: EvalEnv, name: str, val: bool) {
+    env.bools.insert(name.clone(), val)
+}
+
+pub fn EvalEnv.set_str(mut env: EvalEnv, name: str, val: str) {
+    env.strings.insert(name.clone(), val.clone())
+}
+
+priv fn eval_bool(e: Expr, env: EvalEnv) -> bool {
+    match e {
+        .Bool(b) => b,
+        .Num { value, unit: _ } => value != 0.0,
+        .StateRef(name) | .Ident(name) => {
+            if env.bools.lookup(name) is .Some(b) {
+                b
+            } else if env.ints.lookup(name) is .Some(i) {
+                i != 0
+            } else {
+                false
+            }
+        }
+        .Not { inner } => !eval_bool(inner, env),
+        .Binary { op, left, right } => {
+            let l = eval_f32(left, env)
+            let r = eval_f32(right, env)
+            if op == "==" { std.f32.abs(l - r) < 1e-4 }
+            else if op == "!=" { std.f32.abs(l - r) >= 1e-4 }
+            else { false }
+        }
+        _ => false,
+    }
+}
+
+priv fn eval_f32(e: Expr, env: EvalEnv) -> f32 {
+    match e {
+        .Num { value, unit: _ } => value,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .StateRef(name) | .Ident(name) => {
+            if env.ints.lookup(name) is .Some(i) {
+                i.to_f32()
+            } else {
+                0.0
+            }
+        }
+        .Binary { op, left, right } => {
+            let l = eval_f32(left, env)
+            let r = eval_f32(right, env)
+            if op == "+" { l + r }
+            else if op == "-" { l - r }
+            else { l }
+        }
+        _ => 0.0,
+    }
+}
+
+priv fn eval_color(e: Expr) -> mosaic_core.Color {
+    match e {
+        .Color(rgb, a) => mosaic_core.Color.from_hex(rgb).with_alpha(a.to_f32() / 255.0),
+        _ => mosaic_core.COLOR_WHITE,
+    }
+}
+
+priv fn eval_dim(e: Expr, env: EvalEnv) -> mosaic_layout.Dimension {
+    match e {
+        .Num { value, unit } => match unit {
+            .Px | .None => .Px(value),
+            .Pct => .Pct(value),
+            .Fr => .Fr(value),
+        },
+        .Ident(s) => {
+            if s == "fill" { .Fill }
+            else if s == "auto" { .Auto }
+            else if s == "min" { .MinContent }
+            else { .Px(eval_f32(e, env)) }
+        }
+        other => .Px(eval_f32(other, env)),
+    }
+}
+
+priv fn eval_profile(name: str) -> mosaic_render.SurfaceProfile {
+    if name == "cove" { .Cove }
+    else if name == "convex" { .Convex }
+    else if name == "concave" { .Concave }
+    else if name == "lip" { .Lip }
+    else { .Dome }
+}
+
+priv fn eval_role(name: str) -> mosaic_widgets.AccessibilityRole {
+    if name == "button" { .Button }
+    else if name == "text" { .Text }
+    else if name == "input" { .TextInput }
+    else if name == "dialog" { .Dialog }
+    else if name == "tab" { .Tab }
+    else if name == "list" { .List }
+    else { .Group }
+}
+
+priv fn eval_node_list(
+    nodes: Vec<Node>,
+    doc: Document,
+    env: EvalEnv,
+    mut ui: mosaic_widgets.UiTree,
+    mut out_ids: Vec<mosaic_widgets.ElementId>,
+) {
+    for n in nodes {
+        eval_node(n, doc, env, mut ui, mut out_ids)
+    }
+}
+
+priv fn eval_node(
+    node: Node,
+    doc: Document,
+    env: EvalEnv,
+    mut ui: mosaic_widgets.UiTree,
+    mut out_ids: Vec<mosaic_widgets.ElementId>,
+) {
+    match node {
+        .If { cond, then_nodes, else_nodes } => {
+            if eval_bool(cond, env) {
+                eval_node_list(then_nodes, doc, env, mut ui, mut out_ids)
+            } else {
+                eval_node_list(else_nodes, doc, env, mut ui, mut out_ids)
+            }
+        }
+        .ForRange { var_name, start, end, body } => {
+            let s = eval_f32(start, env).to_i64()
+            let e = eval_f32(end, env).to_i64()
+            if e > s && (e - s) <= 4096 {
+                let count = (e - s).to_u64()
+                for k in 0..count {
+                    let iter_env = EvalEnv {
+                        ints: env.ints.clone(),
+                        bools: env.bools.clone(),
+                        strings: env.strings.clone(),
+                    }
+                    iter_env.set_i64(var_name, s + k.to_i64())
+                    eval_node_list(body, doc, iter_env, mut ui, mut out_ids)
+                }
+            }
+        }
+        .Element { tag, text_arg: _, attrs, state_blocks, children } => {
+            // Check if `tag` resolves to a user-defined `@component`.
+            for comp in doc.components {
+                if comp.name == tag {
+                    eval_node_list(comp.body, doc, env, mut ui, mut out_ids)
+                    return
+                }
+            }
+
+            let style = mosaic_layout.Style {
+                direction: match tag {
+                    "row" => .Row,
+                    "stack" => .Stack,
+                    "grid" => .Grid,
+                    _ => .Col,
+                },
+            }
+            let vis = mosaic_widgets.Visual.none()
+            let interaction = if tag == "button" || tag == "input" || tag == "toggle" || tag == "slider" {
+                mosaic_widgets.INTERACTION_BUTTON
+            } else {
+                mosaic_widgets.INTERACTION_NONE
+            }
+            let a11y_role: Option<mosaic_widgets.AccessibilityRole> = .None
+            let a11y_label = ""
+            let blur_sigma: Option<f32> = .None
+            let refraction: Option<mosaic_render.Refraction> = .None
+            let bd_scale = 1.0
+
+            for a in attrs {
+                if a.name == "w" || a.name == "width" {
+                    style.width = eval_dim(a.value, env)
+                } else if a.name == "h" || a.name == "height" {
+                    style.height = eval_dim(a.value, env)
+                } else if a.name == "gap" {
+                    style.gap = eval_f32(a.value, env)
+                } else if a.name == "pad" || a.name == "padding" {
+                    style.padding = mosaic_core.Edges.all(eval_f32(a.value, env))
+                } else if a.name == "wrap" {
+                    style.wrap = eval_bool(a.value, env)
+                } else if a.name == "align" {
+                    if a.value is .Ident(v) {
+                        if v == "center" { style.align = .Center }
+                        else if v == "end" { style.align = .End }
+                        else if v == "start" { style.align = .Start }
+                        else { style.align = .Stretch }
+                    }
+                } else if a.name == "justify" {
+                    if a.value is .Ident(v) {
+                        if v == "center" { style.justify = .Center }
+                        else if v == "end" { style.justify = .End }
+                        else if v == "between" { style.justify = .SpaceBetween }
+                        else if v == "around" { style.justify = .SpaceAround }
+                        else if v == "evenly" { style.justify = .SpaceEvenly }
+                        else { style.justify = .Start }
+                    }
+                } else if a.name == "bg" || a.name == "fill" {
+                    vis.fill = .Some(.Solid(eval_color(a.value)))
+                } else if a.name == "radius" {
+                    vis.radii = mosaic_render.CornerRadii.all(eval_f32(a.value, env))
+                } else if a.name == "opacity" {
+                    vis.opacity = std.f32.clamp(eval_f32(a.value, env), 0.0, 1.0)
+                } else if a.name == "clip" {
+                    vis.clip_children = eval_bool(a.value, env)
+                } else if a.name == "blur" {
+                    blur_sigma = .Some(eval_f32(a.value, env))
+                } else if a.name == "scale" {
+                    bd_scale = eval_f32(a.value, env)
+                } else if a.name == "refract" {
+                    if a.value is .Record { fields } {
+                        let prof = mosaic_render.SurfaceProfile.Dome
+                        let bezel = 24.0
+                        let thickness = 36.0
+                        let ior = 1.5
+                        let disp = 0.35
+                        for rf in fields {
+                            if rf.name == "profile" {
+                                if rf.value is .Ident(ps) { prof = eval_profile(ps) }
+                            } else if rf.name == "bezel" { bezel = eval_f32(rf.value, env) }
+                            else if rf.name == "thickness" { thickness = eval_f32(rf.value, env) }
+                            else if rf.name == "ior" { ior = eval_f32(rf.value, env) }
+                            else if rf.name == "dispersion" { disp = eval_f32(rf.value, env) }
+                        }
+                        refraction = .Some(mosaic_render.Refraction {
+                            profile: prof,
+                            bezel,
+                            thickness,
+                            index: ior,
+                            dispersion: disp,
+                        })
+                    }
+                } else if a.name == "stroke" {
+                    if a.value is .Record { fields } {
+                        let col = mosaic_core.COLOR_WHITE.with_alpha(0.25)
+                        let sw = 1.0
+                        for rf in fields {
+                            if rf.name == "color" { col = eval_color(rf.value) }
+                            else if rf.name == "width" { sw = eval_f32(rf.value, env) }
+                        }
+                        vis.strokes.push(mosaic_render.Stroke.inset(col, sw))
+                    }
+                } else if a.name == "role" {
+                    if a.value is .Ident(rs) { a11y_role = .Some(eval_role(rs)) }
+                } else if a.name == "label" {
+                    if a.value is .Str(ls) { a11y_label = ls.clone() }
+                }
+            }
+
+            if blur_sigma is .Some(_) || refraction is .Some(_) {
+                vis.backdrop = .Some(mosaic_render.BackdropFilter {
+                    rect: mosaic_core.RECT_ZERO,
+                    scale: bd_scale,
+                    blur_sigma: blur_sigma ?? 2.0,
+                    refraction,
+                })
+            }
+
+            for sb in state_blocks {
+                for a in sb.attrs {
+                    if a.name == "bg" || a.name == "fill" {
+                        if sb.state_name == "hover" {
+                            vis.hover_fill = .Some(.Solid(eval_color(a.value)))
+                        } else if sb.state_name == "pressed" {
+                            vis.press_fill = .Some(.Solid(eval_color(a.value)))
+                        }
+                    }
+                }
+            }
+
+            let elem = ui.add_element(move style, move vis, interaction)
+            if a11y_role is .Some(r) {
+                ui.set_accessibility(elem, r, a11y_label)
+            } else if !a11y_label.is_empty() {
+                ui.set_accessibility(elem, if interaction.focusable { .Button } else { .Group }, a11y_label)
+            }
+
+            let child_ids: Vec<mosaic_widgets.ElementId> = []
+            eval_node_list(children, doc, env, mut ui, mut child_ids)
+            if !child_ids.is_empty() {
+                ui.set_children(elem, move child_ids)
+            }
+            out_ids.push(elem)
+        }
+    }
+}
+
+/// Evaluates a parsed `.mosaic` `Document` into `ui`, initializing `$state` defaults into `env`
+/// if not already overridden, and returns the root `ElementId`.
+pub fn eval_into_ui(
+    doc: Document,
+    env: EvalEnv,
+    mut ui: mosaic_widgets.UiTree,
+) -> mosaic_widgets.ElementId {
+    let eff_env = EvalEnv {
+        ints: env.ints.clone(),
+        bools: env.bools.clone(),
+        strings: env.strings.clone(),
+    }
+    for st in doc.states {
+        match st.initial {
+            .Bool(b) => {
+                if eff_env.bools.lookup(st.name) is .None {
+                    eff_env.set_bool(st.name, b)
+                }
+            }
+            .Num { value, unit: _ } => {
+                if eff_env.ints.lookup(st.name) is .None {
+                    eff_env.set_i64(st.name, value.to_i64())
+                }
+            }
+            .Str(s) => {
+                if eff_env.strings.lookup(st.name) is .None {
+                    eff_env.set_str(st.name, s)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let roots: Vec<mosaic_widgets.ElementId> = []
+    eval_node_list(doc.roots, doc, eff_env, mut ui, mut roots)
+    if roots.is_empty() {
+        ui.container(mosaic_layout.Style.col())
+    } else if roots.len() == 1 {
+        roots[0]
+    } else {
+        let wrapper = ui.container(mosaic_layout.Style.col())
+        ui.set_children(wrapper, move roots)
+        wrapper
+    }
+}
