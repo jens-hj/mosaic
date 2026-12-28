@@ -654,6 +654,7 @@ priv fn run_liquid_glass() -> u8 needs {
     }
 
     let active_capture: i32 = 0 // 0=none, 1=theme, 2=bezel, 3=thick, 4=toggle, 5=dock, 6=search
+    let animating = true
 
     loop () {
         if !rt.running { break }
@@ -661,8 +662,10 @@ priv fn run_liquid_glass() -> u8 needs {
 
         let rects = compute_stage_rects(rt.metrics.logical_size(), rt.metrics.safe_area())
 
+        let first_ev = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(animating) }
+        let ev_opt = first_ev
         loop () {
-            let .Some(ev) = rt.poll_event() else { break }
+            let .Some(ev) = ev_opt else { break }
             match ev {
                 .ThemeChanged { theme } => {
                     if !manual_theme {
@@ -770,20 +773,34 @@ priv fn run_liquid_glass() -> u8 needs {
                 }
                 _ => {}
             }
+            ev_opt = rt.poll_event()
             continue()
         }
 
         if !rt.running { break }
 
         let dt = rt.begin_frame()
-        let _ = dark_anim.step(dt)
+        let a_dark = dark_anim.step(dt)
         let dark_t = std.f32.clamp(dark_anim.current, 0.0, 1.0)
-        theme_press_spring.step(mosaic_core.Spring.bouncy(), if theme_pressed { 1.0 } else { 0.0 }, dt)
-        theme_thumb_spring.step(mosaic_core.Spring.bouncy(), if dark { 1.0 } else { 0.0 }, dt)
+        let tp_goal = if theme_pressed { 1.0 } else { 0.0 }
+        let tt_goal = if dark { 1.0 } else { 0.0 }
+        theme_press_spring.step(mosaic_core.Spring.bouncy(), tp_goal, dt)
+        theme_thumb_spring.step(mosaic_core.Spring.bouncy(), tt_goal, dt)
         bezel_slider.step(dt)
         thick_slider.step(dt)
         toggle.step(dt)
         dock.step(rects.dock_bar.width, dt)
+        animating = a_dark
+            || active_capture != 0
+            || !theme_press_spring.settled(tp_goal, 0.002)
+            || !theme_thumb_spring.settled(tt_goal, 0.002)
+            || !bezel_slider.active_spring.settled(if bezel_slider.pressed { 1.0 } else { 0.0 }, 0.002)
+            || !thick_slider.active_spring.settled(if thick_slider.pressed { 1.0 } else { 0.0 }, 0.002)
+            || !toggle.active_spring.settled(if toggle.pressed { 1.0 } else { 0.0 }, 0.002)
+            || !toggle.pos.settled(if toggle.on { 1.0 } else { 0.0 }, 0.002)
+            || !dock.motion.lift.settled(0.0, 0.002)
+            || !dock.bar_expansion.settled(0.0, 0.002)
+            || !dock.search_expansion.settled(0.0, 0.002)
 
         let pal = mix_palette(light_palette(), dark_palette(), dark_t)
         let lens_bezel = 6.0 + bezel_slider.value * 29.0

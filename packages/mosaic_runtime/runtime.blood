@@ -19,17 +19,63 @@ pub struct FrameClock {
     pub frame_count: u64 = 0
 }
 
+/// Fluent application launch configuration (1:1 Rust Mosaic `App` builder ergonomics).
+pub struct AppConfig {
+    pub title: str = "Mosaic"
+    pub window: mosaic_platform.WindowConfig = mosaic_platform.WindowConfig {}
+    pub clear_color: Option<mosaic_core.Color> = .None
+    pub follow_system_theme: bool = true
+    pub demand_driven: bool = true
+}
+
+pub fn AppConfig.new(title: str) -> AppConfig {
+    AppConfig { title: title.clone() }
+}
+
+pub fn AppConfig.size(move cfg: AppConfig, width: i32, height: i32) -> AppConfig {
+    let w = cfg.window
+    w.width = width
+    w.height = height
+    AppConfig { window: w, ..cfg }
+}
+
+pub fn AppConfig.resizable(move cfg: AppConfig, resizable: bool) -> AppConfig {
+    let w = cfg.window
+    w.resizable = resizable
+    AppConfig { window: w, ..cfg }
+}
+
+pub fn AppConfig.clear(move cfg: AppConfig, color: mosaic_core.Color) -> AppConfig {
+    AppConfig { clear_color: .Some(color), ..cfg }
+}
+
+pub fn AppConfig.open(cfg: AppConfig) -> Runtime needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+    mosaic_text.TextSys,
+} fails { RuntimeError } {
+    provide { std.mem.Arena } {
+        let title_c = try { std.ffi.CStr.from_str(cfg.title)? } catch {
+            std.Malformed { .. } => c"Mosaic"
+        }
+        Runtime.open(title_c, cfg.window)?
+    }
+}
+
 /// Complete live Mosaic application host. Must be shut down with `Runtime.close(move r)`.
 pub linear struct Runtime {
     pub window: mosaic_platform.Window
     pub renderer: mosaic_render_wgpu.WgpuRenderer
     pub text: mosaic_text.TextEngine
     pub ui: mosaic_widgets.UiTree
+    pub themes: mosaic_widgets.ThemeRegistry
+    pub tooltip: mosaic_widgets.TooltipState
     pub metrics: mosaic_platform.WindowMetrics
     pub clock: FrameClock
     pub running: bool
     pub dark_mode: bool
     pub theme_blend: mosaic_core.AnimatedF32
+    pub needs_redraw: bool
     priv current_cursor: mosaic_platform.CursorKind
     priv start_ns: u64
     priv prev_ns: u64
@@ -79,17 +125,24 @@ pub fn Runtime.open(
         .Light => false,
         _ => true,
     }
+    let themes = mosaic_widgets.ThemeRegistry.default_dual()
+    if !dark_mode {
+        let _ = themes.set_active("light", 0.0)
+    }
     let now = mosaic_platform.now_ns()
     Runtime {
         window: move window,
         renderer: move renderer,
         text: move text,
         ui: mosaic_widgets.UiTree.new(),
+        themes: move themes,
+        tooltip: mosaic_widgets.TooltipState.new(0.45),
         metrics,
         clock: FrameClock {},
         running: true,
         dark_mode,
         theme_blend: mosaic_core.AnimatedF32.at(if dark_mode { 0.0 } else { 1.0 }),
+        needs_redraw: true,
         current_cursor: .Default,
         start_ns: now,
         prev_ns: now,
@@ -107,11 +160,14 @@ pub fn Runtime.close(move r: Runtime) needs {
         renderer,
         text,
         ui: _,
+        themes: _,
+        tooltip: _,
         metrics: _,
         clock: _,
         running: _,
         dark_mode: _,
         theme_blend: _,
+        needs_redraw: _,
         current_cursor: _,
         start_ns: _,
         prev_ns: _,
@@ -138,10 +194,34 @@ pub fn Runtime.set_dark_mode(mut r: Runtime, dark: bool) {
     r.dark_mode = dark
     let target = if dark { 0.0 } else { 1.0 }
     r.theme_blend.set_target(target, mosaic_core.Transition.timed(0.26, .EaseInOut))
+    let _ = r.themes.set_active(if dark { "dark" } else { "light" }, 0.26)
+    r.needs_redraw = true
 }
 
 pub fn Runtime.toggle_theme(mut r: Runtime) {
     r.set_dark_mode(!r.dark_mode)
+}
+
+/// Maps `UiTree.active_cursor()` onto the native OS cursor automatically.
+pub fn Runtime.sync_cursor_from_ui(mut r: Runtime) needs { mosaic_platform.PlatformSys } {
+    let mapped: mosaic_platform.CursorKind = match r.ui.active_cursor() {
+        .Default => .Default,
+        .Pointer => .Pointer,
+        .Text => .Text,
+        .Grab => .Grab,
+        .Grabbing => .Grabbing,
+        .ResizeH => .ResizeEW,
+        .ResizeV => .ResizeNS,
+        .NotAllowed => .NotAllowed,
+    }
+    r.set_cursor(mapped)
+}
+
+/// Returns GPU frame encoding metrics from the last presented frame.
+pub fn Runtime.last_timings(r: Runtime) -> mosaic_render_wgpu.FrameTimings needs {
+    mosaic_render_wgpu.WgpuSys,
+} {
+    r.renderer.last_timings()
 }
 
 /// Updates the OS mouse cursor only when the requested shape actually changes.
@@ -152,6 +232,31 @@ pub fn Runtime.set_cursor(mut r: Runtime, cursor: mosaic_platform.CursorKind) ne
     }
 }
 
+priv fn Runtime.handle_system_event(mut r: Runtime, e: mosaic_platform.Event) needs {
+    mosaic_render_wgpu.WgpuSys,
+} {
+    r.needs_redraw = true
+    match e {
+        .Quit => { r.running = false }
+        .Resized { logical, physical_width, physical_height, scale } => {
+            r.metrics.logical_width = logical.width
+            r.metrics.logical_height = logical.height
+            r.metrics.physical_width = physical_width
+            r.metrics.physical_height = physical_height
+            r.metrics.scale = scale
+            r.renderer.resize(physical_width, physical_height)
+        }
+        .ThemeChanged { theme } => {
+            match theme {
+                .Light => r.set_dark_mode(false),
+                .Dark => r.set_dark_mode(true),
+                .Unknown => {}
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Polls the next platform event and handles automatic window resize, quit, and system theme sync.
 pub fn Runtime.poll_event(mut r: Runtime) -> Option<mosaic_platform.Event> needs {
     mosaic_platform.PlatformSys,
@@ -159,37 +264,55 @@ pub fn Runtime.poll_event(mut r: Runtime) -> Option<mosaic_platform.Event> needs
 } {
     let ev = mosaic_platform.poll_event()
     if ev is .Some(e) {
-        match e {
-            .Quit => { r.running = false }
-            .Resized { logical, physical_width, physical_height, scale } => {
-                r.metrics.logical_width = logical.width
-                r.metrics.logical_height = logical.height
-                r.metrics.physical_width = physical_width
-                r.metrics.physical_height = physical_height
-                r.metrics.scale = scale
-                r.renderer.resize(physical_width, physical_height)
-            }
-            .ThemeChanged { theme } => {
-                match theme {
-                    .Light => r.set_dark_mode(false),
-                    .Dark => r.set_dark_mode(true),
-                    .Unknown => {}
-                }
-            }
-            _ => {}
-        }
+        r.handle_system_event(e)
     }
     ev
 }
 
-/// Steps the frame clock and built-in theme transition, returning `dt` in seconds.
-pub fn Runtime.begin_frame(mut r: Runtime) -> f32 needs { mosaic_platform.PlatformSys } {
+/// Blocks on OS events when idle (0% CPU/GPU usage) and wakes immediately on input or animation.
+/// Pass `animating = true` while springs/transitions are active to stay on continuous frame ticks.
+pub fn Runtime.wait_event_if_idle(mut r: Runtime, animating: bool) -> Option<mosaic_platform.Event> needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+} {
+    let busy = animating || r.needs_redraw || r.ui.is_dirty() || r.clock.frame_count < 2
+    let ev = if busy {
+        mosaic_platform.poll_event()
+    } else {
+        let timeout: i32 = if r.tooltip.target is .Some(_) && !r.tooltip.visible { 16 } else { -1 }
+        let waited = mosaic_platform.wait_event(timeout)
+        // Reset frame clock anchor after sleeping so the next frame has a clean dt.
+        r.prev_ns = mosaic_platform.now_ns()
+        waited
+    }
+    if ev is .Some(e) {
+        r.handle_system_event(e)
+    }
+    ev
+}
+
+/// Steps the frame clock, theme registry, UI property transitions, and tooltip timer.
+/// Returns `(dt, any_builtin_animation_active)`.
+pub fn Runtime.tick_frame(mut r: Runtime) -> (f32, bool) needs { mosaic_platform.PlatformSys } {
     let now = mosaic_platform.now_ns()
     let dt = std.f32.clamp(((now - r.prev_ns).to_f64() / 1_000_000_000.0).to_f32(), 0.001, 0.05)
     r.prev_ns = now
     r.clock.dt = dt
     r.clock.elapsed_s = ((now - r.start_ns).to_f64() / 1_000_000_000.0).to_f32()
-    let _ = r.theme_blend.step(dt)
+    let a1 = r.theme_blend.step(dt)
+    let a2 = r.themes.step(dt)
+    let a3 = r.ui.tick(dt)
+    let a4 = r.tooltip.step(r.ui.hovered_element(), r.ui.hovered_tooltip(), dt)
+    let active = a1 || a2 || a3 || a4
+    if active {
+        r.needs_redraw = true
+    }
+    (dt, active)
+}
+
+/// Steps the frame clock and built-in animations, returning `dt` in seconds.
+pub fn Runtime.begin_frame(mut r: Runtime) -> f32 needs { mosaic_platform.PlatformSys } {
+    let (dt, _) = r.tick_frame()
     dt
 }
 
@@ -200,4 +323,6 @@ pub fn Runtime.present(mut r: Runtime, mut scene: mosaic_render.Scene) needs {
     r.text.flush_uploads(mut scene)
     let _ = r.renderer.render_surface(scene, r.metrics.logical_size(), r.metrics.scale)
     r.clock.frame_count = r.clock.frame_count + 1
+    r.needs_redraw = false
+    let _ = r.ui.take_dirty()
 }

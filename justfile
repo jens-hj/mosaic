@@ -21,12 +21,17 @@ run *ARGS:
 run-chat *ARGS:
     blood run chat_demo.main -- {{ARGS}}
 
+# Run the full built-in Component Gallery demo
+run-components *ARGS:
+    blood run components_demo.main -- {{ARGS}}
+
 # Build all native binaries (demos + .mosaic DSL compiler)
 build:
     mkdir -p build
     blood build glass_demo.main -o build/glass_demo
     blood build liquid_glass.main -o build/liquid_glass
     blood build chat_demo.main -o build/chat_demo
+    blood build components_demo.main -o build/components_demo
     blood build mosaic_compile.main -o build/mosaic_compile
 
 # Build WebAssembly (`wasm32-unknown-unknown`) module for browser host
