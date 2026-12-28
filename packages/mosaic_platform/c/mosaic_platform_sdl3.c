@@ -125,6 +125,14 @@ void mosaic_window_destroy(uint64_t handle) {
     }
 }
 
+uint32_t mosaic_window_id(uint64_t handle) {
+    if (handle == 0) {
+        return 0;
+    }
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    return slot->window ? (uint32_t)SDL_GetWindowID(slot->window) : 0u;
+}
+
 void mosaic_window_set_title(uint64_t handle, const char *title) {
     if (handle == 0 || !title) {
         return;
@@ -314,8 +322,12 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
     memset(out, 0, sizeof(*out));
     switch (ev->type) {
         case SDL_EVENT_QUIT:
+            out->kind = MOSAIC_EVENT_QUIT;
+            out->window_id = 0;
+            return 1;
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
             out->kind = MOSAIC_EVENT_QUIT;
+            out->window_id = (uint32_t)ev->window.windowID;
             return 1;
 
         case SDL_EVENT_WINDOW_RESIZED:
@@ -333,6 +345,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
                 }
             }
             out->kind = MOSAIC_EVENT_RESIZED;
+            out->window_id = (uint32_t)ev->window.windowID;
             out->a = (float)lw;
             out->b = (float)lh;
             out->c = scale > 0.0f ? scale : 1.0f;
@@ -343,31 +356,37 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
 
         case SDL_EVENT_WINDOW_EXPOSED:
             out->kind = MOSAIC_EVENT_REDRAW_REQUESTED;
+            out->window_id = (uint32_t)ev->window.windowID;
             return 1;
 
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
             out->kind = MOSAIC_EVENT_FOCUS_CHANGED;
+            out->window_id = (uint32_t)ev->window.windowID;
             out->u0 = 1;
             return 1;
 
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             out->kind = MOSAIC_EVENT_FOCUS_CHANGED;
+            out->window_id = (uint32_t)ev->window.windowID;
             out->u0 = 0;
             return 1;
 
         case SDL_EVENT_SYSTEM_THEME_CHANGED:
             out->kind = MOSAIC_EVENT_THEME_CHANGED;
+            out->window_id = 0;
             out->u0 = translate_theme(SDL_GetSystemTheme());
             return 1;
 
         case SDL_EVENT_MOUSE_MOTION:
             out->kind = MOSAIC_EVENT_POINTER_MOVE;
+            out->window_id = (uint32_t)ev->motion.windowID;
             out->a = ev->motion.x;
             out->b = ev->motion.y;
             return 1;
 
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             out->kind = MOSAIC_EVENT_POINTER_DOWN;
+            out->window_id = (uint32_t)ev->button.windowID;
             out->a = ev->button.x;
             out->b = ev->button.y;
             out->u0 = (uint32_t)ev->button.button;
@@ -375,6 +394,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
 
         case SDL_EVENT_MOUSE_BUTTON_UP:
             out->kind = MOSAIC_EVENT_POINTER_UP;
+            out->window_id = (uint32_t)ev->button.windowID;
             out->a = ev->button.x;
             out->b = ev->button.y;
             out->u0 = (uint32_t)ev->button.button;
@@ -382,6 +402,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
 
         case SDL_EVENT_MOUSE_WHEEL:
             out->kind = MOSAIC_EVENT_SCROLL;
+            out->window_id = (uint32_t)ev->wheel.windowID;
             out->a = ev->wheel.x;
             out->b = ev->wheel.y;
             out->c = (float)ev->wheel.integer_x;
@@ -391,6 +412,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
 
         case SDL_EVENT_KEY_DOWN:
             out->kind = MOSAIC_EVENT_KEY_DOWN;
+            out->window_id = (uint32_t)ev->key.windowID;
             out->u0 = (uint32_t)ev->key.key;
             out->u1 = (uint32_t)ev->key.scancode;
             out->u2 = (uint32_t)ev->key.mod;
@@ -399,6 +421,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
 
         case SDL_EVENT_KEY_UP:
             out->kind = MOSAIC_EVENT_KEY_UP;
+            out->window_id = (uint32_t)ev->key.windowID;
             out->u0 = (uint32_t)ev->key.key;
             out->u1 = (uint32_t)ev->key.scancode;
             out->u2 = (uint32_t)ev->key.mod;
@@ -417,6 +440,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
                     cp = ((cp & 0x07u) << 18) | ((s[1] & 0x3Fu) << 12) | ((s[2] & 0x3Fu) << 6) | (s[3] & 0x3Fu);
                 }
                 out->kind = MOSAIC_EVENT_TEXT_CHAR;
+                out->window_id = (uint32_t)ev->text.windowID;
                 out->u0 = cp;
                 return 1;
             }
@@ -430,6 +454,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
             g_last_preedit[len] = '\0';
             g_last_preedit_len = (uint32_t)len;
             out->kind = MOSAIC_EVENT_TEXT_EDITING;
+            out->window_id = (uint32_t)ev->edit.windowID;
             out->u0 = (uint32_t)(ev->edit.start >= 0 ? ev->edit.start : 0);
             out->u1 = (uint32_t)(ev->edit.length >= 0 ? ev->edit.length : 0);
             return 1;
@@ -441,6 +466,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
             out->kind = (ev->type == SDL_EVENT_FINGER_DOWN) ? MOSAIC_EVENT_TOUCH_DOWN
                       : (ev->type == SDL_EVENT_FINGER_MOTION) ? MOSAIC_EVENT_TOUCH_MOVE
                       : MOSAIC_EVENT_TOUCH_UP;
+            out->window_id = (uint32_t)ev->tfinger.windowID;
             out->u0 = (uint32_t)(ev->tfinger.fingerID & 0xFFFFFFFFu);
             out->a = ev->tfinger.x;
             out->b = ev->tfinger.y;

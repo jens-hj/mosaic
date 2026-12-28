@@ -105,6 +105,7 @@ pub fn WindowMetrics.system_theme(m: WindowMetrics) -> SystemTheme {
 @derive(Copy, Eq)
 priv struct RawEvent {
     kind: u32 = 0
+    window_id: u32 = 0
     u0: u32 = 0
     u1: u32 = 0
     u2: u32 = 0
@@ -113,6 +114,13 @@ priv struct RawEvent {
     b: f32 = 0.0
     c: f32 = 0.0
     d: f32 = 0.0
+}
+
+/// Event tagged with its originating OS `window_id` (`0` for global events like `ThemeChanged`).
+@derive(Copy, Eq)
+pub struct WindowEvent {
+    pub window_id: u32
+    pub event: Event
 }
 
 /// Platform input and lifecycle event.
@@ -169,6 +177,7 @@ pub struct WindowConfig {
 pub extern service PlatformSys {
     fn window_create(title: std.ffi.CStr, width: i32, height: i32, flags: u32) -> u64 = "mosaic_window_create"
     fn window_destroy(win: u64) = "mosaic_window_destroy"
+    fn window_id(win: u64) -> u32 = "mosaic_window_id"
     fn window_set_title(win: u64, title: std.ffi.CStr) = "mosaic_window_set_title"
     fn window_set_text_input(win: u64, enabled: i32) = "mosaic_window_set_text_input"
     fn window_set_text_input_area(
@@ -213,6 +222,11 @@ pub fn Window.open(
 pub fn Window.close(move w: Window) needs { PlatformSys } {
     let Window { raw } = w
     PlatformSys.window_destroy(raw)
+}
+
+/// Returns the stable OS window identifier for multi-window event routing.
+pub fn Window.id(w: Window) -> u32 needs { PlatformSys } {
+    PlatformSys.window_id(w.raw)
 }
 
 pub fn Window.set_title(w: Window, title: std.ffi.CStr) needs { PlatformSys } {
@@ -335,31 +349,61 @@ priv fn decode_event(raw: RawEvent) -> Option<Event> {
     }
 }
 
-pub fn poll_event() -> Option<Event> needs { PlatformSys } {
+pub fn poll_window_event() -> Option<WindowEvent> needs { PlatformSys } {
     let raw = RawEvent {}
     if PlatformSys.poll_event(mut raw) == 0 {
         return .None
     }
-    decode_event(raw)
+    match decode_event(raw) {
+        .Some(ev) => .Some(WindowEvent { window_id: raw.window_id, event: ev }),
+        .None => .None,
+    }
 }
 
-pub fn wait_event(timeout_ms: i32) -> Option<Event> needs { PlatformSys } {
+pub fn wait_window_event(timeout_ms: i32) -> Option<WindowEvent> needs { PlatformSys } {
     let raw = RawEvent {}
     if PlatformSys.wait_event(timeout_ms, mut raw) == 0 {
         return .None
     }
-    decode_event(raw)
+    match decode_event(raw) {
+        .Some(ev) => .Some(WindowEvent { window_id: raw.window_id, event: ev }),
+        .None => .None,
+    }
+}
+
+pub fn poll_event() -> Option<Event> needs { PlatformSys } {
+    match poll_window_event() {
+        .Some(we) => .Some(we.event),
+        .None => .None,
+    }
+}
+
+pub fn wait_event(timeout_ms: i32) -> Option<Event> needs { PlatformSys } {
+    match wait_window_event(timeout_ms) {
+        .Some(we) => .Some(we.event),
+        .None => .None,
+    }
 }
 
 pub fn now_ns() -> u64 needs { PlatformSys } {
     PlatformSys.now_ns()
 }
 
-test "surface handle kind and cursor code decoding" {
+test "surface handle kind, cursor code, and multi-window event decoding" {
     let wl = SurfaceHandle { kind: 1, pad: 0, handle_a: 10, handle_b: 20 }
     assert wl.surface_kind() is .Wayland
     let ml = SurfaceHandle { kind: 3, pad: 0, handle_a: 30, handle_b: 0 }
     assert ml.surface_kind() is .Metal
     assert CursorKind.Pointer.code() == 1
     assert CursorKind.Text.code() == 2
+
+    let raw1 = RawEvent { kind: 4, window_id: 11, u0: 1, a: 40.0, b: 80.0 }
+    let raw2 = RawEvent { kind: 7, window_id: 22, u0: 13 }
+    let e1 = decode_event(raw1)
+    let e2 = decode_event(raw2)
+    assert e1 is .Some(.PointerDown { .. })
+    assert e2 is .Some(.KeyDown { .. })
+    let we1 = WindowEvent { window_id: raw1.window_id, event: e1 ?? .Quit }
+    let we2 = WindowEvent { window_id: raw2.window_id, event: e2 ?? .Quit }
+    assert we1.window_id == 11 && we2.window_id == 22
 }

@@ -1979,6 +1979,8 @@ static int32_t encode_frame_impl(
     }
 
     int has_backdrops = frame->backdrop_count > 0 && frame->backdrops != NULL;
+    int force_offscreen = (getenv("MOSAIC_DUMP_PPM") != NULL);
+    int use_offscreen = has_backdrops || force_offscreen;
     MosaicBackdropParamsGpu stack_bd[8];
     MosaicBackdropParamsGpu *patched_backdrops = NULL;
     BlurInstanceGpu stack_blur[24];
@@ -1986,8 +1988,10 @@ static int32_t encode_frame_impl(
     int stack_lvl[8];
     int *bd_levels = NULL;
 
-    if (has_backdrops) {
+    if (use_offscreen) {
         ensure_offscreen(ctx, phys_w, phys_h);
+    }
+    if (has_backdrops) {
 
         size_t bd_bytes = (size_t)frame->backdrop_count * sizeof(MosaicBackdropParamsGpu);
         int bd_changed = ensure_buffer(ctx->device, &ctx->backdrop_buf, &ctx->backdrop_cap,
@@ -2115,7 +2119,7 @@ static int32_t encode_frame_impl(
         frame->clear_rgba[0], frame->clear_rgba[1], frame->clear_rgba[2], frame->clear_rgba[3]
     };
 
-    if (has_backdrops) {
+    if (use_offscreen) {
         target_tex_stack[0] = ctx->canvas_tex;
         target_view_stack[0] = ctx->canvas_view;
         if (!clear_root) {
@@ -2597,7 +2601,7 @@ static int32_t encode_frame_impl(
         wgpuRenderPassEncoderRelease(rp);
     }
 
-    if (has_backdrops) {
+    if (use_offscreen) {
         WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
         ca.view = target_view;
         ca.loadOp = frame->load_clear ? WGPULoadOp_Clear : WGPULoadOp_Load;

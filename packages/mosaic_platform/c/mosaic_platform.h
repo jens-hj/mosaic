@@ -76,6 +76,7 @@ typedef struct MosaicWindowMetrics {
 
 typedef struct MosaicEvent {
     uint32_t kind;
+    uint32_t window_id;
     uint32_t u0;
     uint32_t u1;
     uint32_t u2;
@@ -93,6 +94,7 @@ typedef struct MosaicEvent {
 
 uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, uint32_t flags);
 void mosaic_window_destroy(uint64_t win);
+uint32_t mosaic_window_id(uint64_t win);
 void mosaic_window_set_title(uint64_t win, const char *title);
 void mosaic_window_set_text_input(uint64_t win, int32_t enabled);
 void mosaic_window_set_text_input_area(uint64_t win, int32_t x, int32_t y, int32_t w, int32_t h, int32_t cursor);

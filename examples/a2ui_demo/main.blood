@@ -5,10 +5,13 @@
 namespace a2ui_demo
 
 const INITIAL_JSONL: str = """
-{"surfaceUpdate":{"surfaceId":"agent","components":[{"id":"card","component":{"Card":{"children":{"explicitList":["heading","subtitle","metric_row","divider","action_btn"]}}}},{"id":"heading","component":{"Text":{"text":{"literalString":"Autonomous Build Agent (A2UI)"}}}},{"id":"subtitle","component":{"Text":{"text":{"path":"/cluster/status"}}}},{"id":"metric_row","component":{"Row":{"children":{"explicitList":["m_builds","m_latency"]}}}},{"id":"m_builds","component":{"Text":{"text":{"path":"/cluster/builds"}}}},{"id":"m_latency","component":{"Text":{"text":{"path":"/cluster/latency"}}}},{"id":"divider","component":{"Divider":{}}},{"id":"action_btn","component":{"Button":{"text":{"literalString":"Trigger Canary Deploy"},"action":{"name":"trigger_canary"}}}}]}}
-{"dataModelUpdate":{"surfaceId":"agent","path":"/cluster/status","value":"Cluster healthy — 14 nodes online (click Deploy to emit A2UI action)"}}
+{"surfaceUpdate":{"surfaceId":"agent","components":[{"id":"card","component":{"Card":{"children":{"explicitList":["head_row","subtitle","metric_row","controls_row","rollout_slider","note_field","divider","action_btn"]}}}},{"id":"head_row","component":{"Row":{"children":{"explicitList":["status_icon","heading"]}}}},{"id":"status_icon","component":{"Icon":{"name":"check"}}},{"id":"heading","component":{"Text":{"text":{"literalString":"Autonomous Build Agent (A2UI)"}}}},{"id":"subtitle","component":{"Text":{"text":{"path":"/cluster/status"}}}},{"id":"metric_row","component":{"Row":{"children":{"explicitList":["m_builds","m_latency","m_summary"]}}}},{"id":"m_builds","component":{"Text":{"text":{"path":"/cluster/builds"}}}},{"id":"m_latency","component":{"Text":{"text":{"path":"/cluster/latency"}}}},{"id":"m_summary","component":{"Text":{"text":{"literalString":"Rollout: $${/cluster/rollout_pct}% · Canary: $${/cluster/canary_enabled}"}}}},{"id":"controls_row","component":{"Row":{"children":{"explicitList":["canary_chk","canary_lbl"]}}}},{"id":"canary_chk","component":{"CheckBox":{"value":{"path":"/cluster/canary_enabled"}}}},{"id":"canary_lbl","component":{"Text":{"text":{"literalString":"Enable automated canary promotion"}}}},{"id":"rollout_slider","component":{"Slider":{"min":0,"max":100,"value":{"path":"/cluster/rollout_pct"}}}},{"id":"note_field","component":{"TextField":{"label":"Release annotation...","value":{"path":"/cluster/note"}}}},{"id":"divider","component":{"Divider":{}}},{"id":"action_btn","component":{"Button":{"text":{"literalString":"Trigger Canary Deploy"},"action":{"name":"trigger_canary"}}}}]}}
+{"dataModelUpdate":{"surfaceId":"agent","path":"/cluster/status","value":"Cluster healthy — 14 nodes online (live 2-way A2UI bindings active)"}}
 {"dataModelUpdate":{"surfaceId":"agent","path":"/cluster/builds","value":"Builds Passed: 128"}}
 {"dataModelUpdate":{"surfaceId":"agent","path":"/cluster/latency","value":"P99 Encode: 0.42ms"}}
+{"dataModelUpdate":{"surfaceId":"agent","path":"/cluster/canary_enabled","value":true}}
+{"dataModelUpdate":{"surfaceId":"agent","path":"/cluster/rollout_pct","value":35}}
+{"dataModelUpdate":{"surfaceId":"agent","path":"/cluster/note","value":"canary-v2-blood"}}
 {"beginRendering":{"surfaceId":"agent","root":"card"}}
 """
 
@@ -136,20 +139,17 @@ priv fn run_app() -> u8 needs {
                 _ => {}
             }
             for uev in rt.dispatch_ui_event(root, ev) {
-                if uev is .Click(cid) {
-                    if cid == theme_btn {
-                        rt.toggle_theme()
-                    } else if mounted is .Some(ms) {
-                        if ms.component_id(cid) is .Some(comp_id) {
-                            host.emit_action("agent", comp_id)
-                            for act in host.take_actions() {
-                                deploy_count = deploy_count + 1
-                                last_event_log = "A2UI Action -> surface=${act.surface_id} action=${act.action_name} (#${deploy_count})"
-                                let _ = host.ingest_line("{\"dataModelUpdate\":{\"surfaceId\":\"agent\",\"path\":\"/cluster/status\",\"value\":\"Canary #${deploy_count} rolled out cleanly via A2UI!\"}}")
-                                let _ = host.ingest_line("{\"dataModelUpdate\":{\"surfaceId\":\"agent\",\"path\":\"/cluster/builds\",\"value\":\"Builds Passed: ${128 + deploy_count}\"}}")
-                                host.sync_mounted(ms, mut rt.ui)
-                                rt.ui.set_text(log_lbl, last_event_log)
-                            }
+                if uev is .Click(cid) && cid == theme_btn {
+                    rt.toggle_theme()
+                } else if mounted is .Some(ms) {
+                    if host.apply_ui_event(ms, uev, mut rt.ui) {
+                        for act in host.take_actions() {
+                            deploy_count = deploy_count + 1
+                            last_event_log = "A2UI Action -> surface=${act.surface_id} action=${act.action_name} (#${deploy_count})"
+                            let _ = host.ingest_line("{\"dataModelUpdate\":{\"surfaceId\":\"agent\",\"path\":\"/cluster/status\",\"value\":\"Canary #${deploy_count} rolled out cleanly via A2UI!\"}}")
+                            let _ = host.ingest_line("{\"dataModelUpdate\":{\"surfaceId\":\"agent\",\"path\":\"/cluster/builds\",\"value\":\"Builds Passed: ${128 + deploy_count}\"}}")
+                            host.sync_mounted(ms, mut rt.ui)
+                            rt.ui.set_text(log_lbl, last_event_log)
                         }
                     }
                 }
