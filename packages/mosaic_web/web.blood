@@ -1,12 +1,11 @@
 /// Pure-Blood WebAssembly (`wasm32-unknown-unknown`) exports for Mosaic's browser WebGPU host.
 ///
 /// Packs painted `mosaic_render.Scene` shapes and Liquid Glass backdrops into a flat
-/// `f32` command stream (12 floats per command: kind, x, y, w, h, r, g, b, a, radius, blur, bezel)
-/// so `web/mosaic_web.js` can upload them straight into WebGPU uniform/storage buffers
-/// running the shared Mosaic WGSL shaders.
+/// `f32` command stream (16 floats per command) so `web/mosaic_web.js` uploads them
+/// directly into browser WebGPU storage buffers running Mosaic's WGSL SDF & Liquid Glass shaders.
 namespace mosaic_web
 
-const FLOATS_PER_CMD: u64 = 12
+const FLOATS_PER_CMD: u64 = 16
 
 priv fn emit_scene_stream(scene: mosaic_render.Scene, mut out: [f32]) -> u32 {
     let cap = out.len() / FLOATS_PER_CMD
@@ -36,16 +35,20 @@ priv fn emit_scene_stream(scene: mosaic_render.Scene, mut out: [f32]) -> u32 {
                     out[base + 7] = col.b
                     out[base + 8] = col.a
                     out[base + 9] = sh.radii.tl
-                    out[base + 10] = 0.0
+                    out[base + 10] = sh.exps.tl
                     out[base + 11] = 0.0
+                    out[base + 12] = 0.0
+                    out[base + 13] = 0.0
+                    out[base + 14] = 1.0
+                    out[base + 15] = 0.0
                     count = count + 1
                 }
             }
             .Backdrop(bd) => {
                 let tint = bd.tint ?? mosaic_core.Color.rgba(1.0, 1.0, 1.0, 0.08)
-                let bezel = match bd.refraction {
-                    .Some(r) => r.bezel,
-                    .None => 0.0,
+                let (bezel, thickness, ior, dispersion): (f32, f32, f32, f32) = match bd.refraction {
+                    .Some(r) => (r.bezel, r.thickness, r.index, r.dispersion),
+                    .None => (0.0, 0.0, 1.48, 0.0),
                 }
                 let base = count * FLOATS_PER_CMD
                 out[base + 0] = 1.0
@@ -58,8 +61,12 @@ priv fn emit_scene_stream(scene: mosaic_render.Scene, mut out: [f32]) -> u32 {
                 out[base + 7] = tint.b
                 out[base + 8] = tint.a
                 out[base + 9] = bd.radii.tl
-                out[base + 10] = bd.blur_sigma
-                out[base + 11] = bezel
+                out[base + 10] = bd.exps.tl
+                out[base + 11] = bd.blur_sigma
+                out[base + 12] = bezel
+                out[base + 13] = thickness
+                out[base + 14] = ior
+                out[base + 15] = dispersion
                 count = count + 1
             }
             _ => {}
@@ -157,7 +164,12 @@ pub fn eval_dsl_frame(src_bytes: [u8], width: f32, height: f32, mut out: [f32]) 
 
 @export("mosaic_web_version")
 pub fn mosaic_web_version() -> u32 {
-    1
+    2
+}
+
+@export("mosaic_web_cmd_stride")
+pub fn mosaic_web_cmd_stride() -> u32 {
+    FLOATS_PER_CMD.to_u32()
 }
 
 @export("mosaic_web_render_demo")
@@ -178,17 +190,18 @@ pub fn mosaic_web_eval_dsl(src: [u8], width: f32, height: f32, mut out: [f32]) -
     eval_dsl_frame(src, width, height, mut out)
 }
 
-test "wasm host emits grid cards and liquid glass backdrop commands" {
-    let buf: Vec<f32> = Vec.filled(12 * 32, 0.0)
-    let n = render_demo_frame(960.0, 600.0, 480.0, 300.0, 1.0, true, mut buf.items.slice_mut(0, 12 * 32))
+test "wasm host emits 16-float SDF shape and refractive liquid glass commands" {
+    let buf: Vec<f32> = Vec.filled(16 * 32, 0.0)
+    let n = render_demo_frame(960.0, 600.0, 480.0, 300.0, 1.0, true, mut buf.items.slice_mut(0, 16 * 32))
     assert n == 7
-    // First 6 commands are shape cards (kind == 0), 7th is Liquid Glass backdrop (kind == 1).
     assert buf[0] == 0.0
-    assert buf[6 * 12] == 1.0
-    assert buf[6 * 12 + 11] == 42.0
+    assert buf[6 * 16] == 1.0
+    assert buf[6 * 16 + 12] == 42.0
+    assert buf[6 * 16 + 13] == 64.0
+    assert std.f32.abs(buf[6 * 16 + 14] - 1.54) < 1e-4
 
     let dsl = std.bytes.of_str("row pad: 10 gap: 8 { el w: 120px h: 60px bg: #38bdf8 radius: 12 }")
-    let dn = eval_dsl_frame(dsl.view_of(), 640.0, 480.0, mut buf.items.slice_mut(0, 12 * 32))
+    let dn = eval_dsl_frame(dsl.view_of(), 640.0, 480.0, mut buf.items.slice_mut(0, 16 * 32))
     assert dn == 1
     assert buf[3] == 120.0
     assert buf[4] == 60.0

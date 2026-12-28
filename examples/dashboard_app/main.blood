@@ -1,0 +1,317 @@
+/// Flagship Mosaic Bento Dashboard (`examples/dashboard_app`):
+/// Combines every subsystem in one polished GPU app:
+/// - Ambient bokeh stage + frosted refractive Liquid Glass telemetry hero
+/// - Vector SDF polyline sparkline chart + angular-gradient radial arc gauges
+/// - Spring-animated drag-to-reorder task board (`ReorderListState`)
+/// - Embedded live Markdown notes (`mosaic_markdown`)
+/// - Live A2UI agent telemetry feed (`mosaic_a2ui`)
+/// - Demand-driven idle loop + Oklab dark/light theme switcher
+namespace dashboard_app
+
+const NOTES_MD: str = """
+### Release Notes — Mosaic Blood
+
+- [x] **14 WGSL shaders** + 64-slot dynamic LRU cache
+- [x] `SvgIcon` Bézier & arc tessellator
+- [x] Demand-driven idle runtime (`0%` idle CPU)
+"""
+
+const AGENT_FEED: str = """
+{"surfaceUpdate":{"surfaceId":"dash","components":[{"id":"s","component":{"Text":{"text":{"path":"/gpu/state"}}}}]}}
+{"dataModelUpdate":{"surfaceId":"dash","path":"/gpu/state","value":"GPU Pipeline Healthy · 0 validation errors"}}
+{"beginRendering":{"surfaceId":"dash","root":"s"}}
+"""
+
+pub fn main() -> u8 {
+    provide {
+        mosaic_platform.PlatformSys,
+        mosaic_render_wgpu.WgpuSys,
+        mosaic_text.TextSys,
+    } {
+        run_dashboard()
+    }
+}
+
+priv fn paint_glass_tile(
+    rect: mosaic_core.Rect,
+    pal: mosaic_core.Palette,
+    mut scene: mosaic_render.Scene,
+) {
+    let radii = mosaic_render.CornerRadii.all(22.0)
+    scene.push_shape(mosaic_render.Shape {
+        rect,
+        radii,
+        shadows: [
+            mosaic_render.Shadow {
+                color: pal.shadow,
+                offset: mosaic_core.Vec2.new(0.0, 10.0),
+                blur: 22.0,
+            },
+        ],
+    })
+    scene.push_backdrop(mosaic_render.BackdropFilter {
+        rect,
+        radii,
+        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+        blur_sigma: 8.0,
+        refraction: .Some(mosaic_render.Refraction {
+            profile: .Dome,
+            bezel: 14.0,
+            thickness: 6.0,
+            index: 1.42,
+            dispersion: 0.15,
+        }),
+        gloss: 0.28,
+        lights: [
+            mosaic_render.Light {
+                kind: .Directional { angle: std.f32.PI * 0.5, elevation: 0.08 },
+                color: mosaic_core.COLOR_WHITE,
+                intensity: 0.34,
+                wrap: 0.45,
+            },
+        ],
+        tint: .Some(pal.glass_tint),
+        border: .Some(mosaic_render.Stroke.inset(pal.glass_border, 1.0)),
+    })
+}
+
+priv fn paint_gauge(
+    center: mosaic_core.Point,
+    radius: f32,
+    fraction: f32,
+    c0: mosaic_core.Color,
+    c1: mosaic_core.Color,
+    track: mosaic_core.Color,
+    mut scene: mosaic_render.Scene,
+) {
+    let box = mosaic_core.Rect.from_center_half(center, radius, radius)
+    scene.push_shape(mosaic_render.Shape.arc(
+        box,
+        0.0,
+        6.2831855,
+        .Round,
+        mosaic_render.Stroke.solid(track, 9.0),
+    ))
+    let sweep = std.f32.clamp(fraction, 0.02, 1.0) * 6.2831855
+    scene.push_shape(mosaic_render.Shape.arc(
+        box,
+        -std.f32.PI * 0.5,
+        sweep,
+        .Round,
+        mosaic_render.Stroke {
+            paint: .AngularGradient {
+                center,
+                from_angle: -std.f32.PI * 0.5,
+                stops: [
+                    mosaic_render.ColorStop.new(0.0, c0),
+                    mosaic_render.ColorStop.new(1.0, c1),
+                ],
+            },
+            width: 9.0,
+        },
+    ))
+}
+
+priv fn task_label(id: u64) -> str {
+    match id {
+        1 => "Verify Vulkan RADV liquid glass optics",
+        2 => "Compile mosaic_web.wasm (WebGPU host)",
+        3 => "Benchmark 100k VirtualList scrolling",
+        _ => "Publish full Blood Mosaic parity release",
+    }
+}
+
+priv fn run_dashboard() -> u8 needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+    mosaic_text.TextSys,
+} {
+    let rt = match try mosaic_runtime.AppConfig.new("Mosaic — Telemetry Dashboard").size(1260, 800).open() {
+        .Ok(r) => move r,
+        .Err(_) => return 1,
+    }
+
+    let md_doc = mosaic_markdown.parse_markdown(NOTES_MD)
+    let a2ui = mosaic_a2ui.A2uiHost.new()
+    let _ = a2ui.ingest_jsonl(AGENT_FEED)
+    let tasks = mosaic_widgets.ReorderListState.new([1, 2, 3, 4], 40.0, 8.0)
+    let spark_samples: Vec<f32> = [0.28, 0.42, 0.36, 0.58, 0.64, 0.52, 0.76, 0.84, 0.72, 0.91, 0.88, 0.95]
+    let active = true
+
+    loop () {
+        if !rt.running { break }
+        let ev_opt = rt.wait_event_if_idle(active)
+        loop () {
+            let .Some(ev) = ev_opt else { break }
+            let vp = rt.metrics.logical_size()
+            let theme_btn = mosaic_core.Rect.new(vp.width - 148.0, 18.0, 124.0, 36.0)
+            let board_x = 24.0 + (vp.width - 64.0) * 0.56 + 16.0
+            let board_w = (vp.width - 64.0) * 0.44 - 32.0
+            let board_y = 338.0
+            match ev {
+                .PointerMove { pos } => {
+                    let _ = tasks.update_drag(pos.y)
+                }
+                .PointerDown { pos, button } => {
+                    if button == 1 {
+                        if theme_btn.contains(pos) {
+                            rt.toggle_theme()
+                        } else {
+                            for slot in 0..tasks.order.len() {
+                                let sy = board_y + tasks.slot_y(slot)
+                                let sr = mosaic_core.Rect.new(board_x, sy, board_w, tasks.item_height)
+                                if sr.contains(pos) {
+                                    tasks.begin_drag(slot, pos.y)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                .PointerUp { pos: _, button } => {
+                    if button == 1 { tasks.end_drag() }
+                }
+                .KeyDown { keycode, scancode: _, mods: _, repeat: _ } => {
+                    if keycode == 27 { rt.running = false }
+                    else if keycode == 116 { rt.toggle_theme() }
+                }
+                _ => {}
+            }
+            ev_opt = rt.poll_event()
+            continue()
+        }
+        if !rt.running { break }
+
+        let (dt, rt_anim) = rt.tick_frame()
+        let task_anim = tasks.step(dt)
+        active = rt_anim || task_anim
+
+        let vp = rt.metrics.logical_size()
+        let scale = rt.metrics.scale
+        let pal = rt.theme().palette
+        let scene = mosaic_render.Scene.new(pal.crust)
+
+        // Ambient gradient bokeh orbs behind glass bento tiles.
+        scene.push_shape(mosaic_render.Shape {
+            rect: mosaic_core.Rect.new(-40.0, -40.0, 420.0, 420.0),
+            geometry: .Ellipse {},
+            fill: .Some(.Solid(pal.accent.with_alpha(0.32))),
+        })
+        scene.push_shape(mosaic_render.Shape {
+            rect: mosaic_core.Rect.new(vp.width - 380.0, 60.0, 440.0, 440.0),
+            geometry: .Ellipse {},
+            fill: .Some(.Solid(pal.accent_secondary.with_alpha(0.28))),
+        })
+        scene.push_shape(mosaic_render.Shape {
+            rect: mosaic_core.Rect.new(vp.width * 0.28, vp.height - 320.0, 420.0, 360.0),
+            geometry: .Ellipse {},
+            fill: .Some(.Solid(pal.info.with_alpha(0.24))),
+        })
+
+        // Top header bar.
+        let _ = rt.text.draw_text(mut scene, "Mosaic Telemetry Dashboard", mosaic_core.Point.new(24.0, 18.0), mosaic_text.FontSpec.sans(22.0, 900), .Solid(pal.text), scale, 0.0)
+        let tm = rt.last_timings()
+        let _ = rt.text.draw_text(
+            mut scene,
+            "${a2ui.resolve_text("dash", "s")} · encode ${tm.encode_us}us",
+            mosaic_core.Point.new(24.0, 48.0),
+            mosaic_text.FontSpec.mono(12.0, 600),
+            .Solid(pal.subtext0),
+            scale,
+            0.0,
+        )
+        let theme_btn = mosaic_core.Rect.new(vp.width - 148.0, 18.0, 124.0, 36.0)
+        paint_glass_tile(theme_btn, pal, mut scene)
+        let _ = rt.text.draw_text(mut scene, if rt.dark_mode { "Light Mode" } else { "Dark Mode" }, mosaic_core.Point.new(theme_btn.x + 18.0, theme_btn.y + 9.0), mosaic_text.FontSpec.sans(13.0, 700), .Solid(pal.text), scale, 0.0)
+
+        let left_w = (vp.width - 64.0) * 0.56
+        let right_w = (vp.width - 64.0) * 0.44
+        let right_x = 24.0 + left_w + 16.0
+
+        // Tile 1 (Top-Left): Vector Sparkline Throughput Chart.
+        let chart_tile = mosaic_core.Rect.new(24.0, 82.0, left_w, 260.0)
+        paint_glass_tile(chart_tile, pal, mut scene)
+        let _ = rt.text.draw_text(mut scene, "FRAME THROUGHPUT (120 HZ TARGET)", mosaic_core.Point.new(chart_tile.x + 22.0, chart_tile.y + 18.0), mosaic_text.FontSpec.sans(11.5, 800), .Solid(pal.accent), scale, 0.0)
+        let _ = rt.text.draw_text(mut scene, "99.4% On-Budget Frames", mosaic_core.Point.new(chart_tile.x + 22.0, chart_tile.y + 40.0), mosaic_text.FontSpec.sans(22.0, 900), .Solid(pal.text), scale, 0.0)
+
+        let plot = mosaic_core.Rect.new(chart_tile.x + 24.0, chart_tile.y + 92.0, chart_tile.width - 48.0, 140.0)
+        let pts: Vec<mosaic_core.Point> = []
+        let npts = spark_samples.len()
+        for i in 0..npts {
+            let fx = i.to_f32() / (npts - 1).to_f32()
+            let px = (fx - 0.5) * plot.width
+            let py = (0.5 - spark_samples[i]) * plot.height
+            pts.push(mosaic_core.Point.new(px, py))
+        }
+        scene.push_shape(mosaic_render.Shape {
+            rect: plot,
+            geometry: .Path { points: move pts, closed: false, cap: .Round, join: .Round, miter_limit: 4.0 },
+            strokes: [mosaic_render.Stroke {
+                paint: .LinearGradient {
+                    from: mosaic_core.Point.new(plot.x, plot.y),
+                    to: mosaic_core.Point.new(plot.max_x(), plot.y),
+                    stops: [
+                        mosaic_render.ColorStop.new(0.0, pal.info),
+                        mosaic_render.ColorStop.new(0.5, pal.accent),
+                        mosaic_render.ColorStop.new(1.0, pal.accent_secondary),
+                    ],
+                },
+                width: 3.5,
+            }],
+        })
+
+        // Tile 2 (Top-Right): Radial Arc Gauges.
+        let gauge_tile = mosaic_core.Rect.new(right_x, 82.0, right_w, 196.0)
+        paint_glass_tile(gauge_tile, pal, mut scene)
+        let _ = rt.text.draw_text(mut scene, "SUBSYSTEM PARITY", mosaic_core.Point.new(gauge_tile.x + 20.0, gauge_tile.y + 16.0), mosaic_text.FontSpec.sans(11.5, 800), .Solid(pal.accent_secondary), scale, 0.0)
+        let g1_c = mosaic_core.Point.new(gauge_tile.x + gauge_tile.width * 0.25, gauge_tile.y + 114.0)
+        let g2_c = mosaic_core.Point.new(gauge_tile.x + gauge_tile.width * 0.75, gauge_tile.y + 114.0)
+        paint_gauge(g1_c, 48.0, 0.96, pal.accent, pal.info, pal.surface1.with_alpha(0.5), mut scene)
+        paint_gauge(g2_c, 48.0, 1.0, pal.success, pal.accent, pal.surface1.with_alpha(0.5), mut scene)
+        let _ = rt.text.draw_text(mut scene, "96%", mosaic_core.Point.new(g1_c.x - 16.0, g1_c.y - 10.0), mosaic_text.FontSpec.sans(15.0, 900), .Solid(pal.text), scale, 0.0)
+        let _ = rt.text.draw_text(mut scene, "100%", mosaic_core.Point.new(g2_c.x - 20.0, g2_c.y - 10.0), mosaic_text.FontSpec.sans(15.0, 900), .Solid(pal.text), scale, 0.0)
+
+        // Tile 3 (Bottom-Left): Embedded Markdown Release Notes.
+        let md_tile = mosaic_core.Rect.new(24.0, 358.0, left_w, std.f32.max(vp.height - 382.0, 200.0))
+        paint_glass_tile(md_tile, pal, mut scene)
+        let my = md_tile.y + 20.0
+        for blk in md_doc.blocks {
+            match blk {
+                .Heading { level: _, inlines } => {
+                    let _ = rt.text.draw_text(mut scene, mosaic_markdown.inlines_plain_text(inlines), mosaic_core.Point.new(md_tile.x + 22.0, my), mosaic_text.FontSpec.sans(18.0, 800), .Solid(pal.text), scale, md_tile.width - 44.0)
+                    my = my + 34.0
+                }
+                .List { ordered: _, items } => {
+                    for it in items {
+                        let _ = rt.text.draw_text(mut scene, "[x] ${mosaic_markdown.inlines_plain_text(it.inlines)}", mosaic_core.Point.new(md_tile.x + 22.0, my), mosaic_text.FontSpec.sans(14.0, 600), .Solid(pal.subtext1), scale, md_tile.width - 44.0)
+                        my = my + 28.0
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Tile 4 (Bottom-Right): Drag-to-Reorder Spring Task Board.
+        let board_tile = mosaic_core.Rect.new(right_x, 294.0, right_w, std.f32.max(vp.height - 318.0, 240.0))
+        paint_glass_tile(board_tile, pal, mut scene)
+        let _ = rt.text.draw_text(mut scene, "DRAG-TO-REORDER PRIORITY BOARD", mosaic_core.Point.new(board_tile.x + 20.0, board_tile.y + 18.0), mosaic_text.FontSpec.sans(11.5, 800), .Solid(pal.accent), scale, 0.0)
+        for slot in 0..tasks.order.len() {
+            let key = tasks.order[slot]
+            let is_drag = match tasks.dragging_slot { .Some(ds) => ds == slot, .None => false }
+            let sy = 338.0 + tasks.slot_y(slot)
+            let sr = mosaic_core.Rect.new(board_tile.x + 16.0, sy, board_tile.width - 32.0, tasks.item_height)
+            scene.push_shape(mosaic_render.Shape {
+                rect: sr,
+                radii: mosaic_render.CornerRadii.all(12.0),
+                fill: .Some(.Solid(if is_drag { pal.accent.with_alpha(0.28) } else { pal.surface0.with_alpha(0.65) })),
+                strokes: [mosaic_render.Stroke.inset(if is_drag { pal.accent } else { pal.border }, 1.0)],
+            })
+            let _ = rt.text.draw_text(mut scene, task_label(key), mosaic_core.Point.new(sr.x + 14.0, sr.y + 11.0), mosaic_text.FontSpec.sans(13.0, 600), .Solid(pal.text), scale, sr.width - 24.0)
+        }
+
+        rt.present(mut scene)
+        continue()
+    }
+    mosaic_runtime.Runtime.close(move rt)
+    0
+}

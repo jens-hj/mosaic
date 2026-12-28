@@ -37,6 +37,10 @@ run-a2ui *ARGS:
 preview *ARGS:
     blood run mosaic_preview.main -- {{ARGS}}
 
+# Run the flagship Telemetry Dashboard showcase
+run-dashboard *ARGS:
+    blood run dashboard_app.main -- {{ARGS}}
+
 # Build all native binaries (demos + .mosaic DSL compiler + live previewer)
 build:
     mkdir -p build
@@ -46,6 +50,7 @@ build:
     blood build components_demo.main -o build/components_demo
     blood build markdown_demo.main -o build/markdown_demo
     blood build a2ui_demo.main -o build/a2ui_demo
+    blood build dashboard_app.main -o build/dashboard_app
     blood build mosaic_compile.main -o build/mosaic_compile
     blood build mosaic_preview.main -o build/mosaic_preview
 
