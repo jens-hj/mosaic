@@ -1,7 +1,8 @@
 /// Pure-Blood GPU scene flattener (`mosaic_render.Scene` -> `@repr(C)` GPU instance buffers).
 ///
-/// Kept completely GPU-free so packing, painter order, gradient stacks, clip
-/// stamping, glyph batching, and light encoding are unit-testable headlessly.
+/// Supports superellipse boxes, ellipses/arcs, polylines (`path_points`), light spill,
+/// all gradient types + multi-layer paint stacks, glyph runs, sRGB images, offscreen
+/// opacity layers, and Liquid Glass / spectral chromatic backdrops — 100% GPU-free testable.
 namespace mosaic_render_wgpu
 
 const AA_PAD: f32 = 2.0
@@ -9,12 +10,26 @@ const AA_PAD: f32 = 2.0
 const MODE_FILL: f32 = 0.0
 const MODE_STROKE: f32 = 1.0
 const MODE_SHADOW: f32 = 2.0
+const MODE_SPILL: f32 = 3.0
 
 const GEOM_BOX: f32 = 0.0
+const GEOM_ELLIPSE: f32 = 1.0
+const GEOM_PATH: f32 = 2.0
 
 const PAINT_SOLID: u32 = 0
 const PAINT_LINEAR: u32 = 1
 const PAINT_RADIAL: u32 = 2
+const PAINT_ANGULAR: u32 = 3
+const PAINT_DIAMOND: u32 = 4
+const PAINT_MESH: u32 = 5
+
+/// One 2D polyline vertex in logical pixels relative to its shape center (`path_points` storage buffer).
+@repr(C)
+@derive(Copy, Eq)
+pub struct PathPointGpu {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
 
 /// One SDF shape instance matching `shape.wgsl`'s 13 `vec4<f32>` vertex attributes.
 @repr(C)
@@ -52,15 +67,41 @@ pub struct GlyphDrawGpu {
     pub quad_rot: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
 }
 
-/// Header indexing into `FlattenedScene.glyph_upload_pixels` for one-time atlas upload.
+/// One textured image quad referencing a cached GPU RGBA8 sRGB texture (`image.wgsl`).
+@repr(C)
+@derive(Eq)
+pub struct ImageDrawGpu {
+    pub key: u64 = 0
+    pub pad0: u32 = 0
+    pub pad1: u32 = 0
+    pub bounds: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub uv: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    pub clip_bounds: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub clip_radii: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub clip_exps: [f32; 4] = [2.0, 2.0, 2.0, 2.0]
+    pub clip_rot: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    pub quad_rot: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+}
+
+/// Header indexing into a flat pixel buffer for one-time glyph or image texture upload.
 @repr(C)
 @derive(Copy, Eq)
-pub struct GlyphUploadHeaderGpu {
+pub struct TextureUploadHeaderGpu {
     pub key: u64 = 0
     pub width: u32 = 0
     pub height: u32 = 0
     pub pixel_offset: u32 = 0
     pub pad: u32 = 0
+}
+
+/// Offscreen layer composite parameters matching `layer.wgsl`'s `struct Params`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct LayerCompositeGpu {
+    /// (opacity, min_x, min_y, bounded_flag).
+    pub opacity_min: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    /// (max_x, max_y, source_origin_x, source_origin_y).
+    pub max_origin: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
 }
 
 /// One paint stack entry matching `gradient.wgsl`'s `struct PaintLayer`.
@@ -104,6 +145,7 @@ pub struct BackdropParamsGpu {
     pub clip_exps: [f32; 4] = [2.0, 2.0, 2.0, 2.0]
     pub clip_rotation: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
     pub refraction: [f32; 4] = [0.0, 0.0, 1.0, 0.0]
+    /// `(displacement_amp, spectral_strength, _, blur_sigma)`.
     pub displacement: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     pub uniform0: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     pub uniform1: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
@@ -118,7 +160,8 @@ pub struct BackdropParamsGpu {
     ]
 }
 
-/// Ordered draw batch in painter order (`kind == 0`: shapes, `1`: backdrop, `2`: glyphs).
+/// Ordered draw batch in painter order:
+/// `0` = shapes, `1` = backdrop, `2` = glyphs, `3` = image, `4` = push layer, `5` = pop & composite layer.
 @repr(C)
 @derive(Copy, Eq)
 pub struct DrawBatchGpu {
@@ -131,27 +174,39 @@ pub struct DrawBatchGpu {
 /// Reusable flattened GPU scene buffers.
 pub struct FlattenedScene {
     pub shapes: Vec<ShapeInstanceGpu>
+    pub path_points: Vec<PathPointGpu>
     pub glyphs: Vec<GlyphDrawGpu>
-    pub glyph_uploads: Vec<GlyphUploadHeaderGpu>
+    pub glyph_uploads: Vec<TextureUploadHeaderGpu>
     pub glyph_upload_pixels: Vec<u8>
+    pub images: Vec<ImageDrawGpu>
+    pub image_uploads: Vec<TextureUploadHeaderGpu>
+    pub image_upload_pixels: Vec<u8>
+    pub layers: Vec<LayerCompositeGpu>
     pub paint_layers: Vec<PaintLayerGpu>
     pub paint_stops: Vec<PaintStopGpu>
     pub backdrops: Vec<BackdropParamsGpu>
     pub batches: Vec<DrawBatchGpu>
     priv clip_stack: Vec<mosaic_render.ClipShape>
+    priv layer_stack: Vec<u32>
 }
 
 pub fn FlattenedScene.new() -> FlattenedScene {
     FlattenedScene {
         shapes: [],
+        path_points: [],
         glyphs: [],
         glyph_uploads: [],
         glyph_upload_pixels: [],
+        images: [],
+        image_uploads: [],
+        image_upload_pixels: [],
+        layers: [],
         paint_layers: [],
         paint_stops: [],
         backdrops: [],
         batches: [],
         clip_stack: [],
+        layer_stack: [],
     }
 }
 
@@ -161,56 +216,142 @@ priv struct EncodedPaint {
     paint_index: u32
 }
 
+priv fn FlattenedScene.push_single_paint_layer(
+    mut f: FlattenedScene,
+    paint: mosaic_render.Paint,
+    blend_flag: u32,
+    run_len: u32,
+) {
+    match paint {
+        .Solid(c) => {
+            f.paint_layers.push(PaintLayerGpu {
+                kind: PAINT_SOLID | blend_flag,
+                layer_count: run_len,
+                geom: [c.r, c.g, c.b, c.a],
+            })
+        }
+        .LinearGradient { from, to, stops, space, extend } => {
+            let data_start = f.paint_stops.len().to_u32()
+            for s in stops {
+                f.paint_stops.push(PaintStopGpu {
+                    color: [s.color.r, s.color.g, s.color.b, s.color.a],
+                    offset: s.offset,
+                })
+            }
+            f.paint_layers.push(PaintLayerGpu {
+                kind: PAINT_LINEAR | blend_flag,
+                space: space.code(),
+                extend: extend.code(),
+                layer_count: run_len,
+                geom: [from.x, from.y, to.x, to.y],
+                data_start,
+                data_count: stops.len().to_u32(),
+            })
+        }
+        .RadialGradient { center, radius, stops, space, extend } => {
+            let data_start = f.paint_stops.len().to_u32()
+            for s in stops {
+                f.paint_stops.push(PaintStopGpu {
+                    color: [s.color.r, s.color.g, s.color.b, s.color.a],
+                    offset: s.offset,
+                })
+            }
+            f.paint_layers.push(PaintLayerGpu {
+                kind: PAINT_RADIAL | blend_flag,
+                space: space.code(),
+                extend: extend.code(),
+                layer_count: run_len,
+                geom: [center.x, center.y, radius.x, radius.y],
+                data_start,
+                data_count: stops.len().to_u32(),
+            })
+        }
+        .AngularGradient { center, from_angle, stops, space } => {
+            let data_start = f.paint_stops.len().to_u32()
+            for s in stops {
+                f.paint_stops.push(PaintStopGpu {
+                    color: [s.color.r, s.color.g, s.color.b, s.color.a],
+                    offset: s.offset,
+                })
+            }
+            f.paint_layers.push(PaintLayerGpu {
+                kind: PAINT_ANGULAR | blend_flag,
+                space: space.code(),
+                extend: 0,
+                layer_count: run_len,
+                geom: [center.x, center.y, from_angle, 0.0],
+                data_start,
+                data_count: stops.len().to_u32(),
+            })
+        }
+        .DiamondGradient { center, half_size, stops, space, extend } => {
+            let data_start = f.paint_stops.len().to_u32()
+            for s in stops {
+                f.paint_stops.push(PaintStopGpu {
+                    color: [s.color.r, s.color.g, s.color.b, s.color.a],
+                    offset: s.offset,
+                })
+            }
+            f.paint_layers.push(PaintLayerGpu {
+                kind: PAINT_DIAMOND | blend_flag,
+                space: space.code(),
+                extend: extend.code(),
+                layer_count: run_len,
+                geom: [center.x, center.y, half_size.x, half_size.y],
+                data_start,
+                data_count: stops.len().to_u32(),
+            })
+        }
+        .MeshGradient { origin, size, cols, rows, colors, space } => {
+            let data_start = f.paint_stops.len().to_u32()
+            for c in colors {
+                f.paint_stops.push(PaintStopGpu {
+                    color: [c.r, c.g, c.b, c.a],
+                    offset: 0.0,
+                })
+            }
+            f.paint_layers.push(PaintLayerGpu {
+                kind: PAINT_MESH | blend_flag,
+                space: space.code(),
+                extend: 0,
+                layer_count: run_len,
+                geom: [origin.x, origin.y, size.width, size.height],
+                aux: [cols.to_f32(), rows.to_f32(), 0.0, 0.0],
+                data_start,
+                data_count: colors.len().to_u32(),
+            })
+        }
+        .Stack { layers: _ } => {
+            f.paint_layers.push(PaintLayerGpu {
+                kind: PAINT_SOLID | blend_flag,
+                layer_count: run_len,
+                geom: [0.0, 0.0, 0.0, 0.0],
+            })
+        }
+    }
+}
+
 priv fn FlattenedScene.encode_paint(mut f: FlattenedScene, paint: mosaic_render.Paint) -> EncodedPaint {
     match paint {
         .Solid(c) => EncodedPaint {
             color: c.premultiplied(),
             paint_index: 0,
         },
-        .LinearGradient { from, to, stops, space, extend } => {
-            if stops.len() == 0 {
+        .Stack { layers } => {
+            if layers.is_empty() {
                 return EncodedPaint { color: [0.0, 0.0, 0.0, 0.0], paint_index: 0 }
             }
-            let data_start = f.paint_stops.len().to_u32()
-            for s in stops {
-                f.paint_stops.push(PaintStopGpu {
-                    color: [s.color.r, s.color.g, s.color.b, s.color.a],
-                    offset: s.offset,
-                })
+            let start_idx = f.paint_layers.len().to_u32()
+            let count = layers.len().to_u32()
+            for i in 0..layers.len() {
+                let run_len = if i == 0 { count } else { 1 }
+                f.push_single_paint_layer(layers[i].paint.clone(), layers[i].blend.flag(), run_len)
             }
-            let idx = f.paint_layers.len().to_u32()
-            f.paint_layers.push(PaintLayerGpu {
-                kind: PAINT_LINEAR,
-                space: space.code(),
-                extend: extend.code(),
-                layer_count: 1,
-                geom: [from.x, from.y, to.x, to.y],
-                data_start,
-                data_count: stops.len().to_u32(),
-            })
-            EncodedPaint { color: [1.0, 1.0, 1.0, 1.0], paint_index: idx }
+            EncodedPaint { color: [1.0, 1.0, 1.0, 1.0], paint_index: start_idx }
         }
-        .RadialGradient { center, radius, stops, space, extend } => {
-            if stops.len() == 0 {
-                return EncodedPaint { color: [0.0, 0.0, 0.0, 0.0], paint_index: 0 }
-            }
-            let data_start = f.paint_stops.len().to_u32()
-            for s in stops {
-                f.paint_stops.push(PaintStopGpu {
-                    color: [s.color.r, s.color.g, s.color.b, s.color.a],
-                    offset: s.offset,
-                })
-            }
+        _ => {
             let idx = f.paint_layers.len().to_u32()
-            f.paint_layers.push(PaintLayerGpu {
-                kind: PAINT_RADIAL,
-                space: space.code(),
-                extend: extend.code(),
-                layer_count: 1,
-                geom: [center.x, center.y, radius.x, radius.y],
-                data_start,
-                data_count: stops.len().to_u32(),
-            })
+            f.push_single_paint_layer(paint, 0, 1)
             EncodedPaint { color: [1.0, 1.0, 1.0, 1.0], paint_index: idx }
         }
     }
@@ -238,10 +379,16 @@ priv fn FlattenedScene.push_glyph_draw(mut f: FlattenedScene, move g: GlyphDrawG
     }
 }
 
-priv fn FlattenedScene.stamp_clip(f: FlattenedScene, mut inst: ShapeInstanceGpu) {
+priv fn FlattenedScene.push_image_draw(mut f: FlattenedScene, move img: ImageDrawGpu) {
+    let idx = f.images.len().to_u32()
+    f.images.push(move img)
+    f.batches.push(DrawBatchGpu { kind: 3, start: idx, count: 1, pad: 0 })
+}
+
+priv fn FlattenedScene.stamp_clip(f: FlattenedScene, mut inst: ShapeInstanceGpu, geom_kind: f32) {
     let n = f.clip_stack.len()
     if n == 0 {
-        inst.clip_rot = [1.0, 0.0, 0.0, GEOM_BOX]
+        inst.clip_rot = [1.0, 0.0, 0.0, geom_kind]
         return
     }
     let clip = f.clip_stack[n - 1]
@@ -251,7 +398,7 @@ priv fn FlattenedScene.stamp_clip(f: FlattenedScene, mut inst: ShapeInstanceGpu)
     inst.clip_bounds = [cc.x, cc.y, ch.x, ch.y]
     inst.clip_radii = [clip.radii.tl, clip.radii.tr, clip.radii.br, clip.radii.bl]
     inst.clip_exps = [clip.exps.tl, clip.exps.tr, clip.exps.br, clip.exps.bl]
-    inst.clip_rot = [c, s, 1.0, GEOM_BOX]
+    inst.clip_rot = [c, s, 1.0, geom_kind]
 }
 
 priv fn FlattenedScene.stamp_glyph_clip(f: FlattenedScene, mut g: GlyphDrawGpu) {
@@ -268,6 +415,22 @@ priv fn FlattenedScene.stamp_glyph_clip(f: FlattenedScene, mut g: GlyphDrawGpu) 
     g.clip_radii = [clip.radii.tl, clip.radii.tr, clip.radii.br, clip.radii.bl]
     g.clip_exps = [clip.exps.tl, clip.exps.tr, clip.exps.br, clip.exps.bl]
     g.clip_rot = [c, s, 1.0, 0.0]
+}
+
+priv fn FlattenedScene.stamp_image_clip(f: FlattenedScene, mut img: ImageDrawGpu) {
+    let n = f.clip_stack.len()
+    if n == 0 {
+        img.clip_rot = [1.0, 0.0, 0.0, 0.0]
+        return
+    }
+    let clip = f.clip_stack[n - 1]
+    let cc = clip.rect.center()
+    let ch = clip.rect.half_size()
+    let (s, c) = std.f32.sin_cos(clip.rotation)
+    img.clip_bounds = [cc.x, cc.y, ch.x, ch.y]
+    img.clip_radii = [clip.radii.tl, clip.radii.tr, clip.radii.br, clip.radii.bl]
+    img.clip_exps = [clip.exps.tl, clip.exps.tr, clip.exps.br, clip.exps.bl]
+    img.clip_rot = [c, s, 1.0, 0.0]
 }
 
 priv fn pack_light_slots(light: mosaic_render.Light) -> [[f32; 4]; 4] {
@@ -304,22 +467,44 @@ priv fn pack_light_slots(light: mosaic_render.Light) -> [[f32; 4]; 4] {
 /// Flattens `scene` into reusable GPU arrays without allocating new buffers when capacity suffices.
 pub fn FlattenedScene.flatten(mut f: FlattenedScene, scene: mosaic_render.Scene) {
     f.shapes.clear()
+    f.path_points.clear()
     f.glyphs.clear()
     f.glyph_uploads.clear()
     f.glyph_upload_pixels.clear()
+    f.images.clear()
+    f.image_uploads.clear()
+    f.image_upload_pixels.clear()
+    f.layers.clear()
     f.paint_layers.clear()
     f.paint_stops.clear()
     f.backdrops.clear()
     f.batches.clear()
     f.clip_stack.clear()
+    f.layer_stack.clear()
 
-    // Pack one-time glyph bitmap uploads into contiguous pixel buffer.
+    // Ensure at least 1 dummy point so the `path_points` storage buffer is always non-empty.
+    f.path_points.push(PathPointGpu {})
+
     for up in scene.glyph_uploads {
         let offset = f.glyph_upload_pixels.len().to_u32()
         for px in up.pixels {
             f.glyph_upload_pixels.push(px)
         }
-        f.glyph_uploads.push(GlyphUploadHeaderGpu {
+        f.glyph_uploads.push(TextureUploadHeaderGpu {
+            key: up.key,
+            width: up.width,
+            height: up.height,
+            pixel_offset: offset,
+            pad: 0,
+        })
+    }
+
+    for up in scene.image_uploads {
+        let offset = f.image_upload_pixels.len().to_u32()
+        for px in up.rgba {
+            f.image_upload_pixels.push(px)
+        }
+        f.image_uploads.push(TextureUploadHeaderGpu {
             key: up.key,
             width: up.width,
             height: up.height,
@@ -340,11 +525,33 @@ pub fn FlattenedScene.flatten(mut f: FlattenedScene, scene: mosaic_render.Scene)
             .PopClip => {
                 let _ = f.clip_stack.pop() ?? mosaic_render.ClipShape { rect: mosaic_core.RECT_ZERO }
             }
+            .PushLayer(layer) => {
+                let lidx = f.layers.len().to_u32()
+                let (bounded, min_x, min_y, max_x, max_y): (f32, f32, f32, f32, f32) = match layer.bounds {
+                    .Some(r) => (1.0, r.x, r.y, r.max_x(), r.max_y()),
+                    .None => (0.0, 0.0, 0.0, 0.0, 0.0),
+                }
+                f.layers.push(LayerCompositeGpu {
+                    opacity_min: [std.f32.clamp(layer.opacity, 0.0, 1.0), min_x, min_y, bounded],
+                    max_origin: [max_x, max_y, 0.0, 0.0],
+                })
+                f.layer_stack.push(lidx)
+                f.batches.push(DrawBatchGpu { kind: 4, start: lidx, count: 1, pad: 0 })
+            }
+            .PopLayer => {
+                if !f.layer_stack.is_empty() {
+                    let lidx = f.layer_stack.pop() ?? 0
+                    f.batches.push(DrawBatchGpu { kind: 5, start: lidx, count: 1, pad: 0 })
+                }
+            }
             .Shape(sh) => {
                 f.flatten_shape(sh)
             }
             .Text(run) => {
                 f.flatten_text(run)
+            }
+            .Image(img) => {
+                f.flatten_image(img)
             }
             .Backdrop(bd) => {
                 f.flatten_backdrop(bd)
@@ -377,6 +584,23 @@ priv fn FlattenedScene.flatten_text(mut f: FlattenedScene, run: mosaic_render.Te
     }
 }
 
+priv fn FlattenedScene.flatten_image(mut f: FlattenedScene, img: mosaic_render.ImageDraw) {
+    let half = img.rect.half_size()
+    if half.x <= 0.0 || half.y <= 0.0 {
+        return
+    }
+    let center = img.rect.center()
+    let (sin_r, cos_r) = std.f32.sin_cos(img.rotation)
+    let g = ImageDrawGpu {
+        key: img.key,
+        bounds: [center.x, center.y, half.x, half.y],
+        uv: [img.uv.x, img.uv.y, img.uv.max_x(), img.uv.max_y()],
+        quad_rot: [cos_r, sin_r, 0.0, 0.0],
+    }
+    f.stamp_image_clip(mut g)
+    f.push_image_draw(move g)
+}
+
 priv fn FlattenedScene.flatten_shape(mut f: FlattenedScene, sh: mosaic_render.Shape) {
     let center = sh.rect.center()
     let half = sh.rect.half_size()
@@ -384,32 +608,95 @@ priv fn FlattenedScene.flatten_shape(mut f: FlattenedScene, sh: mosaic_render.Sh
         return
     }
     let (sin_r, cos_r) = std.f32.sin_cos(sh.rotation)
+
+    // Encode geometry-specific (radii, exps, kind) matching `shape.wgsl`.
+    let geom_kind = GEOM_BOX
     let radii = [sh.radii.tl, sh.radii.tr, sh.radii.br, sh.radii.bl]
     let exps = [sh.exps.tl, sh.exps.tr, sh.exps.br, sh.exps.bl]
+    let is_box = true
 
+    match sh.geometry {
+        .Box => {}
+        .Ellipse { start_angle, sweep, cap } => {
+            geom_kind = GEOM_ELLIPSE
+            radii = [half.x, half.y, start_angle, sweep]
+            exps = [cap.code(), 0.0, 0.0, 0.0]
+            is_box = false
+        }
+        .Path { points, closed, cap, join, miter_limit } => {
+            geom_kind = GEOM_PATH
+            let pt_offset = f.path_points.len().to_u32()
+            for pt in points {
+                f.path_points.push(PathPointGpu { x: pt.x, y: pt.y })
+            }
+            radii = [
+                pt_offset.to_f32(),
+                points.len().to_f32(),
+                if closed { 1.0 } else { 0.0 },
+                0.0,
+            ]
+            exps = [cap.code(), join.code(), miter_limit, 0.0]
+            is_box = false
+        }
+    }
+
+    // 1. Light spills (emitted outside the shape's boundary, additive zero-alpha energy).
+    for spill in sh.spills {
+        let slots = pack_light_slots(spill.light)
+        let profile_code = match spill.profile {
+            .Some(p) => p.code(),
+            .None => 0.0,
+        }
+        let ep = match sh.fill {
+            .Some(fp) => f.encode_paint(fp),
+            .None => EncodedPaint { color: [1.0, 1.0, 1.0, 1.0], paint_index: 0 },
+        }
+        let reach = std.f32.max(spill.reach, 0.0)
+        let inst = ShapeInstanceGpu {
+            bounds: [center.x, center.y, half.x, half.y],
+            radii,
+            exps,
+            color: ep.color,
+            params: [reach, std.f32.clamp(spill.fade, 0.0, 1.0), std.f32.clamp(spill.tint, 0.0, 1.0), ep.paint_index.to_f32()],
+            rot_misc: [cos_r, sin_r, MODE_SPILL, reach + AA_PAD],
+            spill_a: slots[0],
+            spill_b: slots[1],
+            spill_aux: [profile_code, slots[2][0], slots[2][1], slots[2][2]],
+        }
+        f.stamp_clip(mut inst, geom_kind)
+        f.push_shape_instance(move inst)
+    }
+
+    // 2. Shadows.
     for shadow in sh.shadows {
         let sp = shadow.spread
-        let s_half_x = std.f32.max(half.x + sp, 0.5)
-        let s_half_y = std.f32.max(half.y + sp, 0.5)
-        let s_radii = [
-            std.f32.max(radii[0] + sp, 0.0),
-            std.f32.max(radii[1] + sp, 0.0),
-            std.f32.max(radii[2] + sp, 0.0),
-            std.f32.max(radii[3] + sp, 0.0),
-        ]
-        let pad = std.f32.max(shadow.blur, 0.0) + AA_PAD
+        let s_half_x = if is_box { std.f32.max(half.x + sp, 0.5) } else { half.x }
+        let s_half_y = if is_box { std.f32.max(half.y + sp, 0.5) } else { half.y }
+        let s_radii = if is_box {
+            [
+                std.f32.max(radii[0] + sp, 0.0),
+                std.f32.max(radii[1] + sp, 0.0),
+                std.f32.max(radii[2] + sp, 0.0),
+                std.f32.max(radii[3] + sp, 0.0),
+            ]
+        } else {
+            radii
+        }
+        let spread_param = if is_box { 0.0 } else { sp }
+        let pad = std.f32.max(shadow.blur, 0.0) + std.f32.max(spread_param, 0.0) + AA_PAD
         let inst = ShapeInstanceGpu {
             bounds: [center.x + shadow.offset.x, center.y + shadow.offset.y, s_half_x, s_half_y],
             radii: s_radii,
             exps,
             color: shadow.color.premultiplied(),
-            params: [shadow.blur, 0.0, 0.0, 0.0],
+            params: [shadow.blur, spread_param, 0.0, 0.0],
             rot_misc: [cos_r, sin_r, MODE_SHADOW, pad],
         }
-        f.stamp_clip(mut inst)
+        f.stamp_clip(mut inst, geom_kind)
         f.push_shape_instance(move inst)
     }
 
+    // 3. Fill.
     if sh.fill is .Some(fill_paint) {
         let ep = f.encode_paint(fill_paint)
         let inst = ShapeInstanceGpu {
@@ -420,10 +707,11 @@ priv fn FlattenedScene.flatten_shape(mut f: FlattenedScene, sh: mosaic_render.Sh
             params: [0.0, 0.0, 0.0, ep.paint_index.to_f32()],
             rot_misc: [cos_r, sin_r, MODE_FILL, AA_PAD],
         }
-        f.stamp_clip(mut inst)
+        f.stamp_clip(mut inst, geom_kind)
         f.push_shape_instance(move inst)
     }
 
+    // 4. Strokes.
     for stroke in sh.strokes {
         if stroke.width <= 0.0 || stroke.edge_mask == 0 {
             continue
@@ -431,15 +719,16 @@ priv fn FlattenedScene.flatten_shape(mut f: FlattenedScene, sh: mosaic_render.Sh
         let ep = f.encode_paint(stroke.paint)
         let outset = std.f32.max(stroke.offset + stroke.width * 0.5, 0.0)
         let pad = outset + AA_PAD
+        let mask_val = if is_box { stroke.edge_mask.to_f32() } else { 15.0 }
         let inst = ShapeInstanceGpu {
             bounds: [center.x, center.y, half.x, half.y],
             radii,
             exps,
             color: ep.color,
-            params: [stroke.offset, stroke.width, stroke.edge_mask.to_f32(), ep.paint_index.to_f32()],
+            params: [stroke.offset, stroke.width, mask_val, ep.paint_index.to_f32()],
             rot_misc: [cos_r, sin_r, MODE_STROKE, pad],
         }
-        f.stamp_clip(mut inst)
+        f.stamp_clip(mut inst, geom_kind)
         f.push_shape_instance(move inst)
     }
 }
@@ -467,7 +756,12 @@ priv fn FlattenedScene.flatten_backdrop(mut f: FlattenedScene, bd: mosaic_render
         exps: [bd.exps.tl, bd.exps.tr, bd.exps.br, bd.exps.bl],
         rotation: [cos_r, sin_r, 1.0, 0.0],
         transform: [std.f32.max(bd.scale, 0.05), bd.translate.x, bd.translate.y, 0.0],
-        displacement: [disp_amp, 0.0, 0.0, std.f32.max(bd.blur_sigma, 0.0)],
+        displacement: [
+            disp_amp,
+            std.f32.max(bd.spectral_aberration, 0.0),
+            0.0,
+            std.f32.max(bd.blur_sigma, 0.0),
+        ],
         uniform0: [disp_width, disp_power, disp_code, 0.0],
     }
 

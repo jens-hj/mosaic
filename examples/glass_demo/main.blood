@@ -180,6 +180,28 @@ priv fn build_playground(mut ui: mosaic_widgets.UiTree) -> PlaygroundUi {
     }
 }
 
+/// Procedural 64x64 RGBA8 calibration prism checker uploaded via `ImageUpload`.
+priv fn build_calibration_texture() -> mosaic_render.ImageUpload {
+    let w: u32 = 64
+    let h: u32 = 64
+    let rgba: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    for y in 0..h {
+        for x in 0..w {
+            let cx = (x / 8) % 2
+            let cy = (y / 8) % 2
+            let bright = cx == cy
+            let r: u8 = if bright { 248 } else { 28 }
+            let g: u8 = if bright { (120 + (x * 2)).to_u8() } else { 42 }
+            let b: u8 = if bright { (255 - (y * 2)).to_u8() } else { 78 }
+            rgba.push(r)
+            rgba.push(g)
+            rgba.push(b)
+            rgba.push(255)
+        }
+    }
+    mosaic_render.ImageUpload { key: 1001, width: w, height: h, rgba: move rgba }
+}
+
 /// Paints a crisp high-contrast optical calibration stage behind the glass lens
 /// so Snell refraction, inward rim displacement, and RGB dispersion read immediately.
 priv fn paint_stage_backdrop(
@@ -278,6 +300,74 @@ priv fn paint_stage_backdrop(
             strokes: [mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.50), 2.0)],
         })
     }
+
+    // Procedural RGBA8 image badge (`image.wgsl`), arc gauge (`Ellipse`), polyline wave (`Path`),
+    // bicubic `MeshGradient` tile, and isolated `PushLayer` translucent badge.
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(stage_rect.x + 48.0, stage_rect.max_y() - 184.0, 160.0, 110.0),
+        radii: mosaic_render.CornerRadii.all(22.0),
+        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+        fill: .Some(.MeshGradient {
+            origin: mosaic_core.Point.new(stage_rect.x + 48.0, stage_rect.max_y() - 184.0),
+            size: mosaic_core.Size.new(160.0, 110.0),
+            cols: 2,
+            rows: 2,
+            colors: [
+                mosaic_core.Color.from_hex(0x38bdf8),
+                mosaic_core.Color.from_hex(0xf43f5e),
+                mosaic_core.Color.from_hex(0x10b981),
+                mosaic_core.Color.from_hex(0xf59e0b),
+            ],
+        }),
+        strokes: [mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.45), 1.5)],
+    })
+
+    scene.push_shape(mosaic_render.Shape.arc(
+        mosaic_core.Rect.new(stage_rect.x + 232.0, stage_rect.max_y() - 182.0, 106.0, 106.0),
+        -1.57,
+        4.65,
+        .Round,
+        mosaic_render.Stroke {
+            paint: .AngularGradient {
+                center: mosaic_core.Point.new(stage_rect.x + 285.0, stage_rect.max_y() - 129.0),
+                from_angle: -1.57,
+                stops: [
+                    mosaic_render.ColorStop.new(0.0, mosaic_core.Color.from_hex(0x38bdf8)),
+                    mosaic_render.ColorStop.new(0.5, mosaic_core.Color.from_hex(0xa855f7)),
+                    mosaic_render.ColorStop.new(1.0, mosaic_core.Color.from_hex(0xf43f5e)),
+                ],
+            },
+            width: 10.0,
+        },
+    ))
+
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(stage_rect.x + 364.0, stage_rect.max_y() - 182.0, 180.0, 106.0),
+        geometry: .Path {
+            points: [
+                mosaic_core.Point.new(-76.0, 24.0),
+                mosaic_core.Point.new(-36.0, -26.0),
+                mosaic_core.Point.new(4.0, 20.0),
+                mosaic_core.Point.new(44.0, -28.0),
+                mosaic_core.Point.new(76.0, 16.0),
+            ],
+            closed: false,
+            cap: .Round,
+            join: .Round,
+            miter_limit: 4.0,
+        },
+        strokes: [mosaic_render.Stroke.solid(mosaic_core.Color.from_hex(0x34d399), 6.0)],
+    })
+
+    scene.push_layer(mosaic_render.LayerDesc {
+        opacity: 0.85,
+        bounds: .Some(mosaic_core.Rect.new(stage_rect.x + 566.0, stage_rect.max_y() - 180.0, 104.0, 104.0)),
+    })
+    scene.push_image(mosaic_render.ImageDraw {
+        key: 1001,
+        rect: mosaic_core.Rect.new(stage_rect.x + 570.0, stage_rect.max_y() - 176.0, 96.0, 96.0),
+    })
+    scene.pop_layer()
 
     // Large crisp display typography directly behind the glass so lens bending & RGB dispersion pop.
     let _ = text_eng.draw_text(
@@ -493,6 +583,7 @@ priv fn run_playground() -> u8 needs {
 
     let last_scale = metrics.scale
     let labels_dirty = true
+    let uploaded_cal_tex = false
 
     let start_ns = mosaic_platform.now_ns()
     let prev_ns = start_ns
@@ -705,6 +796,7 @@ priv fn run_playground() -> u8 needs {
                     index: sliders[3].value,
                     dispersion: sliders[5].value,
                 }),
+                spectral_aberration: if sliders[5].value > 0.72 { sliders[5].value } else { 0.0 },
                 gloss: 0.42,
                 lights: [
                     mosaic_render.Light {
@@ -776,6 +868,10 @@ priv fn run_playground() -> u8 needs {
         })
 
         let scene = mosaic_render.Scene.new(mosaic_core.Color.from_hex(0x070b14))
+        if !uploaded_cal_tex {
+            scene.push_image_upload(build_calibration_texture())
+            uploaded_cal_tex = true
+        }
         let stage_rect = ui.layout_rect(nodes.stage)
         paint_stage_backdrop(
             stage_rect,

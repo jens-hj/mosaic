@@ -21,6 +21,17 @@ test "shader sources substitute all placeholders cleanly" {
     assert !gl.contains("PAINT_GROUP")
     assert !gl.contains("PAINT_M_")
 
+    let im = image_shader_source()
+    assert im.contains("var image: texture_2d<f32>")
+
+    let ly = layer_shader_source()
+    assert ly.contains("var layer_tex: texture_2d<f32>")
+
+    let sp = backdrop_spectral_shader_source()
+    assert !sp.contains("WAVELENGTH_COUNT")
+    assert !sp.contains("RESPONSE_FIELD")
+    assert sp.contains("for (var i=0; i<6; i++)")
+
     let ga = gaussian_shader_source()
     assert ga.contains("fn fs_blur")
 
@@ -95,4 +106,129 @@ test "scene flattener emits painter-ordered batches for shapes, gradients, clips
     assert flat.backdrops.len() == 1
     assert flat.backdrops[0].lighting[0] == 1.0
     assert flat.backdrops[0].refraction[3] == 4.0
+}
+
+test "scene flattener handles ellipse/arc, polyline paths, mesh/angular/stack gradients, spill, images, layers, and spectral glass" {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+
+    // 1. Arc + angular gradient + light spill.
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(20.0, 20.0, 120.0, 120.0),
+        geometry: .Ellipse { start_angle: 0.0, sweep: 4.5, cap: .Round },
+        strokes: [
+            mosaic_render.Stroke {
+                paint: .AngularGradient {
+                    center: mosaic_core.Point.new(80.0, 80.0),
+                    from_angle: 0.25,
+                    stops: [
+                        mosaic_render.ColorStop.new(0.0, mosaic_core.Color.from_hex(0x38bdf8)),
+                        mosaic_render.ColorStop.new(1.0, mosaic_core.Color.from_hex(0xf43f5e)),
+                    ],
+                },
+                width: 8.0,
+            },
+        ],
+        spills: [
+            mosaic_render.LightSpill {
+                light: mosaic_render.Light {
+                    kind: .Point { pos: mosaic_core.Point.new(80.0, 80.0), height: 60.0 },
+                    color: mosaic_core.Color.from_hex(0x38bdf8),
+                    intensity: 1.0,
+                },
+                reach: 24.0,
+            },
+        ],
+    })
+
+    // 2. Polyline path + stacked mesh + diamond gradient.
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(160.0, 20.0, 160.0, 100.0),
+        geometry: .Path {
+            points: [
+                mosaic_core.Point.new(-60.0, 20.0),
+                mosaic_core.Point.new(0.0, -20.0),
+                mosaic_core.Point.new(60.0, 20.0),
+            ],
+            closed: false,
+            cap: .Round,
+            join: .Miter,
+            miter_limit: 4.0,
+        },
+        strokes: [
+            mosaic_render.Stroke {
+                paint: .Stack {
+                    layers: [
+                        mosaic_render.PaintStackLayer {
+                            paint: .MeshGradient {
+                                origin: mosaic_core.Point.new(160.0, 20.0),
+                                size: mosaic_core.Size.new(160.0, 100.0),
+                                cols: 2,
+                                rows: 2,
+                                colors: [
+                                    mosaic_core.Color.from_hex(0x38bdf8),
+                                    mosaic_core.Color.from_hex(0xa855f7),
+                                    mosaic_core.Color.from_hex(0x10b981),
+                                    mosaic_core.Color.from_hex(0xf59e0b),
+                                ],
+                            },
+                            blend: .SourceOver,
+                        },
+                        mosaic_render.PaintStackLayer {
+                            paint: .DiamondGradient {
+                                center: mosaic_core.Point.new(240.0, 70.0),
+                                half_size: mosaic_core.Vec2.new(80.0, 50.0),
+                                stops: [
+                                    mosaic_render.ColorStop.new(0.0, mosaic_core.COLOR_WHITE.with_alpha(0.35)),
+                                    mosaic_render.ColorStop.new(1.0, mosaic_core.COLOR_TRANSPARENT),
+                                ],
+                            },
+                            blend: .Additive,
+                        },
+                    ],
+                },
+                width: 6.0,
+            },
+        ],
+    })
+
+    // 3. Isolated opacity layer containing an image draw.
+    scene.push_layer(mosaic_render.LayerDesc {
+        opacity: 0.65,
+        bounds: .Some(mosaic_core.Rect.new(10.0, 160.0, 100.0, 100.0)),
+    })
+    scene.push_image(mosaic_render.ImageDraw {
+        key: 42,
+        rect: mosaic_core.Rect.new(20.0, 170.0, 64.0, 64.0),
+    })
+    scene.pop_layer()
+
+    // 4. Spectral chromatic aberration backdrop (`sampling.wgsl`).
+    scene.push_backdrop(mosaic_render.BackdropFilter {
+        rect: mosaic_core.Rect.new(40.0, 40.0, 200.0, 120.0),
+        radii: mosaic_render.CornerRadii.all(24.0),
+        blur_sigma: 1.0,
+        refraction: .Some(mosaic_render.Refraction {
+            profile: .Dome,
+            bezel: 30.0,
+            thickness: 40.0,
+            index: 1.52,
+            dispersion: 0.8,
+        }),
+        spectral_aberration: 0.9,
+    })
+
+    let flat = FlattenedScene.new()
+    flat.flatten(scene)
+
+    // Path emitted 3 vertex points after slot-0 non-empty buffer sentinel.
+    assert flat.path_points.len() == 4
+    // Paint stack emitted slot 0 (blank) + angular + mesh + diamond = 4 paint layers.
+    assert flat.paint_layers.len() == 4
+    // Image draw recorded with key 42.
+    assert flat.images.len() == 1 && flat.images[0].key == 42
+    // Layer composite recorded with opacity 0.65.
+    assert flat.layers.len() == 1 && std.f32.abs(flat.layers[0].opacity_min[0] - 0.65) < 1e-4
+    // Spectral backdrop recorded with spectral_aberration == 0.9 in displacement[1].
+    assert flat.backdrops.len() == 1
+    assert std.f32.abs(flat.backdrops[0].displacement[1] - 0.9) < 1e-4
 }

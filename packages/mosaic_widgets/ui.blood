@@ -23,6 +23,10 @@ pub struct Visual {
     pub shadows: Vec<mosaic_render.Shadow> = []
     /// Optional Liquid Glass backdrop whose `rect` tracks this element's computed layout rect.
     pub backdrop: Option<mosaic_render.BackdropFilter> = .None
+    /// Optional image texture painted inside this element's layout rect.
+    pub image: Option<mosaic_render.ImageDraw> = .None
+    /// Offscreen group opacity (`< 1.0` engages an isolated `PushLayer` / `PopLayer`).
+    pub opacity: f32 = 1.0
     /// Clips descendant shapes, text, and hit-testing to this element's rounded outline.
     pub clip_children: bool = false
     /// Content inset for shaped text painted inside this element.
@@ -517,6 +521,10 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     }
     let rect = ui.layout_rect(root)
     let vis = ui.elements[idx].visual.clone()
+    let has_layer = vis.opacity < 0.999
+    if has_layer {
+        scene.push_layer(mosaic_render.LayerDesc { opacity: vis.opacity, bounds: .Some(rect) })
+    }
 
     // 1. Optional Liquid Glass backdrop (shadows first if any, then backdrop pass).
     if vis.backdrop is .Some(bd) {
@@ -539,6 +547,7 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
             blur_sigma: bd.blur_sigma,
             displacement: bd.displacement,
             refraction: bd.refraction,
+            spectral_aberration: bd.spectral_aberration,
             gloss: bd.gloss,
             lights: bd.lights.clone(),
             tint: bd.tint,
@@ -571,6 +580,16 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
         }
     }
 
+    // 2b. Optional image texture anchored to the element's layout rect.
+    if vis.image is .Some(img) {
+        scene.push_image(mosaic_render.ImageDraw {
+            key: img.key,
+            rect,
+            uv: img.uv,
+            rotation: if img.rotation != 0.0 { img.rotation } else { vis.rotation },
+        })
+    }
+
     // 3. Optional shaped text run anchored to element's padded content origin.
     if ui.elements[idx].text_run is .Some(tr) {
         let inner = rect.inset(vis.text_padding)
@@ -597,5 +616,8 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     }
     if vis.clip_children {
         scene.pop_clip()
+    }
+    if has_layer {
+        scene.pop_layer()
     }
 }

@@ -1,4 +1,4 @@
-/// Retained scene IR for Mosaic's SDF shape and Liquid Glass backdrop pipelines.
+/// Retained scene IR for Mosaic's SDF shape, image, glyph, offscreen layer, and Liquid Glass pipelines.
 ///
 /// Nothing in this package or above it names `wgpu` or any C FFI symbol.
 namespace mosaic_render
@@ -8,6 +8,7 @@ pub const GLOSS_EXP_MIN: f32 = 3.0
 pub const GLOSS_EXP_MAX: f32 = 10.0
 pub const SPOT_PENUMBRA: f32 = 0.25
 pub const REFRACTION_DISPERSION_SPREAD: f32 = 0.25
+pub const DEFAULT_MITER_LIMIT: f32 = 4.0
 
 /// Per-corner border radii in logical pixels: top-left, top-right, bottom-right, bottom-left.
 @derive(Copy, Eq)
@@ -28,7 +29,7 @@ pub fn CornerRadii.new(tl: f32, tr: f32, br: f32, bl: f32) -> CornerRadii {
     CornerRadii { tl, tr, br, bl }
 }
 
-/// Per-corner superellipse exponents (`2.0` = circular, `4.0`–`5.0` = Apple-style squircle).
+/// Per-corner superellipse exponents (`2.0` = circular, `4.0`–`5.0` = squircle).
 @derive(Copy, Eq)
 pub struct CornerExponents {
     pub tl: f32 = 2.0
@@ -42,6 +43,58 @@ pub const CORNER_EXPS_SQUIRCLE: CornerExponents = CornerExponents { tl: 4.0, tr:
 
 pub fn CornerExponents.all(n: f32) -> CornerExponents {
     CornerExponents { tl: n, tr: n, br: n, bl: n }
+}
+
+/// Stroke end cap for open arcs and polylines (codes match `shape.wgsl`).
+@derive(Copy, Eq)
+pub enum LineCap {
+    Butt
+    Round
+    Square
+}
+
+pub fn LineCap.code(c: LineCap) -> f32 {
+    match c {
+        .Butt => 0.0,
+        .Round => 1.0,
+        .Square => 2.0,
+    }
+}
+
+/// Corner join for polylines (codes match `shape.wgsl`).
+@derive(Copy, Eq)
+pub enum LineJoin {
+    Round
+    Miter
+}
+
+pub fn LineJoin.code(j: LineJoin) -> f32 {
+    match j {
+        .Round => 0.0,
+        .Miter => 1.0,
+    }
+}
+
+/// Outline geometry evaluated by `shape.wgsl`.
+@derive(Eq)
+pub enum Geometry {
+    /// Superellipse rounded box defined by `Shape.rect`, `radii`, and `exps`.
+    Box
+    /// Ellipse or circular/elliptical arc inscribed in `Shape.rect`.
+    /// `sweep >= TAU` renders a closed ellipse; smaller sweeps render an open arc.
+    Ellipse {
+        start_angle: f32 = 0.0
+        sweep: f32 = 6.2831855
+        cap: LineCap = .Round
+    }
+    /// Open or closed polyline whose vertices are in logical pixels relative to `Shape.rect.center()`.
+    Path {
+        points: Vec<mosaic_core.Point>
+        closed: bool = false
+        cap: LineCap = .Round
+        join: LineJoin = .Round
+        miter_limit: f32 = 4.0
+    }
 }
 
 /// Gradient interpolation space (values match `gradient.wgsl`).
@@ -78,6 +131,22 @@ pub fn ExtendMode.code(m: ExtendMode) -> u32 {
     }
 }
 
+/// Layer blend mode inside a multi-layer `Paint.Stack`.
+@derive(Copy, Eq)
+pub enum PaintBlend {
+    SourceOver
+    Additive
+    Multiply
+}
+
+pub fn PaintBlend.flag(b: PaintBlend) -> u32 {
+    match b {
+        .SourceOver => 0,
+        .Additive => 0x100,
+        .Multiply => 0x200,
+    }
+}
+
 /// One stop along a gradient ramp.
 @derive(Copy, Eq)
 pub struct ColorStop {
@@ -89,7 +158,14 @@ pub fn ColorStop.new(offset: f32, color: mosaic_core.Color) -> ColorStop {
     ColorStop { color, offset }
 }
 
-/// Surface paint (solid linear color or multi-stop gradient in logical pixels).
+/// One layer in a multi-layer paint stack.
+@derive(Eq)
+pub struct PaintStackLayer {
+    pub paint: Paint
+    pub blend: PaintBlend = .SourceOver
+}
+
+/// Surface paint (solid linear color, gradients, bicubic mesh, or multi-layer stack).
 @derive(Eq)
 pub enum Paint {
     Solid(mosaic_core.Color)
@@ -106,6 +182,30 @@ pub enum Paint {
         stops: Vec<ColorStop>
         space: InterpSpace = .Oklab
         extend: ExtendMode = .Pad
+    }
+    AngularGradient {
+        center: mosaic_core.Point
+        from_angle: f32 = 0.0
+        stops: Vec<ColorStop>
+        space: InterpSpace = .Oklab
+    }
+    DiamondGradient {
+        center: mosaic_core.Point
+        half_size: mosaic_core.Vec2
+        stops: Vec<ColorStop>
+        space: InterpSpace = .Oklab
+        extend: ExtendMode = .Pad
+    }
+    MeshGradient {
+        origin: mosaic_core.Point
+        size: mosaic_core.Size
+        cols: u32
+        rows: u32
+        colors: Vec<mosaic_core.Color>
+        space: InterpSpace = .Oklab
+    }
+    Stack {
+        layers: Vec<PaintStackLayer>
     }
 }
 
@@ -137,31 +237,6 @@ pub struct Shadow {
     pub spread: f32 = 0.0
 }
 
-/// Superellipse rounded box with optional fill, strokes, and shadows.
-@derive(Eq)
-pub struct Shape {
-    pub rect: mosaic_core.Rect
-    pub radii: CornerRadii = CORNER_RADII_ZERO
-    pub exps: CornerExponents = CORNER_EXPS_CIRCULAR
-    pub rotation: f32 = 0.0
-    pub fill: Option<Paint> = .None
-    pub strokes: Vec<Stroke> = []
-    pub shadows: Vec<Shadow> = []
-}
-
-pub fn Shape.rect_solid(rect: mosaic_core.Rect, color: mosaic_core.Color) -> Shape {
-    Shape { rect, fill: .Some(.Solid(color)) }
-}
-
-pub fn Shape.squircle(rect: mosaic_core.Rect, radius: f32, move fill: Paint) -> Shape {
-    Shape {
-        rect,
-        radii: CornerRadii.all(radius),
-        exps: CORNER_EXPS_SQUIRCLE,
-        fill: .Some(move fill),
-    }
-}
-
 /// Refractive bezel surface cross-section profile (codes match `backdrop.wgsl`).
 @derive(Copy, Eq)
 pub enum SurfaceProfile {
@@ -182,21 +257,7 @@ pub fn SurfaceProfile.code(p: SurfaceProfile) -> f32 {
     }
 }
 
-/// Physical Snell-law bezel refraction and chromatic dispersion parameters.
-@derive(Copy, Eq)
-pub struct Refraction {
-    pub profile: SurfaceProfile = .Dome
-    /// Bezel width in logical pixels from the shape edge inward.
-    pub bezel: f32 = 20.0
-    /// Optical thickness in logical pixels (scales Snell deflection).
-    pub thickness: f32 = 24.0
-    /// Index of refraction (`1.5` = crown glass, `1.33` = water).
-    pub index: f32 = 1.48
-    /// Chromatic RGB dispersion fraction (`0.0..=1.0`).
-    pub dispersion: f32 = 0.35
-}
-
-/// Light geometry kind for Liquid Glass bezel and surface specular highlights.
+/// Light geometry kind for Liquid Glass bezel highlights and shape light spill.
 @derive(Copy, Eq)
 pub enum LightKind {
     Point { pos: mosaic_core.Point, height: f32 }
@@ -204,7 +265,7 @@ pub enum LightKind {
     Spot { pos: mosaic_core.Point, height: f32, aim: mosaic_core.Point, cone: f32 }
 }
 
-/// Scene light illuminating refractive glass bezels (`backdrop.wgsl`).
+/// Scene light illuminating refractive glass bezels (`backdrop.wgsl`) or spilling off shapes (`shape.wgsl`).
 @derive(Copy, Eq)
 pub struct Light {
     pub kind: LightKind
@@ -220,13 +281,84 @@ pub struct Light {
     pub falloff: f32 = 0.5
 }
 
+/// Outside-the-edge light spill emitted by a lit shape (`mode == 3` in `shape.wgsl`).
+@derive(Eq)
+pub struct LightSpill {
+    pub light: Light
+    /// Outward reach from the shape's boundary in logical pixels.
+    pub reach: f32 = 24.0
+    /// Fraction of `reach` over which spill fades to zero (`0.0..=1.0`).
+    pub fade: f32 = 0.85
+    /// Fraction of surface material color tinting the spilled light (`0.0..=1.0`).
+    pub tint: f32 = 0.5
+    /// Optional bezel surface slope contributing to rim emission.
+    pub profile: Option<SurfaceProfile> = .None
+}
+
+/// SDF drawable shape (box, ellipse/arc, or polyline path) with fill, strokes, shadows, and spill.
+@derive(Eq)
+pub struct Shape {
+    pub rect: mosaic_core.Rect
+    pub geometry: Geometry = .Box
+    pub radii: CornerRadii = CORNER_RADII_ZERO
+    pub exps: CornerExponents = CORNER_EXPS_CIRCULAR
+    pub rotation: f32 = 0.0
+    pub fill: Option<Paint> = .None
+    pub strokes: Vec<Stroke> = []
+    pub shadows: Vec<Shadow> = []
+    pub spills: Vec<LightSpill> = []
+}
+
+pub fn Shape.rect_solid(rect: mosaic_core.Rect, color: mosaic_core.Color) -> Shape {
+    Shape { rect, fill: .Some(.Solid(color)) }
+}
+
+pub fn Shape.squircle(rect: mosaic_core.Rect, radius: f32, move fill: Paint) -> Shape {
+    Shape {
+        rect,
+        radii: CornerRadii.all(radius),
+        exps: CORNER_EXPS_SQUIRCLE,
+        fill: .Some(move fill),
+    }
+}
+
+pub fn Shape.ellipse(rect: mosaic_core.Rect, move fill: Paint) -> Shape {
+    Shape {
+        rect,
+        geometry: .Ellipse { start_angle: 0.0, sweep: 6.2831855, cap: .Round },
+        fill: .Some(move fill),
+    }
+}
+
+pub fn Shape.arc(
+    rect: mosaic_core.Rect,
+    start_angle: f32,
+    sweep: f32,
+    cap: LineCap,
+    move stroke: Stroke,
+) -> Shape {
+    Shape {
+        rect,
+        geometry: .Ellipse { start_angle, sweep, cap },
+        strokes: [move stroke],
+    }
+}
+
+/// Physical Snell-law bezel refraction and chromatic dispersion parameters.
+@derive(Copy, Eq)
+pub struct Refraction {
+    pub profile: SurfaceProfile = .Dome
+    pub bezel: f32 = 20.0
+    pub thickness: f32 = 24.0
+    pub index: f32 = 1.48
+    pub dispersion: f32 = 0.35
+}
+
 /// Procedural backdrop displacement field preset (matching Rust Mosaic's `DisplacementField`).
 @derive(Copy, Eq)
 pub enum DisplacementKind {
     None
-    /// Pulls samples inward near the outline (`-p.normal * pow(clamp(1 + sdf/width, 0, 1), power)`).
     Inward
-    /// Pushes samples outward near the outline.
     Outward
 }
 
@@ -242,39 +374,29 @@ pub fn DisplacementKind.code(k: DisplacementKind) -> f32 {
 @derive(Copy, Eq)
 pub struct Displacement {
     pub kind: DisplacementKind = .Inward
-    /// Peak displacement in logical pixels at the outer rim.
     pub amplitude: f32 = 18.0
-    /// Rim band width in logical pixels over which displacement decays inward.
     pub width: f32 = 24.0
-    /// Falloff exponent (`2.6` matches Apple Liquid Glass rim curvature).
     pub power: f32 = 2.6
 }
 
 /// Offscreen backdrop filter pass: Gaussian frosted blur + scale/translate +
-/// procedural displacement + Snell Liquid Glass refraction + chromatic dispersion + specular bezel lighting.
+/// procedural displacement + Snell Liquid Glass refraction + spectral chromatic sampling + bezel lights.
 @derive(Eq)
 pub struct BackdropFilter {
     pub rect: mosaic_core.Rect
     pub radii: CornerRadii = CORNER_RADII_ZERO
     pub exps: CornerExponents = CORNER_EXPS_SQUIRCLE
     pub rotation: f32 = 0.0
-    /// Backdrop magnification factor (`1.0` = identity, `> 1.0` magnifies content behind the lens).
     pub scale: f32 = 1.0
-    /// Backdrop sample translation offset in logical pixels.
     pub translate: mosaic_core.Vec2 = mosaic_core.VEC2_ZERO
-    /// Gaussian blur sigma in logical pixels (`0.0` skips blur passes).
     pub blur_sigma: f32 = 2.0
-    /// Optional procedural rim displacement field (`DisplacementField::inward`).
     pub displacement: Option<Displacement> = .None
-    /// Optional refractive glass bezel lens.
     pub refraction: Option<Refraction> = .None
-    /// Specular gloss (`0.0..=1.0`), mapped onto `exp2(mix(3, 10, gloss))`.
+    /// When `> 0.0`, engages the 6-wavelength CIE spectral aberration `sampling.wgsl` pipeline.
+    pub spectral_aberration: f32 = 0.0
     pub gloss: f32 = 0.55
-    /// Up to 4 lights illuminating the refractive bezel and plateau.
     pub lights: Vec<Light> = []
-    /// Optional translucent linear tint composited over the glass surface.
     pub tint: Option<mosaic_core.Color> = .None
-    /// Optional crisp border stroke drawn around the glass outline after refraction.
     pub border: Option<Stroke> = .None
 }
 
@@ -319,14 +441,43 @@ pub struct TextRun {
     pub glyphs: Vec<PositionedGlyph> = []
 }
 
+/// sRGB RGBA8 image texture to upload once into the GPU image cache by `key`.
+@derive(Eq)
+pub struct ImageUpload {
+    pub key: u64
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// Textured image quad referencing a cached GPU texture by `key`.
+@derive(Copy, Eq)
+pub struct ImageDraw {
+    pub key: u64
+    pub rect: mosaic_core.Rect
+    /// Normalized UV sub-rect (`x=u0, y=v0, width=u1-u0, height=v1-v0`), default full `[0..1]`.
+    pub uv: mosaic_core.Rect = mosaic_core.Rect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+    pub rotation: f32 = 0.0
+}
+
+/// Offscreen isolation group composited back onto its parent at `opacity`.
+@derive(Copy, Eq)
+pub struct LayerDesc {
+    pub opacity: f32 = 1.0
+    pub bounds: Option<mosaic_core.Rect> = .None
+}
+
 /// Retained draw command in painter order.
 @derive(Eq)
 pub enum PaintCmd {
     Shape(Shape)
     Backdrop(BackdropFilter)
     Text(TextRun)
+    Image(ImageDraw)
     PushClip(ClipShape)
     PopClip
+    PushLayer(LayerDesc)
+    PopLayer
 }
 
 /// Complete retained scene submitted to any `Renderer` backend.
@@ -334,20 +485,22 @@ pub struct Scene {
     pub load: TargetLoad = .Clear(mosaic_core.COLOR_BLACK)
     pub commands: Vec<PaintCmd> = []
     pub glyph_uploads: Vec<GlyphUpload> = []
+    pub image_uploads: Vec<ImageUpload> = []
 }
 
 pub fn Scene.new(clear_color: mosaic_core.Color) -> Scene {
-    Scene { load: .Clear(clear_color), commands: [], glyph_uploads: [] }
+    Scene { load: .Clear(clear_color), commands: [], glyph_uploads: [], image_uploads: [] }
 }
 
 pub fn Scene.overlay() -> Scene {
-    Scene { load: .Load, commands: [], glyph_uploads: [] }
+    Scene { load: .Load, commands: [], glyph_uploads: [], image_uploads: [] }
 }
 
 pub fn Scene.clear(mut s: Scene, clear_color: mosaic_core.Color) {
     s.load = .Clear(clear_color)
     s.commands.clear()
     s.glyph_uploads.clear()
+    s.image_uploads.clear()
 }
 
 pub fn Scene.push_shape(mut s: Scene, move shape: Shape) {
@@ -362,8 +515,8 @@ pub fn Scene.push_text(mut s: Scene, move run: TextRun) {
     s.commands.push(.Text(move run))
 }
 
-pub fn Scene.push_glyph_upload(mut s: Scene, move upload: GlyphUpload) {
-    s.glyph_uploads.push(move upload)
+pub fn Scene.push_image(mut s: Scene, img: ImageDraw) {
+    s.commands.push(.Image(img))
 }
 
 pub fn Scene.push_clip(mut s: Scene, clip: ClipShape) {
@@ -372,4 +525,20 @@ pub fn Scene.push_clip(mut s: Scene, clip: ClipShape) {
 
 pub fn Scene.pop_clip(mut s: Scene) {
     s.commands.push(.PopClip)
+}
+
+pub fn Scene.push_layer(mut s: Scene, layer: LayerDesc) {
+    s.commands.push(.PushLayer(layer))
+}
+
+pub fn Scene.pop_layer(mut s: Scene) {
+    s.commands.push(.PopLayer)
+}
+
+pub fn Scene.push_glyph_upload(mut s: Scene, move upload: GlyphUpload) {
+    s.glyph_uploads.push(move upload)
+}
+
+pub fn Scene.push_image_upload(mut s: Scene, move upload: ImageUpload) {
+    s.image_uploads.push(move upload)
 }
