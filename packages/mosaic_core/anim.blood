@@ -146,3 +146,215 @@ pub fn SpringMotion.step(mut m: SpringMotion, spring: Spring, target: f32, dt_ra
 pub fn SpringMotion.settled(m: SpringMotion, target: f32, eps: f32) -> bool {
     std.f32.abs(m.value - target) <= eps && std.f32.abs(m.velocity) <= eps * 10.0
 }
+
+/// Declarative transition specification for animated properties.
+@derive(Copy, Eq)
+pub enum Transition {
+    Instant
+    Timed { duration: f32, easing: Easing }
+    Spring(Spring)
+}
+
+pub fn Transition.timed(duration: f32, easing: Easing) -> Transition {
+    .Timed { duration: std.f32.max(duration, 1e-4), easing }
+}
+
+pub fn Transition.spring(spring: Spring) -> Transition {
+    .Spring(spring)
+}
+
+/// Retargetable animated scalar (`f32`) supporting timed easing and spring physics.
+@derive(Copy, Eq)
+pub struct AnimatedF32 {
+    pub current: f32
+    pub from: f32
+    pub target: f32
+    pub velocity: f32 = 0.0
+    pub elapsed: f32 = 0.0
+    pub transition: Transition = .Instant
+    pub active: bool = false
+}
+
+pub fn AnimatedF32.at(value: f32) -> AnimatedF32 {
+    AnimatedF32 { current: value, from: value, target: value }
+}
+
+pub fn AnimatedF32.set_target(mut a: AnimatedF32, target: f32, transition: Transition) {
+    if std.f32.abs(a.target - target) <= 1e-5 && !a.active {
+        return
+    }
+    match transition {
+        .Instant => {
+            a.current = target
+            a.from = target
+            a.target = target
+            a.velocity = 0.0
+            a.elapsed = 0.0
+            a.transition = .Instant
+            a.active = false
+        }
+        _ => {
+            a.from = a.current
+            a.target = target
+            a.elapsed = 0.0
+            a.transition = transition
+            a.active = true
+        }
+    }
+}
+
+/// Advances the animation by `dt` seconds. Returns `true` while still in flight.
+pub fn AnimatedF32.step(mut a: AnimatedF32, dt: f32) -> bool {
+    if !a.active {
+        return false
+    }
+    match a.transition {
+        .Instant => {
+            a.current = a.target
+            a.velocity = 0.0
+            a.active = false
+            false
+        }
+        .Timed { duration, easing } => {
+            a.elapsed = a.elapsed + std.f32.max(dt, 0.0)
+            let dur = std.f32.max(duration, 1e-4)
+            let raw = std.f32.clamp(a.elapsed / dur, 0.0, 1.0)
+            let eased = easing.eval(raw)
+            a.current = std.f32.lerp(a.from, a.target, eased)
+            if raw >= 1.0 {
+                a.current = a.target
+                a.active = false
+                false
+            } else {
+                true
+            }
+        }
+        .Spring(sp) => {
+            let m = SpringMotion { value: a.current, velocity: a.velocity }
+            m.step(sp, a.target, dt)
+            a.current = m.value
+            a.velocity = m.velocity
+            if m.settled(a.target, 1e-3) {
+                a.current = a.target
+                a.velocity = 0.0
+                a.active = false
+                false
+            } else {
+                true
+            }
+        }
+    }
+}
+
+/// Animated linear RGBA color blending perceptually in Oklab space.
+@derive(Eq)
+pub struct AnimatedColor {
+    pub current: Color
+    pub from: Color
+    pub target: Color
+    priv progress: AnimatedF32
+}
+
+pub fn AnimatedColor.at(c: Color) -> AnimatedColor {
+    AnimatedColor {
+        current: c,
+        from: c,
+        target: c,
+        progress: AnimatedF32.at(1.0),
+    }
+}
+
+pub fn AnimatedColor.set_target(mut a: AnimatedColor, target: Color, transition: Transition) {
+    if a.target == target && !a.progress.active {
+        return
+    }
+    match transition {
+        .Instant => {
+            a.current = target
+            a.from = target
+            a.target = target
+            a.progress = AnimatedF32.at(1.0)
+        }
+        _ => {
+            a.from = a.current
+            a.target = target
+            a.progress = AnimatedF32.at(0.0)
+            a.progress.set_target(1.0, transition)
+        }
+    }
+}
+
+pub fn AnimatedColor.step(mut a: AnimatedColor, dt: f32) -> bool {
+    if !a.progress.active {
+        return false
+    }
+    let alive = a.progress.step(dt)
+    a.current = Color.mix_oklab(a.from, a.target, std.f32.clamp(a.progress.current, 0.0, 1.0))
+    if !alive {
+        a.current = a.target
+    }
+    alive
+}
+
+/// Animated 2D point with independent X and Y spring/timed channels.
+@derive(Eq)
+pub struct AnimatedPoint {
+    pub x: AnimatedF32
+    pub y: AnimatedF32
+}
+
+pub fn AnimatedPoint.at(p: Point) -> AnimatedPoint {
+    AnimatedPoint { x: AnimatedF32.at(p.x), y: AnimatedF32.at(p.y) }
+}
+
+pub fn AnimatedPoint.value(a: AnimatedPoint) -> Point {
+    Point.new(a.x.current, a.y.current)
+}
+
+pub fn AnimatedPoint.set_target(mut a: AnimatedPoint, p: Point, transition: Transition) {
+    a.x.set_target(p.x, transition)
+    a.y.set_target(p.y, transition)
+}
+
+pub fn AnimatedPoint.step(mut a: AnimatedPoint, dt: f32) -> bool {
+    let ax = a.x.step(dt)
+    let ay = a.y.step(dt)
+    ax || ay
+}
+
+/// Animated rectangle with independent position and size channels.
+@derive(Eq)
+pub struct AnimatedRect {
+    pub x: AnimatedF32
+    pub y: AnimatedF32
+    pub w: AnimatedF32
+    pub h: AnimatedF32
+}
+
+pub fn AnimatedRect.at(r: Rect) -> AnimatedRect {
+    AnimatedRect {
+        x: AnimatedF32.at(r.x),
+        y: AnimatedF32.at(r.y),
+        w: AnimatedF32.at(r.width),
+        h: AnimatedF32.at(r.height),
+    }
+}
+
+pub fn AnimatedRect.value(a: AnimatedRect) -> Rect {
+    Rect.new(a.x.current, a.y.current, std.f32.max(a.w.current, 0.0), std.f32.max(a.h.current, 0.0))
+}
+
+pub fn AnimatedRect.set_target(mut a: AnimatedRect, r: Rect, transition: Transition) {
+    a.x.set_target(r.x, transition)
+    a.y.set_target(r.y, transition)
+    a.w.set_target(r.width, transition)
+    a.h.set_target(r.height, transition)
+}
+
+pub fn AnimatedRect.step(mut a: AnimatedRect, dt: f32) -> bool {
+    let ax = a.x.step(dt)
+    let ay = a.y.step(dt)
+    let aw = a.w.step(dt)
+    let ah = a.h.step(dt)
+    ax || ay || aw || ah
+}

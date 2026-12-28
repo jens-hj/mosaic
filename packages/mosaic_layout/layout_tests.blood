@@ -81,3 +81,88 @@ test "stack centers floating overlay or places by inset" {
     assert approx(rp.x, 24.0, 1e-4)
     assert approx(rp.y, 32.0, 1e-4)
 }
+
+test "percentage sizing, flex shrink, and multi-line flex wrap" {
+    let t = LayoutTree.new()
+    // 1. Pct + Shrink test: 300px row with two 200px items (shrink 1.0 and 0.0).
+    let row = t.add_node(Style { direction: .Row })
+    let shrinkable = t.add_node(Style { width: .Px(200.0), height: .Pct(50.0), shrink: 1.0 })
+    let rigid = t.add_node(Style { width: .Px(200.0), height: .Pct(100.0), shrink: 0.0 })
+    t.set_children(row, [shrinkable, rigid])
+    t.compute_layout(row, mosaic_core.Size.new(300.0, 100.0))
+    assert approx(t.layout_rect(shrinkable).width, 100.0, 1e-3)
+    assert approx(t.layout_rect(shrinkable).height, 50.0, 1e-3)
+    assert approx(t.layout_rect(rigid).width, 200.0, 1e-3)
+
+    // 2. Multi-line wrap: 220px wide container with three 100x40 items + 10px gap -> 2 on line 0, 1 on line 1.
+    let wrap_box = t.add_node(Style { direction: .Row, wrap: true, gap: 10.0 })
+    let w0 = t.add_node(Style.fixed(100.0, 40.0))
+    let w1 = t.add_node(Style.fixed(100.0, 40.0))
+    let w2 = t.add_node(Style.fixed(100.0, 40.0))
+    t.set_children(wrap_box, [w0, w1, w2])
+    t.compute_layout(wrap_box, mosaic_core.Size.new(220.0, 200.0))
+    assert approx(t.layout_rect(w0).x, 0.0, 1e-3)
+    assert approx(t.layout_rect(w0).y, 0.0, 1e-3)
+    assert approx(t.layout_rect(w1).x, 110.0, 1e-3)
+    assert approx(t.layout_rect(w1).y, 0.0, 1e-3)
+    assert approx(t.layout_rect(w2).x, 0.0, 1e-3)
+    assert approx(t.layout_rect(w2).y, 50.0, 1e-3)
+}
+
+test "2d grid layout with px, fr, auto tracks and spans" {
+    let t = LayoutTree.new()
+    let grid = t.add_node(Style {
+        direction: .Grid,
+        grid_cols: [.Px(100.0), .Fr(1.0), .Fr(2.0)],
+        grid_rows: [.Px(40.0), .Fr(1.0)],
+        col_gap: .Some(10.0),
+        row_gap: .Some(20.0),
+    })
+    let header = t.add_node(Style { grid_col: .Some(0), grid_row: .Some(0), grid_col_span: 3 })
+    let nav = t.add_node(Style { grid_col: .Some(0), grid_row: .Some(1) })
+    let main_pane = t.add_node(Style { grid_col: .Some(1), grid_row: .Some(1) })
+    let aside = t.add_node(Style { grid_col: .Some(2), grid_row: .Some(1) })
+    t.set_children(grid, [header, nav, main_pane, aside])
+    t.compute_layout(grid, mosaic_core.Size.new(420.0, 260.0))
+
+    // Width 420 - 20 gaps - 100 px = 300 split 1:2 -> cols = [100, 100, 200].
+    // Height 260 - 20 gap - 40 px = 200 -> rows = [40, 200].
+    let rh = t.layout_rect(header)
+    let rn = t.layout_rect(nav)
+    let rm = t.layout_rect(main_pane)
+    let ra = t.layout_rect(aside)
+    assert approx(rh.width, 420.0, 1e-3)
+    assert approx(rh.height, 40.0, 1e-3)
+    assert approx(rn.y, 60.0, 1e-3)
+    assert approx(rn.width, 100.0, 1e-3)
+    assert approx(rn.height, 200.0, 1e-3)
+    assert approx(rm.x, 110.0, 1e-3)
+    assert approx(rm.width, 100.0, 1e-3)
+    assert approx(ra.x, 220.0, 1e-3)
+    assert approx(ra.width, 200.0, 1e-3)
+}
+
+test "safe area consumption prevents double padding in nested containers" {
+    let t = LayoutTree.new()
+    let outer = t.add_node(Style { direction: .Col, safe_area: SAFE_TOP | SAFE_BOTTOM })
+    let inner = t.add_node(Style { direction: .Col, safe_area: SAFE_ALL })
+    let leaf = t.add_node(Style { width: .Fill, height: .Fill })
+    t.append_child(inner, leaf)
+    t.append_child(outer, inner)
+
+    let safe = mosaic_core.Edges.new(44.0, 16.0, 34.0, 16.0)
+    t.compute_layout_with_safe_area(outer, mosaic_core.Size.new(400.0, 800.0), safe)
+
+    // Outer consumed top(44) + bottom(34); inner should consume ONLY left(16) + right(16)!
+    let r_inner = t.layout_rect(inner)
+    assert approx(r_inner.x, 0.0, 1e-3)
+    assert approx(r_inner.y, 44.0, 1e-3)
+    assert approx(r_inner.width, 400.0, 1e-3)
+    assert approx(r_inner.height, 722.0, 1e-3)
+
+    let r_leaf = t.layout_rect(leaf)
+    assert approx(r_leaf.x, 16.0, 1e-3)
+    assert approx(r_leaf.y, 44.0, 1e-3)
+    assert approx(r_leaf.width, 368.0, 1e-3)
+    assert approx(r_leaf.height, 722.0, 1e-3)
+}
