@@ -1,0 +1,703 @@
+/// Pure-Blood SVG parser and vector tessellator for crisp resolution-independent icons.
+///
+/// Parses standard SVG XML (`viewBox`, `<path d="...">` with M/L/H/V/C/S/Q/T/A/Z commands,
+/// `<rect>`, `<circle>`, `<ellipse>`, `<line>`, `<polyline>`, `<polygon>`, `stroke`, `fill`,
+/// `stroke-width`, `stroke-linecap`, `stroke-linejoin`) and emits `mosaic_render.Shape`s.
+namespace mosaic_render
+
+/// One parsed vector primitive in SVG viewBox coordinates.
+@derive(Eq)
+pub enum SvgPrimitive {
+    Polyline {
+        points: Vec<mosaic_core.Point>
+        closed: bool
+        filled: bool
+        stroked: bool
+        stroke_width: f32
+        cap: LineCap
+        join: LineJoin
+    }
+    Rect {
+        rect: mosaic_core.Rect
+        radius: f32
+        filled: bool
+        stroked: bool
+        stroke_width: f32
+    }
+    Ellipse {
+        rect: mosaic_core.Rect
+        filled: bool
+        stroked: bool
+        stroke_width: f32
+    }
+}
+
+/// Parsed resolution-independent SVG icon ready to paint at any logical `Rect` & tint color.
+@derive(Eq)
+pub struct SvgIcon {
+    pub view_x: f32 = 0.0
+    pub view_y: f32 = 0.0
+    pub view_w: f32 = 24.0
+    pub view_h: f32 = 24.0
+    pub primitives: Vec<SvgPrimitive> = []
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn is_num_start(b: u8) -> bool {
+    (b >= 48 && b <= 57) || b == 45 || b == 43 || b == 46
+}
+
+priv fn skip_sep(s: str, start: u64) -> u64 {
+    let pos = start
+    let n = s.len()
+    loop () {
+        if pos >= n { break }
+        let b = s.byte(pos)
+        if is_ws(b) || b == 44 {
+            pos = pos + 1
+            continue()
+        }
+        break
+    }
+    pos
+}
+
+priv fn parse_svg_num(s: str, start_in: u64) -> (f32, u64, bool) {
+    let pos = skip_sep(s, start_in)
+    let n = s.len()
+    if pos >= n || !is_num_start(s.byte(pos)) {
+        return (0.0, pos, false)
+    }
+    let start = pos
+    if s.byte(pos) == 45 || s.byte(pos) == 43 { pos = pos + 1 }
+    let saw_dot = false
+    loop () {
+        if pos >= n { break }
+        let b = s.byte(pos)
+        if b >= 48 && b <= 57 {
+            pos = pos + 1
+            continue()
+        }
+        if b == 46 && !saw_dot {
+            saw_dot = true
+            pos = pos + 1
+            continue()
+        }
+        if (b == 101 || b == 69) && pos > start {
+            pos = pos + 1
+            if pos < n && (s.byte(pos) == 45 || s.byte(pos) == 43) { pos = pos + 1 }
+            continue()
+        }
+        break
+    }
+    let v = (try std.num.parse_f64(s[start..pos].clone())).ok() ?? 0.0
+    (v.to_f32(), pos, true)
+}
+
+priv fn parse_svg_flag(s: str, start_in: u64) -> (bool, u64, bool) {
+    let pos = skip_sep(s, start_in)
+    if pos >= s.len() { return (false, pos, false) }
+    let b = s.byte(pos)
+    if b == 48 { (false, pos + 1, true) }
+    else if b == 49 { (true, pos + 1, true) }
+    else { (false, pos, false) }
+}
+
+priv fn extract_attr(tag: str, name: str) -> Option<str> {
+    let n = tag.len()
+    let m = name.len()
+    let i: u64 = 0
+    loop () {
+        if i + m + 2 >= n { break }
+        let prev_ok = i == 0 || is_ws(tag.byte(i - 1))
+        if prev_ok && tag[i..(i + m)] == name {
+            let j = skip_sep(tag, i + m)
+            if j < n && tag.byte(j) == 61 {
+                let q = skip_sep(tag, j + 1)
+                if q < n && (tag.byte(q) == 34 || tag.byte(q) == 39) {
+                    let quote = tag.byte(q)
+                    let vstart = q + 1
+                    let k = vstart
+                    loop () {
+                        if k >= n || tag.byte(k) == quote { break }
+                        k = k + 1
+                        continue()
+                    }
+                    return .Some(tag[vstart..k].clone())
+                }
+            }
+        }
+        i = i + 1
+        continue()
+    }
+    .None
+}
+
+priv fn parse_f32_attr(tag: str, name: str, fallback: f32) -> f32 {
+    match extract_attr(tag, name) {
+        .Some(v) => {
+            let (num, _, ok) = parse_svg_num(v, 0)
+            if ok { num } else { fallback }
+        }
+        .None => fallback,
+    }
+}
+
+priv fn parse_cap(s: str) -> LineCap {
+    if s == "butt" { .Butt }
+    else if s == "square" { .Square }
+    else { .Round }
+}
+
+priv fn parse_join(s: str) -> LineJoin {
+    if s == "miter" { .Miter }
+    else { .Round }
+}
+
+priv fn tessellate_cubic(
+    p0: mosaic_core.Point,
+    p1: mosaic_core.Point,
+    p2: mosaic_core.Point,
+    p3: mosaic_core.Point,
+    mut out: Vec<mosaic_core.Point>,
+) {
+    let steps = 10u64
+    for s in 1..=steps {
+        let t = s.to_f32() / steps.to_f32()
+        let u = 1.0 - t
+        let x = u * u * u * p0.x + 3.0 * u * u * t * p1.x + 3.0 * u * t * t * p2.x + t * t * t * p3.x
+        let y = u * u * u * p0.y + 3.0 * u * u * t * p1.y + 3.0 * u * t * t * p2.y + t * t * t * p3.y
+        out.push(mosaic_core.Point.new(x, y))
+    }
+}
+
+priv fn tessellate_quad(
+    p0: mosaic_core.Point,
+    p1: mosaic_core.Point,
+    p2: mosaic_core.Point,
+    mut out: Vec<mosaic_core.Point>,
+) {
+    let steps = 8u64
+    for s in 1..=steps {
+        let t = s.to_f32() / steps.to_f32()
+        let u = 1.0 - t
+        let x = u * u * p0.x + 2.0 * u * t * p1.x + t * t * p2.x
+        let y = u * u * p0.y + 2.0 * u * t * p1.y + t * t * p2.y
+        out.push(mosaic_core.Point.new(x, y))
+    }
+}
+
+priv fn vec_angle(ux: f32, uy: f32, vx: f32, vy: f32) -> f32 {
+    let dot = ux * vx + uy * vy
+    let det = ux * vy - uy * vx
+    std.f32.atan2(det, dot)
+}
+
+/// Exact SVG F.6.5 elliptical arc parameterization -> smooth polyline points.
+priv fn tessellate_arc(
+    p0: mosaic_core.Point,
+    rx_in: f32,
+    ry_in: f32,
+    x_rot_deg: f32,
+    large_arc: bool,
+    sweep: bool,
+    p1: mosaic_core.Point,
+    mut out: Vec<mosaic_core.Point>,
+) {
+    let rx = std.f32.abs(rx_in)
+    let ry = std.f32.abs(ry_in)
+    if rx < 1e-4 || ry < 1e-4 || (std.f32.abs(p1.x - p0.x) < 1e-4 && std.f32.abs(p1.y - p0.y) < 1e-4) {
+        out.push(p1)
+        return
+    }
+    let phi = x_rot_deg * (std.f32.PI / 180.0)
+    let (sphi, cphi) = std.f32.sin_cos(phi)
+    let dx2 = (p0.x - p1.x) * 0.5
+    let dy2 = (p0.y - p1.y) * 0.5
+    let x1p = cphi * dx2 + sphi * dy2
+    let y1p = -sphi * dx2 + cphi * dy2
+
+    let lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lam > 1.0 {
+        let s = std.f32.sqrt(lam)
+        rx = rx * s
+        ry = ry * s
+    }
+    let rx2 = rx * rx
+    let ry2 = ry * ry
+    let x1p2 = x1p * x1p
+    let y1p2 = y1p * y1p
+    let num = std.f32.max(rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2, 0.0)
+    let den = std.f32.max(rx2 * y1p2 + ry2 * x1p2, 1e-6)
+    let coef = std.f32.sqrt(num / den) * (if large_arc == sweep { -1.0 } else { 1.0 })
+    let cxp = coef * (rx * y1p / ry)
+    let cyp = coef * (-ry * x1p / rx)
+    let cx = cphi * cxp - sphi * cyp + (p0.x + p1.x) * 0.5
+    let cy = sphi * cxp + cphi * cyp + (p0.y + p1.y) * 0.5
+
+    let ux = (x1p - cxp) / rx
+    let uy = (y1p - cyp) / ry
+    let vx = (-x1p - cxp) / rx
+    let vy = (-y1p - cyp) / ry
+    let theta1 = vec_angle(1.0, 0.0, ux, uy)
+    let dtheta = vec_angle(ux, uy, vx, vy)
+    if !sweep && dtheta > 0.0 {
+        dtheta = dtheta - std.f32.TAU
+    } else if sweep && dtheta < 0.0 {
+        dtheta = dtheta + std.f32.TAU
+    }
+
+    let steps = std.f32.clamp(std.f32.ceil(std.f32.abs(dtheta) / (std.f32.PI / 12.0)), 4.0, 32.0).to_u64()
+    for s in 1..=steps {
+        let ang = theta1 + dtheta * (s.to_f32() / steps.to_f32())
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let px = cx + cphi * (rx * ca) - sphi * (ry * sa)
+        let py = cy + sphi * (rx * ca) + cphi * (ry * sa)
+        out.push(mosaic_core.Point.new(px, py))
+    }
+}
+
+@derive(Copy, Eq)
+priv struct PathStyle {
+    filled: bool
+    stroked: bool
+    stroke_width: f32
+    cap: LineCap
+    join: LineJoin
+}
+
+priv fn parse_path_d(d: str, st: PathStyle, mut out: Vec<SvgPrimitive>) {
+    let n = d.len()
+    let pos: u64 = 0
+    let cmd: u8 = 0
+    let cur = mosaic_core.POINT_ZERO
+    let start = mosaic_core.POINT_ZERO
+    let last_ctrl = mosaic_core.POINT_ZERO
+    let prev_cmd: u8 = 0
+    let pts: Vec<mosaic_core.Point> = []
+
+    loop () {
+        pos = skip_sep(d, pos)
+        if pos >= n { break }
+        let b = d.byte(pos)
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+            cmd = b
+            pos = pos + 1
+        }
+        if cmd == 0 { break }
+
+        if cmd == 90 || cmd == 122 {
+            // Z / z closepath
+            if pts.len() >= 2 {
+                out.push(.Polyline {
+                    points: std.mem.take(mut pts),
+                    closed: true,
+                    filled: st.filled,
+                    stroked: st.stroked,
+                    stroke_width: st.stroke_width,
+                    cap: st.cap,
+                    join: st.join,
+                })
+            } else {
+                pts.clear()
+            }
+            cur = start
+            prev_cmd = cmd
+            cmd = 0
+            continue()
+        }
+
+        if cmd == 77 || cmd == 109 {
+            // M / m moveto (subsequent pairs become L / l)
+            if pts.len() >= 2 {
+                out.push(.Polyline {
+                    points: std.mem.take(mut pts),
+                    closed: false,
+                    filled: st.filled,
+                    stroked: st.stroked,
+                    stroke_width: st.stroke_width,
+                    cap: st.cap,
+                    join: st.join,
+                })
+            } else {
+                pts.clear()
+            }
+            let (x, p1, ok1) = parse_svg_num(d, pos)
+            let (y, p2, ok2) = parse_svg_num(d, p1)
+            if !ok1 || !ok2 { break }
+            pos = p2
+            cur = if cmd == 109 { mosaic_core.Point.new(cur.x + x, cur.y + y) } else { mosaic_core.Point.new(x, y) }
+            start = cur
+            pts.push(cur)
+            prev_cmd = cmd
+            cmd = if cmd == 109 { 108 } else { 76 }
+            continue()
+        }
+
+        if cmd == 76 || cmd == 108 {
+            let (x, p1, ok1) = parse_svg_num(d, pos)
+            let (y, p2, ok2) = parse_svg_num(d, p1)
+            if !ok1 || !ok2 { break }
+            pos = p2
+            cur = if cmd == 108 { mosaic_core.Point.new(cur.x + x, cur.y + y) } else { mosaic_core.Point.new(x, y) }
+            pts.push(cur)
+            prev_cmd = cmd
+            continue()
+        }
+
+        if cmd == 72 || cmd == 104 {
+            let (x, p1, ok1) = parse_svg_num(d, pos)
+            if !ok1 { break }
+            pos = p1
+            cur = mosaic_core.Point.new(if cmd == 104 { cur.x + x } else { x }, cur.y)
+            pts.push(cur)
+            prev_cmd = cmd
+            continue()
+        }
+
+        if cmd == 86 || cmd == 118 {
+            let (y, p1, ok1) = parse_svg_num(d, pos)
+            if !ok1 { break }
+            pos = p1
+            cur = mosaic_core.Point.new(cur.x, if cmd == 118 { cur.y + y } else { y })
+            pts.push(cur)
+            prev_cmd = cmd
+            continue()
+        }
+
+        if cmd == 67 || cmd == 99 {
+            let (x1, p1, ok1) = parse_svg_num(d, pos)
+            let (y1, p2, ok2) = parse_svg_num(d, p1)
+            let (x2, p3, ok3) = parse_svg_num(d, p2)
+            let (y2, p4, ok4) = parse_svg_num(d, p3)
+            let (x3, p5, ok5) = parse_svg_num(d, p4)
+            let (y3, p6, ok6) = parse_svg_num(d, p5)
+            if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 { break }
+            pos = p6
+            let rel = cmd == 99
+            let c1 = if rel { mosaic_core.Point.new(cur.x + x1, cur.y + y1) } else { mosaic_core.Point.new(x1, y1) }
+            let c2 = if rel { mosaic_core.Point.new(cur.x + x2, cur.y + y2) } else { mosaic_core.Point.new(x2, y2) }
+            let end = if rel { mosaic_core.Point.new(cur.x + x3, cur.y + y3) } else { mosaic_core.Point.new(x3, y3) }
+            tessellate_cubic(cur, c1, c2, end, mut pts)
+            last_ctrl = c2
+            cur = end
+            prev_cmd = cmd
+            continue()
+        }
+
+        if cmd == 83 || cmd == 115 {
+            let (x2, p1, ok1) = parse_svg_num(d, pos)
+            let (y2, p2, ok2) = parse_svg_num(d, p1)
+            let (x3, p3, ok3) = parse_svg_num(d, p2)
+            let (y3, p4, ok4) = parse_svg_num(d, p3)
+            if !ok1 || !ok2 || !ok3 || !ok4 { break }
+            pos = p4
+            let rel = cmd == 115
+            let c1 = if prev_cmd == 67 || prev_cmd == 99 || prev_cmd == 83 || prev_cmd == 115 {
+                mosaic_core.Point.new(2.0 * cur.x - last_ctrl.x, 2.0 * cur.y - last_ctrl.y)
+            } else {
+                cur
+            }
+            let c2 = if rel { mosaic_core.Point.new(cur.x + x2, cur.y + y2) } else { mosaic_core.Point.new(x2, y2) }
+            let end = if rel { mosaic_core.Point.new(cur.x + x3, cur.y + y3) } else { mosaic_core.Point.new(x3, y3) }
+            tessellate_cubic(cur, c1, c2, end, mut pts)
+            last_ctrl = c2
+            cur = end
+            prev_cmd = cmd
+            continue()
+        }
+
+        if cmd == 81 || cmd == 113 {
+            let (x1, p1, ok1) = parse_svg_num(d, pos)
+            let (y1, p2, ok2) = parse_svg_num(d, p1)
+            let (x2, p3, ok3) = parse_svg_num(d, p2)
+            let (y2, p4, ok4) = parse_svg_num(d, p3)
+            if !ok1 || !ok2 || !ok3 || !ok4 { break }
+            pos = p4
+            let rel = cmd == 113
+            let c1 = if rel { mosaic_core.Point.new(cur.x + x1, cur.y + y1) } else { mosaic_core.Point.new(x1, y1) }
+            let end = if rel { mosaic_core.Point.new(cur.x + x2, cur.y + y2) } else { mosaic_core.Point.new(x2, y2) }
+            tessellate_quad(cur, c1, end, mut pts)
+            last_ctrl = c1
+            cur = end
+            prev_cmd = cmd
+            continue()
+        }
+
+        if cmd == 84 || cmd == 116 {
+            let (x2, p1, ok1) = parse_svg_num(d, pos)
+            let (y2, p2, ok2) = parse_svg_num(d, p1)
+            if !ok1 || !ok2 { break }
+            pos = p2
+            let rel = cmd == 116
+            let c1 = if prev_cmd == 81 || prev_cmd == 113 || prev_cmd == 84 || prev_cmd == 116 {
+                mosaic_core.Point.new(2.0 * cur.x - last_ctrl.x, 2.0 * cur.y - last_ctrl.y)
+            } else {
+                cur
+            }
+            let end = if rel { mosaic_core.Point.new(cur.x + x2, cur.y + y2) } else { mosaic_core.Point.new(x2, y2) }
+            tessellate_quad(cur, c1, end, mut pts)
+            last_ctrl = c1
+            cur = end
+            prev_cmd = cmd
+            continue()
+        }
+
+        if cmd == 65 || cmd == 97 {
+            let (rx, p1, ok1) = parse_svg_num(d, pos)
+            let (ry, p2, ok2) = parse_svg_num(d, p1)
+            let (rot, p3, ok3) = parse_svg_num(d, p2)
+            let (la, p4, ok4) = parse_svg_flag(d, p3)
+            let (sw, p5, ok5) = parse_svg_flag(d, p4)
+            let (x, p6, ok6) = parse_svg_num(d, p5)
+            let (y, p7, ok7) = parse_svg_num(d, p6)
+            if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 { break }
+            pos = p7
+            let end = if cmd == 97 { mosaic_core.Point.new(cur.x + x, cur.y + y) } else { mosaic_core.Point.new(x, y) }
+            tessellate_arc(cur, rx, ry, rot, la, sw, end, mut pts)
+            cur = end
+            prev_cmd = cmd
+            continue()
+        }
+
+        break
+    }
+
+    if pts.len() >= 2 {
+        out.push(.Polyline {
+            points: move pts,
+            closed: false,
+            filled: st.filled,
+            stroked: st.stroked,
+            stroke_width: st.stroke_width,
+            cap: st.cap,
+            join: st.join,
+        })
+    }
+}
+
+/// Parses an SVG document string into a reusable `SvgIcon`.
+pub fn SvgIcon.parse(svg: str) -> SvgIcon {
+    let icon = SvgIcon {}
+    let root_style = PathStyle {
+        filled: true,
+        stroked: false,
+        stroke_width: 1.8,
+        cap: .Round,
+        join: .Round,
+    }
+    let n = svg.len()
+    let i: u64 = 0
+    loop () {
+        if i >= n { break }
+        if svg.byte(i) != 60 {
+            i = i + 1
+            continue()
+        }
+        let close = i + 1
+        loop () {
+            if close >= n || svg.byte(close) == 62 { break }
+            close = close + 1
+            continue()
+        }
+        if close >= n { break }
+        let tag = svg[(i + 1)..close].clone()
+        i = close + 1
+
+        if tag.starts_with("svg") {
+            if extract_attr(tag, "viewBox") is .Some(vb) {
+                let (vx, p1, ok1) = parse_svg_num(vb, 0)
+                let (vy, p2, ok2) = parse_svg_num(vb, p1)
+                let (vw, p3, ok3) = parse_svg_num(vb, p2)
+                let (vh, _, ok4) = parse_svg_num(vb, p3)
+                if ok1 && ok2 && ok3 && ok4 && vw > 0.0 && vh > 0.0 {
+                    icon.view_x = vx
+                    icon.view_y = vy
+                    icon.view_w = vw
+                    icon.view_h = vh
+                }
+            }
+            if extract_attr(tag, "fill") is .Some(fl) {
+                root_style.filled = fl != "none"
+            }
+            if extract_attr(tag, "stroke") is .Some(sk) {
+                root_style.stroked = sk != "none"
+            }
+            root_style.stroke_width = parse_f32_attr(tag, "stroke-width", root_style.stroke_width)
+            if extract_attr(tag, "stroke-linecap") is .Some(lc) { root_style.cap = parse_cap(lc) }
+            if extract_attr(tag, "stroke-linejoin") is .Some(lj) { root_style.join = parse_join(lj) }
+        } else {
+            let st = PathStyle {
+                filled: match extract_attr(tag, "fill") {
+                    .Some(fl) => fl != "none",
+                    .None => root_style.filled,
+                },
+                stroked: match extract_attr(tag, "stroke") {
+                    .Some(sk) => sk != "none",
+                    .None => root_style.stroked,
+                },
+                stroke_width: parse_f32_attr(tag, "stroke-width", root_style.stroke_width),
+                cap: match extract_attr(tag, "stroke-linecap") {
+                    .Some(lc) => parse_cap(lc),
+                    .None => root_style.cap,
+                },
+                join: match extract_attr(tag, "stroke-linejoin") {
+                    .Some(lj) => parse_join(lj),
+                    .None => root_style.join,
+                },
+            }
+            if tag.starts_with("path") {
+                if extract_attr(tag, "d") is .Some(d) {
+                    parse_path_d(d, st, mut icon.primitives)
+                }
+            } else if tag.starts_with("rect") {
+                let rx = parse_f32_attr(tag, "x", 0.0)
+                let ry = parse_f32_attr(tag, "y", 0.0)
+                let rw = parse_f32_attr(tag, "width", 0.0)
+                let rh = parse_f32_attr(tag, "height", 0.0)
+                let rad = parse_f32_attr(tag, "rx", parse_f32_attr(tag, "ry", 0.0))
+                if rw > 0.0 && rh > 0.0 {
+                    icon.primitives.push(.Rect {
+                        rect: mosaic_core.Rect.new(rx, ry, rw, rh),
+                        radius: rad,
+                        filled: st.filled,
+                        stroked: st.stroked,
+                        stroke_width: st.stroke_width,
+                    })
+                }
+            } else if tag.starts_with("circle") {
+                let cx = parse_f32_attr(tag, "cx", 0.0)
+                let cy = parse_f32_attr(tag, "cy", 0.0)
+                let r = parse_f32_attr(tag, "r", 0.0)
+                if r > 0.0 {
+                    icon.primitives.push(.Ellipse {
+                        rect: mosaic_core.Rect.from_center_half(mosaic_core.Point.new(cx, cy), r, r),
+                        filled: st.filled,
+                        stroked: st.stroked,
+                        stroke_width: st.stroke_width,
+                    })
+                }
+            } else if tag.starts_with("ellipse") {
+                let cx = parse_f32_attr(tag, "cx", 0.0)
+                let cy = parse_f32_attr(tag, "cy", 0.0)
+                let rx = parse_f32_attr(tag, "rx", 0.0)
+                let ry = parse_f32_attr(tag, "ry", 0.0)
+                if rx > 0.0 && ry > 0.0 {
+                    icon.primitives.push(.Ellipse {
+                        rect: mosaic_core.Rect.from_center_half(mosaic_core.Point.new(cx, cy), rx, ry),
+                        filled: st.filled,
+                        stroked: st.stroked,
+                        stroke_width: st.stroke_width,
+                    })
+                }
+            } else if tag.starts_with("line") {
+                let x1 = parse_f32_attr(tag, "x1", 0.0)
+                let y1 = parse_f32_attr(tag, "y1", 0.0)
+                let x2 = parse_f32_attr(tag, "x2", 0.0)
+                let y2 = parse_f32_attr(tag, "y2", 0.0)
+                icon.primitives.push(.Polyline {
+                    points: [mosaic_core.Point.new(x1, y1), mosaic_core.Point.new(x2, y2)],
+                    closed: false,
+                    filled: false,
+                    stroked: true,
+                    stroke_width: st.stroke_width,
+                    cap: st.cap,
+                    join: st.join,
+                })
+            } else if tag.starts_with("polyline") || tag.starts_with("polygon") {
+                if extract_attr(tag, "points") is .Some(pstr) {
+                    let pts: Vec<mosaic_core.Point> = []
+                    let ppos: u64 = 0
+                    loop () {
+                        let (px, p1, ok1) = parse_svg_num(pstr, ppos)
+                        let (py, p2, ok2) = parse_svg_num(pstr, p1)
+                        if !ok1 || !ok2 { break }
+                        pts.push(mosaic_core.Point.new(px, py))
+                        ppos = p2
+                        continue()
+                    }
+                    if pts.len() >= 2 {
+                        icon.primitives.push(.Polyline {
+                            points: move pts,
+                            closed: tag.starts_with("polygon"),
+                            filled: st.filled,
+                            stroked: st.stroked,
+                            stroke_width: st.stroke_width,
+                            cap: st.cap,
+                            join: st.join,
+                        })
+                    }
+                }
+            }
+        }
+        continue()
+    }
+    icon
+}
+
+/// Paints the parsed `SvgIcon` scaled to fit `dst` and tinted with `color`.
+pub fn SvgIcon.paint(
+    icon: SvgIcon,
+    dst: mosaic_core.Rect,
+    color: mosaic_core.Color,
+    mut scene: mosaic_render.Scene,
+) {
+    let sx = dst.width / std.f32.max(icon.view_w, 1e-4)
+    let sy = dst.height / std.f32.max(icon.view_h, 1e-4)
+    let s = std.f32.min(sx, sy)
+    let ox = dst.x + (dst.width - icon.view_w * s) * 0.5 - icon.view_x * s
+    let oy = dst.y + (dst.height - icon.view_h * s) * 0.5 - icon.view_y * s
+    let center = dst.center()
+
+    for prim in icon.primitives {
+        match prim {
+            .Rect { rect, radius, filled, stroked, stroke_width } => {
+                let r = mosaic_core.Rect.new(ox + rect.x * s, oy + rect.y * s, rect.width * s, rect.height * s)
+                let strokes: Vec<Stroke> = []
+                if stroked { strokes.push(Stroke.solid(color, stroke_width * s)) }
+                scene.push_shape(Shape {
+                    rect: r,
+                    radii: CornerRadii.all(radius * s),
+                    fill: if filled { .Some(.Solid(color)) } else { .None },
+                    strokes: move strokes,
+                })
+            }
+            .Ellipse { rect, filled, stroked, stroke_width } => {
+                let r = mosaic_core.Rect.new(ox + rect.x * s, oy + rect.y * s, rect.width * s, rect.height * s)
+                let strokes: Vec<Stroke> = []
+                if stroked { strokes.push(Stroke.solid(color, stroke_width * s)) }
+                scene.push_shape(Shape {
+                    rect: r,
+                    geometry: .Ellipse {},
+                    fill: if filled { .Some(.Solid(color)) } else { .None },
+                    strokes: move strokes,
+                })
+            }
+            .Polyline { points, closed, filled, stroked, stroke_width, cap, join } => {
+                let local_pts: Vec<mosaic_core.Point> = Vec.with_capacity(points.len())
+                for pt in points {
+                    local_pts.push(mosaic_core.Point.new(ox + pt.x * s - center.x, oy + pt.y * s - center.y))
+                }
+                let strokes: Vec<Stroke> = []
+                if stroked || !filled {
+                    strokes.push(Stroke.solid(color, stroke_width * s))
+                }
+                scene.push_shape(Shape {
+                    rect: dst,
+                    geometry: .Path {
+                        points: move local_pts,
+                        closed,
+                        cap,
+                        join,
+                        miter_limit: 4.0,
+                    },
+                    fill: if filled && closed { .Some(.Solid(color)) } else { .None },
+                    strokes: move strokes,
+                })
+            }
+        }
+    }
+}

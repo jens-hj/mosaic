@@ -237,8 +237,103 @@ pub struct Shadow {
     pub spread: f32 = 0.0
 }
 
+/// Custom WGSL expression + up to 4 `vec4<f32>` uniform slots (mirrors Rust Mosaic's `FieldProgram`).
+@derive(Eq)
+pub struct FieldProgram {
+    pub code: str
+    pub uniforms: [[f32; 4]; 4] = [
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ]
+}
+
+pub fn FieldProgram.new(code: str) -> FieldProgram {
+    FieldProgram { code: code.clone() }
+}
+
+/// Composable WGSL quadrature sampling kernel (mirrors Rust Mosaic's `mosaic_render::Sampling`).
+@derive(Eq)
+pub struct SamplingBinding {
+    pub name: str
+    pub expr: str
+}
+
+@derive(Eq)
+pub struct SamplingKernel {
+    pub wavelengths: u8 = 1
+    pub taps: u8 = 1
+    pub aperture_when: str = "true"
+    pub response: str = "vec3<f32>(1.0)"
+    pub contour: str = "0.0"
+    pub bindings: Vec<SamplingBinding> = []
+    pub offset: str = "vec2<f32>(0.0)"
+    pub transmission: str = "1.0"
+    pub weight: str = "1.0"
+    pub attenuation: str = "1.0"
+    pub reach: u16 = 48
+}
+
+pub fn SamplingKernel.new(reach: u16) -> SamplingKernel {
+    SamplingKernel { reach }
+}
+
+pub fn SamplingKernel.spectrum(move k: SamplingKernel, count: u8, response: str) -> SamplingKernel {
+    SamplingKernel { wavelengths: count, response: response.clone(), ..k }
+}
+
+pub fn SamplingKernel.aperture(move k: SamplingKernel, taps: u8, weight: str) -> SamplingKernel {
+    SamplingKernel { taps, weight: weight.clone(), ..k }
+}
+
+pub fn SamplingKernel.aperture_when(move k: SamplingKernel, cond: str) -> SamplingKernel {
+    SamplingKernel { aperture_when: cond.clone(), ..k }
+}
+
+pub fn SamplingKernel.bind(move k: SamplingKernel, name: str, expr: str) -> SamplingKernel {
+    let next = k.bindings.clone()
+    next.push(SamplingBinding { name: name.clone(), expr: expr.clone() })
+    SamplingKernel { bindings: move next, ..k }
+}
+
+pub fn SamplingKernel.contour(move k: SamplingKernel, inset: str) -> SamplingKernel {
+    SamplingKernel { contour: inset.clone(), ..k }
+}
+
+pub fn SamplingKernel.offset(move k: SamplingKernel, expr: str) -> SamplingKernel {
+    SamplingKernel { offset: expr.clone(), ..k }
+}
+
+pub fn SamplingKernel.transmission(move k: SamplingKernel, expr: str) -> SamplingKernel {
+    SamplingKernel { transmission: expr.clone(), ..k }
+}
+
+pub fn SamplingKernel.attenuation(move k: SamplingKernel, expr: str) -> SamplingKernel {
+    SamplingKernel { attenuation: expr.clone(), ..k }
+}
+
+/// Three-channel RGB chromatic aberration along a WGSL `direction` expression.
+pub fn SamplingKernel.aberration(reach: u16, direction: str) -> SamplingKernel {
+    SamplingKernel.new(reach)
+        .spectrum(3, "vec3<f32>(f32(i == 2), f32(i == 1), f32(i == 0))")
+        .bind("direction", direction)
+        .offset("direction * ((nm - 550.0) / 100.0)")
+}
+
+/// Validates that a WGSL expression does not contain block/statement/comment delimiters.
+pub fn is_safe_wgsl_expr(expr: str) -> bool {
+    if expr.trim().is_empty() {
+        return false
+    }
+    if expr.contains(";") || expr.contains("{") || expr.contains("}") || expr.contains("@") || expr.contains("#") || expr.contains("//") {
+        return false
+    }
+    true
+}
+
 /// Refractive bezel surface cross-section profile (codes match `backdrop.wgsl`).
-@derive(Copy, Eq)
+@derive(Eq)
 pub enum SurfaceProfile {
     Convex
     Concave
@@ -249,6 +344,8 @@ pub enum SurfaceProfile {
     CoveLens
     /// Custom quartic polynomial dome curve (`1 - (1-x)^4`).
     SmoothDome
+    /// Arbitrary user WGSL height curve `h(x)` compiled dynamically into the LRU pipeline cache.
+    Program(FieldProgram)
 }
 
 pub fn SurfaceProfile.code(p: SurfaceProfile) -> f32 {
@@ -260,6 +357,7 @@ pub fn SurfaceProfile.code(p: SurfaceProfile) -> f32 {
         .Cove => 5.0,
         .CoveLens => 6.0,
         .SmoothDome => 7.0,
+        .Program(_) => 8.0,
     }
 }
 
@@ -351,7 +449,7 @@ pub fn Shape.arc(
 }
 
 /// Physical Snell-law bezel refraction and chromatic dispersion parameters.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct Refraction {
     pub profile: SurfaceProfile = .Dome
     pub bezel: f32 = 20.0
@@ -366,6 +464,7 @@ pub enum DisplacementKind {
     None
     Inward
     Outward
+    Custom
 }
 
 pub fn DisplacementKind.code(k: DisplacementKind) -> f32 {
@@ -373,20 +472,22 @@ pub fn DisplacementKind.code(k: DisplacementKind) -> f32 {
         .None => 0.0,
         .Inward => 1.0,
         .Outward => 2.0,
+        .Custom => 3.0,
     }
 }
 
 /// Procedural displacement parameters for Liquid Glass rim warping.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct Displacement {
     pub kind: DisplacementKind = .Inward
     pub amplitude: f32 = 18.0
     pub width: f32 = 24.0
     pub power: f32 = 2.6
+    pub custom_program: Option<FieldProgram> = .None
 }
 
 /// Specialized optical sampling kernel evaluated inside `backdrop.wgsl` (`sampling.wgsl`).
-@derive(Copy, Eq)
+@derive(Eq)
 pub enum OpticalKernel {
     None
     /// 3-channel tangent chromatic aberration (`Sampling::aberration`, strength in logical px).
@@ -395,6 +496,8 @@ pub enum OpticalKernel {
     LiquidContour(f32)
     /// 11-wavelength x 19-tap foreground refraction & chromatic dispersion kernel.
     LiquidAdjacent(f32)
+    /// Arbitrary user `SamplingKernel` dynamically compiled and cached on the GPU.
+    Custom { kernel: SamplingKernel, strength: f32 }
 }
 
 /// Offscreen backdrop filter pass: Gaussian frosted blur + scale/translate +
@@ -482,11 +585,38 @@ pub struct ImageDraw {
     pub rotation: f32 = 0.0
 }
 
-/// Offscreen isolation group composited back onto its parent at `opacity`.
+/// Channel used to extract mask coverage from a `MaskSpec`.
 @derive(Copy, Eq)
+pub enum MaskMode {
+    Alpha
+    Luminance
+}
+
+/// How successive masks combine on a masked layer.
+@derive(Copy, Eq)
+pub enum MaskComposite {
+    Add
+    Subtract
+    Intersect
+}
+
+/// One paint mask applied to an isolated layer (`analytic_layer.wgsl` / `mask_paint.wgsl`).
+@derive(Eq)
+pub struct MaskSpec {
+    pub paint: Paint
+    pub bounds: mosaic_core.Rect
+    pub mode: MaskMode = .Alpha
+    pub composite: MaskComposite = .Add
+    pub opacity: f32 = 1.0
+    pub inverted: bool = false
+}
+
+/// Offscreen isolation group composited back onto its parent at `opacity` with optional masks.
+@derive(Eq)
 pub struct LayerDesc {
     pub opacity: f32 = 1.0
     pub bounds: Option<mosaic_core.Rect> = .None
+    pub mask: Option<MaskSpec> = .None
 }
 
 /// Retained draw command in painter order.
@@ -553,8 +683,8 @@ pub fn Scene.pop_clip(mut s: Scene) {
     s.commands.push(.PopClip)
 }
 
-pub fn Scene.push_layer(mut s: Scene, layer: LayerDesc) {
-    s.commands.push(.PushLayer(layer))
+pub fn Scene.push_layer(mut s: Scene, move layer: LayerDesc) {
+    s.commands.push(.PushLayer(move layer))
 }
 
 pub fn Scene.pop_layer(mut s: Scene) {

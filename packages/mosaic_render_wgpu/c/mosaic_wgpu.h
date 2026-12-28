@@ -82,7 +82,22 @@ typedef struct MosaicTextureUploadHeaderGpu {
 typedef struct MosaicLayerCompositeGpu {
     float opacity_min[4];
     float max_origin[4];
+    float outline_bounds[4];
+    float outline_radii[4];
+    float outline_exps[4];
+    float outline_rotation[4];
+    float mask_bounds[4];
+    float mask_params[4];
+    float mask_color[4];
 } MosaicLayerCompositeGpu;
+
+typedef struct MosaicFrameTimings {
+    uint64_t encode_us;
+    uint32_t shape_count;
+    uint32_t glyph_count;
+    uint32_t backdrop_count;
+    uint32_t batch_count;
+} MosaicFrameTimings;
 
 typedef struct MosaicPaintLayerGpu {
     uint32_t kind;
@@ -190,6 +205,7 @@ uint64_t mosaic_wgpu_create_for_surface(
     const char *backdrop_contour_wgsl,
     const char *backdrop_adjacent_wgsl,
     const char *layer_wgsl,
+    const char *analytic_layer_wgsl,
     const char *blit_wgsl
 );
 
@@ -206,11 +222,15 @@ uint64_t mosaic_wgpu_create_from_device(
     const char *backdrop_contour_wgsl,
     const char *backdrop_adjacent_wgsl,
     const char *layer_wgsl,
+    const char *analytic_layer_wgsl,
     const char *blit_wgsl
 );
 
 void mosaic_wgpu_destroy(uint64_t handle);
 void mosaic_wgpu_resize(uint64_t handle, uint32_t phys_width, uint32_t phys_height);
+/* Compiles (or returns cached LRU slot for) a custom WGSL backdrop shader; returns 10+slot or 0 on error. */
+uint32_t mosaic_wgpu_compile_backdrop(uint64_t handle, uint64_t key_hash, const char *wgsl);
+void mosaic_wgpu_last_timings(uint64_t handle, MosaicFrameTimings *out);
 
 int32_t mosaic_wgpu_render_surface(
     uint64_t handle,

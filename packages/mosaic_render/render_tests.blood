@@ -1,0 +1,44 @@
+/// Unit tests for `mosaic_render` SVG parser/tessellator, dynamic `SamplingKernel`, and `MaskSpec`.
+namespace mosaic_render
+
+const MOON_SVG: str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.4 15.2A8.5 8.5 0 0 1 8.8 3.6 8.5 8.5 0 1 0 20.4 15.2Z"/></svg>"#
+
+const TODAY_SVG: str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="4"/><path d="M8 8h8M8 12h5M8 16h7"/></svg>"#
+
+const SEARCH_SVG: str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg>"#
+
+test "svg parser tessellates arcs, rects, circles, and multi-subpath commands cleanly" {
+    let moon = SvgIcon.parse(MOON_SVG)
+    assert moon.view_w == 24.0 && moon.view_h == 24.0
+    assert moon.primitives.len() == 1
+    if moon.primitives[0] is .Polyline { points, closed, .. } {
+        assert closed
+        assert points.len() >= 10
+    } else {
+        assert false
+    }
+
+    let today = SvgIcon.parse(TODAY_SVG)
+    // 1 rect + 3 horizontal line subpaths = 4 primitives.
+    assert today.primitives.len() == 4
+
+    let search = SvgIcon.parse(SEARCH_SVG)
+    // 1 circle + 1 handle line = 2 primitives.
+    assert search.primitives.len() == 2
+
+    let scene = Scene.new(mosaic_core.COLOR_BLACK)
+    moon.paint(mosaic_core.Rect.new(10.0, 10.0, 24.0, 24.0), mosaic_core.COLOR_WHITE, mut scene)
+    today.paint(mosaic_core.Rect.new(40.0, 10.0, 24.0, 24.0), mosaic_core.COLOR_WHITE, mut scene)
+    search.paint(mosaic_core.Rect.new(70.0, 10.0, 24.0, 24.0), mosaic_core.COLOR_WHITE, mut scene)
+    assert scene.commands.len() == 7
+}
+
+test "sampling kernel fluent builder and WGSL safety validator" {
+    let k = SamplingKernel.aberration(48, "side * strength")
+    assert k.wavelengths == 3
+    assert k.reach == 48
+    assert k.bindings.len() == 1
+    assert is_safe_wgsl_expr(k.offset)
+    assert !is_safe_wgsl_expr("foo(); bar")
+    assert !is_safe_wgsl_expr("a // comment")
+}

@@ -243,3 +243,68 @@ test "scene flattener handles ellipse/arc, polyline paths, mesh/angular/stack gr
     assert flat.backdrops.len() == 1
     assert std.f32.abs(flat.backdrops[0].displacement[1] - 0.9) < 1e-4
 }
+
+test "dynamic WGSL synthesis, analytic mask layer, and dynamic backdrop requests" {
+    let al = analytic_layer_shader_source()
+    assert al.contains("@group(2) @binding(0)")
+    assert al.contains("fn analytic_coverage")
+    assert !al.contains("PAINT_GROUP")
+
+    let custom_kernel = mosaic_render.SamplingKernel.aberration(48, "side * strength")
+    let custom_surf = mosaic_render.FieldProgram.new("1.0 - x * x")
+    let custom_disp = mosaic_render.FieldProgram.new("-p.normal * 0.5")
+
+    let synth = synthesize_backdrop_wgsl(.Some(custom_disp.clone()), .Some(custom_surf.clone()), .Some(custom_kernel.clone()))
+    assert synth is .Some(_)
+    if synth is .Some(wgsl) {
+        assert wgsl.contains("return (-p.normal * 0.5);")
+        assert wgsl.contains("return (1.0 - x * x);")
+        assert wgsl.contains("for (var i=0; i<3; i++)")
+        assert !wgsl.contains("SAMPLING_FIELD")
+    }
+
+    // Unsafe WGSL injection must be rejected cleanly.
+    let bad = mosaic_render.FieldProgram.new("0.0; fn hack() {}")
+    assert synthesize_backdrop_wgsl(.Some(bad), .None, .None) is .None
+
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    scene.push_layer(mosaic_render.LayerDesc {
+        opacity: 0.85,
+        bounds: .Some(mosaic_core.Rect.new(0.0, 0.0, 200.0, 200.0)),
+        mask: .Some(mosaic_render.MaskSpec {
+            paint: .LinearGradient {
+                from: mosaic_core.Point.new(0.0, 0.0),
+                to: mosaic_core.Point.new(200.0, 0.0),
+                stops: [
+                    mosaic_render.ColorStop.new(0.0, mosaic_core.COLOR_WHITE),
+                    mosaic_render.ColorStop.new(1.0, mosaic_core.COLOR_TRANSPARENT),
+                ],
+            },
+            bounds: mosaic_core.Rect.new(0.0, 0.0, 200.0, 200.0),
+            mode: .Luminance,
+            inverted: true,
+            opacity: 0.9,
+        }),
+    })
+    scene.pop_layer()
+
+    scene.push_backdrop(mosaic_render.BackdropFilter {
+        rect: mosaic_core.Rect.new(20.0, 20.0, 160.0, 80.0),
+        refraction: .Some(mosaic_render.Refraction {
+            profile: .Program(custom_surf),
+            bezel: 18.0,
+            thickness: 14.0,
+            index: 1.48,
+        }),
+        optical_kernel: .Custom { kernel: custom_kernel, strength: 1.5 },
+    })
+
+    let flat = FlattenedScene.new()
+    flat.flatten(scene)
+    assert flat.layers.len() == 1
+    assert flat.layers[0].mask_params[3] > 200.0
+    assert flat.layers[0].mask_params[1] == 3.0 // Luminance (1) + inverted (2)
+    assert flat.dynamic_backdrops.len() == 1
+    assert flat.dynamic_backdrops[0].backdrop_idx == 0
+    assert flat.dynamic_backdrops[0].key_hash != 0
+}

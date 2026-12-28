@@ -9,6 +9,17 @@ pub enum RenderError {
     FrameFailed
 }
 
+/// CPU/GPU frame encoding metrics captured on each rendered frame.
+@repr(C)
+@derive(Copy, Eq)
+pub struct FrameTimings {
+    pub encode_us: u64 = 0
+    pub shape_count: u32 = 0
+    pub glyph_count: u32 = 0
+    pub backdrop_count: u32 = 0
+    pub batch_count: u32 = 0
+}
+
 pub extern service WgpuSys {
     fn create_for_surface(
         surface: mosaic_platform.SurfaceHandle,
@@ -23,6 +34,7 @@ pub extern service WgpuSys {
         backdrop_contour_wgsl: std.ffi.CStr,
         backdrop_adjacent_wgsl: std.ffi.CStr,
         layer_wgsl: std.ffi.CStr,
+        analytic_layer_wgsl: std.ffi.CStr,
         blit_wgsl: std.ffi.CStr,
     ) -> u64 = "mosaic_wgpu_create_for_surface"
 
@@ -39,11 +51,14 @@ pub extern service WgpuSys {
         backdrop_contour_wgsl: std.ffi.CStr,
         backdrop_adjacent_wgsl: std.ffi.CStr,
         layer_wgsl: std.ffi.CStr,
+        analytic_layer_wgsl: std.ffi.CStr,
         blit_wgsl: std.ffi.CStr,
     ) -> u64 = "mosaic_wgpu_create_from_device"
 
     fn destroy(handle: u64) = "mosaic_wgpu_destroy"
     fn resize(handle: u64, phys_w: u32, phys_h: u32) = "mosaic_wgpu_resize"
+    fn compile_backdrop(handle: u64, key_hash: u64, wgsl: std.ffi.CStr) -> u32 = "mosaic_wgpu_compile_backdrop"
+    fn last_timings(handle: u64, mut out: FrameTimings) = "mosaic_wgpu_last_timings"
 
     fn render_surface(
         handle: u64,
@@ -129,6 +144,7 @@ pub extern service WgpuSys {
 pub linear struct WgpuRenderer {
     priv raw: u64
     priv scratch: FlattenedScene
+    priv dynamic_cache: Map<u64, u32>
 }
 
 pub fn WgpuRenderer.for_surface(
@@ -164,6 +180,9 @@ pub fn WgpuRenderer.for_surface(
         let s_layer = try { std.ffi.CStr.from_str(layer_shader_source())? } catch {
             std.Malformed { .. } => fail .InvalidShaderSource
         }
+        let s_analytic = try { std.ffi.CStr.from_str(analytic_layer_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
         let s_blit = try { std.ffi.CStr.from_str(blit_shader_source())? } catch {
             std.Malformed { .. } => fail .InvalidShaderSource
         }
@@ -180,13 +199,14 @@ pub fn WgpuRenderer.for_surface(
             s_contour,
             s_adjacent,
             s_layer,
+            s_analytic,
             s_blit,
         )
     }
     if raw == 0 {
         fail .InitFailed
     }
-    WgpuRenderer { raw, scratch: FlattenedScene.new() }
+    WgpuRenderer { raw, scratch: FlattenedScene.new(), dynamic_cache: Map.new() }
 }
 
 /// Embeddable renderer constructor sharing an external `WGPUDevice` + `WGPUQueue`.
@@ -223,6 +243,9 @@ pub fn WgpuRenderer.from_device(
         let s_layer = try { std.ffi.CStr.from_str(layer_shader_source())? } catch {
             std.Malformed { .. } => fail .InvalidShaderSource
         }
+        let s_analytic = try { std.ffi.CStr.from_str(analytic_layer_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
         let s_blit = try { std.ffi.CStr.from_str(blit_shader_source())? } catch {
             std.Malformed { .. } => fail .InvalidShaderSource
         }
@@ -239,17 +262,48 @@ pub fn WgpuRenderer.from_device(
             s_contour,
             s_adjacent,
             s_layer,
+            s_analytic,
             s_blit,
         )
     }
     if raw == 0 {
         fail .InitFailed
     }
-    WgpuRenderer { raw, scratch: FlattenedScene.new() }
+    WgpuRenderer { raw, scratch: FlattenedScene.new(), dynamic_cache: Map.new() }
 }
 
 pub fn WgpuRenderer.resize(r: WgpuRenderer, phys_w: u32, phys_h: u32) needs { WgpuSys } {
     WgpuSys.resize(r.raw, phys_w, phys_h)
+}
+
+/// Returns CPU/GPU encoding timings from the most recently rendered frame.
+pub fn WgpuRenderer.last_timings(r: WgpuRenderer) -> FrameTimings needs { WgpuSys } {
+    let out = FrameTimings {}
+    WgpuSys.last_timings(r.raw, mut out)
+    out
+}
+
+priv fn WgpuRenderer.resolve_dynamic_backdrops(mut r: WgpuRenderer) needs { WgpuSys } {
+    for req in r.scratch.dynamic_backdrops {
+        let slot = match r.dynamic_cache.lookup(req.key_hash) {
+            .Some(s) => s,
+            .None => {
+                let compiled = provide { std.mem.Arena } {
+                    match try std.ffi.CStr.from_str(req.wgsl) {
+                        .Ok(cstr) => WgpuSys.compile_backdrop(r.raw, req.key_hash, cstr),
+                        .Err(_) => 0u32,
+                    }
+                }
+                if compiled >= 10 {
+                    r.dynamic_cache.insert(req.key_hash, compiled)
+                }
+                compiled
+            }
+        }
+        if slot >= 10 && req.backdrop_idx < r.scratch.backdrops.len() {
+            r.scratch.backdrops[req.backdrop_idx].displacement[2] = slot.to_f32()
+        }
+    }
 }
 
 pub fn WgpuRenderer.render_surface(
@@ -259,6 +313,7 @@ pub fn WgpuRenderer.render_surface(
     scale: f32,
 ) -> bool needs { WgpuSys } {
     r.scratch.flatten(scene)
+    r.resolve_dynamic_backdrops()
     let (load_clear, clear) = match scene.load {
         .Clear(c) => (1u32, c),
         .Load => (0u32, mosaic_core.COLOR_TRANSPARENT),
@@ -313,6 +368,7 @@ pub fn WgpuRenderer.encode_into(
     scale: f32,
 ) -> bool needs { WgpuSys } {
     r.scratch.flatten(scene)
+    r.resolve_dynamic_backdrops()
     let (load_clear, clear) = match scene.load {
         .Clear(c) => (1u32, c),
         .Load => (0u32, mosaic_core.COLOR_TRANSPARENT),
@@ -361,6 +417,6 @@ pub fn WgpuRenderer.encode_into(
 }
 
 pub fn WgpuRenderer.close(move r: WgpuRenderer) needs { WgpuSys } {
-    let WgpuRenderer { raw, scratch: _ } = r
+    let WgpuRenderer { raw, scratch: _, dynamic_cache: _ } = r
     WgpuSys.destroy(raw)
 }
