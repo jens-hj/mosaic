@@ -1,24 +1,30 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# Run all workspace unit tests (fast incremental inner loop)
+# Run all workspace unit tests across every package
 test:
     blood test
 
 # Typecheck and lint the entire workspace
 check:
-    blood check
+    blood check --all-errors
     blood lint
 
-# Run the Phase 1 SDF + Liquid Glass interactive demo
+# Run the Liquid Glass Optics Playground demo
 run *ARGS:
     blood run glass_demo.main -- {{ARGS}}
 
-# Build native binary for the interactive demo
+# Run the 100,000-message VirtualList Chat demo
+run-chat *ARGS:
+    blood run chat_demo.main -- {{ARGS}}
+
+# Build all native binaries (demos + .mosaic DSL compiler)
 build:
     mkdir -p build
     blood build glass_demo.main -o build/glass_demo
+    blood build chat_demo.main -o build/chat_demo
+    blood build mosaic_compile.main -o build/mosaic_compile
 
-# Build pure-Blood core for WebAssembly
+# Build WebAssembly (`wasm32-unknown-unknown`) module for browser host
 build-wasm:
     mkdir -p build
-    blood build --target wasm32-unknown --emit cdylib -o build/mosaic_core.wasm packages/mosaic_core
+    BLOOD_CC="${MOSAIC_WASM_CC:-clang}" blood build packages/mosaic_web --target wasm32-unknown-unknown --emit cdylib -o build/mosaic_web.wasm

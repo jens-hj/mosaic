@@ -182,6 +182,7 @@
 
             shellHook = ''
               export BLOOD_CC="${pkgs.clang}/bin/clang"
+              export MOSAIC_WASM_CC="${pkgs.clang.cc}/bin/clang"
               export BLOOD_WASM_LD="${pkgs.lld}/bin/wasm-ld"
               export WGPU_NATIVE_DIR="${wgpuNative}"
               export SDL3_DIR="${pkgs.sdl3}"

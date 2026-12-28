@@ -1,0 +1,195 @@
+/// Pure-Blood WebAssembly (`wasm32-unknown-unknown`) exports for Mosaic's browser WebGPU host.
+///
+/// Packs painted `mosaic_render.Scene` shapes and Liquid Glass backdrops into a flat
+/// `f32` command stream (12 floats per command: kind, x, y, w, h, r, g, b, a, radius, blur, bezel)
+/// so `web/mosaic_web.js` can upload them straight into WebGPU uniform/storage buffers
+/// running the shared Mosaic WGSL shaders.
+namespace mosaic_web
+
+const FLOATS_PER_CMD: u64 = 12
+
+priv fn emit_scene_stream(scene: mosaic_render.Scene, mut out: [f32]) -> u32 {
+    let cap = out.len() / FLOATS_PER_CMD
+    let count: u64 = 0
+    for cmd in scene.commands {
+        if count >= cap {
+            break
+        }
+        match cmd {
+            .Shape(sh) => {
+                let col = match sh.fill {
+                    .Some(.Solid(c)) => c,
+                    .Some(.LinearGradient { from: _, to: _, stops, space: _, extend: _ }) => {
+                        if !stops.is_empty() { stops[0].color } else { mosaic_core.COLOR_WHITE }
+                    }
+                    _ => mosaic_core.COLOR_TRANSPARENT,
+                }
+                if col.a > 0.001 {
+                    let base = count * FLOATS_PER_CMD
+                    out[base + 0] = 0.0
+                    out[base + 1] = sh.rect.x
+                    out[base + 2] = sh.rect.y
+                    out[base + 3] = sh.rect.width
+                    out[base + 4] = sh.rect.height
+                    out[base + 5] = col.r
+                    out[base + 6] = col.g
+                    out[base + 7] = col.b
+                    out[base + 8] = col.a
+                    out[base + 9] = sh.radii.tl
+                    out[base + 10] = 0.0
+                    out[base + 11] = 0.0
+                    count = count + 1
+                }
+            }
+            .Backdrop(bd) => {
+                let tint = bd.tint ?? mosaic_core.Color.rgba(1.0, 1.0, 1.0, 0.08)
+                let bezel = match bd.refraction {
+                    .Some(r) => r.bezel,
+                    .None => 0.0,
+                }
+                let base = count * FLOATS_PER_CMD
+                out[base + 0] = 1.0
+                out[base + 1] = bd.rect.x
+                out[base + 2] = bd.rect.y
+                out[base + 3] = bd.rect.width
+                out[base + 4] = bd.rect.height
+                out[base + 5] = tint.r
+                out[base + 6] = tint.g
+                out[base + 7] = tint.b
+                out[base + 8] = tint.a
+                out[base + 9] = bd.radii.tl
+                out[base + 10] = bd.blur_sigma
+                out[base + 11] = bezel
+                count = count + 1
+            }
+            _ => {}
+        }
+    }
+    count.to_u32()
+}
+
+/// Core demo scene builder shared by native unit tests and the WASM export.
+pub fn render_demo_frame(
+    width: f32,
+    height: f32,
+    pointer_x: f32,
+    pointer_y: f32,
+    time_s: f32,
+    dark_mode: bool,
+    mut out: [f32],
+) -> u32 {
+    let theme = if dark_mode { mosaic_core.Theme.dark() } else { mosaic_core.Theme.light() }
+    let pal = theme.palette
+    let ui = mosaic_widgets.UiTree.new()
+    let root = ui.container(mosaic_layout.Style {
+        direction: .Stack,
+        padding: mosaic_core.Edges.all(24.0),
+    })
+
+    let grid = ui.container(mosaic_layout.Style {
+        direction: .Grid,
+        grid_cols: [.Fr(1.0), .Fr(1.0), .Fr(1.0)],
+        grid_rows: [.Fr(1.0), .Fr(1.0)],
+        gap: 18.0,
+    })
+    let colors = [pal.accent, pal.accent_secondary, pal.success, pal.warning, pal.danger, pal.info]
+    let cards: Vec<mosaic_widgets.ElementId> = []
+    for i in 0..6 {
+        let card = ui.add_element(
+            mosaic_layout.Style {},
+            mosaic_widgets.Visual.card(.Solid(colors[i].with_alpha(0.85)), 24.0),
+            mosaic_widgets.INTERACTION_NONE,
+        )
+        cards.push(card)
+    }
+    ui.set_children(grid, move cards)
+
+    let lx = std.f32.clamp(pointer_x - 160.0, 16.0, std.f32.max(width - 336.0, 16.0))
+    let ly = std.f32.clamp(pointer_y - 100.0 + std.f32.sin(time_s * 2.0) * 6.0, 16.0, std.f32.max(height - 216.0, 16.0))
+    let glass = ui.add_element(
+        mosaic_layout.Style {
+            width: .Px(320.0),
+            height: .Px(200.0),
+            inset_x: .Some(lx),
+            inset_y: .Some(ly),
+        },
+        mosaic_widgets.Visual {
+            radii: mosaic_render.CornerRadii.all(42.0),
+            backdrop: .Some(mosaic_render.BackdropFilter {
+                rect: mosaic_core.RECT_ZERO,
+                blur_sigma: 2.0,
+                refraction: .Some(mosaic_render.Refraction {
+                    profile: .Dome,
+                    bezel: 42.0,
+                    thickness: 64.0,
+                    index: 1.54,
+                    dispersion: 0.65,
+                }),
+                tint: .Some(pal.glass_tint),
+            }),
+        },
+        mosaic_widgets.INTERACTION_POINTER,
+    )
+
+    ui.set_children(root, [grid, glass])
+    ui.compute_layout(root, mosaic_core.Size.new(width, height))
+
+    let scene = mosaic_render.Scene.new(pal.base)
+    ui.paint(root, mut scene)
+    emit_scene_stream(scene, mut out)
+}
+
+/// Evaluates live `.mosaic` DSL UTF-8 bytes and writes flattened draw commands into `out`.
+pub fn eval_dsl_frame(src_bytes: [u8], width: f32, height: f32, mut out: [f32]) -> u32 {
+    let src = (try std.text.from_utf8_slice(src_bytes)).ok() ?? ""
+    if src.is_empty() {
+        return 0
+    }
+    let doc = (try mosaic_syntax.parse(src)).ok()
+    let .Some(parsed) = doc else { return 0 }
+    let ui = mosaic_widgets.UiTree.new()
+    let root = mosaic_syntax.eval_into_ui(parsed, mosaic_syntax.EvalEnv.new(), mut ui)
+    ui.compute_layout(root, mosaic_core.Size.new(width, height))
+    let scene = mosaic_render.Scene.new(mosaic_core.Theme.dark().palette.base)
+    ui.paint(root, mut scene)
+    emit_scene_stream(scene, mut out)
+}
+
+@export("mosaic_web_version")
+pub fn mosaic_web_version() -> u32 {
+    1
+}
+
+@export("mosaic_web_render_demo")
+pub fn mosaic_web_render_demo(
+    width: f32,
+    height: f32,
+    pointer_x: f32,
+    pointer_y: f32,
+    time_s: f32,
+    dark_mode: i32,
+    mut out: [f32],
+) -> u32 {
+    render_demo_frame(width, height, pointer_x, pointer_y, time_s, dark_mode != 0, mut out)
+}
+
+@export("mosaic_web_eval_dsl")
+pub fn mosaic_web_eval_dsl(src: [u8], width: f32, height: f32, mut out: [f32]) -> u32 {
+    eval_dsl_frame(src, width, height, mut out)
+}
+
+test "wasm host emits grid cards and liquid glass backdrop commands" {
+    let buf: Vec<f32> = Vec.filled(12 * 32, 0.0)
+    let n = render_demo_frame(960.0, 600.0, 480.0, 300.0, 1.0, true, mut buf.items.slice_mut(0, 12 * 32))
+    assert n == 7
+    // First 6 commands are shape cards (kind == 0), 7th is Liquid Glass backdrop (kind == 1).
+    assert buf[0] == 0.0
+    assert buf[6 * 12] == 1.0
+    assert buf[6 * 12 + 11] == 42.0
+
+    let dsl = std.bytes.of_str("row pad: 10 gap: 8 { el w: 120px h: 60px bg: #38bdf8 radius: 12 }")
+    let dn = eval_dsl_frame(dsl.view_of(), 640.0, 480.0, mut buf.items.slice_mut(0, 12 * 32))
+    assert dn == 1
+    assert buf[3] == 120.0
+    assert buf[4] == 60.0
+}
