@@ -1,6 +1,6 @@
-# Mosaic Blood
+# Mosaic
 
-Rewriting the **Mosaic** GPU-accelerated, reactive, multi-platform GUI framework in [Blood](https://github.com/anomalyco/blood) (`anomalyco/blood`).
+GPU-accelerated, reactive, multi-platform GUI framework written in [Blood](https://github.com/anomalyco/blood) (`anomalyco/blood`).
 
 ## Development Environment
 

@@ -1,8 +1,8 @@
-# Mosaic Blood — Agent Guide
+# Mosaic — Agent Guide
 
 ## Mission
 
-Port and re-architect the **Mosaic** GPU-accelerated, reactive, multi-platform GUI framework into **Blood** (`anomalyco/blood`).
+Build **Mosaic**, a GPU-accelerated, reactive, multi-platform GUI framework in **Blood** (`anomalyco/blood`).
 
 ## Essential References
 

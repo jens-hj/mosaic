@@ -1,5 +1,5 @@
 {
-  description = "Mosaic Blood — GPU-accelerated reactive GUI framework in Blood";
+  description = "Mosaic — GPU-accelerated reactive GUI framework in Blood";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
