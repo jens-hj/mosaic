@@ -1,0 +1,83 @@
+/// Unit tests for `mosaic_layout` flex, stack, and incremental skip behavior.
+namespace mosaic_layout
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "row flex distributes fill and fractional weights with gap and padding" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style {
+        direction: .Row,
+        padding: mosaic_core.Edges.all(10.0),
+        gap: 10.0,
+    })
+    let sidebar = t.add_node(Style { width: .Px(100.0), height: .Fill })
+    let a = t.add_node(Style { width: .Fr(1.0), height: .Fill })
+    let b = t.add_node(Style { width: .Fr(2.0), height: .Fill })
+    t.set_children(root, [sidebar, a, b])
+
+    t.compute_layout(root, mosaic_core.Size.new(440.0, 200.0))
+    // Inner width = 420. Minus 100px sidebar and 2*10px gaps = 300px split 1:2 -> 100 and 200.
+    let rs = t.layout_rect(sidebar)
+    let ra = t.layout_rect(a)
+    let rb = t.layout_rect(b)
+    assert approx(rs.x, 10.0, 1e-4)
+    assert approx(rs.width, 100.0, 1e-4)
+    assert approx(rs.height, 180.0, 1e-4)
+    assert approx(ra.x, 120.0, 1e-4)
+    assert approx(ra.width, 100.0, 1e-4)
+    assert approx(rb.x, 230.0, 1e-4)
+    assert approx(rb.width, 200.0, 1e-4)
+}
+
+test "incremental relayout skips clean sibling subtrees" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style { direction: .Row, gap: 8.0 })
+    let left = t.add_node(Style { direction: .Col, width: .Px(200.0), height: .Fill })
+    let left_child = t.add_node(Style { width: .Fill, height: .Px(40.0) })
+    t.append_child(left, left_child)
+
+    let right = t.add_node(Style { direction: .Col, width: .Fill, height: .Fill })
+    let right_child = t.add_node(Style { width: .Fill, height: .Px(40.0) })
+    t.append_child(right, right_child)
+    t.set_children(root, [left, right])
+
+    t.compute_layout(root, mosaic_core.Size.new(800.0, 600.0))
+    assert t.stats().computed_nodes == 5
+    assert t.stats().skipped_subtrees == 0
+
+    // No-op second pass skips the entire root.
+    t.compute_layout(root, mosaic_core.Size.new(800.0, 600.0))
+    assert t.stats().computed_nodes == 0
+    assert t.stats().skipped_subtrees == 1
+
+    // Mutate only right_child -> left subtree must be skipped!
+    t.set_style(right_child, Style { width: .Fill, height: .Px(80.0) })
+    t.compute_layout(root, mosaic_core.Size.new(800.0, 600.0))
+    assert t.stats().skipped_subtrees == 1
+    assert t.stats().computed_nodes == 3
+    assert approx(t.layout_rect(right_child).height, 80.0, 1e-4)
+}
+
+test "stack centers floating overlay or places by inset" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style { direction: .Stack, align: .Center, justify: .Center })
+    let centered = t.add_node(Style.fixed(200.0, 100.0))
+    let pinned = t.add_node(Style {
+        width: .Px(120.0),
+        height: .Px(60.0),
+        inset_x: .Some(24.0),
+        inset_y: .Some(32.0),
+    })
+    t.set_children(root, [centered, pinned])
+    t.compute_layout(root, mosaic_core.Size.new(800.0, 600.0))
+
+    let rc = t.layout_rect(centered)
+    assert approx(rc.x, 300.0, 1e-4)
+    assert approx(rc.y, 250.0, 1e-4)
+
+    let rp = t.layout_rect(pinned)
+    assert approx(rp.x, 24.0, 1e-4)
+    assert approx(rp.y, 32.0, 1e-4)
+}

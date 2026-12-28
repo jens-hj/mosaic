@@ -1,0 +1,43 @@
+/// Unit tests for `mosaic_render` scene construction and constants.
+namespace mosaic_render
+
+test "scene records shapes, clips, and liquid glass backdrops in painter order" {
+    let scene = Scene.new(mosaic_core.Color.from_hex(0x0b1020))
+    let bg = Shape.squircle(
+        mosaic_core.Rect.new(20.0, 20.0, 300.0, 200.0),
+        28.0,
+        .LinearGradient {
+            from: mosaic_core.Point.new(20.0, 20.0),
+            to: mosaic_core.Point.new(320.0, 220.0),
+            stops: [
+                ColorStop.new(0.0, mosaic_core.Color.from_hex(0xff5f6d)),
+                ColorStop.new(1.0, mosaic_core.Color.from_hex(0xffc371)),
+            ],
+        },
+    )
+    scene.push_shape(move bg)
+    scene.push_backdrop(BackdropFilter {
+        rect: mosaic_core.Rect.new(80.0, 60.0, 220.0, 140.0),
+        radii: CornerRadii.all(32.0),
+        exps: CORNER_EXPS_SQUIRCLE,
+        blur_sigma: 14.0,
+        refraction: .Some(Refraction {
+            profile: .Dome,
+            bezel: 22.0,
+            thickness: 26.0,
+            index: 1.5,
+            dispersion: 0.4,
+        }),
+        gloss: 0.65,
+        lights: [
+            Light {
+                kind: .Directional { angle: 0.78, elevation: 0.85 },
+                color: mosaic_core.COLOR_WHITE,
+                intensity: 0.9,
+            },
+        ],
+    })
+    assert scene.commands.len() == 2
+    assert SurfaceProfile.Dome.code() == 4.0
+    assert InterpSpace.Oklab.code() == 0
+}

@@ -1,0 +1,785 @@
+/// Fine-grained push-pull reactive graph (`State` / `Derived` / `Effect` / `Scope`).
+///
+/// Uses generational arena handles and explicit graph ownership rather than
+/// hidden thread-local globals, enabling deterministic headless testing and
+/// clean batching without diamond glitches.
+namespace mosaic_core
+
+/// Generational handle to a reactive `State` slot.
+@derive(Copy, Eq)
+pub struct StateId {
+    pub index: u32
+    pub gen: u32
+}
+
+/// Generational handle to a memoized `Derived` computation.
+@derive(Copy, Eq)
+pub struct DerivedId {
+    pub index: u32
+    pub gen: u32
+}
+
+/// Generational handle to a side-effecting `Effect`.
+@derive(Copy, Eq)
+pub struct EffectId {
+    pub index: u32
+    pub gen: u32
+}
+
+/// Generational handle to an ownership `Scope`.
+@derive(Copy, Eq)
+pub struct ScopeId {
+    pub index: u32
+    pub gen: u32
+}
+
+/// Value payload stored in reactive `State` and `Derived` nodes.
+@derive(Eq)
+pub enum ReactiveValue {
+    Unit
+    Bool(bool)
+    I64(i64)
+    U64(u64)
+    F32(f32)
+    Str(str)
+    Point(Point)
+    Size(Size)
+    Rect(Rect)
+    Color(Color)
+}
+
+@derive(Copy, Eq)
+priv enum Source {
+    State(StateId)
+    Derived(DerivedId)
+}
+
+@derive(Copy, Eq)
+priv enum Subscriber {
+    Derived(DerivedId)
+    Effect(EffectId)
+}
+
+priv struct StateSlot {
+    gen: u32
+    alive: bool
+    value: ReactiveValue
+    subscribers: Vec<Subscriber>
+}
+
+priv struct DerivedSlot {
+    gen: u32
+    alive: bool
+    dirty: bool
+    evaluating: bool
+    cached: ReactiveValue
+    compute: fn(mut ReactiveGraph, u64) -> ReactiveValue
+    user_data: u64
+    deps: Vec<Source>
+    subscribers: Vec<Subscriber>
+}
+
+priv struct EffectSlot {
+    gen: u32
+    alive: bool
+    queued: bool
+    run: fn(mut ReactiveGraph, u64)
+    user_data: u64
+    deps: Vec<Source>
+}
+
+priv struct ScopeSlot {
+    gen: u32
+    alive: bool
+    parent: Option<ScopeId>
+    states: Vec<StateId>
+    deriveds: Vec<DerivedId>
+    effects: Vec<EffectId>
+    children: Vec<ScopeId>
+}
+
+/// Single-threaded reactive arena owning all `State`, `Derived`, `Effect`, and `Scope` nodes.
+pub struct ReactiveGraph {
+    priv states: Vec<StateSlot>
+    priv free_states: Vec<u32>
+    priv deriveds: Vec<DerivedSlot>
+    priv free_deriveds: Vec<u32>
+    priv effects: Vec<EffectSlot>
+    priv free_effects: Vec<u32>
+    priv scopes: Vec<ScopeSlot>
+    priv free_scopes: Vec<u32>
+    priv tracking_stack: Vec<Subscriber>
+    priv scope_stack: Vec<ScopeId>
+    priv pending_effects: Vec<EffectId>
+    priv batch_depth: u32
+    priv version: u64
+    priv dirty_flag: bool
+}
+
+priv fn default_derived(mut _g: ReactiveGraph, _ud: u64) -> ReactiveValue {
+    .Unit
+}
+
+priv fn default_effect(mut _g: ReactiveGraph, _ud: u64) {}
+
+pub fn ReactiveGraph.new() -> ReactiveGraph {
+    ReactiveGraph {
+        states: [],
+        free_states: [],
+        deriveds: [],
+        free_deriveds: [],
+        effects: [],
+        free_effects: [],
+        scopes: [],
+        free_scopes: [],
+        tracking_stack: [],
+        scope_stack: [],
+        pending_effects: [],
+        batch_depth: 0,
+        version: 0,
+        dirty_flag: false,
+    }
+}
+
+/// Monotonic revision counter bumped whenever any `State` changes.
+pub fn ReactiveGraph.version(g: ReactiveGraph) -> u64 {
+    g.version
+}
+
+/// Returns whether state changed since the last `take_dirty()` call.
+pub fn ReactiveGraph.is_dirty(g: ReactiveGraph) -> bool {
+    g.dirty_flag
+}
+
+/// Consumes and returns the graph dirty flag (used by the host loop for demand-driven frames).
+pub fn ReactiveGraph.take_dirty(mut g: ReactiveGraph) -> bool {
+    let was = g.dirty_flag
+    g.dirty_flag = false
+    was
+}
+
+/// Creates a new ownership scope (attached as a child of the current active scope, if any).
+pub fn ReactiveGraph.create_scope(mut g: ReactiveGraph) -> ScopeId {
+    let parent = g.current_scope()
+    let id = if g.free_scopes.len() > 0 {
+        let idx = g.free_scopes.pop() ?? 0
+        let gen = g.scopes[idx.to_u64()].gen
+        g.scopes[idx.to_u64()] = ScopeSlot {
+            gen,
+            alive: true,
+            parent,
+            states: [],
+            deriveds: [],
+            effects: [],
+            children: [],
+        }
+        ScopeId { index: idx, gen }
+    } else {
+        let idx = g.scopes.len().to_u32()
+        g.scopes.push(ScopeSlot {
+            gen: 1,
+            alive: true,
+            parent,
+            states: [],
+            deriveds: [],
+            effects: [],
+            children: [],
+        })
+        ScopeId { index: idx, gen: 1 }
+    }
+    if parent is .Some(pid) {
+        if g.scope_alive(pid) {
+            g.scopes[pid.index.to_u64()].children.push(id)
+        }
+    }
+    id
+}
+
+pub fn ReactiveGraph.push_scope(mut g: ReactiveGraph, scope: ScopeId) {
+    g.scope_stack.push(scope)
+}
+
+pub fn ReactiveGraph.pop_scope(mut g: ReactiveGraph) {
+    let _ = g.scope_stack.pop() ?? ScopeId { index: 0, gen: 0 }
+}
+
+priv fn ReactiveGraph.current_scope(g: ReactiveGraph) -> Option<ScopeId> {
+    let n = g.scope_stack.len()
+    if n == 0 {
+        .None
+    } else {
+        .Some(g.scope_stack[n - 1])
+    }
+}
+
+pub fn ReactiveGraph.scope_alive(g: ReactiveGraph, id: ScopeId) -> bool {
+    let idx = id.index.to_u64()
+    idx < g.scopes.len() && g.scopes[idx].alive && g.scopes[idx].gen == id.gen
+}
+
+pub fn ReactiveGraph.state_alive(g: ReactiveGraph, id: StateId) -> bool {
+    let idx = id.index.to_u64()
+    idx < g.states.len() && g.states[idx].alive && g.states[idx].gen == id.gen
+}
+
+pub fn ReactiveGraph.derived_alive(g: ReactiveGraph, id: DerivedId) -> bool {
+    let idx = id.index.to_u64()
+    idx < g.deriveds.len() && g.deriveds[idx].alive && g.deriveds[idx].gen == id.gen
+}
+
+pub fn ReactiveGraph.effect_alive(g: ReactiveGraph, id: EffectId) -> bool {
+    let idx = id.index.to_u64()
+    idx < g.effects.len() && g.effects[idx].alive && g.effects[idx].gen == id.gen
+}
+
+/// Recursively disposes a scope and every `State`, `Derived`, `Effect`, and child scope it owns.
+pub fn ReactiveGraph.dispose_scope(mut g: ReactiveGraph, scope: ScopeId) {
+    if !g.scope_alive(scope) {
+        return
+    }
+    let idx = scope.index.to_u64()
+    let children = g.scopes[idx].children.clone()
+    let effects = g.scopes[idx].effects.clone()
+    let deriveds = g.scopes[idx].deriveds.clone()
+    let states = g.scopes[idx].states.clone()
+    g.scopes[idx].children.clear()
+    g.scopes[idx].effects.clear()
+    g.scopes[idx].deriveds.clear()
+    g.scopes[idx].states.clear()
+    g.scopes[idx].alive = false
+    g.scopes[idx].gen = g.scopes[idx].gen + 1
+    g.free_scopes.push(scope.index)
+
+    for child in children {
+        g.dispose_scope(child)
+    }
+    for eff in effects {
+        g.dispose_effect(eff)
+    }
+    for der in deriveds {
+        g.dispose_derived(der)
+    }
+    for st in states {
+        g.dispose_state(st)
+    }
+}
+
+priv fn ReactiveGraph.dispose_state(mut g: ReactiveGraph, id: StateId) {
+    if !g.state_alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    g.states[idx].alive = false
+    g.states[idx].gen = g.states[idx].gen + 1
+    g.states[idx].value = .Unit
+    g.states[idx].subscribers.clear()
+    g.free_states.push(id.index)
+}
+
+priv fn ReactiveGraph.dispose_derived(mut g: ReactiveGraph, id: DerivedId) {
+    if !g.derived_alive(id) {
+        return
+    }
+    g.clear_subscriber_deps(.Derived(id))
+    let idx = id.index.to_u64()
+    g.deriveds[idx].alive = false
+    g.deriveds[idx].gen = g.deriveds[idx].gen + 1
+    g.deriveds[idx].cached = .Unit
+    g.deriveds[idx].subscribers.clear()
+    g.free_deriveds.push(id.index)
+}
+
+priv fn ReactiveGraph.dispose_effect(mut g: ReactiveGraph, id: EffectId) {
+    if !g.effect_alive(id) {
+        return
+    }
+    g.clear_subscriber_deps(.Effect(id))
+    let idx = id.index.to_u64()
+    g.effects[idx].alive = false
+    g.effects[idx].queued = false
+    g.effects[idx].gen = g.effects[idx].gen + 1
+    g.free_effects.push(id.index)
+}
+
+/// Allocates a new `State` slot initialized to `initial`.
+pub fn ReactiveGraph.create_state(mut g: ReactiveGraph, move initial: ReactiveValue) -> StateId {
+    let id = if g.free_states.len() > 0 {
+        let idx = g.free_states.pop() ?? 0
+        let gen = g.states[idx.to_u64()].gen
+        g.states[idx.to_u64()] = StateSlot {
+            gen,
+            alive: true,
+            value: move initial,
+            subscribers: [],
+        }
+        StateId { index: idx, gen }
+    } else {
+        let idx = g.states.len().to_u32()
+        g.states.push(StateSlot {
+            gen: 1,
+            alive: true,
+            value: move initial,
+            subscribers: [],
+        })
+        StateId { index: idx, gen: 1 }
+    }
+    if g.current_scope() is .Some(scope) {
+        if g.scope_alive(scope) {
+            g.scopes[scope.index.to_u64()].states.push(id)
+        }
+    }
+    id
+}
+
+pub fn ReactiveGraph.create_f32(mut g: ReactiveGraph, v: f32) -> StateId {
+    g.create_state(.F32(v))
+}
+
+pub fn ReactiveGraph.create_i64(mut g: ReactiveGraph, v: i64) -> StateId {
+    g.create_state(.I64(v))
+}
+
+pub fn ReactiveGraph.create_u64(mut g: ReactiveGraph, v: u64) -> StateId {
+    g.create_state(.U64(v))
+}
+
+pub fn ReactiveGraph.create_bool(mut g: ReactiveGraph, v: bool) -> StateId {
+    g.create_state(.Bool(v))
+}
+
+pub fn ReactiveGraph.create_str(mut g: ReactiveGraph, move v: str) -> StateId {
+    g.create_state(.Str(move v))
+}
+
+pub fn ReactiveGraph.create_point(mut g: ReactiveGraph, v: Point) -> StateId {
+    g.create_state(.Point(v))
+}
+
+pub fn ReactiveGraph.create_color(mut g: ReactiveGraph, v: Color) -> StateId {
+    g.create_state(.Color(v))
+}
+
+/// Reads a `State` slot, recording a dependency if called inside a `Derived` or `Effect`.
+pub fn ReactiveGraph.get(mut g: ReactiveGraph, id: StateId) -> ReactiveValue {
+    if !g.state_alive(id) {
+        return .Unit
+    }
+    g.track_source(.State(id))
+    g.states[id.index.to_u64()].value.clone()
+}
+
+/// Reads a `State` slot without registering a dependency.
+pub fn ReactiveGraph.get_untracked(g: ReactiveGraph, id: StateId) -> ReactiveValue {
+    if !g.state_alive(id) {
+        return .Unit
+    }
+    g.states[id.index.to_u64()].value.clone()
+}
+
+pub fn ReactiveGraph.get_f32(mut g: ReactiveGraph, id: StateId) -> f32 {
+    match g.get(id) {
+        .F32(v) => v,
+        _ => 0.0,
+    }
+}
+
+pub fn ReactiveGraph.get_i64(mut g: ReactiveGraph, id: StateId) -> i64 {
+    match g.get(id) {
+        .I64(v) => v,
+        _ => 0,
+    }
+}
+
+pub fn ReactiveGraph.get_u64(mut g: ReactiveGraph, id: StateId) -> u64 {
+    match g.get(id) {
+        .U64(v) => v,
+        _ => 0,
+    }
+}
+
+pub fn ReactiveGraph.get_bool(mut g: ReactiveGraph, id: StateId) -> bool {
+    match g.get(id) {
+        .Bool(v) => v,
+        _ => false,
+    }
+}
+
+pub fn ReactiveGraph.get_str(mut g: ReactiveGraph, id: StateId) -> str {
+    match g.get(id) {
+        .Str(v) => v,
+        _ => "",
+    }
+}
+
+pub fn ReactiveGraph.get_point(mut g: ReactiveGraph, id: StateId) -> Point {
+    match g.get(id) {
+        .Point(v) => v,
+        _ => POINT_ZERO,
+    }
+}
+
+pub fn ReactiveGraph.get_color(mut g: ReactiveGraph, id: StateId) -> Color {
+    match g.get(id) {
+        .Color(v) => v,
+        _ => COLOR_TRANSPARENT,
+    }
+}
+
+/// Writes a `State` slot. No-op when the value is equal to the current value.
+pub fn ReactiveGraph.set(mut g: ReactiveGraph, id: StateId, move next: ReactiveValue) -> bool {
+    if !g.state_alive(id) {
+        return false
+    }
+    let idx = id.index.to_u64()
+    if g.states[idx].value == next {
+        return false
+    }
+    g.states[idx].value = move next
+    g.version = g.version + 1
+    g.dirty_flag = true
+    let subs = g.states[idx].subscribers.clone()
+    g.notify_subscribers(subs)
+    if g.batch_depth == 0 {
+        g.flush()
+    }
+    true
+}
+
+pub fn ReactiveGraph.set_f32(mut g: ReactiveGraph, id: StateId, v: f32) -> bool {
+    g.set(id, .F32(v))
+}
+
+pub fn ReactiveGraph.set_i64(mut g: ReactiveGraph, id: StateId, v: i64) -> bool {
+    g.set(id, .I64(v))
+}
+
+pub fn ReactiveGraph.set_u64(mut g: ReactiveGraph, id: StateId, v: u64) -> bool {
+    g.set(id, .U64(v))
+}
+
+pub fn ReactiveGraph.set_bool(mut g: ReactiveGraph, id: StateId, v: bool) -> bool {
+    g.set(id, .Bool(v))
+}
+
+pub fn ReactiveGraph.set_str(mut g: ReactiveGraph, id: StateId, move v: str) -> bool {
+    g.set(id, .Str(move v))
+}
+
+pub fn ReactiveGraph.set_point(mut g: ReactiveGraph, id: StateId, v: Point) -> bool {
+    g.set(id, .Point(v))
+}
+
+pub fn ReactiveGraph.set_color(mut g: ReactiveGraph, id: StateId, v: Color) -> bool {
+    g.set(id, .Color(v))
+}
+
+/// Allocates a lazy, memoized `Derived` computation.
+pub fn ReactiveGraph.create_derived(
+    mut g: ReactiveGraph,
+    compute: fn(mut ReactiveGraph, u64) -> ReactiveValue,
+    user_data: u64,
+) -> DerivedId {
+    let id = if g.free_deriveds.len() > 0 {
+        let idx = g.free_deriveds.pop() ?? 0
+        let gen = g.deriveds[idx.to_u64()].gen
+        g.deriveds[idx.to_u64()] = DerivedSlot {
+            gen,
+            alive: true,
+            dirty: true,
+            evaluating: false,
+            cached: .Unit,
+            compute,
+            user_data,
+            deps: [],
+            subscribers: [],
+        }
+        DerivedId { index: idx, gen }
+    } else {
+        let idx = g.deriveds.len().to_u32()
+        g.deriveds.push(DerivedSlot {
+            gen: 1,
+            alive: true,
+            dirty: true,
+            evaluating: false,
+            cached: .Unit,
+            compute,
+            user_data,
+            deps: [],
+            subscribers: [],
+        })
+        DerivedId { index: idx, gen: 1 }
+    }
+    if g.current_scope() is .Some(scope) {
+        if g.scope_alive(scope) {
+            g.scopes[scope.index.to_u64()].deriveds.push(id)
+        }
+    }
+    id
+}
+
+/// Evaluates (if dirty) and returns a `Derived` node's value, tracking it as a dependency.
+pub fn ReactiveGraph.read_derived(mut g: ReactiveGraph, id: DerivedId) -> ReactiveValue {
+    if !g.derived_alive(id) {
+        return .Unit
+    }
+    g.track_source(.Derived(id))
+    let idx = id.index.to_u64()
+    if g.deriveds[idx].dirty && !g.deriveds[idx].evaluating {
+        g.clear_subscriber_deps(.Derived(id))
+        g.deriveds[idx].evaluating = true
+        let compute = g.deriveds[idx].compute
+        let ud = g.deriveds[idx].user_data
+        g.tracking_stack.push(.Derived(id))
+        let next = compute(mut g, ud).clone()
+        let _ = g.tracking_stack.pop() ?? .Derived(id)
+        if g.derived_alive(id) {
+            g.deriveds[idx].evaluating = false
+            g.deriveds[idx].dirty = false
+            g.deriveds[idx].cached = move next
+        }
+    }
+    if g.derived_alive(id) {
+        g.deriveds[idx].cached.clone()
+    } else {
+        .Unit
+    }
+}
+
+pub fn ReactiveGraph.read_derived_f32(mut g: ReactiveGraph, id: DerivedId) -> f32 {
+    match g.read_derived(id) {
+        .F32(v) => v,
+        _ => 0.0,
+    }
+}
+
+pub fn ReactiveGraph.read_derived_i64(mut g: ReactiveGraph, id: DerivedId) -> i64 {
+    match g.read_derived(id) {
+        .I64(v) => v,
+        _ => 0,
+    }
+}
+
+pub fn ReactiveGraph.read_derived_bool(mut g: ReactiveGraph, id: DerivedId) -> bool {
+    match g.read_derived(id) {
+        .Bool(v) => v,
+        _ => false,
+    }
+}
+
+/// Registers an `Effect` and schedules its initial run (immediately unless inside a batch).
+pub fn ReactiveGraph.create_effect(
+    mut g: ReactiveGraph,
+    run: fn(mut ReactiveGraph, u64),
+    user_data: u64,
+) -> EffectId {
+    let id = if g.free_effects.len() > 0 {
+        let idx = g.free_effects.pop() ?? 0
+        let gen = g.effects[idx.to_u64()].gen
+        g.effects[idx.to_u64()] = EffectSlot {
+            gen,
+            alive: true,
+            queued: false,
+            run,
+            user_data,
+            deps: [],
+        }
+        EffectId { index: idx, gen }
+    } else {
+        let idx = g.effects.len().to_u32()
+        g.effects.push(EffectSlot {
+            gen: 1,
+            alive: true,
+            queued: false,
+            run,
+            user_data,
+            deps: [],
+        })
+        EffectId { index: idx, gen: 1 }
+    }
+    if g.current_scope() is .Some(scope) {
+        if g.scope_alive(scope) {
+            g.scopes[scope.index.to_u64()].effects.push(id)
+        }
+    }
+    g.queue_effect(id)
+    if g.batch_depth == 0 {
+        g.flush()
+    }
+    id
+}
+
+/// Begins a write batch. Effects are deferred until the matching `end_batch()`.
+pub fn ReactiveGraph.begin_batch(mut g: ReactiveGraph) {
+    g.batch_depth = g.batch_depth + 1
+}
+
+/// Ends a write batch, flushing queued effects when the outermost batch closes.
+pub fn ReactiveGraph.end_batch(mut g: ReactiveGraph) {
+    if g.batch_depth > 0 {
+        g.batch_depth = g.batch_depth - 1
+    }
+    if g.batch_depth == 0 {
+        g.flush()
+    }
+}
+
+/// Flushes all pending effects until quiescence (bounded to guard against infinite effect loops).
+pub fn ReactiveGraph.flush(mut g: ReactiveGraph) {
+    loop (steps: u32 = 0) {
+        if g.pending_effects.len() == 0 || steps >= 1024 {
+            break
+        }
+        let batch = std.mem.take(mut g.pending_effects)
+        for eff in batch {
+            if !g.effect_alive(eff) {
+                continue
+            }
+            let idx = eff.index.to_u64()
+            if !g.effects[idx].queued {
+                continue
+            }
+            g.effects[idx].queued = false
+            g.clear_subscriber_deps(.Effect(eff))
+            let run = g.effects[idx].run
+            let ud = g.effects[idx].user_data
+            g.tracking_stack.push(.Effect(eff))
+            run(mut g, ud)
+            let _ = g.tracking_stack.pop() ?? .Effect(eff)
+        }
+        continue(steps + 1)
+    }
+}
+
+priv fn ReactiveGraph.track_source(mut g: ReactiveGraph, src: Source) {
+    let n = g.tracking_stack.len()
+    if n == 0 {
+        return
+    }
+    let sub = g.tracking_stack[n - 1]
+    match src {
+        .State(sid) => {
+            if !g.state_alive(sid) {
+                return
+            }
+            let sidx = sid.index.to_u64()
+            if !g.states[sidx].subscribers.contains(sub) {
+                g.states[sidx].subscribers.push(sub)
+            }
+        }
+        .Derived(did) => {
+            if !g.derived_alive(did) {
+                return
+            }
+            let didx = did.index.to_u64()
+            if !g.deriveds[didx].subscribers.contains(sub) {
+                g.deriveds[didx].subscribers.push(sub)
+            }
+        }
+    }
+    match sub {
+        .Derived(did) => {
+            if g.derived_alive(did) {
+                let didx = did.index.to_u64()
+                if !g.deriveds[didx].deps.contains(src) {
+                    g.deriveds[didx].deps.push(src)
+                }
+            }
+        }
+        .Effect(eid) => {
+            if g.effect_alive(eid) {
+                let eidx = eid.index.to_u64()
+                if !g.effects[eidx].deps.contains(src) {
+                    g.effects[eidx].deps.push(src)
+                }
+            }
+        }
+    }
+}
+
+priv fn ReactiveGraph.clear_subscriber_deps(mut g: ReactiveGraph, sub: Subscriber) {
+    let deps: Vec<Source> = match sub {
+        .Derived(did) => {
+            if !g.derived_alive(did) {
+                return
+            }
+            let idx = did.index.to_u64()
+            let d = g.deriveds[idx].deps.clone()
+            g.deriveds[idx].deps.clear()
+            d
+        }
+        .Effect(eid) => {
+            if !g.effect_alive(eid) {
+                return
+            }
+            let idx = eid.index.to_u64()
+            let d = g.effects[idx].deps.clone()
+            g.effects[idx].deps.clear()
+            d
+        }
+    }
+    for src in deps {
+        g.remove_subscriber(src, sub)
+    }
+}
+
+priv fn ReactiveGraph.remove_subscriber(mut g: ReactiveGraph, src: Source, sub: Subscriber) {
+    match src {
+        .State(sid) => {
+            if !g.state_alive(sid) {
+                return
+            }
+            let idx = sid.index.to_u64()
+            let kept: Vec<Subscriber> = []
+            for s in g.states[idx].subscribers {
+                if s != sub {
+                    kept.push(s)
+                }
+            }
+            g.states[idx].subscribers = move kept
+        }
+        .Derived(did) => {
+            if !g.derived_alive(did) {
+                return
+            }
+            let idx = did.index.to_u64()
+            let kept: Vec<Subscriber> = []
+            for s in g.deriveds[idx].subscribers {
+                if s != sub {
+                    kept.push(s)
+                }
+            }
+            g.deriveds[idx].subscribers = move kept
+        }
+    }
+}
+
+priv fn ReactiveGraph.notify_subscribers(mut g: ReactiveGraph, subs: Vec<Subscriber>) {
+    for sub in subs {
+        match sub {
+            .Derived(did) => {
+                if g.derived_alive(did) {
+                    let idx = did.index.to_u64()
+                    if !g.deriveds[idx].dirty {
+                        g.deriveds[idx].dirty = true
+                        let downstream = g.deriveds[idx].subscribers.clone()
+                        g.notify_subscribers(downstream)
+                    }
+                }
+            }
+            .Effect(eid) => {
+                g.queue_effect(eid)
+            }
+        }
+    }
+}
+
+priv fn ReactiveGraph.queue_effect(mut g: ReactiveGraph, id: EffectId) {
+    if !g.effect_alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    if !g.effects[idx].queued {
+        g.effects[idx].queued = true
+        g.pending_effects.push(id)
+    }
+}

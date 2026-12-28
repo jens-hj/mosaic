@@ -1,0 +1,302 @@
+/// Retained scene IR for Mosaic's SDF shape and Liquid Glass backdrop pipelines.
+///
+/// Nothing in this package or above it names `wgpu` or any C FFI symbol.
+namespace mosaic_render
+
+/// Shared optical constants kept in lockstep with `backdrop.wgsl`.
+pub const GLOSS_EXP_MIN: f32 = 3.0
+pub const GLOSS_EXP_MAX: f32 = 10.0
+pub const SPOT_PENUMBRA: f32 = 0.25
+pub const REFRACTION_DISPERSION_SPREAD: f32 = 0.25
+
+/// Per-corner border radii in logical pixels: top-left, top-right, bottom-right, bottom-left.
+@derive(Copy, Eq)
+pub struct CornerRadii {
+    pub tl: f32 = 0.0
+    pub tr: f32 = 0.0
+    pub br: f32 = 0.0
+    pub bl: f32 = 0.0
+}
+
+pub const CORNER_RADII_ZERO: CornerRadii = CornerRadii { tl: 0.0, tr: 0.0, br: 0.0, bl: 0.0 }
+
+pub fn CornerRadii.all(r: f32) -> CornerRadii {
+    CornerRadii { tl: r, tr: r, br: r, bl: r }
+}
+
+pub fn CornerRadii.new(tl: f32, tr: f32, br: f32, bl: f32) -> CornerRadii {
+    CornerRadii { tl, tr, br, bl }
+}
+
+/// Per-corner superellipse exponents (`2.0` = circular, `4.0`–`5.0` = Apple-style squircle).
+@derive(Copy, Eq)
+pub struct CornerExponents {
+    pub tl: f32 = 2.0
+    pub tr: f32 = 2.0
+    pub br: f32 = 2.0
+    pub bl: f32 = 2.0
+}
+
+pub const CORNER_EXPS_CIRCULAR: CornerExponents = CornerExponents { tl: 2.0, tr: 2.0, br: 2.0, bl: 2.0 }
+pub const CORNER_EXPS_SQUIRCLE: CornerExponents = CornerExponents { tl: 4.0, tr: 4.0, br: 4.0, bl: 4.0 }
+
+pub fn CornerExponents.all(n: f32) -> CornerExponents {
+    CornerExponents { tl: n, tr: n, br: n, bl: n }
+}
+
+/// Gradient interpolation space (values match `gradient.wgsl`).
+@derive(Copy, Eq)
+pub enum InterpSpace {
+    Oklab
+    Oklch
+    Linear
+    Srgb
+}
+
+pub fn InterpSpace.code(s: InterpSpace) -> u32 {
+    match s {
+        .Oklab => 0,
+        .Oklch => 1,
+        .Linear => 2,
+        .Srgb => 3,
+    }
+}
+
+/// Gradient extend mode outside `[0, 1]` (values match `gradient.wgsl`).
+@derive(Copy, Eq)
+pub enum ExtendMode {
+    Pad
+    Repeat
+    Reflect
+}
+
+pub fn ExtendMode.code(m: ExtendMode) -> u32 {
+    match m {
+        .Pad => 0,
+        .Repeat => 1,
+        .Reflect => 2,
+    }
+}
+
+/// One stop along a gradient ramp.
+@derive(Copy, Eq)
+pub struct ColorStop {
+    pub color: mosaic_core.Color
+    pub offset: f32
+}
+
+pub fn ColorStop.new(offset: f32, color: mosaic_core.Color) -> ColorStop {
+    ColorStop { color, offset }
+}
+
+/// Surface paint (solid linear color or multi-stop gradient in logical pixels).
+@derive(Eq)
+pub enum Paint {
+    Solid(mosaic_core.Color)
+    LinearGradient {
+        from: mosaic_core.Point
+        to: mosaic_core.Point
+        stops: Vec<ColorStop>
+        space: InterpSpace = .Oklab
+        extend: ExtendMode = .Pad
+    }
+    RadialGradient {
+        center: mosaic_core.Point
+        radius: mosaic_core.Vec2
+        stops: Vec<ColorStop>
+        space: InterpSpace = .Oklab
+        extend: ExtendMode = .Pad
+    }
+}
+
+/// Stroke along a shape's signed distance isoline.
+@derive(Eq)
+pub struct Stroke {
+    pub paint: Paint
+    pub width: f32 = 1.0
+    /// Signed offset from the outline (`0.0` centered, `-width*0.5` inset, `+width*0.5` outset).
+    pub offset: f32 = 0.0
+    /// Bitmask of edges: 1=left, 2=right, 4=top, 8=bottom, 15=all.
+    pub edge_mask: u32 = 15
+}
+
+pub fn Stroke.solid(color: mosaic_core.Color, width: f32) -> Stroke {
+    Stroke { paint: .Solid(color), width, offset: 0.0, edge_mask: 15 }
+}
+
+pub fn Stroke.inset(color: mosaic_core.Color, width: f32) -> Stroke {
+    Stroke { paint: .Solid(color), width, offset: -width * 0.5, edge_mask: 15 }
+}
+
+/// Soft analytical drop shadow behind a shape.
+@derive(Copy, Eq)
+pub struct Shadow {
+    pub color: mosaic_core.Color
+    pub offset: mosaic_core.Vec2 = mosaic_core.VEC2_ZERO
+    pub blur: f32 = 12.0
+    pub spread: f32 = 0.0
+}
+
+/// Superellipse rounded box with optional fill, strokes, and shadows.
+@derive(Eq)
+pub struct Shape {
+    pub rect: mosaic_core.Rect
+    pub radii: CornerRadii = CORNER_RADII_ZERO
+    pub exps: CornerExponents = CORNER_EXPS_CIRCULAR
+    pub rotation: f32 = 0.0
+    pub fill: Option<Paint> = .None
+    pub strokes: Vec<Stroke> = []
+    pub shadows: Vec<Shadow> = []
+}
+
+pub fn Shape.rect_solid(rect: mosaic_core.Rect, color: mosaic_core.Color) -> Shape {
+    Shape { rect, fill: .Some(.Solid(color)) }
+}
+
+pub fn Shape.squircle(rect: mosaic_core.Rect, radius: f32, move fill: Paint) -> Shape {
+    Shape {
+        rect,
+        radii: CornerRadii.all(radius),
+        exps: CORNER_EXPS_SQUIRCLE,
+        fill: .Some(move fill),
+    }
+}
+
+/// Refractive bezel surface cross-section profile (codes match `backdrop.wgsl`).
+@derive(Copy, Eq)
+pub enum SurfaceProfile {
+    Convex
+    Concave
+    Lip
+    Dome
+    Cove
+}
+
+pub fn SurfaceProfile.code(p: SurfaceProfile) -> f32 {
+    match p {
+        .Convex => 1.0,
+        .Concave => 2.0,
+        .Lip => 3.0,
+        .Dome => 4.0,
+        .Cove => 5.0,
+    }
+}
+
+/// Physical Snell-law bezel refraction and chromatic dispersion parameters.
+@derive(Copy, Eq)
+pub struct Refraction {
+    pub profile: SurfaceProfile = .Dome
+    /// Bezel width in logical pixels from the shape edge inward.
+    pub bezel: f32 = 20.0
+    /// Optical thickness in logical pixels (scales Snell deflection).
+    pub thickness: f32 = 24.0
+    /// Index of refraction (`1.5` = crown glass, `1.33` = water).
+    pub index: f32 = 1.48
+    /// Chromatic RGB dispersion fraction (`0.0..=1.0`).
+    pub dispersion: f32 = 0.35
+}
+
+/// Light geometry kind for Liquid Glass bezel and surface specular highlights.
+@derive(Copy, Eq)
+pub enum LightKind {
+    Point { pos: mosaic_core.Point, height: f32 }
+    Directional { angle: f32, elevation: f32 }
+    Spot { pos: mosaic_core.Point, height: f32, aim: mosaic_core.Point, cone: f32 }
+}
+
+/// Scene light illuminating refractive glass bezels (`backdrop.wgsl`).
+@derive(Copy, Eq)
+pub struct Light {
+    pub kind: LightKind
+    pub color: mosaic_core.Color = mosaic_core.COLOR_WHITE
+    pub intensity: f32 = 1.0
+    /// Optional planar cutoff radius in logical pixels (`0.0` = infinite).
+    pub reach: f32 = 0.0
+    /// Rim azimuth wrap fraction (`< 0.0` = physical azimuth, `0.0..=1.0` = wrapped arc).
+    pub wrap: f32 = -1.0
+    /// Source angular half-radius in radians.
+    pub spread: f32 = 0.12
+    /// Wrapped rim edge falloff fraction (`0.0..=1.0`).
+    pub falloff: f32 = 0.5
+}
+
+/// Offscreen backdrop filter pass: Gaussian frosted blur + Snell Liquid Glass refraction + specular bezel lighting.
+@derive(Eq)
+pub struct BackdropFilter {
+    pub rect: mosaic_core.Rect
+    pub radii: CornerRadii = CORNER_RADII_ZERO
+    pub exps: CornerExponents = CORNER_EXPS_SQUIRCLE
+    pub rotation: f32 = 0.0
+    /// Gaussian blur sigma in logical pixels (`0.0` skips blur passes).
+    pub blur_sigma: f32 = 12.0
+    /// Optional refractive glass bezel lens.
+    pub refraction: Option<Refraction> = .None
+    /// Specular gloss (`0.0..=1.0`), mapped onto `exp2(mix(3, 10, gloss))`.
+    pub gloss: f32 = 0.55
+    /// Up to 4 lights illuminating the refractive bezel and plateau.
+    pub lights: Vec<Light> = []
+    /// Optional translucent linear tint composited over the glass surface.
+    pub tint: Option<mosaic_core.Color> = .None
+    /// Optional crisp border stroke drawn around the glass outline after refraction.
+    pub border: Option<Stroke> = .None
+}
+
+/// Analytical SDF clip shape applied inline in the fragment shader.
+@derive(Copy, Eq)
+pub struct ClipShape {
+    pub rect: mosaic_core.Rect
+    pub radii: CornerRadii = CORNER_RADII_ZERO
+    pub exps: CornerExponents = CORNER_EXPS_CIRCULAR
+    pub rotation: f32 = 0.0
+}
+
+/// Target load operation so the renderer works both standalone and embedded over 3D scenes.
+@derive(Copy, Eq)
+pub enum TargetLoad {
+    Clear(mosaic_core.Color)
+    Load
+}
+
+/// Retained draw command in painter order.
+@derive(Eq)
+pub enum PaintCmd {
+    Shape(Shape)
+    Backdrop(BackdropFilter)
+    PushClip(ClipShape)
+    PopClip
+}
+
+/// Complete retained scene submitted to any `Renderer` backend.
+pub struct Scene {
+    pub load: TargetLoad = .Clear(mosaic_core.COLOR_BLACK)
+    pub commands: Vec<PaintCmd> = []
+}
+
+pub fn Scene.new(clear_color: mosaic_core.Color) -> Scene {
+    Scene { load: .Clear(clear_color), commands: [] }
+}
+
+pub fn Scene.overlay() -> Scene {
+    Scene { load: .Load, commands: [] }
+}
+
+pub fn Scene.clear(mut s: Scene, clear_color: mosaic_core.Color) {
+    s.load = .Clear(clear_color)
+    s.commands.clear()
+}
+
+pub fn Scene.push_shape(mut s: Scene, move shape: Shape) {
+    s.commands.push(.Shape(move shape))
+}
+
+pub fn Scene.push_backdrop(mut s: Scene, move backdrop: BackdropFilter) {
+    s.commands.push(.Backdrop(move backdrop))
+}
+
+pub fn Scene.push_clip(mut s: Scene, clip: ClipShape) {
+    s.commands.push(.PushClip(clip))
+}
+
+pub fn Scene.pop_clip(mut s: Scene) {
+    s.commands.push(.PopClip)
+}

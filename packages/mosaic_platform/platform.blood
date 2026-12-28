@@ -1,0 +1,253 @@
+/// Safe Blood bindings over the Mosaic-owned C platform ABI (`mosaic_platform.h`).
+namespace mosaic_platform
+
+/// Raw native surface kind matching `MosaicSurfaceKind`.
+@derive(Copy, Eq)
+pub enum SurfaceKind {
+    None
+    Wayland
+    Xlib
+    Metal
+    Win32
+    Android
+}
+
+/// System light/dark appearance preference.
+@derive(Copy, Eq)
+pub enum SystemTheme {
+    Unknown
+    Light
+    Dark
+}
+
+/// Native surface handle passed to `mosaic_render_wgpu`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct SurfaceHandle {
+    pub kind: u32 = 0
+    pub pad: u32 = 0
+    pub handle_a: u64 = 0
+    pub handle_b: u64 = 0
+}
+
+pub fn SurfaceHandle.surface_kind(h: SurfaceHandle) -> SurfaceKind {
+    match h.kind {
+        1 => .Wayland,
+        2 => .Xlib,
+        3 => .Metal,
+        4 => .Win32,
+        5 => .Android,
+        _ => .None,
+    }
+}
+
+/// Physical/logical window geometry, DPI scale, safe-area insets, and system theme.
+@repr(C)
+@derive(Copy, Eq)
+pub struct WindowMetrics {
+    pub logical_width: f32 = 0.0
+    pub logical_height: f32 = 0.0
+    pub physical_width: u32 = 1
+    pub physical_height: u32 = 1
+    pub scale: f32 = 1.0
+    pub safe_top: f32 = 0.0
+    pub safe_right: f32 = 0.0
+    pub safe_bottom: f32 = 0.0
+    pub safe_left: f32 = 0.0
+    pub theme: u32 = 0
+}
+
+pub fn WindowMetrics.logical_size(m: WindowMetrics) -> mosaic_core.Size {
+    mosaic_core.Size.new(m.logical_width, m.logical_height)
+}
+
+pub fn WindowMetrics.safe_area(m: WindowMetrics) -> mosaic_core.Edges {
+    mosaic_core.Edges.new(m.safe_top, m.safe_right, m.safe_bottom, m.safe_left)
+}
+
+pub fn WindowMetrics.system_theme(m: WindowMetrics) -> SystemTheme {
+    match m.theme {
+        1 => .Light,
+        2 => .Dark,
+        _ => .Unknown,
+    }
+}
+
+@repr(C)
+@derive(Copy, Eq)
+priv struct RawEvent {
+    kind: u32 = 0
+    u0: u32 = 0
+    u1: u32 = 0
+    u2: u32 = 0
+    u32_3: u32 = 0
+    a: f32 = 0.0
+    b: f32 = 0.0
+    c: f32 = 0.0
+    d: f32 = 0.0
+}
+
+/// Platform input and lifecycle event.
+@derive(Copy, Eq)
+pub enum Event {
+    Quit
+    Resized {
+        logical: mosaic_core.Size
+        physical_width: u32
+        physical_height: u32
+        scale: f32
+    }
+    PointerMove { pos: mosaic_core.Point }
+    PointerDown { pos: mosaic_core.Point, button: u32 }
+    PointerUp { pos: mosaic_core.Point, button: u32 }
+    Scroll {
+        dx: f32
+        dy: f32
+        discrete_x: f32
+        discrete_y: f32
+        is_discrete: bool
+    }
+    KeyDown { keycode: u32, scancode: u32, mods: u32, repeat: bool }
+    KeyUp { keycode: u32, scancode: u32, mods: u32 }
+    ThemeChanged { theme: SystemTheme }
+    FocusChanged { focused: bool }
+    RedrawRequested
+}
+
+/// Errors returned by window/surface creation.
+@derive(Copy, Eq, Show)
+pub enum PlatformError {
+    WindowCreationFailed
+    SurfaceUnavailable
+}
+
+/// Window creation options.
+@derive(Copy, Eq)
+pub struct WindowConfig {
+    pub width: i32 = 1200
+    pub height: i32 = 760
+    pub resizable: bool = true
+    pub transparent: bool = false
+    pub borderless: bool = false
+}
+
+pub extern service PlatformSys {
+    fn window_create(title: std.ffi.CStr, width: i32, height: i32, flags: u32) -> u64 = "mosaic_window_create"
+    fn window_destroy(win: u64) = "mosaic_window_destroy"
+    fn window_set_title(win: u64, title: std.ffi.CStr) = "mosaic_window_set_title"
+    fn window_surface(win: u64, mut out: SurfaceHandle) -> i32 = "mosaic_window_surface"
+    fn window_metrics(win: u64, mut out: WindowMetrics) = "mosaic_window_metrics"
+    fn poll_event(mut out: RawEvent) -> i32 = "mosaic_platform_poll_event"
+    fn wait_event(timeout_ms: i32, mut out: RawEvent) -> i32 = "mosaic_platform_wait_event"
+    fn now_ns() -> u64 = "mosaic_platform_now_ns"
+}
+
+/// Linear native window handle: must be closed via `Window.close(move w)`.
+pub linear struct Window {
+    priv raw: u64
+}
+
+pub fn Window.open(
+    title: std.ffi.CStr,
+    cfg: WindowConfig,
+) -> Window needs { PlatformSys } fails { PlatformError } {
+    let flags: u32 = 0
+    if cfg.resizable { flags = flags | 1 }
+    if cfg.transparent { flags = flags | 2 }
+    if cfg.borderless { flags = flags | 4 }
+    let raw = PlatformSys.window_create(title, cfg.width, cfg.height, flags)
+    if raw == 0 {
+        fail .WindowCreationFailed
+    }
+    Window { raw }
+}
+
+pub fn Window.close(move w: Window) needs { PlatformSys } {
+    let Window { raw } = w
+    PlatformSys.window_destroy(raw)
+}
+
+pub fn Window.set_title(w: Window, title: std.ffi.CStr) needs { PlatformSys } {
+    PlatformSys.window_set_title(w.raw, title)
+}
+
+pub fn Window.metrics(w: Window) -> WindowMetrics needs { PlatformSys } {
+    let out = WindowMetrics {}
+    PlatformSys.window_metrics(w.raw, mut out)
+    out
+}
+
+pub fn Window.surface(w: Window) -> SurfaceHandle needs { PlatformSys } fails { PlatformError } {
+    let out = SurfaceHandle {}
+    let ok = PlatformSys.window_surface(w.raw, mut out)
+    if ok == 0 || out.kind == 0 {
+        fail .SurfaceUnavailable
+    }
+    out
+}
+
+priv fn decode_event(raw: RawEvent) -> Option<Event> {
+    match raw.kind {
+        1 => .Some(.Quit),
+        2 => .Some(.Resized {
+            logical: mosaic_core.Size.new(raw.a, raw.b),
+            physical_width: raw.u0,
+            physical_height: raw.u1,
+            scale: raw.c,
+        }),
+        3 => .Some(.PointerMove { pos: mosaic_core.Point.new(raw.a, raw.b) }),
+        4 => .Some(.PointerDown { pos: mosaic_core.Point.new(raw.a, raw.b), button: raw.u0 }),
+        5 => .Some(.PointerUp { pos: mosaic_core.Point.new(raw.a, raw.b), button: raw.u0 }),
+        6 => .Some(.Scroll {
+            dx: raw.a,
+            dy: raw.b,
+            discrete_x: raw.c,
+            discrete_y: raw.d,
+            is_discrete: raw.u0 != 0,
+        }),
+        7 => .Some(.KeyDown {
+            keycode: raw.u0,
+            scancode: raw.u1,
+            mods: raw.u2,
+            repeat: raw.u32_3 != 0,
+        }),
+        8 => .Some(.KeyUp { keycode: raw.u0, scancode: raw.u1, mods: raw.u2 }),
+        9 => .Some(.ThemeChanged {
+            theme: match raw.u0 {
+                1 => .Light,
+                2 => .Dark,
+                _ => .Unknown,
+            },
+        }),
+        10 => .Some(.FocusChanged { focused: raw.u0 != 0 }),
+        11 => .Some(.RedrawRequested),
+        _ => .None,
+    }
+}
+
+pub fn poll_event() -> Option<Event> needs { PlatformSys } {
+    let raw = RawEvent {}
+    if PlatformSys.poll_event(mut raw) == 0 {
+        return .None
+    }
+    decode_event(raw)
+}
+
+pub fn wait_event(timeout_ms: i32) -> Option<Event> needs { PlatformSys } {
+    let raw = RawEvent {}
+    if PlatformSys.wait_event(timeout_ms, mut raw) == 0 {
+        return .None
+    }
+    decode_event(raw)
+}
+
+pub fn now_ns() -> u64 needs { PlatformSys } {
+    PlatformSys.now_ns()
+}
+
+test "surface handle kind decoding" {
+    let wl = SurfaceHandle { kind: 1, pad: 0, handle_a: 10, handle_b: 20 }
+    assert wl.surface_kind() is .Wayland
+    let ml = SurfaceHandle { kind: 3, pad: 0, handle_a: 30, handle_b: 0 }
+    assert ml.surface_kind() is .Metal
+}

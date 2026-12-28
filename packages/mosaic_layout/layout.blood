@@ -1,0 +1,552 @@
+/// Incremental flex/stack layout engine over a generational node arena.
+///
+/// Matches Mosaic's container defaults: containers fill their parent (`Fill`)
+/// on both axes unless given explicit `Px`, `Fr`, or `MinContent` sizing.
+namespace mosaic_layout
+
+/// Generational handle to a layout node.
+@derive(Copy, Eq)
+pub struct LayoutNodeId {
+    pub index: u32
+    pub gen: u32
+}
+
+/// Axis sizing mode.
+@derive(Copy, Eq)
+pub enum Dimension {
+    Fill
+    MinContent
+    Auto
+    Px(f32)
+    Fr(f32)
+}
+
+/// Container child arrangement axis.
+@derive(Copy, Eq)
+pub enum Direction {
+    Row
+    Col
+    Stack
+}
+
+/// Cross-axis alignment inside a container.
+@derive(Copy, Eq)
+pub enum Align {
+    Start
+    Center
+    End
+    Stretch
+}
+
+/// Main-axis alignment inside a container.
+@derive(Copy, Eq)
+pub enum Justify {
+    Start
+    Center
+    End
+    SpaceBetween
+    SpaceAround
+    SpaceEvenly
+}
+
+/// Declarative layout style for a node.
+@derive(Eq)
+pub struct Style {
+    pub direction: Direction = .Col
+    pub width: Dimension = .Fill
+    pub height: Dimension = .Fill
+    pub min_width: f32 = 0.0
+    pub min_height: f32 = 0.0
+    pub max_width: f32 = 1e9
+    pub max_height: f32 = 1e9
+    pub padding: mosaic_core.Edges = mosaic_core.EDGES_ZERO
+    pub gap: f32 = 0.0
+    pub align: Align = .Stretch
+    pub justify: Justify = .Start
+    /// Optional explicit offset relative to parent's padded content box (for Stack overlays).
+    pub inset_x: Option<f32> = .None
+    pub inset_y: Option<f32> = .None
+}
+
+pub fn Style.row() -> Style {
+    Style { direction: .Row }
+}
+
+pub fn Style.col() -> Style {
+    Style { direction: .Col }
+}
+
+pub fn Style.stack() -> Style {
+    Style { direction: .Stack }
+}
+
+pub fn Style.fixed(width: f32, height: f32) -> Style {
+    Style { width: .Px(width), height: .Px(height) }
+}
+
+/// Per-pass incremental layout diagnostics.
+@derive(Copy, Eq)
+pub struct LayoutStats {
+    pub computed_nodes: u64 = 0
+    pub skipped_subtrees: u64 = 0
+}
+
+priv struct LayoutNode {
+    gen: u32
+    alive: bool
+    dirty: bool
+    style: Style
+    intrinsic: mosaic_core.Size
+    parent: Option<LayoutNodeId>
+    children: Vec<LayoutNodeId>
+    last_rect: mosaic_core.Rect
+    has_layout: bool
+}
+
+/// Retained incremental layout tree.
+pub struct LayoutTree {
+    priv nodes: Vec<LayoutNode>
+    priv free_list: Vec<u32>
+    priv last_stats: LayoutStats
+}
+
+pub fn LayoutTree.new() -> LayoutTree {
+    LayoutTree {
+        nodes: [],
+        free_list: [],
+        last_stats: LayoutStats {},
+    }
+}
+
+pub fn LayoutTree.stats(t: LayoutTree) -> LayoutStats {
+    t.last_stats
+}
+
+pub fn LayoutTree.alive(t: LayoutTree, id: LayoutNodeId) -> bool {
+    let idx = id.index.to_u64()
+    idx < t.nodes.len() && t.nodes[idx].alive && t.nodes[idx].gen == id.gen
+}
+
+pub fn LayoutTree.add_node(mut t: LayoutTree, move style: Style) -> LayoutNodeId {
+    if t.free_list.len() > 0 {
+        let idx = t.free_list.pop() ?? 0
+        let gen = t.nodes[idx.to_u64()].gen
+        t.nodes[idx.to_u64()] = LayoutNode {
+            gen,
+            alive: true,
+            dirty: true,
+            style: move style,
+            intrinsic: mosaic_core.SIZE_ZERO,
+            parent: .None,
+            children: [],
+            last_rect: mosaic_core.RECT_ZERO,
+            has_layout: false,
+        }
+        LayoutNodeId { index: idx, gen }
+    } else {
+        let idx = t.nodes.len().to_u32()
+        t.nodes.push(LayoutNode {
+            gen: 1,
+            alive: true,
+            dirty: true,
+            style: move style,
+            intrinsic: mosaic_core.SIZE_ZERO,
+            parent: .None,
+            children: [],
+            last_rect: mosaic_core.RECT_ZERO,
+            has_layout: false,
+        })
+        LayoutNodeId { index: idx, gen: 1 }
+    }
+}
+
+pub fn LayoutTree.set_style(mut t: LayoutTree, id: LayoutNodeId, move style: Style) {
+    if !t.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    if t.nodes[idx].style == style {
+        return
+    }
+    t.nodes[idx].style = move style
+    t.mark_dirty(id)
+}
+
+pub fn LayoutTree.set_intrinsic_size(mut t: LayoutTree, id: LayoutNodeId, size: mosaic_core.Size) {
+    if !t.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    if t.nodes[idx].intrinsic == size {
+        return
+    }
+    t.nodes[idx].intrinsic = size
+    t.mark_dirty(id)
+}
+
+pub fn LayoutTree.append_child(mut t: LayoutTree, parent: LayoutNodeId, child: LayoutNodeId) {
+    if !t.alive(parent) || !t.alive(child) {
+        return
+    }
+    t.nodes[child.index.to_u64()].parent = .Some(parent)
+    t.nodes[parent.index.to_u64()].children.push(child)
+    t.mark_dirty(parent)
+}
+
+pub fn LayoutTree.set_children(mut t: LayoutTree, parent: LayoutNodeId, move children: Vec<LayoutNodeId>) {
+    if !t.alive(parent) {
+        return
+    }
+    let pidx = parent.index.to_u64()
+    for old_child in t.nodes[pidx].children {
+        if t.alive(old_child) {
+            t.nodes[old_child.index.to_u64()].parent = .None
+        }
+    }
+    for c in children {
+        if t.alive(c) {
+            t.nodes[c.index.to_u64()].parent = .Some(parent)
+        }
+    }
+    t.nodes[pidx].children = move children
+    t.mark_dirty(parent)
+}
+
+pub fn LayoutTree.remove_node(mut t: LayoutTree, id: LayoutNodeId) {
+    if !t.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    let parent = t.nodes[idx].parent
+    if parent is .Some(pid) {
+        if t.alive(pid) {
+            let pidx = pid.index.to_u64()
+            let kept: Vec<LayoutNodeId> = []
+            for c in t.nodes[pidx].children {
+                if c != id {
+                    kept.push(c)
+                }
+            }
+            t.nodes[pidx].children = move kept
+            t.mark_dirty(pid)
+        }
+    }
+    for c in t.nodes[idx].children {
+        if t.alive(c) {
+            t.nodes[c.index.to_u64()].parent = .None
+        }
+    }
+    t.nodes[idx].alive = false
+    t.nodes[idx].gen = t.nodes[idx].gen + 1
+    t.nodes[idx].children.clear()
+    t.nodes[idx].parent = .None
+    t.free_list.push(id.index)
+}
+
+pub fn LayoutTree.mark_dirty(mut t: LayoutTree, id: LayoutNodeId) {
+    loop (cur: Option<LayoutNodeId> = .Some(id)) {
+        let .Some(nid) = cur else { break }
+        if !t.alive(nid) {
+            break
+        }
+        let idx = nid.index.to_u64()
+        if t.nodes[idx].dirty {
+            break
+        }
+        t.nodes[idx].dirty = true
+        continue(t.nodes[idx].parent)
+    }
+}
+
+pub fn LayoutTree.layout_rect(t: LayoutTree, id: LayoutNodeId) -> mosaic_core.Rect {
+    if !t.alive(id) {
+        return mosaic_core.RECT_ZERO
+    }
+    t.nodes[id.index.to_u64()].last_rect
+}
+
+/// Computes layout for `root` inside `viewport`, skipping clean subtrees whose rect is unchanged.
+pub fn LayoutTree.compute_layout(mut t: LayoutTree, root: LayoutNodeId, viewport: mosaic_core.Size) {
+    t.last_stats = LayoutStats {}
+    if !t.alive(root) {
+        return
+    }
+    let rect = mosaic_core.Rect.new(0.0, 0.0, viewport.width, viewport.height)
+    t.arrange_node(root, rect)
+}
+
+priv fn clamp_axis(v: f32, lo: f32, hi: f32) -> f32 {
+    let hi_safe = std.f32.max(hi, lo)
+    std.f32.clamp(v, lo, hi_safe)
+}
+
+priv fn flex_weight(d: Dimension) -> f32 {
+    match d {
+        .Fill => 1.0,
+        .Fr(w) => std.f32.max(w, 0.0),
+        _ => 0.0,
+    }
+}
+
+priv fn LayoutTree.measure_min_content(t: LayoutTree, id: LayoutNodeId) -> mosaic_core.Size {
+    if !t.alive(id) {
+        return mosaic_core.SIZE_ZERO
+    }
+    let idx = id.index.to_u64()
+    let st = t.nodes[idx].style.clone()
+    let pad_w = st.padding.horizontal()
+    let pad_h = st.padding.vertical()
+    let n = t.nodes[idx].children.len()
+
+    let content_w = if n == 0 {
+        t.nodes[idx].intrinsic.width
+    } else {
+        let acc = 0.0
+        let count = 0u64
+        for cid in t.nodes[idx].children {
+            if !t.alive(cid) {
+                continue
+            }
+            let cs = t.measure_min_content(cid)
+            match st.direction {
+                .Row => {
+                    acc = acc + cs.width
+                    count = count + 1
+                }
+                .Col | .Stack => {
+                    acc = std.f32.max(acc, cs.width)
+                }
+            }
+        }
+        if st.direction is .Row && count > 1 {
+            acc = acc + st.gap * (count - 1).to_f32()
+        }
+        acc
+    }
+
+    let content_h = if n == 0 {
+        t.nodes[idx].intrinsic.height
+    } else {
+        let acc = 0.0
+        let count = 0u64
+        for cid in t.nodes[idx].children {
+            if !t.alive(cid) {
+                continue
+            }
+            let cs = t.measure_min_content(cid)
+            match st.direction {
+                .Col => {
+                    acc = acc + cs.height
+                    count = count + 1
+                }
+                .Row | .Stack => {
+                    acc = std.f32.max(acc, cs.height)
+                }
+            }
+        }
+        if st.direction is .Col && count > 1 {
+            acc = acc + st.gap * (count - 1).to_f32()
+        }
+        acc
+    }
+
+    let raw_w = match st.width {
+        .Px(px) => px,
+        _ => content_w + pad_w,
+    }
+    let raw_h = match st.height {
+        .Px(px) => px,
+        _ => content_h + pad_h,
+    }
+    mosaic_core.Size.new(
+        clamp_axis(raw_w, st.min_width, st.max_width),
+        clamp_axis(raw_h, st.min_height, st.max_height),
+    )
+}
+
+priv fn LayoutTree.resolve_axis(
+    t: LayoutTree,
+    id: LayoutNodeId,
+    dim: Dimension,
+    avail: f32,
+    is_width: bool,
+) -> f32 {
+    let st = t.nodes[id.index.to_u64()].style.clone()
+    let raw = match dim {
+        .Px(px) => px,
+        .Fill | .Fr(_) => avail,
+        .MinContent => {
+            let mc = t.measure_min_content(id)
+            if is_width { mc.width } else { mc.height }
+        }
+        .Auto => {
+            let mc = t.measure_min_content(id)
+            let intrinsic = if is_width { mc.width } else { mc.height }
+            if intrinsic > 0.0 { intrinsic } else { avail }
+        }
+    }
+    if is_width {
+        clamp_axis(raw, st.min_width, st.max_width)
+    } else {
+        clamp_axis(raw, st.min_height, st.max_height)
+    }
+}
+
+priv fn LayoutTree.arrange_node(mut t: LayoutTree, id: LayoutNodeId, rect: mosaic_core.Rect) {
+    if !t.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    if !t.nodes[idx].dirty && t.nodes[idx].has_layout && t.nodes[idx].last_rect == rect {
+        t.last_stats.skipped_subtrees = t.last_stats.skipped_subtrees + 1
+        return
+    }
+
+    t.nodes[idx].last_rect = rect
+    t.nodes[idx].dirty = false
+    t.nodes[idx].has_layout = true
+    t.last_stats.computed_nodes = t.last_stats.computed_nodes + 1
+
+    let st = t.nodes[idx].style.clone()
+    let inner = rect.inset(st.padding)
+    let children = t.nodes[idx].children.clone()
+    let count = children.len()
+    if count == 0 {
+        return
+    }
+
+    if st.direction is .Stack {
+        for cid in children {
+            if !t.alive(cid) {
+                continue
+            }
+            let cst = t.nodes[cid.index.to_u64()].style.clone()
+            let cw = t.resolve_axis(cid, cst.width, inner.width, true)
+            let ch = t.resolve_axis(cid, cst.height, inner.height, false)
+            let cx = match cst.inset_x {
+                .Some(ox) => inner.x + ox,
+                .None => match st.justify {
+                    .Start | .SpaceBetween | .SpaceAround | .SpaceEvenly => inner.x,
+                    .Center => inner.x + (inner.width - cw) * 0.5,
+                    .End => inner.x + inner.width - cw,
+                },
+            }
+            let cy = match cst.inset_y {
+                .Some(oy) => inner.y + oy,
+                .None => match st.align {
+                    .Start | .Stretch => inner.y,
+                    .Center => inner.y + (inner.height - ch) * 0.5,
+                    .End => inner.y + inner.height - ch,
+                },
+            }
+            t.arrange_node(cid, mosaic_core.Rect.new(cx, cy, cw, ch))
+        }
+        return
+    }
+
+    let is_row = st.direction is .Row
+    let main_avail = if is_row { inner.width } else { inner.height }
+    let cross_avail = if is_row { inner.height } else { inner.width }
+    let total_gap = if count > 1 { st.gap * (count - 1).to_f32() } else { 0.0 }
+
+    let fixed_sum = 0.0
+    let total_flex = 0.0
+    let main_sizes: Vec<f32> = Vec.with_capacity(count)
+    for cid in children {
+        if !t.alive(cid) {
+            main_sizes.push(0.0)
+            continue
+        }
+        let cst = t.nodes[cid.index.to_u64()].style
+        let main_dim = if is_row { cst.width } else { cst.height }
+        let w = flex_weight(main_dim)
+        if w > 0.0 {
+            total_flex = total_flex + w
+            main_sizes.push(0.0)
+        } else {
+            let sz = t.resolve_axis(cid, main_dim, main_avail, is_row)
+            fixed_sum = fixed_sum + sz
+            main_sizes.push(sz)
+        }
+    }
+
+    let remaining = std.f32.max(main_avail - fixed_sum - total_gap, 0.0)
+    let used_main = total_gap
+    for i in 0..count {
+        let cid = children[i]
+        if !t.alive(cid) {
+            continue
+        }
+        let cst = t.nodes[cid.index.to_u64()].style
+        let main_dim = if is_row { cst.width } else { cst.height }
+        let w = flex_weight(main_dim)
+        if w > 0.0 && total_flex > 0.0 {
+            let raw = remaining * (w / total_flex)
+            let clamped = if is_row {
+                clamp_axis(raw, cst.min_width, cst.max_width)
+            } else {
+                clamp_axis(raw, cst.min_height, cst.max_height)
+            }
+            main_sizes[i] = clamped
+        }
+        used_main = used_main + main_sizes[i]
+    }
+
+    let free_main = std.f32.max(main_avail - used_main, 0.0)
+    let start_offset = 0.0
+    let extra_gap = 0.0
+    match st.justify {
+        .Start => {}
+        .Center => {
+            start_offset = free_main * 0.5
+        }
+        .End => {
+            start_offset = free_main
+        }
+        .SpaceBetween => {
+            if count > 1 {
+                extra_gap = free_main / (count - 1).to_f32()
+            }
+        }
+        .SpaceAround => {
+            let step = free_main / count.to_f32()
+            start_offset = step * 0.5
+            extra_gap = step
+        }
+        .SpaceEvenly => {
+            let step = free_main / (count + 1).to_f32()
+            start_offset = step
+            extra_gap = step
+        }
+    }
+
+    let cursor = start_offset
+    for i in 0..count {
+        let cid = children[i]
+        if !t.alive(cid) {
+            continue
+        }
+        let cst = t.nodes[cid.index.to_u64()].style
+        let main_len = main_sizes[i]
+        let cross_dim = if is_row { cst.height } else { cst.width }
+        let cross_len = match st.align {
+            .Stretch => t.resolve_axis(cid, cross_dim, cross_avail, !is_row),
+            _ => match cross_dim {
+                .Fill | .Fr(_) => t.resolve_axis(cid, cross_dim, cross_avail, !is_row),
+                _ => t.resolve_axis(cid, cross_dim, cross_avail, !is_row),
+            },
+        }
+        let cross_offset = match st.align {
+            .Start | .Stretch => 0.0,
+            .Center => (cross_avail - cross_len) * 0.5,
+            .End => cross_avail - cross_len,
+        }
+        let crect = if is_row {
+            mosaic_core.Rect.new(inner.x + cursor, inner.y + cross_offset, main_len, cross_len)
+        } else {
+            mosaic_core.Rect.new(inner.x + cross_offset, inner.y + cursor, cross_len, main_len)
+        }
+        t.arrange_node(cid, crect)
+        cursor = cursor + main_len + st.gap + extra_gap
+    }
+}

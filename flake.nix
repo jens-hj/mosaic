@@ -149,7 +149,7 @@
           includePaths =
             [
               "${wgpuNative}/include"
-              "${pkgs.sdl3}/include"
+              "${pkgs.sdl3.dev}/include"
             ]
             ++ pkgs.lib.optionals isLinux [
               "${pkgs.freetype.dev}/include/freetype2"
@@ -188,7 +188,8 @@
               export CPATH="${pkgs.lib.concatStringsSep ":" includePaths}''${CPATH:+:$CPATH}"
               export LIBRARY_PATH="${pkgs.lib.makeLibraryPath nativeLibs}''${LIBRARY_PATH:+:$LIBRARY_PATH}"
               ${pkgs.lib.optionalString isLinux ''
-                export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath nativeLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+                export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath nativeLibs}"
+                export NIX_LDFLAGS="${pkgs.lib.concatMapStringsSep " " (p: "-rpath ${pkgs.lib.getLib p}/lib") nativeLibs}''${NIX_LDFLAGS:+ $NIX_LDFLAGS}"
               ''}
             '';
           };

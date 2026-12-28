@@ -1,0 +1,158 @@
+/// Linear RGBA and Oklab color primitives matching Mosaic's GPU shaders.
+namespace mosaic_core
+
+/// Linear, non-premultiplied RGBA color in `f32`.
+@derive(Copy, Eq)
+pub struct Color {
+    pub r: f32 = 0.0
+    pub g: f32 = 0.0
+    pub b: f32 = 0.0
+    pub a: f32 = 1.0
+}
+
+pub const COLOR_TRANSPARENT: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+pub const COLOR_BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+pub const COLOR_WHITE: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+
+/// Convert a normalized sRGB channel (`0.0..=1.0`) to linear light.
+pub fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f32.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Convert a linear light channel (`0.0..=1.0`) to sRGB.
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let clamped = std.f32.max(c, 0.0)
+    if clamped <= 0.0031308 {
+        clamped * 12.92
+    } else {
+        1.055 * std.f32.pow(clamped, 1.0 / 2.4) - 0.055
+    }
+}
+
+pub fn Color.rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
+    Color { r, g, b, a }
+}
+
+pub fn Color.rgb(r: f32, g: f32, b: f32) -> Color {
+    Color { r, g, b, a: 1.0 }
+}
+
+pub fn Color.from_srgb(r: f32, g: f32, b: f32, a: f32) -> Color {
+    Color {
+        r: srgb_to_linear(r),
+        g: srgb_to_linear(g),
+        b: srgb_to_linear(b),
+        a,
+    }
+}
+
+pub fn Color.from_srgb_u8(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color.from_srgb(
+        r.to_f32() / 255.0,
+        g.to_f32() / 255.0,
+        b.to_f32() / 255.0,
+        a.to_f32() / 255.0,
+    )
+}
+
+/// Parse an opaque `0xRRGGBB` sRGB hex literal into linear `Color`.
+pub fn Color.from_hex(hex: u32) -> Color {
+    let r = ((hex >> 16) & 0xff).to_u8()
+    let g = ((hex >> 8) & 0xff).to_u8()
+    let b = (hex & 0xff).to_u8()
+    Color.from_srgb_u8(r, g, b, 255)
+}
+
+/// Parse a `0xRRGGBBAA` sRGB hex literal into linear `Color`.
+pub fn Color.from_hex_alpha(hex: u32) -> Color {
+    let r = ((hex >> 24) & 0xff).to_u8()
+    let g = ((hex >> 16) & 0xff).to_u8()
+    let b = ((hex >> 8) & 0xff).to_u8()
+    let a = (hex & 0xff).to_u8()
+    Color.from_srgb_u8(r, g, b, a)
+}
+
+pub fn Color.with_alpha(c: Color, a: f32) -> Color {
+    Color { r: c.r, g: c.g, b: c.b, a }
+}
+
+pub fn Color.premultiplied(c: Color) -> [f32; 4] {
+    [c.r * c.a, c.g * c.a, c.b * c.a, c.a]
+}
+
+/// Premultiplied linear mix between two colors.
+pub fn Color.mix_linear(a: Color, b: Color, t: f32) -> Color {
+    let alpha = std.f32.lerp(a.a, b.a, t)
+    if alpha <= 1e-7 {
+        return COLOR_TRANSPARENT
+    }
+    let wa = (1.0 - t) * a.a / alpha
+    let wb = t * b.a / alpha
+    Color {
+        r: a.r * wa + b.r * wb,
+        g: a.g * wa + b.g * wb,
+        b: a.b * wa + b.b * wb,
+        a: alpha,
+    }
+}
+
+/// Ottosson's Oklab color space (shared constants with `gradient.wgsl`).
+@derive(Copy, Eq)
+pub struct Oklab {
+    pub l: f32 = 0.0
+    pub a: f32 = 0.0
+    pub b: f32 = 0.0
+    pub alpha: f32 = 1.0
+}
+
+pub fn Oklab.from_color(c: Color) -> Oklab {
+    let l0 = 0.41222146 * c.r + 0.53633255 * c.g + 0.051445995 * c.b
+    let m0 = 0.2119035 * c.r + 0.6806995 * c.g + 0.10739696 * c.b
+    let s0 = 0.08830246 * c.r + 0.28171885 * c.g + 0.6299787 * c.b
+    let l = std.f32.cbrt(l0)
+    let m = std.f32.cbrt(m0)
+    let s = std.f32.cbrt(s0)
+    Oklab {
+        l: 0.21045426 * l + 0.7936178 * m - 0.004072047 * s,
+        a: 1.9779985 * l - 2.4285922 * m + 0.4505937 * s,
+        b: 0.025904037 * l + 0.78277177 * m - 0.80867577 * s,
+        alpha: c.a,
+    }
+}
+
+pub fn Oklab.to_color(ok: Oklab) -> Color {
+    let l_ = ok.l + 0.39633778 * ok.a + 0.21580376 * ok.b
+    let m_ = ok.l - 0.105561346 * ok.a - 0.06385417 * ok.b
+    let s_ = ok.l - 0.08948418 * ok.a - 1.2914855 * ok.b
+    let l = l_ * l_ * l_
+    let m = m_ * m_ * m_
+    let s = s_ * s_ * s_
+    Color {
+        r: 4.0767417 * l - 3.3077116 * m + 0.23096994 * s,
+        g: -1.268438 * l + 2.6097574 * m - 0.34131938 * s,
+        b: -0.0041960863 * l - 0.7034186 * m + 1.7076147 * s,
+        a: ok.alpha,
+    }
+}
+
+/// Premultiplied perceptual mix in Oklab space (matching `gradient.wgsl`).
+pub fn Color.mix_oklab(a: Color, b: Color, t: f32) -> Color {
+    let alpha = std.f32.lerp(a.a, b.a, t)
+    if alpha <= 1e-7 {
+        return COLOR_TRANSPARENT
+    }
+    let wa = (1.0 - t) * a.a / alpha
+    let wb = t * b.a / alpha
+    let oa = Oklab.from_color(a)
+    let ob = Oklab.from_color(b)
+    Oklab {
+        l: oa.l * wa + ob.l * wb,
+        a: oa.a * wa + ob.a * wb,
+        b: oa.b * wa + ob.b * wb,
+        alpha,
+    }.to_color()
+}

@@ -1,0 +1,558 @@
+/// Interactive Mosaic Blood Phase 1 vertical slice:
+/// - Pure-Blood reactive graph (`State` / `Derived` / `batch`)
+/// - Incremental flex/stack layout engine (`mosaic_layout`)
+/// - Analytical superellipse SDF shapes + Oklab gradients (`shape.wgsl` + `gradient.wgsl`)
+/// - Multi-layer frosted Gaussian blur + Snell Liquid Glass refraction + live bezel lighting (`gaussian.wgsl` + `backdrop.wgsl`)
+///
+/// Controls:
+/// - Move pointer: glides live point light across the Liquid Glass bezels
+/// - Click cards: selects active card via reactive `State`
+/// - Drag Liquid Glass lens: repositions glass panel in real time
+/// - Mouse wheel: adjusts Gaussian frost blur radius
+/// - Space: cycles glass bezel profile (Dome -> Convex -> Concave -> Lip -> Cove)
+/// - Esc: quit
+namespace glass_demo
+
+priv struct DemoNodes {
+    root: mosaic_layout.LayoutNodeId
+    body_row: mosaic_layout.LayoutNodeId
+    sidebar: mosaic_layout.LayoutNodeId
+    nav0: mosaic_layout.LayoutNodeId
+    nav1: mosaic_layout.LayoutNodeId
+    nav2: mosaic_layout.LayoutNodeId
+    main_col: mosaic_layout.LayoutNodeId
+    hero: mosaic_layout.LayoutNodeId
+    cards_row: mosaic_layout.LayoutNodeId
+    card0: mosaic_layout.LayoutNodeId
+    card1: mosaic_layout.LayoutNodeId
+    card2: mosaic_layout.LayoutNodeId
+    glass_lens: mosaic_layout.LayoutNodeId
+    glass_dock: mosaic_layout.LayoutNodeId
+}
+
+priv fn build_layout_tree(mut tree: mosaic_layout.LayoutTree) -> DemoNodes {
+    let root = tree.add_node(mosaic_layout.Style {
+        direction: .Stack,
+        align: .Center,
+        justify: .Center,
+    })
+
+    let body_row = tree.add_node(mosaic_layout.Style {
+        direction: .Row,
+        padding: mosaic_core.Edges.all(28.0),
+        gap: 22.0,
+    })
+
+    let sidebar = tree.add_node(mosaic_layout.Style {
+        direction: .Col,
+        width: .Px(220.0),
+        height: .Fill,
+        padding: mosaic_core.Edges.all(18.0),
+        gap: 14.0,
+    })
+    let nav0 = tree.add_node(mosaic_layout.Style { width: .Fill, height: .Px(54.0) })
+    let nav1 = tree.add_node(mosaic_layout.Style { width: .Fill, height: .Px(54.0) })
+    let nav2 = tree.add_node(mosaic_layout.Style { width: .Fill, height: .Px(54.0) })
+    tree.set_children(sidebar, [nav0, nav1, nav2])
+
+    let main_col = tree.add_node(mosaic_layout.Style {
+        direction: .Col,
+        width: .Fill,
+        height: .Fill,
+        gap: 22.0,
+    })
+
+    let hero = tree.add_node(mosaic_layout.Style {
+        width: .Fill,
+        height: .Fr(1.35),
+    })
+
+    let cards_row = tree.add_node(mosaic_layout.Style {
+        direction: .Row,
+        width: .Fill,
+        height: .Fr(1.0),
+        gap: 20.0,
+    })
+    let card0 = tree.add_node(mosaic_layout.Style { width: .Fr(1.0), height: .Fill })
+    let card1 = tree.add_node(mosaic_layout.Style { width: .Fr(1.0), height: .Fill })
+    let card2 = tree.add_node(mosaic_layout.Style { width: .Fr(1.0), height: .Fill })
+    tree.set_children(cards_row, [card0, card1, card2])
+    tree.set_children(main_col, [hero, cards_row])
+    tree.set_children(body_row, [sidebar, main_col])
+
+    // Floating draggable Liquid Glass lens + bottom frosted glass dock.
+    let glass_lens = tree.add_node(mosaic_layout.Style {
+        width: .Px(360.0),
+        height: .Px(220.0),
+        inset_x: .Some(420.0),
+        inset_y: .Some(180.0),
+    })
+    let glass_dock = tree.add_node(mosaic_layout.Style {
+        width: .Px(420.0),
+        height: .Px(68.0),
+        inset_x: .Some(390.0),
+        inset_y: .Some(656.0),
+    })
+
+    tree.set_children(root, [body_row, glass_lens, glass_dock])
+
+    DemoNodes {
+        root,
+        body_row,
+        sidebar,
+        nav0,
+        nav1,
+        nav2,
+        main_col,
+        hero,
+        cards_row,
+        card0,
+        card1,
+        card2,
+        glass_lens,
+        glass_dock,
+    }
+}
+
+priv fn profile_from_index(idx: i64) -> mosaic_render.SurfaceProfile {
+    match idx % 5 {
+        0 => .Dome,
+        1 => .Convex,
+        2 => .Concave,
+        3 => .Lip,
+        _ => .Cove,
+    }
+}
+
+priv fn build_scene(
+    tree: mosaic_layout.LayoutTree,
+    nodes: DemoNodes,
+    pointer: mosaic_core.Point,
+    active_card: i64,
+    blur_sigma: f32,
+    profile_idx: i64,
+    time_s: f32,
+) -> mosaic_render.Scene {
+    let scene = mosaic_render.Scene.new(mosaic_core.Color.from_hex(0x0b0f1c))
+
+    // Ambient radial glow behind the dashboard so Liquid Glass has rich color to refract.
+    let root_rect = tree.layout_rect(nodes.root)
+    let orb_x = root_rect.width * 0.55 + std.f32.cos(time_s * 0.6) * 90.0
+    let orb_y = root_rect.height * 0.42 + std.f32.sin(time_s * 0.45) * 60.0
+    scene.push_shape(mosaic_render.Shape {
+        rect: root_rect,
+        fill: .Some(.RadialGradient {
+            center: mosaic_core.Point.new(orb_x, orb_y),
+            radius: mosaic_core.Vec2.new(root_rect.width * 0.65, root_rect.height * 0.65),
+            stops: [
+                mosaic_render.ColorStop.new(0.0, mosaic_core.Color.from_hex(0x4f46e5).with_alpha(0.55)),
+                mosaic_render.ColorStop.new(0.45, mosaic_core.Color.from_hex(0x0ea5e9).with_alpha(0.28)),
+                mosaic_render.ColorStop.new(1.0, mosaic_core.Color.from_hex(0x0b0f1c).with_alpha(0.0)),
+            ],
+        }),
+    })
+
+    // Sidebar surface + nav pills.
+    let sidebar_rect = tree.layout_rect(nodes.sidebar)
+    scene.push_shape(mosaic_render.Shape {
+        rect: sidebar_rect,
+        radii: mosaic_render.CornerRadii.all(24.0),
+        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+        fill: .Some(.Solid(mosaic_core.Color.from_hex(0x141b2d).with_alpha(0.92))),
+        strokes: [
+            mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.10), 1.0),
+        ],
+        shadows: [
+            mosaic_render.Shadow {
+                color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.45),
+                offset: mosaic_core.Vec2.new(0.0, 12.0),
+                blur: 28.0,
+            },
+        ],
+    })
+
+    let navs = [nodes.nav0, nodes.nav1, nodes.nav2]
+    let nav_hexes = [0x6366f1u32, 0x06b6d4u32, 0xf43f5eu32]
+    for i in 0..3 {
+        let nr = tree.layout_rect(navs[i])
+        let selected = active_card == i.to_i64()
+        let base = mosaic_core.Color.from_hex(nav_hexes[i])
+        let fill_color = if selected { base.with_alpha(0.85) } else { base.with_alpha(0.18) }
+        scene.push_shape(mosaic_render.Shape {
+            rect: nr,
+            radii: mosaic_render.CornerRadii.all(14.0),
+            exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+            fill: .Some(.Solid(fill_color)),
+            strokes: [
+                mosaic_render.Stroke.inset(
+                    mosaic_core.COLOR_WHITE.with_alpha(if selected { 0.45 } else { 0.08 }),
+                    1.0,
+                ),
+            ],
+        })
+    }
+
+    // Hero vibrant Oklab gradient squircle card with decorative geometric accents.
+    let hero_rect = tree.layout_rect(nodes.hero)
+    scene.push_shape(mosaic_render.Shape {
+        rect: hero_rect,
+        radii: mosaic_render.CornerRadii.all(28.0),
+        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+        fill: .Some(.LinearGradient {
+            from: mosaic_core.Point.new(hero_rect.x, hero_rect.y),
+            to: mosaic_core.Point.new(hero_rect.max_x(), hero_rect.max_y()),
+            stops: [
+                mosaic_render.ColorStop.new(0.0, mosaic_core.Color.from_hex(0xff5f6d)),
+                mosaic_render.ColorStop.new(0.5, mosaic_core.Color.from_hex(0x8b5cf6)),
+                mosaic_render.ColorStop.new(1.0, mosaic_core.Color.from_hex(0x06b6d4)),
+            ],
+            space: .Oklab,
+        }),
+        strokes: [
+            mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.28), 1.5),
+        ],
+        shadows: [
+            mosaic_render.Shadow {
+                color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.50),
+                offset: mosaic_core.Vec2.new(0.0, 18.0),
+                blur: 36.0,
+            },
+        ],
+    })
+
+    // Clipped high-contrast stripes inside hero so Liquid Glass refraction visibly bends geometry.
+    scene.push_clip(mosaic_render.ClipShape {
+        rect: hero_rect,
+        radii: mosaic_render.CornerRadii.all(28.0),
+        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+    })
+    for k in 0..7 {
+        let kx = hero_rect.x + 40.0 + k.to_f32() * (hero_rect.width / 7.0)
+        scene.push_shape(mosaic_render.Shape {
+            rect: mosaic_core.Rect.new(kx, hero_rect.y - 30.0, 22.0, hero_rect.height + 60.0),
+            radii: mosaic_render.CornerRadii.all(11.0),
+            rotation: 0.28,
+            fill: .Some(.Solid(mosaic_core.COLOR_WHITE.with_alpha(0.20))),
+        })
+    }
+    scene.pop_clip()
+
+    // Three interactive superellipse cards in the bottom row.
+    let cards = [nodes.card0, nodes.card1, nodes.card2]
+    let c_starts = [0xec4899u32, 0x10b981u32, 0xf59e0bu32]
+    let c_ends = [0x6366f1u32, 0x0ea5e9u32, 0xef4444u32]
+    for i in 0..3 {
+        let cr = tree.layout_rect(cards[i])
+        let selected = active_card == i.to_i64()
+        let border_w = if selected { 2.5 } else { 1.0 }
+        let border_a = if selected { 0.85 } else { 0.22 }
+        scene.push_shape(mosaic_render.Shape {
+            rect: cr,
+            radii: mosaic_render.CornerRadii.all(24.0),
+            exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+            fill: .Some(.LinearGradient {
+                from: mosaic_core.Point.new(cr.x, cr.y),
+                to: mosaic_core.Point.new(cr.max_x(), cr.max_y()),
+                stops: [
+                    mosaic_render.ColorStop.new(0.0, mosaic_core.Color.from_hex(c_starts[i])),
+                    mosaic_render.ColorStop.new(1.0, mosaic_core.Color.from_hex(c_ends[i])),
+                ],
+                space: .Oklch,
+            }),
+            strokes: [
+                mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(border_a), border_w),
+            ],
+            shadows: [
+                mosaic_render.Shadow {
+                    color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, if selected { 0.65 } else { 0.40 }),
+                    offset: mosaic_core.Vec2.new(0.0, if selected { 16.0 } else { 10.0 }),
+                    blur: if selected { 32.0 } else { 20.0 },
+                },
+            ],
+        })
+    }
+
+    // Floating draggable Liquid Glass lens (Gaussian blur + Snell refraction + chromatic dispersion + 2 lights).
+    let lens_rect = tree.layout_rect(nodes.glass_lens)
+    let profile = profile_from_index(profile_idx)
+    scene.push_shape(mosaic_render.Shape {
+        rect: lens_rect,
+        radii: mosaic_render.CornerRadii.all(36.0),
+        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+        shadows: [
+            mosaic_render.Shadow {
+                color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.42),
+                offset: mosaic_core.Vec2.new(0.0, 22.0),
+                blur: 44.0,
+            },
+        ],
+    })
+    scene.push_backdrop(mosaic_render.BackdropFilter {
+        rect: lens_rect,
+        radii: mosaic_render.CornerRadii.all(36.0),
+        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+        blur_sigma,
+        refraction: .Some(mosaic_render.Refraction {
+            profile,
+            bezel: 26.0,
+            thickness: 30.0,
+            index: 1.52,
+            dispersion: 0.45,
+        }),
+        gloss: 0.68,
+        lights: [
+            mosaic_render.Light {
+                kind: .Point { pos: pointer, height: 110.0 },
+                color: mosaic_core.Color.from_hex(0xe0f2fe),
+                intensity: 1.35,
+                reach: 520.0,
+                spread: 0.14,
+            },
+            mosaic_render.Light {
+                kind: .Directional { angle: 0.72, elevation: 0.78 },
+                color: mosaic_core.COLOR_WHITE,
+                intensity: 0.55,
+                wrap: 0.42,
+                spread: 0.18,
+                falloff: 0.65,
+            },
+        ],
+        tint: .Some(mosaic_core.Color.rgba(0.95, 0.98, 1.0, 0.06)),
+        border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.32), 1.0)),
+    })
+
+    // Second stacked Liquid Glass pill dock at the bottom (proves multi-backdrop snapshotting).
+    let dock_rect = tree.layout_rect(nodes.glass_dock)
+    scene.push_backdrop(mosaic_render.BackdropFilter {
+        rect: dock_rect,
+        radii: mosaic_render.CornerRadii.all(34.0),
+        exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+        blur_sigma: blur_sigma * 0.85,
+        refraction: .Some(mosaic_render.Refraction {
+            profile: .Convex,
+            bezel: 16.0,
+            thickness: 18.0,
+            index: 1.44,
+            dispersion: 0.25,
+        }),
+        gloss: 0.72,
+        lights: [
+            mosaic_render.Light {
+                kind: .Point { pos: pointer, height: 95.0 },
+                color: mosaic_core.COLOR_WHITE,
+                intensity: 1.1,
+                reach: 480.0,
+            },
+        ],
+        tint: .Some(mosaic_core.Color.rgba(1.0, 1.0, 1.0, 0.07)),
+        border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.36), 1.0)),
+    })
+
+    scene
+}
+
+priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
+    let args = std.os.args()
+    let n = args.len()
+    for i in 0..n {
+        if args[i] == "--frames" && i + 1 < n {
+            return std.num.parse_u64(args[i + 1]) ?? 0
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys } {
+        run_demo()
+    }
+}
+
+priv fn run_demo() -> u8 needs { std.sys.Stdio, std.sys.Env, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys } {
+    let max_frames = parse_max_frames()
+    let win = try {
+        mosaic_platform.Window.open(
+            c"Mosaic Blood — SDF & Liquid Glass",
+            mosaic_platform.WindowConfig { width: 1200, height: 760, resizable: true },
+        )?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("glass_demo: failed to open window: $e")
+            return 1
+        }
+    }
+
+    let metrics = win.metrics()
+    let surface = try { win.surface()? } catch {
+        e => {
+            mosaic_platform.Window.close(move win)
+            std.sys.Stdio.eprintln("glass_demo: failed to acquire native surface: $e")
+            return 1
+        }
+    }
+
+    let renderer = try {
+        mosaic_render_wgpu.WgpuRenderer.for_surface(
+            surface,
+            metrics.physical_width,
+            metrics.physical_height,
+        )?
+    } catch {
+        e => {
+            mosaic_platform.Window.close(move win)
+            std.sys.Stdio.eprintln("glass_demo: failed to initialize wgpu renderer: $e")
+            return 1
+        }
+    }
+
+    // Reactive state graph driving layout & Liquid Glass parameters.
+    let reactive = mosaic_core.ReactiveGraph.new()
+    let s_pointer = reactive.create_point(mosaic_core.Point.new(580.0, 290.0))
+    let s_active_card = reactive.create_i64(0)
+    let s_blur = reactive.create_f32(12.0)
+    let s_profile = reactive.create_i64(0)
+    let s_lens_pos = reactive.create_point(mosaic_core.Point.new(420.0, 180.0))
+
+    let tree = mosaic_layout.LayoutTree.new()
+    let nodes = build_layout_tree(mut tree)
+
+    let dragging = false
+    let drag_offset = mosaic_core.VEC2_ZERO
+    let start_ns = mosaic_platform.now_ns()
+    let frames: u64 = 0
+    let running = true
+
+    loop () {
+        if !running {
+            break
+        }
+        if max_frames > 0 && frames >= max_frames {
+            break
+        }
+
+        // Drain all queued platform events without adding artificial sleep latency while animating.
+        loop () {
+            let .Some(ev) = mosaic_platform.poll_event() else { break }
+            match ev {
+                .Quit => {
+                    running = false
+                }
+                .Resized { logical, physical_width, physical_height, scale } => {
+                    metrics.logical_width = logical.width
+                    metrics.logical_height = logical.height
+                    metrics.physical_width = physical_width
+                    metrics.physical_height = physical_height
+                    metrics.scale = scale
+                    renderer.resize(physical_width, physical_height)
+                }
+                .PointerMove { pos } => {
+                    let _ = reactive.set_point(s_pointer, pos)
+                    if dragging {
+                        let nx = pos.x - drag_offset.x
+                        let ny = pos.y - drag_offset.y
+                        let _ = reactive.set_point(s_lens_pos, mosaic_core.Point.new(nx, ny))
+                    }
+                }
+                .PointerDown { pos, button } => {
+                    if button == 1 {
+                        let lens_rect = tree.layout_rect(nodes.glass_lens)
+                        if lens_rect.contains(pos) {
+                            dragging = true
+                            drag_offset = mosaic_core.Vec2.new(pos.x - lens_rect.x, pos.y - lens_rect.y)
+                        } else {
+                            let cards = [nodes.card0, nodes.card1, nodes.card2]
+                            let navs = [nodes.nav0, nodes.nav1, nodes.nav2]
+                            for i in 0..3 {
+                                if tree.layout_rect(cards[i]).contains(pos) || tree.layout_rect(navs[i]).contains(pos) {
+                                    let _ = reactive.set_i64(s_active_card, i.to_i64())
+                                }
+                            }
+                        }
+                    }
+                }
+                .PointerUp { pos: _, button } => {
+                    if button == 1 {
+                        dragging = false
+                    }
+                }
+                .Scroll { dx: _, dy, discrete_x: _, discrete_y: _, is_discrete: _ } => {
+                    let cur = reactive.get_f32(s_blur)
+                    let next = std.f32.clamp(cur + dy * 2.0, 0.0, 36.0)
+                    let _ = reactive.set_f32(s_blur, next)
+                }
+                .KeyDown { keycode, scancode: _, mods: _, repeat: _ } => {
+                    if keycode == 27 {
+                        running = false
+                    } else if keycode == 32 {
+                        let cur = reactive.get_i64(s_profile)
+                        let _ = reactive.set_i64(s_profile, (cur + 1) % 5)
+                    }
+                }
+                _ => {}
+            }
+            continue()
+        }
+
+        if !running {
+            break
+        }
+
+        let lens_pos = reactive.get_point(s_lens_pos)
+        tree.set_style(nodes.glass_lens, mosaic_layout.Style {
+            width: .Px(360.0),
+            height: .Px(220.0),
+            inset_x: .Some(lens_pos.x),
+            inset_y: .Some(lens_pos.y),
+        })
+        let dock_x = std.f32.max((metrics.logical_width - 420.0) * 0.5, 20.0)
+        let dock_y = std.f32.max(metrics.logical_height - 96.0, 20.0)
+        tree.set_style(nodes.glass_dock, mosaic_layout.Style {
+            width: .Px(420.0),
+            height: .Px(68.0),
+            inset_x: .Some(dock_x),
+            inset_y: .Some(dock_y),
+        })
+
+        let logical = metrics.logical_size()
+        tree.compute_layout(nodes.root, logical)
+
+        let now = mosaic_platform.now_ns()
+        let elapsed_s = ((now - start_ns).to_f64() / 1_000_000_000.0).to_f32()
+        let scene = build_scene(
+            tree,
+            nodes,
+            reactive.get_point(s_pointer),
+            reactive.get_i64(s_active_card),
+            reactive.get_f32(s_blur),
+            reactive.get_i64(s_profile),
+            elapsed_s,
+        )
+        let _ = renderer.render_surface(scene, logical, metrics.scale)
+        frames = frames + 1
+        continue()
+    }
+
+    mosaic_render_wgpu.WgpuRenderer.close(move renderer)
+    mosaic_platform.Window.close(move win)
+    0
+}
+
+test "glass_demo scene builds with layout and liquid glass backdrops" {
+    let tree = mosaic_layout.LayoutTree.new()
+    let nodes = build_layout_tree(mut tree)
+    tree.compute_layout(nodes.root, mosaic_core.Size.new(1200.0, 760.0))
+    let scene = build_scene(
+        tree,
+        nodes,
+        mosaic_core.Point.new(600.0, 300.0),
+        1,
+        12.0,
+        0,
+        0.5,
+    )
+    assert scene.commands.len() > 10
+    let flat = mosaic_render_wgpu.FlattenedScene.new()
+    flat.flatten(scene)
+    assert flat.backdrops.len() == 2
+    assert flat.shapes.len() >= 12
+}

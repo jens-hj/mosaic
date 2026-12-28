@@ -1,0 +1,187 @@
+#ifndef MOSAIC_WGPU_H
+#define MOSAIC_WGPU_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum MosaicWgpuSurfaceKind {
+    MOSAIC_SURFACE_NONE = 0,
+    MOSAIC_SURFACE_WAYLAND = 1,
+    MOSAIC_SURFACE_XLIB = 2,
+    MOSAIC_SURFACE_METAL = 3,
+    MOSAIC_SURFACE_WIN32 = 4,
+    MOSAIC_SURFACE_ANDROID = 5
+} MosaicWgpuSurfaceKind;
+
+typedef struct MosaicSurfaceHandle {
+    uint32_t kind;
+    uint32_t _pad;
+    uint64_t handle_a;
+    uint64_t handle_b;
+} MosaicSurfaceHandle;
+
+typedef struct MosaicShapeInstanceGpu {
+    float bounds[4];
+    float radii[4];
+    float exps[4];
+    float color[4];
+    float params[4];
+    float rot_misc[4];
+    float clip_bounds[4];
+    float clip_radii[4];
+    float clip_exps[4];
+    float clip_rot[4];
+    float spill_a[4];
+    float spill_b[4];
+    float spill_aux[4];
+} MosaicShapeInstanceGpu;
+
+typedef struct MosaicPaintLayerGpu {
+    uint32_t kind;
+    uint32_t space;
+    uint32_t extend;
+    uint32_t layer_count;
+    float geom[4];
+    float aux[4];
+    uint32_t data_start;
+    uint32_t data_count;
+    uint32_t child_a;
+    uint32_t child_b;
+} MosaicPaintLayerGpu;
+
+typedef struct MosaicPaintStopGpu {
+    float color[4];
+    float offset;
+    float pad0;
+    float pad1;
+    float pad2;
+} MosaicPaintStopGpu;
+
+typedef struct MosaicBackdropParamsGpu {
+    float bounds[4];
+    float radii[4];
+    float exps[4];
+    float rotation[4];
+    float transform[4];
+    float clip_bounds[4];
+    float clip_radii[4];
+    float clip_exps[4];
+    float clip_rotation[4];
+    float refraction[4];
+    float displacement[4]; /* .w carries blur_sigma for the CPU blur planner */
+    float uniform0[4];
+    float uniform1[4];
+    float uniform2[4];
+    float uniform3[4];
+    float lighting[4];
+    float lights[16][4];
+} MosaicBackdropParamsGpu;
+
+typedef struct MosaicDrawBatchGpu {
+    uint32_t kind;  /* 0 = shapes, 1 = backdrop */
+    uint32_t start;
+    uint32_t count;
+    uint32_t pad;
+} MosaicDrawBatchGpu;
+
+typedef struct MosaicFrameDesc {
+    float logical_width;
+    float logical_height;
+    float scale;
+    uint32_t load_clear; /* 1 = clear, 0 = load (overlay) */
+    float clear_rgba[4];
+
+    const MosaicShapeInstanceGpu *shapes;
+    uint32_t shape_count;
+
+    const MosaicPaintLayerGpu *paint_layers;
+    uint32_t paint_layer_count;
+
+    const MosaicPaintStopGpu *paint_stops;
+    uint32_t paint_stop_count;
+
+    const MosaicBackdropParamsGpu *backdrops;
+    uint32_t backdrop_count;
+
+    const MosaicDrawBatchGpu *batches;
+    uint32_t batch_count;
+} MosaicFrameDesc;
+
+uint64_t mosaic_wgpu_create_for_surface(
+    const MosaicSurfaceHandle *surface,
+    uint32_t phys_width,
+    uint32_t phys_height,
+    const char *shape_wgsl,
+    const char *gaussian_wgsl,
+    const char *backdrop_wgsl,
+    const char *blit_wgsl
+);
+
+uint64_t mosaic_wgpu_create_from_device(
+    uint64_t device_ptr,
+    uint64_t queue_ptr,
+    uint32_t target_format,
+    const char *shape_wgsl,
+    const char *gaussian_wgsl,
+    const char *backdrop_wgsl,
+    const char *blit_wgsl
+);
+
+void mosaic_wgpu_destroy(uint64_t handle);
+void mosaic_wgpu_resize(uint64_t handle, uint32_t phys_width, uint32_t phys_height);
+
+int32_t mosaic_wgpu_render_surface(
+    uint64_t handle,
+    float logical_width,
+    float logical_height,
+    float scale,
+    uint32_t load_clear,
+    float clear_r,
+    float clear_g,
+    float clear_b,
+    float clear_a,
+    const MosaicShapeInstanceGpu *shapes,
+    uint32_t shape_count,
+    const MosaicPaintLayerGpu *paint_layers,
+    uint32_t paint_layer_count,
+    const MosaicPaintStopGpu *paint_stops,
+    uint32_t paint_stop_count,
+    const MosaicBackdropParamsGpu *backdrops,
+    uint32_t backdrop_count,
+    const MosaicDrawBatchGpu *batches,
+    uint32_t batch_count
+);
+
+int32_t mosaic_wgpu_encode_into(
+    uint64_t handle,
+    uint64_t target_view_ptr,
+    uint32_t phys_width,
+    uint32_t phys_height,
+    float logical_width,
+    float logical_height,
+    float scale,
+    uint32_t load_clear,
+    float clear_r,
+    float clear_g,
+    float clear_b,
+    float clear_a,
+    const MosaicShapeInstanceGpu *shapes,
+    uint32_t shape_count,
+    const MosaicPaintLayerGpu *paint_layers,
+    uint32_t paint_layer_count,
+    const MosaicPaintStopGpu *paint_stops,
+    uint32_t paint_stop_count,
+    const MosaicBackdropParamsGpu *backdrops,
+    uint32_t backdrop_count,
+    const MosaicDrawBatchGpu *batches,
+    uint32_t batch_count
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MOSAIC_WGPU_H */

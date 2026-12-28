@@ -1,0 +1,283 @@
+/// Safe Blood wrapper over the `wgpu-native` v29 renderer seam.
+namespace mosaic_render_wgpu
+
+@derive(Copy, Eq, Show)
+pub enum RenderError {
+    InitFailed
+    InvalidShaderSource
+    FrameFailed
+}
+
+pub extern service WgpuSys {
+    fn create_for_surface(
+        surface: mosaic_platform.SurfaceHandle,
+        phys_w: u32,
+        phys_h: u32,
+        shape_wgsl: std.ffi.CStr,
+        gaussian_wgsl: std.ffi.CStr,
+        backdrop_wgsl: std.ffi.CStr,
+        blit_wgsl: std.ffi.CStr,
+    ) -> u64 = "mosaic_wgpu_create_for_surface"
+
+    fn create_from_device(
+        device_ptr: u64,
+        queue_ptr: u64,
+        target_format: u32,
+        shape_wgsl: std.ffi.CStr,
+        gaussian_wgsl: std.ffi.CStr,
+        backdrop_wgsl: std.ffi.CStr,
+        blit_wgsl: std.ffi.CStr,
+    ) -> u64 = "mosaic_wgpu_create_from_device"
+
+    fn destroy(handle: u64) = "mosaic_wgpu_destroy"
+    fn resize(handle: u64, phys_w: u32, phys_h: u32) = "mosaic_wgpu_resize"
+
+    fn render_surface(
+        handle: u64,
+        logical_w: f32,
+        logical_h: f32,
+        scale: f32,
+        load_clear: u32,
+        clear_r: f32,
+        clear_g: f32,
+        clear_b: f32,
+        clear_a: f32,
+        @ptr shapes: Option<[ShapeInstanceGpu]>,
+        shape_count: u32,
+        @ptr paint_layers: Option<[PaintLayerGpu]>,
+        paint_layer_count: u32,
+        @ptr paint_stops: Option<[PaintStopGpu]>,
+        paint_stop_count: u32,
+        @ptr backdrops: Option<[BackdropParamsGpu]>,
+        backdrop_count: u32,
+        @ptr batches: Option<[DrawBatchGpu]>,
+        batch_count: u32,
+    ) -> i32 = "mosaic_wgpu_render_surface"
+
+    fn encode_into(
+        handle: u64,
+        target_view_ptr: u64,
+        phys_w: u32,
+        phys_h: u32,
+        logical_w: f32,
+        logical_h: f32,
+        scale: f32,
+        load_clear: u32,
+        clear_r: f32,
+        clear_g: f32,
+        clear_b: f32,
+        clear_a: f32,
+        @ptr shapes: Option<[ShapeInstanceGpu]>,
+        shape_count: u32,
+        @ptr paint_layers: Option<[PaintLayerGpu]>,
+        paint_layer_count: u32,
+        @ptr paint_stops: Option<[PaintStopGpu]>,
+        paint_stop_count: u32,
+        @ptr backdrops: Option<[BackdropParamsGpu]>,
+        backdrop_count: u32,
+        @ptr batches: Option<[DrawBatchGpu]>,
+        batch_count: u32,
+    ) -> i32 = "mosaic_wgpu_encode_into"
+}
+
+/// Linear GPU renderer handle: must be released via `WgpuRenderer.close(move r)`.
+pub linear struct WgpuRenderer {
+    priv raw: u64
+    priv scratch: FlattenedScene
+}
+
+pub fn WgpuRenderer.for_surface(
+    surface: mosaic_platform.SurfaceHandle,
+    phys_w: u32,
+    phys_h: u32,
+) -> WgpuRenderer needs { WgpuSys } fails { RenderError } {
+    let raw = provide { std.mem.Arena } {
+        let s_shape = try { std.ffi.CStr.from_str(shape_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
+        let s_gauss = try { std.ffi.CStr.from_str(gaussian_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
+        let s_backdrop = try { std.ffi.CStr.from_str(backdrop_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
+        let s_blit = try { std.ffi.CStr.from_str(blit_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
+        WgpuSys.create_for_surface(surface, phys_w, phys_h, s_shape, s_gauss, s_backdrop, s_blit)
+    }
+    if raw == 0 {
+        fail .InitFailed
+    }
+    WgpuRenderer { raw, scratch: FlattenedScene.new() }
+}
+
+/// Embeddable renderer constructor sharing an external `WGPUDevice` + `WGPUQueue`.
+pub fn WgpuRenderer.from_device(
+    device_ptr: u64,
+    queue_ptr: u64,
+    target_format: u32,
+) -> WgpuRenderer needs { WgpuSys } fails { RenderError } {
+    let raw = provide { std.mem.Arena } {
+        let s_shape = try { std.ffi.CStr.from_str(shape_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
+        let s_gauss = try { std.ffi.CStr.from_str(gaussian_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
+        let s_backdrop = try { std.ffi.CStr.from_str(backdrop_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
+        let s_blit = try { std.ffi.CStr.from_str(blit_shader_source())? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
+        WgpuSys.create_from_device(
+            device_ptr,
+            queue_ptr,
+            target_format,
+            s_shape,
+            s_gauss,
+            s_backdrop,
+            s_blit,
+        )
+    }
+    if raw == 0 {
+        fail .InitFailed
+    }
+    WgpuRenderer { raw, scratch: FlattenedScene.new() }
+}
+
+pub fn WgpuRenderer.resize(r: WgpuRenderer, phys_w: u32, phys_h: u32) needs { WgpuSys } {
+    WgpuSys.resize(r.raw, phys_w, phys_h)
+}
+
+pub fn WgpuRenderer.render_surface(
+    mut r: WgpuRenderer,
+    scene: mosaic_render.Scene,
+    logical: mosaic_core.Size,
+    scale: f32,
+) -> bool needs { WgpuSys } {
+    r.scratch.flatten(scene)
+    let (load_clear, clear) = match scene.load {
+        .Clear(c) => (1u32, c),
+        .Load => (0u32, mosaic_core.COLOR_TRANSPARENT),
+    }
+    let shapes_opt: Option<[ShapeInstanceGpu]> = if r.scratch.shapes.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.shapes.view_of())
+    }
+    let layers_opt: Option<[PaintLayerGpu]> = if r.scratch.paint_layers.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.paint_layers.view_of())
+    }
+    let stops_opt: Option<[PaintStopGpu]> = if r.scratch.paint_stops.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.paint_stops.view_of())
+    }
+    let backdrops_opt: Option<[BackdropParamsGpu]> = if r.scratch.backdrops.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.backdrops.view_of())
+    }
+    let batches_opt: Option<[DrawBatchGpu]> = if r.scratch.batches.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.batches.view_of())
+    }
+    let ok = WgpuSys.render_surface(
+        r.raw,
+        logical.width,
+        logical.height,
+        scale,
+        load_clear,
+        clear.r,
+        clear.g,
+        clear.b,
+        clear.a,
+        shapes_opt,
+        r.scratch.shapes.len().to_u32(),
+        layers_opt,
+        r.scratch.paint_layers.len().to_u32(),
+        stops_opt,
+        r.scratch.paint_stops.len().to_u32(),
+        backdrops_opt,
+        r.scratch.backdrops.len().to_u32(),
+        batches_opt,
+        r.scratch.batches.len().to_u32(),
+    )
+    ok != 0
+}
+
+pub fn WgpuRenderer.encode_into(
+    mut r: WgpuRenderer,
+    target_view_ptr: u64,
+    phys_w: u32,
+    phys_h: u32,
+    scene: mosaic_render.Scene,
+    logical: mosaic_core.Size,
+    scale: f32,
+) -> bool needs { WgpuSys } {
+    r.scratch.flatten(scene)
+    let (load_clear, clear) = match scene.load {
+        .Clear(c) => (1u32, c),
+        .Load => (0u32, mosaic_core.COLOR_TRANSPARENT),
+    }
+    let shapes_opt: Option<[ShapeInstanceGpu]> = if r.scratch.shapes.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.shapes.view_of())
+    }
+    let layers_opt: Option<[PaintLayerGpu]> = if r.scratch.paint_layers.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.paint_layers.view_of())
+    }
+    let stops_opt: Option<[PaintStopGpu]> = if r.scratch.paint_stops.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.paint_stops.view_of())
+    }
+    let backdrops_opt: Option<[BackdropParamsGpu]> = if r.scratch.backdrops.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.backdrops.view_of())
+    }
+    let batches_opt: Option<[DrawBatchGpu]> = if r.scratch.batches.is_empty() {
+        .None
+    } else {
+        .Some(r.scratch.batches.view_of())
+    }
+    let ok = WgpuSys.encode_into(
+        r.raw,
+        target_view_ptr,
+        phys_w,
+        phys_h,
+        logical.width,
+        logical.height,
+        scale,
+        load_clear,
+        clear.r,
+        clear.g,
+        clear.b,
+        clear.a,
+        shapes_opt,
+        r.scratch.shapes.len().to_u32(),
+        layers_opt,
+        r.scratch.paint_layers.len().to_u32(),
+        stops_opt,
+        r.scratch.paint_stops.len().to_u32(),
+        backdrops_opt,
+        r.scratch.backdrops.len().to_u32(),
+        batches_opt,
+        r.scratch.batches.len().to_u32(),
+    )
+    ok != 0
+}
+
+pub fn WgpuRenderer.close(move r: WgpuRenderer) needs { WgpuSys } {
+    let WgpuRenderer { raw, scratch: _ } = r
+    WgpuSys.destroy(raw)
+}

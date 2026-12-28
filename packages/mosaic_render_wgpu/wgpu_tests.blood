@@ -1,0 +1,92 @@
+/// Headless unit tests for GPU flattening, shader constant substitution, and light packing.
+namespace mosaic_render_wgpu
+
+test "shader sources substitute all placeholders cleanly" {
+    let sh = shape_shader_source()
+    assert sh.contains("@group(1) @binding(0)")
+    assert !sh.contains("PAINT_GROUP")
+    assert !sh.contains("PAINT_M_")
+    assert sh.contains("0.41222146")
+
+    let bd = backdrop_shader_source()
+    assert !bd.contains("LIGHT_GLOSS_EXP_MIN")
+    assert !bd.contains("LIGHT_GLOSS_EXP_MAX")
+    assert !bd.contains("LIGHT_SPOT_PENUMBRA")
+    assert !bd.contains("REFRACTION_DISPERSION_SPREAD")
+    assert bd.contains("const GLOSS_EXP_MIN: f32 = 3.0;")
+
+    let ga = gaussian_shader_source()
+    assert ga.contains("fn fs_blur")
+
+    let bl = blit_shader_source()
+    assert bl.contains("fn fs_main")
+}
+
+test "scene flattener emits painter-ordered batches for shapes, gradients, clips, and glass" {
+    let scene = mosaic_render.Scene.new(mosaic_core.Color.from_hex(0x0c1020))
+
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(10.0, 10.0, 200.0, 120.0),
+        radii: mosaic_render.CornerRadii.all(24.0),
+        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+        fill: .Some(.LinearGradient {
+            from: mosaic_core.Point.new(10.0, 10.0),
+            to: mosaic_core.Point.new(210.0, 130.0),
+            stops: [
+                mosaic_render.ColorStop.new(0.0, mosaic_core.Color.from_hex(0xff5f6d)),
+                mosaic_render.ColorStop.new(1.0, mosaic_core.Color.from_hex(0xffc371)),
+            ],
+        }),
+        shadows: [
+            mosaic_render.Shadow {
+                color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.5),
+                blur: 18.0,
+            },
+        ],
+        strokes: [
+            mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.35), 1.5),
+        ],
+    })
+
+    scene.push_backdrop(mosaic_render.BackdropFilter {
+        rect: mosaic_core.Rect.new(60.0, 40.0, 260.0, 160.0),
+        radii: mosaic_render.CornerRadii.all(30.0),
+        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+        blur_sigma: 14.0,
+        refraction: .Some(mosaic_render.Refraction {
+            profile: .Dome,
+            bezel: 22.0,
+            thickness: 24.0,
+            index: 1.5,
+            dispersion: 0.35,
+        }),
+        gloss: 0.65,
+        lights: [
+            mosaic_render.Light {
+                kind: .Point { pos: mosaic_core.Point.new(140.0, 80.0), height: 120.0 },
+                color: mosaic_core.COLOR_WHITE,
+                intensity: 1.2,
+            },
+        ],
+        tint: .Some(mosaic_core.Color.rgba(1.0, 1.0, 1.0, 0.08)),
+        border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.4), 1.0)),
+    })
+
+    let flat = FlattenedScene.new()
+    flat.flatten(scene)
+
+    // Batch 0: shadow + fill + stroke (3 instances)
+    // Batch 1: backdrop (1 pass)
+    // Batch 2: glass tint + border (2 instances)
+    assert flat.batches.len() == 3
+    assert flat.batches[0].kind == 0 && flat.batches[0].count == 3
+    assert flat.batches[1].kind == 1 && flat.batches[1].start == 0
+    assert flat.batches[2].kind == 0 && flat.batches[2].count == 2
+    assert flat.shapes.len() == 5
+    // Gradient landed in slot 1 (slot 0 is reserved blank).
+    assert flat.paint_layers.len() == 2
+    assert flat.shapes[1].params[3] == 1.0
+    assert flat.backdrops.len() == 1
+    assert flat.backdrops[0].lighting[0] == 1.0
+    assert flat.backdrops[0].refraction[3] == 4.0
+}
