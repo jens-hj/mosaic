@@ -550,7 +550,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let rel = in.world - cc;
         // Inverse rotation (transpose) into clip-local space.
         let cl = vec2<f32>(cco * rel.x + csi * rel.y, -csi * rel.x + cco * rel.y);
-        let cd = signed_distance(sd_shape(cl, ch, in.clip_radii, in.clip_exps));
+        let cd_raw = signed_distance(sd_shape(cl, ch, in.clip_radii, in.clip_exps));
+        let cd = select(cd_raw, -cd_raw, in.clip_rot.z > 1.5);
         cov = cov * clamp(0.5 - cd / aa, 0.0, 1.0);
     }
 

@@ -245,6 +245,10 @@ pub enum SurfaceProfile {
     Lip
     Dome
     Cove
+    /// Custom smooth liquid-glass cove curve (`1 - x^2(3-2x) - (6/34)max(1 - x/(12/44), 0)^3`).
+    CoveLens
+    /// Custom quartic polynomial dome curve (`1 - (1-x)^4`).
+    SmoothDome
 }
 
 pub fn SurfaceProfile.code(p: SurfaceProfile) -> f32 {
@@ -254,6 +258,8 @@ pub fn SurfaceProfile.code(p: SurfaceProfile) -> f32 {
         .Lip => 3.0,
         .Dome => 4.0,
         .Cove => 5.0,
+        .CoveLens => 6.0,
+        .SmoothDome => 7.0,
     }
 }
 
@@ -379,8 +385,20 @@ pub struct Displacement {
     pub power: f32 = 2.6
 }
 
+/// Specialized optical sampling kernel evaluated inside `backdrop.wgsl` (`sampling.wgsl`).
+@derive(Copy, Eq)
+pub enum OpticalKernel {
+    None
+    /// 3-channel tangent chromatic aberration (`Sampling::aberration`, strength in logical px).
+    TangentAberration(f32)
+    /// 9-wavelength x 10-tap pinched-waist liquid-glass capsule contour & Fresnel caustic kernel.
+    LiquidContour(f32)
+    /// 11-wavelength x 19-tap foreground refraction & chromatic dispersion kernel.
+    LiquidAdjacent(f32)
+}
+
 /// Offscreen backdrop filter pass: Gaussian frosted blur + scale/translate +
-/// procedural displacement + Snell Liquid Glass refraction + spectral chromatic sampling + bezel lights.
+/// procedural displacement + Snell Liquid Glass refraction + optical sampling kernels + bezel lights.
 @derive(Eq)
 pub struct BackdropFilter {
     pub rect: mosaic_core.Rect
@@ -392,8 +410,10 @@ pub struct BackdropFilter {
     pub blur_sigma: f32 = 2.0
     pub displacement: Option<Displacement> = .None
     pub refraction: Option<Refraction> = .None
-    /// When `> 0.0`, engages the 6-wavelength CIE spectral aberration `sampling.wgsl` pipeline.
+    /// Legacy shorthand for `TangentAberration` strength when `optical_kernel` is `.None`.
     pub spectral_aberration: f32 = 0.0
+    /// Specialized multi-wavelength/aperture optical sampling kernel.
+    pub optical_kernel: OpticalKernel = .None
     pub gloss: f32 = 0.55
     pub lights: Vec<Light> = []
     pub tint: Option<mosaic_core.Color> = .None
@@ -401,12 +421,14 @@ pub struct BackdropFilter {
 }
 
 /// Analytical SDF clip shape applied inline in the fragment shader.
+/// When `inverted` is true, pixels *outside* the rounded shape are kept (`outside_lens` subtraction).
 @derive(Copy, Eq)
 pub struct ClipShape {
     pub rect: mosaic_core.Rect
     pub radii: CornerRadii = CORNER_RADII_ZERO
     pub exps: CornerExponents = CORNER_EXPS_CIRCULAR
     pub rotation: f32 = 0.0
+    pub inverted: bool = false
 }
 
 /// Target load operation so the renderer works both standalone and embedded over 3D scenes.
@@ -478,6 +500,10 @@ pub enum PaintCmd {
     PopClip
     PushLayer(LayerDesc)
     PopLayer
+    /// Redirects subsequent draws into a transparent foreground buffer, then composites
+    /// them through `BackdropFilter` on `PopForegroundBackdrop` (`sample: foreground`).
+    PushForegroundBackdrop(BackdropFilter)
+    PopForegroundBackdrop
 }
 
 /// Complete retained scene submitted to any `Renderer` backend.
@@ -533,6 +559,14 @@ pub fn Scene.push_layer(mut s: Scene, layer: LayerDesc) {
 
 pub fn Scene.pop_layer(mut s: Scene) {
     s.commands.push(.PopLayer)
+}
+
+pub fn Scene.push_foreground_backdrop(mut s: Scene, move backdrop: BackdropFilter) {
+    s.commands.push(.PushForegroundBackdrop(move backdrop))
+}
+
+pub fn Scene.pop_foreground_backdrop(mut s: Scene) {
+    s.commands.push(.PopForegroundBackdrop)
 }
 
 pub fn Scene.push_glyph_upload(mut s: Scene, move upload: GlyphUpload) {

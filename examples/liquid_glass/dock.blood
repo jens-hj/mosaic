@@ -397,28 +397,8 @@ pub fn DockController.paint(
         })
     }
 
-    // 3. Base neutral/active tab icons + labels.
-    let preview = nearest_tab(d.target_pos())
-    let lifted = lift > 0.01
-    for i in 0..TAB_COUNT {
-        let tx = bar_cx + (i.to_f32() - TAB_LAST * 0.5) * stride
-        let ty = bar_cy
-        let col = if !lifted && preview == i { pal.accent } else { pal.text_muted }
-        paint_tab_icon(i, mosaic_core.Point.new(tx, ty - 7.0), 21.0, col, mut scene)
-        let lbl = tab_name(i)
-        let sz = text_eng.measure(lbl, mosaic_text.FontSpec.sans(9.5, 800), scale, 0.0)
-        let _ = text_eng.draw_text(
-            mut scene,
-            lbl,
-            mosaic_core.Point.new(tx - sz.width * 0.5, ty + 8.0),
-            mosaic_text.FontSpec.sans(9.5, 800),
-            .Solid(col),
-            scale,
-            0.0,
-        )
-    }
-
-    // 4. Lifted chromatic refractive Cove glass lens + magnified accent tab faces inside lens!
+    // 3. Selection lens (`contour_kernel(9)` + `cove_surface()` — skipped at rest).
+    let lifted = lift > 0.005
     if lifted {
         scene.push_shape(mosaic_render.Shape {
             rect: pill_rect,
@@ -436,51 +416,85 @@ pub fn DockController.paint(
             rect: pill_rect,
             radii: pill_radii,
             exps: mosaic_render.CORNER_EXPS_CIRCULAR,
-            scale: 1.0 + 0.0045 * lens_thickness * lift,
-            blur_sigma: 0.30,
-            displacement: .Some(mosaic_render.Displacement {
-                kind: .Inward,
-                amplitude: 8.0 * lift,
-                width: std.f32.max(lens_bezel * 0.7 * lift, 2.0),
-                power: 2.4,
-            }),
+            blur_sigma: 0.33,
             refraction: .Some(mosaic_render.Refraction {
-                profile: .Cove,
+                profile: .CoveLens,
                 bezel: lens_bezel * lift,
                 thickness: lens_thickness * lift,
                 index: 1.001 + 0.479 * lift,
-                dispersion: 0.78 * lift,
+                dispersion: 0.0,
             }),
-            spectral_aberration: 0.85 * lift,
-            gloss: 0.16 * lift,
-            lights: grazing_lights(dark_t),
-            tint: .Some(pal.glass_lens),
-            border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.36 * lift), 1.0)),
+            optical_kernel: .LiquidContour(lift),
+            gloss: 0.0,
         })
+    }
 
-        // Accent-colored tab faces clipped cleanly inside the moving glass capsule.
+    // 4. Neutral/active base tab row with analytical `outside_lens` inverted clip subtraction.
+    let preview = nearest_tab(d.target_pos())
+    if lifted {
         scene.push_clip(mosaic_render.ClipShape {
             rect: pill_rect,
             radii: pill_radii,
             exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            inverted: true,
+        })
+    }
+    for i in 0..TAB_COUNT {
+        let tx = bar_cx + (i.to_f32() - TAB_LAST * 0.5) * stride
+        let ty = bar_cy
+        let col = if !lifted && preview == i { pal.accent } else { pal.text_muted }
+        paint_tab_icon(i, mosaic_core.Point.new(tx, ty - 7.0), 21.0, col, mut scene)
+        let lbl = tab_name(i)
+        let sz = text_eng.measure(lbl, mosaic_text.FontSpec.sans(9.5, 800), scale, 0.0)
+        let _ = text_eng.draw_text(
+            mut scene,
+            lbl,
+            mosaic_core.Point.new(tx - sz.width * 0.5, ty + 8.0),
+            mosaic_text.FontSpec.sans(9.5, 800),
+            .Solid(col),
+            scale,
+            0.0,
+        )
+    }
+    if lifted {
+        scene.pop_clip()
+    }
+
+    // 5. Lifted `Selection accent` (`sample: foreground` + `dome_surface()` + `adjacent_kernel(11)`).
+    if lifted {
+        scene.push_foreground_backdrop(mosaic_render.BackdropFilter {
+            rect: pill_rect,
+            radii: pill_radii,
+            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            scale: 1.0 + 0.0045 * lens_thickness * lift,
+            blur_sigma: 0.157,
+            refraction: .Some(mosaic_render.Refraction {
+                profile: .SmoothDome,
+                bezel: (lens_bezel + 2.0) * lift,
+                thickness: lens_thickness * 1.06 * lift,
+                index: 1.001 + 0.479 * lift,
+                dispersion: 0.0,
+            }),
+            optical_kernel: .LiquidAdjacent(lift),
+            gloss: 0.0,
         })
         for i in 0..TAB_COUNT {
             let tx = bar_cx + (i.to_f32() - TAB_LAST * 0.5) * stride
             let ty = bar_cy
-            paint_tab_icon(i, mosaic_core.Point.new(tx, ty - 7.0), 22.0, pal.accent, mut scene)
+            paint_tab_icon(i, mosaic_core.Point.new(tx, ty - 7.0), 21.0, pal.accent, mut scene)
             let lbl = tab_name(i)
-            let sz = text_eng.measure(lbl, mosaic_text.FontSpec.sans(10.0, 800), scale, 0.0)
+            let sz = text_eng.measure(lbl, mosaic_text.FontSpec.sans(9.5, 800), scale, 0.0)
             let _ = text_eng.draw_text(
                 mut scene,
                 lbl,
                 mosaic_core.Point.new(tx - sz.width * 0.5, ty + 8.0),
-                mosaic_text.FontSpec.sans(10.0, 800),
+                mosaic_text.FontSpec.sans(9.5, 800),
                 .Solid(pal.accent),
                 scale,
                 0.0,
             )
         }
-        scene.pop_clip()
+        scene.pop_foreground_backdrop()
     }
 
     // 5. Circular Search glass orb (`60x60` expanding on press).

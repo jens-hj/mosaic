@@ -117,7 +117,7 @@ pub fn LiquidSliderState.paint(
         ],
     })
 
-    // Morph between crisp opaque thumb at rest and refractive chromatic Cove glass lens when dragged!
+    // Morph between crisp opaque thumb at rest and crystal `cove_surface()` + tangent aberration droplet!
     if a > 0.02 {
         let bz = std.f32.clamp(lens_bezel * 0.55, 4.0, 17.0) * a
         let th = std.f32.clamp(lens_thickness * 0.75, 4.0, 22.0) * a
@@ -127,16 +127,15 @@ pub fn LiquidSliderState.paint(
             exps: mosaic_render.CORNER_EXPS_CIRCULAR,
             blur_sigma: 0.25,
             refraction: .Some(mosaic_render.Refraction {
-                profile: .Cove,
+                profile: .CoveLens,
                 bezel: bz,
                 thickness: th,
                 index: std.f32.lerp(1.001, 1.48, a),
-                dispersion: 0.65 * a,
+                dispersion: 0.0,
             }),
-            spectral_aberration: 0.75 * a,
-            gloss: 0.14 * a,
+            optical_kernel: .TangentAberration(2.0 * a),
+            gloss: 0.0,
             tint: .Some(mosaic_core.Color.mix_linear(pal.glass_thumb, pal.glass_lens, a)),
-            border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.42 * a), 1.0)),
         })
     } else {
         scene.push_shape(mosaic_render.Shape {
@@ -281,16 +280,15 @@ pub fn LiquidToggleState.paint(
             exps: mosaic_render.CORNER_EXPS_CIRCULAR,
             blur_sigma: 0.25,
             refraction: .Some(mosaic_render.Refraction {
-                profile: .Cove,
+                profile: .CoveLens,
                 bezel: 10.5 * a,
                 thickness: 12.0 * a,
                 index: std.f32.lerp(1.001, 1.48, a),
-                dispersion: 0.60 * a,
+                dispersion: 0.0,
             }),
-            spectral_aberration: 0.65 * a,
-            gloss: 0.14 * a,
+            optical_kernel: .TangentAberration(1.8 * a),
+            gloss: 0.0,
             tint: .Some(mosaic_core.Color.mix_linear(pal.glass_thumb, pal.glass_lens, a)),
-            border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.42 * a), 1.0)),
         })
     } else {
         scene.push_shape(mosaic_render.Shape {
@@ -537,6 +535,14 @@ priv fn paint_theme_switch(
         tint: .Some(pal.glass_chrome),
     })
 
+    let cool_a = std.f32.lerp(0.025, 0.06, dark_t)
+    scene.push_shape(mosaic_render.Shape {
+        rect: pill,
+        radii,
+        exps,
+        fill: .Some(.Solid(mosaic_core.Color.from_hex(0x8899b0).with_alpha(cool_a))),
+    })
+
     let inner_x = cx - 39.0
     let inner_y = cy - 20.0
     let sel_x = inner_x + std.f32.lerp(2.75, 40.75, std.f32.clamp(thumb_t, 0.0, 1.0))
@@ -573,6 +579,13 @@ priv fn paint_spec_pill(
     let _ = text_eng.draw_text(mut scene, label, mosaic_core.Point.new(x + 10.0, y + 7.0), mosaic_text.FontSpec.sans(10.0, 800), .Solid(pal.text_muted), scale, 0.0)
     let _ = text_eng.draw_text(mut scene, val, mosaic_core.Point.new(x + 16.0 + lsz.width, y + 6.0), mosaic_text.FontSpec.sans(11.0, 800), .Solid(pal.text_primary), scale, 0.0)
     pw
+}
+
+priv fn has_flag(flag: str) -> bool needs { std.sys.Env } {
+    for a in std.os.args() {
+        if a == flag { return true }
+    }
+    false
 }
 
 priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
@@ -612,8 +625,10 @@ priv fn run_liquid_glass() -> u8 needs {
         }
     }
 
-    let dark = rt.dark_mode
-    let manual_theme = false
+    let start_light = has_flag("--light")
+    let drag_preview = has_flag("--drag-preview")
+    let dark = if start_light { false } else { rt.dark_mode }
+    let manual_theme = start_light
     let dark_anim = mosaic_core.AnimatedF32.at(if dark { 1.0 } else { 0.0 })
     let theme_pressed = false
     let theme_press_spring = mosaic_core.SpringMotion.at(0.0)
@@ -623,6 +638,20 @@ priv fn run_liquid_glass() -> u8 needs {
     let thick_slider = LiquidSliderState.new(0.25)
     let toggle = LiquidToggleState.new(true)
     let dock = DockController.new(0)
+    if drag_preview {
+        bezel_slider.pressed = true
+        bezel_slider.active_spring = mosaic_core.SpringMotion.at(1.0)
+        bezel_slider.stretch_spring = mosaic_core.SpringMotion.at(10.0)
+        toggle.pressed = true
+        toggle.active_spring = mosaic_core.SpringMotion.at(1.0)
+        toggle.pos = mosaic_core.SpringMotion.at(0.55)
+        dock.press_active = true
+        dock.dragging = true
+        dock.press_x = 185.0
+        dock.motion.travel = mosaic_core.SpringMotion.at(1.42)
+        dock.motion.lift = mosaic_core.SpringMotion.at(1.0)
+        dock.bar_expansion = mosaic_core.SpringMotion.at(1.0)
+    }
 
     let active_capture: i32 = 0 // 0=none, 1=theme, 2=bezel, 3=thick, 4=toggle, 5=dock, 6=search
 

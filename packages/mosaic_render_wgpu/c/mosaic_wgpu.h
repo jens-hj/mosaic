@@ -187,6 +187,8 @@ uint64_t mosaic_wgpu_create_for_surface(
     const char *gaussian_wgsl,
     const char *backdrop_wgsl,
     const char *backdrop_spectral_wgsl,
+    const char *backdrop_contour_wgsl,
+    const char *backdrop_adjacent_wgsl,
     const char *layer_wgsl,
     const char *blit_wgsl
 );
@@ -201,6 +203,8 @@ uint64_t mosaic_wgpu_create_from_device(
     const char *gaussian_wgsl,
     const char *backdrop_wgsl,
     const char *backdrop_spectral_wgsl,
+    const char *backdrop_contour_wgsl,
+    const char *backdrop_adjacent_wgsl,
     const char *layer_wgsl,
     const char *blit_wgsl
 );

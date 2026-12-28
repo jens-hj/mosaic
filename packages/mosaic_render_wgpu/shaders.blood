@@ -963,7 +963,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let rel = in.world - cc;
         // Inverse rotation (transpose) into clip-local space.
         let cl = vec2<f32>(cco * rel.x + csi * rel.y, -csi * rel.x + cco * rel.y);
-        let cd = signed_distance(sd_shape(cl, ch, in.clip_radii, in.clip_exps));
+        let cd_raw = signed_distance(sd_shape(cl, ch, in.clip_radii, in.clip_exps));
+        let cd = select(cd_raw, -cd_raw, in.clip_rot.z > 1.5);
         cov = cov * clamp(0.5 - cd / aa, 0.0, 1.0);
     }
 
@@ -1215,7 +1216,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let csi = in.clip_rot.y;
         let rel = in.world - cc;
         let cl = vec2<f32>(cco * rel.x + csi * rel.y, -csi * rel.x + cco * rel.y);
-        let cd = signed_distance(sd_shape(cl, ch, in.clip_radii, in.clip_exps));
+        let cd_raw = signed_distance(sd_shape(cl, ch, in.clip_radii, in.clip_exps));
+        let cd = select(cd_raw, -cd_raw, in.clip_rot.z > 1.5);
         cov = cov * clamp(0.5 - cd * u.scale, 0.0, 1.0);
     }
 
@@ -2227,32 +2229,179 @@ pub fn gaussian_shader_source() -> str {
     RAW_GAUSSIAN_WGSL.clone()
 }
 
-/// Base Liquid Glass refractive backdrop + procedural inward/outward displacement + specular bezel lighting.
+/// Base Liquid Glass refractive backdrop + procedural inward/outward displacement +
+/// custom `cove_surface()` / `dome_surface()` + specular bezel lighting.
 pub fn backdrop_shader_source() -> str {
     let disp_expr = "select(vec2<f32>(0.0), select(p.normal, -p.normal, uniforms[0].z < 1.5) * pow(clamp(1.0 + p.sdf / max(uniforms[0].x, 1e-4), 0.0, 1.0), max(uniforms[0].y, 0.01)), uniforms[0].z > 0.5)"
+    let cove_expr = "(1.0 - x * x * (3.0 - 2.0 * x) - (6.0 / 34.0) * pow(max(1.0 - x / (12.0 / 44.0), 0.0), 3.0))"
+    let dome_expr = "(1.0 - (1.0 - x) * (1.0 - x) * (1.0 - x) * (1.0 - x))"
+    let surf_expr = "select($dome_expr, $cove_expr, uniforms[1].x < 1.5)"
     RAW_BACKDROP_WGSL
         .replace("LIGHT_GLOSS_EXP_MIN", "3.0")
         .replace("LIGHT_GLOSS_EXP_MAX", "10.0")
         .replace("LIGHT_SPOT_PENUMBRA", "0.25")
         .replace("REFRACTION_DISPERSION_SPREAD", "0.25")
         .replace("return vec2<f32>(0.0); // FIELD_EXPRESSION", "return $disp_expr;")
+        .replace("return 0.0; // SURFACE_EXPRESSION", "return $surf_expr;")
 }
 
-/// Spectral chromatic aberration Liquid Glass backdrop integrating 6 wavelengths (400–700 nm) via `sampling.wgsl`.
-pub fn backdrop_spectral_shader_source() -> str {
+priv struct SamplingSpec {
+    wavelengths: str
+    taps: u32
+    aperture_when: str
+    reach: str
+    response: str
+    contour: str
+    bindings: str
+    offset: str
+    transmission: str
+    weight: str
+    attenuation: str
+}
+
+/// Helper expanding `sampling.wgsl` with unrolled constant aperture taps (matching Rust Mosaic's `sampling_source`).
+priv fn expand_sampling_shader(spec: SamplingSpec) -> str {
     let base = backdrop_shader_source()
-    let spectral_response = "vec3<f32>(exp(-0.5 * pow((nm - 605.0) / 48.0, 2.0)), exp(-0.5 * pow((nm - 540.0) / 46.0, 2.0)), exp(-0.5 * pow((nm - 455.0) / 44.0, 2.0)))"
-    let offset_expr = "(-n * strength * edge * ((nm - 550.0) / 100.0))"
+    let src = if spec.contour != "0.0" {
+        base
+            .replace("let inset = 0.0; // CONTOUR_FIELD", "let inset = max(0.0, ${spec.contour});")
+            .replace("0.0 /* RIM_LIMIT */", "0.5")
+    } else {
+        base
+    }
+
     let body = RAW_SAMPLING_WGSL
-        .replace("WAVELENGTH_COUNT", "6")
-        .replace("MAX_REACH", "48.0")
-        .replace("RESPONSE_FIELD", spectral_response)
-        .replace("OFFSET_FIELD", offset_expr)
-        .replace("TRANSMISSION_FIELD", "1.0")
-        .replace("WEIGHT_FIELD", "1.0")
-        .replace("ATTENUATION_FIELD", "1.0")
-        .replace("// RAY_BINDINGS", "")
-    base.replace("// SAMPLING_FIELD", body)
+        .replace("WAVELENGTH_COUNT", spec.wavelengths)
+        .replace("MAX_REACH", spec.reach)
+        .replace("RESPONSE_FIELD", "(${spec.response})")
+        .replace("OFFSET_FIELD", "(${spec.offset})")
+        .replace("TRANSMISSION_FIELD", "(${spec.transmission})")
+        .replace("WEIGHT_FIELD", "(${spec.weight})")
+        .replace("ATTENUATION_FIELD", "(${spec.attenuation})")
+
+    let begin_mark = "// BEGIN APERTURE"
+    let end_mark = "// END APERTURE"
+    let b_idx = (try body.find(begin_mark)).ok() ?? 0
+    let e_idx = (try body.find(end_mark)).ok() ?? body.len()
+    let before = body[0..b_idx].clone()
+    let ray_raw = body[(b_idx + begin_mark.len())..e_idx].clone()
+    let after = body[(e_idx + end_mark.len())..body.len()].clone()
+    let ray = ray_raw.replace("// RAY_BINDINGS", spec.bindings)
+
+    let expanded = before
+    let guarded = spec.taps > 1 && spec.aperture_when != "true"
+    for j in 0..spec.taps {
+        if guarded && j == 1 {
+            expanded.push("if (${spec.aperture_when}) {\n")
+        }
+        expanded.push("{ let j = ${j}i;$ray}\n")
+    }
+    if guarded {
+        expanded.push("}\n")
+    }
+    expanded.push(after)
+    src.replace("// SAMPLING_FIELD", expanded)
+}
+
+/// 3-channel tangent chromatic aberration (`Sampling::aberration`) for LiquidSlider & LiquidToggle droplets.
+pub fn backdrop_spectral_shader_source() -> str {
+    expand_sampling_shader(SamplingSpec {
+        wavelengths: "3",
+        taps: 1,
+        aperture_when: "true",
+        reach: "48.0",
+        response: "vec3<f32>(f32(i == 2), f32(i == 1), f32(i == 0))",
+        contour: "0.0",
+        bindings: "let direction = side * strength;\n",
+        offset: "direction * ((nm - 550.0) / 100.0)",
+        transmission: "1.0",
+        weight: "1.0",
+        attenuation: "1.0",
+    })
+}
+
+/// 9-wavelength x 10-tap pinched-waist liquid-glass capsule contour & Fresnel caustic kernel (`contour_kernel(9)`).
+pub fn backdrop_contour_shader_source() -> str {
+    let response = "exp(-0.75 * ((vec3<f32>(nm) - vec3<f32>(620.0, 540.0, 460.0)) / vec3<f32>(42.0, 36.0, 32.0)) * ((vec3<f32>(nm) - vec3<f32>(620.0, 540.0, 460.0)) / vec3<f32>(42.0, 36.0, 32.0)))"
+    let contour = "(3.8 / 3.0) * pow(abs((rel * 3.0).x) / (half_size * 3.0).y, 2.0) * (1.0 - smoothstep(0.54, 1.18, abs((rel * 3.0).x) / (half_size * 3.0).y))"
+    let bindings = """
+let fan = 2.0 * n.x * n.y;
+let wave = strength * ((nm - 540.0) / 80.0);
+let tapCount = 10;
+let bScale = 14.67 / max(bezel, 1.0);
+let tScale = thickness / 11.33;
+let sd = -(d * 3.0) * bScale;
+let radius = (half_size * 3.0).y;
+let seam = (half_size * 3.0).x - radius;
+let band = strength * ((1.0 - (540.0 / nm) * (540.0 / nm)) * 1.6);
+let lipWeight = 1.0 - smoothstep(10.0, 20.0, sd);
+let x = (rel * 3.0).x / radius;
+let tilt = x * n.y;
+let pupil = f32(j % (tapCount / 2)) / f32((tapCount / 2 - 1) / 2) - 1.0;
+let split = select(0.0, 1.0, j >= tapCount / 2);
+let spectralShift = select(-wave * wave + wave * 0.3, max(-3.0, 1.6 * wave + 14.0 * tilt * abs(tilt) * wave), j >= tapCount / 2);
+let ghost = (-5.0 * x * x - 1.6 * fan * fan * (1.0 - split) + 3.5 + spectralShift + pupil * 1.8 * (1.0 + abs(tilt) * split)) * tScale;
+let shift = mix(2.75 * band * edge * smoothstep(0.0, 6.0, sd) * tScale, ghost, lipWeight);
+let lateral = n * shift;
+let sidePath = smoothstep(0.78, 0.97, abs(n.x)) * exp(-max(0.0, sd) / 5.0);
+let q = (rel * 3.0) + lateral - vec2<f32>((rel * 3.0).x * 0.125 * smoothstep(3.0, 18.0, sd) * pow(abs(n.y), 4.0), 0.0);
+let v = q - vec2<f32>(clamp(q.x, -seam, seam), 0.0);
+let warpedDepth = (radius - length(v) - (inset * 3.0) * lipWeight + smoothstep(8.0, 22.0, sd) * edge * 2.7) / (bezel * 3.0);
+let join = smoothstep(0.0, 0.3, edge);
+let depth = mix(1.0 - edge, warpedDepth, join);
+let lip = max(1.0 - depth / (12.0 / 44.0), 0.0);
+let ds = ((1.5 * 44.0 / 34.0) * lip * lip - 6.0 * depth * (1.0 - depth)) * (thickness / 14.67);
+let inc = abs(ds);
+let bend = -sign(ds) * (thickness * 3.0) * snell_deflection_tan(inc, inc * inverseSqrt(1.0 + inc * inc), ior);
+"""
+    expand_sampling_shader(SamplingSpec {
+        wavelengths: "9",
+        taps: 10,
+        aperture_when: "-d * (14.67 / max(bezel, 1.0)) < 20.0 / 3.0",
+        reach: "96.0",
+        response,
+        contour,
+        bindings,
+        offset: "join * (lateral + bend * normalize(v) - side * 9.0 * tScale * wave * edge * edge * smoothstep(0.0, 0.5, abs(n.x))) / 3.0 - refract_offset",
+        transmission: "exp(-join * sidePath * max(0.0, 0.06 + 0.57 * wave * (fan - 0.18 * n.x)))",
+        weight: "select(0.72, 0.28, j >= tapCount / 2) * exp(-1.5 * pow(abs(pupil), 2.0))",
+        attenuation: "mix(mix(0.26, 1.0, smoothstep(0.0, 1.65, -(d * 3.0))), exp(-1.94 * exp(-0.5 * pow(max(-(d * 3.0), 0.0) / 1.28, 2.0))), smoothstep(0.65, 0.95, abs(grad_d.x)))",
+    })
+}
+
+/// 11-wavelength x 19-tap foreground chromatic refraction & bulge kernel (`adjacent_kernel(11)`).
+pub fn backdrop_adjacent_shader_source() -> str {
+    let response = "exp(-4.0 * ((vec3<f32>(nm) - vec3<f32>(620.0, 540.0, 460.0)) / vec3<f32>(42.0, 36.0, 32.0)) * ((vec3<f32>(nm) - vec3<f32>(620.0, 540.0, 460.0)) / vec3<f32>(42.0, 36.0, 32.0)))"
+    let bindings = """
+let fan = 2.0 * n.x * n.y;
+let wave = strength * ((nm - 540.0) / 80.0);
+let bScale = 16.67 / max(bezel, 1.0);
+let tScale = thickness / 12.0;
+let depth = -(d * 3.0) * bScale;
+let roll = 1.0 - smoothstep(0.0, 29.0, depth);
+let pupil = f32(j) / 9.0 - 1.0;
+let radial = depth + roll * (3.0 * pupil + wave * 0.8);
+let width = pow(abs(dot(n, vec2<f32>(cos(0.22), sin(0.22)))), 24.0);
+let aperture = pupil * 6.0 * width;
+let fold = 1.0 - smoothstep(10.0 + width * 9.0 + aperture, 23.0 + width * 9.0 + aperture, radial);
+let bend = ((radial - 10.0) * fold - 24.0 * exp(-max(radial, 0.0) / 3.5)) * tScale;
+let axial = bend + sqrt(roll) * 5.0 * tScale * cos(f32(j) * 6.2831853 * 8.0 / 19.0);
+let shear = (wave * 9.0 + 5.0 * pupil - 5.0) * tScale * (1.0 - smoothstep(0.0, 29.0 + width * 10.0, depth));
+let join = smoothstep(0.0, 0.22, edge);
+"""
+    expand_sampling_shader(SamplingSpec {
+        wavelengths: "11",
+        taps: 19,
+        aperture_when: "-d * 3.0 * (16.67 / max(bezel, 1.0)) < 29.0 + 10.0 * pow(abs(dot(n, vec2<f32>(cos(0.22), sin(0.22)))), 24.0)",
+        reach: "96.0",
+        response,
+        contour: "0.0",
+        bindings,
+        offset: "join * (n * axial + side * shear) / 3.0 - refract_offset",
+        transmission: "mix(1.0, smoothstep(6.0 * fan * fan - 2.0, 9.0, depth), join)",
+        weight: "1.0",
+        attenuation: "1.0",
+    })
 }
 
 /// Texel-exact offscreen group opacity composite WGSL module.

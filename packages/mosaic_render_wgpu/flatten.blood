@@ -161,7 +161,8 @@ pub struct BackdropParamsGpu {
 }
 
 /// Ordered draw batch in painter order:
-/// `0` = shapes, `1` = backdrop, `2` = glyphs, `3` = image, `4` = push layer, `5` = pop & composite layer.
+/// `0` = shapes, `1` = backdrop, `2` = glyphs, `3` = image, `4` = push layer, `5` = pop layer,
+/// `6` = push foreground backdrop layer, `7` = pop & filter foreground backdrop layer.
 @repr(C)
 @derive(Copy, Eq)
 pub struct DrawBatchGpu {
@@ -188,6 +189,7 @@ pub struct FlattenedScene {
     pub batches: Vec<DrawBatchGpu>
     priv clip_stack: Vec<mosaic_render.ClipShape>
     priv layer_stack: Vec<u32>
+    priv fg_backdrop_stack: Vec<u32>
 }
 
 pub fn FlattenedScene.new() -> FlattenedScene {
@@ -207,6 +209,7 @@ pub fn FlattenedScene.new() -> FlattenedScene {
         batches: [],
         clip_stack: [],
         layer_stack: [],
+        fg_backdrop_stack: [],
     }
 }
 
@@ -398,7 +401,7 @@ priv fn FlattenedScene.stamp_clip(f: FlattenedScene, mut inst: ShapeInstanceGpu,
     inst.clip_bounds = [cc.x, cc.y, ch.x, ch.y]
     inst.clip_radii = [clip.radii.tl, clip.radii.tr, clip.radii.br, clip.radii.bl]
     inst.clip_exps = [clip.exps.tl, clip.exps.tr, clip.exps.br, clip.exps.bl]
-    inst.clip_rot = [c, s, 1.0, geom_kind]
+    inst.clip_rot = [c, s, if clip.inverted { 2.0 } else { 1.0 }, geom_kind]
 }
 
 priv fn FlattenedScene.stamp_glyph_clip(f: FlattenedScene, mut g: GlyphDrawGpu) {
@@ -414,7 +417,7 @@ priv fn FlattenedScene.stamp_glyph_clip(f: FlattenedScene, mut g: GlyphDrawGpu) 
     g.clip_bounds = [cc.x, cc.y, ch.x, ch.y]
     g.clip_radii = [clip.radii.tl, clip.radii.tr, clip.radii.br, clip.radii.bl]
     g.clip_exps = [clip.exps.tl, clip.exps.tr, clip.exps.br, clip.exps.bl]
-    g.clip_rot = [c, s, 1.0, 0.0]
+    g.clip_rot = [c, s, if clip.inverted { 2.0 } else { 1.0 }, 0.0]
 }
 
 priv fn FlattenedScene.stamp_image_clip(f: FlattenedScene, mut img: ImageDrawGpu) {
@@ -481,6 +484,7 @@ pub fn FlattenedScene.flatten(mut f: FlattenedScene, scene: mosaic_render.Scene)
     f.batches.clear()
     f.clip_stack.clear()
     f.layer_stack.clear()
+    f.fg_backdrop_stack.clear()
 
     // Ensure at least 1 dummy point so the `path_points` storage buffer is always non-empty.
     f.path_points.push(PathPointGpu {})
@@ -554,7 +558,16 @@ pub fn FlattenedScene.flatten(mut f: FlattenedScene, scene: mosaic_render.Scene)
                 f.flatten_image(img)
             }
             .Backdrop(bd) => {
-                f.flatten_backdrop(bd)
+                f.flatten_backdrop(bd, false)
+            }
+            .PushForegroundBackdrop(bd) => {
+                f.flatten_backdrop(bd, true)
+            }
+            .PopForegroundBackdrop => {
+                if !f.fg_backdrop_stack.is_empty() {
+                    let bidx = f.fg_backdrop_stack.pop() ?? 0
+                    f.batches.push(DrawBatchGpu { kind: 7, start: bidx, count: 1, pad: 0 })
+                }
             }
         }
     }
@@ -733,7 +746,7 @@ priv fn FlattenedScene.flatten_shape(mut f: FlattenedScene, sh: mosaic_render.Sh
     }
 }
 
-priv fn FlattenedScene.flatten_backdrop(mut f: FlattenedScene, bd: mosaic_render.BackdropFilter) {
+priv fn FlattenedScene.flatten_backdrop(mut f: FlattenedScene, bd: mosaic_render.BackdropFilter, foreground: bool) {
     let center = bd.rect.center()
     let half = bd.rect.half_size()
     if half.x <= 0.0 || half.y <= 0.0 {
@@ -750,6 +763,20 @@ priv fn FlattenedScene.flatten_backdrop(mut f: FlattenedScene, bd: mosaic_render
         disp_power = std.f32.max(dcfg.power, 0.01)
         disp_code = dcfg.kind.code()
     }
+    let (kernel_kind, kernel_strength): (f32, f32) = match bd.optical_kernel {
+        .None => if bd.spectral_aberration > 0.0 { (1.0, bd.spectral_aberration) } else { (0.0, 0.0) },
+        .TangentAberration(s) => (1.0, s),
+        .LiquidContour(s) => (2.0, s),
+        .LiquidAdjacent(s) => (3.0, s),
+    }
+    let surf_prog_id = match bd.refraction {
+        .Some(r) => match r.profile {
+            .CoveLens => 1.0,
+            .SmoothDome => 2.0,
+            _ => 0.0,
+        },
+        .None => 0.0,
+    }
     let p = BackdropParamsGpu {
         bounds: [center.x, center.y, half.x, half.y],
         radii: [bd.radii.tl, bd.radii.tr, bd.radii.br, bd.radii.bl],
@@ -758,11 +785,12 @@ priv fn FlattenedScene.flatten_backdrop(mut f: FlattenedScene, bd: mosaic_render
         transform: [std.f32.max(bd.scale, 0.05), bd.translate.x, bd.translate.y, 0.0],
         displacement: [
             disp_amp,
-            std.f32.max(bd.spectral_aberration, 0.0),
-            0.0,
+            kernel_strength,
+            kernel_kind,
             std.f32.max(bd.blur_sigma, 0.0),
         ],
         uniform0: [disp_width, disp_power, disp_code, 0.0],
+        uniform1: [0.0, 0.0, surf_prog_id, 0.0],
     }
 
     let cn = f.clip_stack.len()
@@ -800,6 +828,11 @@ priv fn FlattenedScene.flatten_backdrop(mut f: FlattenedScene, bd: mosaic_render
 
     let bidx = f.backdrops.len().to_u32()
     f.backdrops.push(move p)
+    if foreground {
+        f.fg_backdrop_stack.push(bidx)
+        f.batches.push(DrawBatchGpu { kind: 6, start: bidx, count: 1, pad: 0 })
+        return
+    }
     f.batches.push(DrawBatchGpu { kind: 1, start: bidx, count: 1, pad: 0 })
 
     let has_tint = bd.tint is .Some(_)
