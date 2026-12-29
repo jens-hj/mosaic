@@ -1,7 +1,7 @@
 /// Pure animation math: cubic Bézier easing curves and damped harmonic spring physics.
 ///
-/// Mirrors Rust Mosaic's `mosaic_core::anim` semi-implicit Euler fixed-substep
-/// integrator (`<= 1/240s`), keeping velocity explicit for smooth mid-flight retargeting.
+/// Mirrors Rust Mosaic's `mosaic_core::anim` semi-implicit Euler integrator (substeps
+/// bounded by 1/240 s and by the spring's stability limit), keeping velocity explicit for smooth mid-flight retargeting.
 namespace mosaic_core
 
 /// Timing curve mapping linear progress (`0..=1`) to eased progress.
@@ -114,6 +114,7 @@ pub fn Spring.damping_ratio(s: Spring) -> f32 {
 
 const SPRING_MAX_STEP: f32 = 1.0 / 240.0
 const SPRING_MAX_DT: f32 = 10.0
+const SPRING_MAX_SUBSTEPS: f32 = 4096.0
 
 /// One lane of spring state (value + velocity).
 @derive(Copy, Eq)
@@ -126,20 +127,52 @@ pub fn SpringMotion.at(value: f32) -> SpringMotion {
     SpringMotion { value, velocity: 0.0 }
 }
 
-/// Integrates the spring toward `target` over `dt` seconds using fixed substeps (`<= 1/240s`).
+/// Integrates the spring toward `target` over `dt_raw` seconds in fixed substeps.
+///
+/// Substeps are at most 1/240 s and shorter for stiff or heavily damped springs, so integration
+/// stays stable. Non-finite inputs change nothing; non-finite state snaps to `target`.
 pub fn SpringMotion.step(mut m: SpringMotion, spring: Spring, target: f32, dt_raw: f32) {
-    if !std.f32.is_finite(dt_raw) || dt_raw <= 0.0 {
+    let k = spring.stiffness
+    let c = spring.damping
+    let usable = std.f32.is_finite(dt_raw)
+        && std.f32.is_finite(target)
+        && std.f32.is_finite(k)
+        && std.f32.is_finite(c)
+    if !usable || dt_raw <= 0.0 {
+        return
+    }
+    if !m.is_finite() {
+        m = SpringMotion.at(target)
         return
     }
     let dt = std.f32.min(dt_raw, SPRING_MAX_DT)
-    let steps_f = std.f32.ceil(dt / SPRING_MAX_STEP)
-    let steps = std.f32.clamp(steps_f, 1.0, 4096.0).to_u32()
+    let max_step = SPRING_MAX_STEP
+    if k >= 0.0 && c >= 0.0 {
+        let denom = c + std.f32.sqrt(c * c + 4.0 * k)
+        if denom > 0.0 && std.f32.is_finite(denom) {
+            max_step = std.f32.min(max_step, 2.0 / denom)
+        }
+    }
+    let wanted = std.f32.max(std.f32.ceil(dt / max_step), 1.0)
+    if wanted > SPRING_MAX_SUBSTEPS && k > 0.0 && c > 0.0 {
+        // So many stability substeps span hundreds of decay periods: it has already settled.
+        m = SpringMotion.at(target)
+        return
+    }
+    let steps = std.f32.min(wanted, SPRING_MAX_SUBSTEPS).to_u32()
     let h = dt / steps.to_f32()
     for _ in 0..steps {
-        let accel = -spring.stiffness * (m.value - target) - spring.damping * m.velocity
-        m.velocity = m.velocity + accel * h
+        m.velocity = m.velocity + (k * (target - m.value) - c * m.velocity) * h
         m.value = m.value + m.velocity * h
+        if !m.is_finite() {
+            m = SpringMotion.at(target)
+            return
+        }
     }
+}
+
+priv fn SpringMotion.is_finite(m: SpringMotion) -> bool {
+    std.f32.is_finite(m.value) && std.f32.is_finite(m.velocity)
 }
 
 /// Returns true when both position error and velocity are below `eps`.

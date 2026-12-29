@@ -363,3 +363,51 @@ test "random lifecycles keep live memos and effects equal to a fresh recomputati
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Springs
+// ---------------------------------------------------------------------------
+
+test "stiff critically damped springs approach without overshoot" {
+    let m = SpringMotion.at(0.0)
+    m.step(Spring.with(0.01, 1.0), 1.0, 0.016)
+    assert m.value >= 0.0 && m.value <= 1.0
+    for _ in 0..10 {
+        m.step(Spring.with(0.01, 1.0), 1.0, 0.016)
+        assert m.value >= 0.0 && m.value <= 1.0
+    }
+    assert m.settled(1.0, 1e-3)
+
+    // Needs more substeps than the cap, so it lands on the target.
+    let hard = SpringMotion.at(0.0)
+    hard.step(Spring.with(0.0001, 1.0), 1.0, 1.0)
+    assert hard == SpringMotion.at(1.0)
+}
+
+test "springs stay finite for non-finite inputs and state" {
+    let sp = Spring.smooth()
+    let bad: Vec<f32> = [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY]
+    for x in bad {
+        let start = SpringMotion { value: 0.25, velocity: 0.5 }
+        let m = start
+        m.step(sp, 1.0, x)
+        assert m == start
+        m.step(sp, x, 0.016)
+        assert m == start
+        m.step(Spring { stiffness: x, damping: 1.0 }, 1.0, 0.016)
+        assert m == start
+        m.step(Spring { stiffness: 1.0, damping: x }, 1.0, 0.016)
+        assert m == start
+
+        let lost_value = SpringMotion { value: x, velocity: 0.0 }
+        lost_value.step(sp, 1.0, 0.016)
+        assert lost_value == SpringMotion.at(1.0)
+        let lost_velocity = SpringMotion { value: 0.0, velocity: x }
+        lost_velocity.step(sp, 1.0, 0.016)
+        assert lost_velocity == SpringMotion.at(1.0)
+    }
+    // Negative damping gains energy until it overflows, and still ends finite.
+    let runaway = SpringMotion.at(0.0)
+    runaway.step(Spring { stiffness: 1.0, damping: -1e6 }, 1.0, 10.0)
+    assert std.f32.is_finite(runaway.value) && std.f32.is_finite(runaway.velocity)
+}
