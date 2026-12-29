@@ -1,0 +1,706 @@
+/// The vocabulary of `.mosaic`: every tag, attribute, and event, the values attributes take, the tags
+/// they belong on, and what they lower to. `validate_document` checks documents against these tables
+/// and `plan_element` lowers through them for both back ends. Every match on these enums is
+/// exhaustive, so a new entry does not compile until it is lowered.
+namespace mosaic_syntax
+
+/// What an element tag builds.
+@derive(Copy, Eq)
+pub enum TagKind {
+    El
+    Row
+    Col
+    Stack
+    Grid
+    Card
+    Text
+    Button
+    Input
+    Slider
+    Toggle
+    Checkbox
+    Radio
+    Stepper
+    CodeEditor
+    Progress
+    Select
+    Tabs
+    Scroll
+    Split
+    Modal
+    Icon
+    Image
+}
+
+/// One bit per tag, so an attribute can list the tags it belongs on.
+priv const EL: u32 = 0x1
+priv const ROW: u32 = 0x2
+priv const COL: u32 = 0x4
+priv const STACK: u32 = 0x8
+priv const GRID: u32 = 0x10
+priv const CARD: u32 = 0x20
+priv const TEXT: u32 = 0x40
+priv const BUTTON: u32 = 0x80
+priv const INPUT: u32 = 0x100
+priv const SLIDER: u32 = 0x200
+priv const TOGGLE: u32 = 0x400
+priv const CHECKBOX: u32 = 0x800
+priv const RADIO: u32 = 0x1000
+priv const STEPPER: u32 = 0x2000
+priv const CODE_EDITOR: u32 = 0x4000
+priv const PROGRESS: u32 = 0x8000
+priv const SELECT: u32 = 0x10000
+priv const TABS: u32 = 0x20000
+priv const SCROLL: u32 = 0x40000
+priv const SPLIT: u32 = 0x80000
+priv const MODAL: u32 = 0x100000
+priv const ICON: u32 = 0x200000
+priv const IMAGE: u32 = 0x400000
+
+/// Generic elements, which can show text and hold children.
+priv const BOXES: u32 = EL | ROW | COL | STACK | GRID | CARD | TEXT | BUTTON
+/// Elements that hold children.
+priv const CONTAINERS: u32 = BOXES | SCROLL | SPLIT | MODAL
+/// Elements whose `Visual` is theirs alone to set.
+priv const PAINTED: u32 = BOXES | SCROLL | SPLIT
+/// Controls that report `change`.
+priv const CONTROLS: u32 = INPUT | SLIDER | TOGGLE | CHECKBOX | RADIO | STEPPER | CODE_EDITOR | SELECT | TABS
+priv const EVERY: u32 = CONTAINERS | CONTROLS | PROGRESS | ICON | IMAGE
+
+pub struct TagSpec {
+    pub name: str
+    pub kind: TagKind
+    pub bit: u32
+    /// Attribute the element is useless without, or `""`.
+    pub required: str = ""
+}
+
+pub const TAGS: [TagSpec; 23] = [
+    TagSpec { name: "el", kind: .El, bit: EL },
+    TagSpec { name: "row", kind: .Row, bit: ROW },
+    TagSpec { name: "col", kind: .Col, bit: COL },
+    TagSpec { name: "stack", kind: .Stack, bit: STACK },
+    TagSpec { name: "grid", kind: .Grid, bit: GRID },
+    TagSpec { name: "card", kind: .Card, bit: CARD },
+    TagSpec { name: "text", kind: .Text, bit: TEXT },
+    TagSpec { name: "button", kind: .Button, bit: BUTTON },
+    TagSpec { name: "input", kind: .Input, bit: INPUT },
+    TagSpec { name: "slider", kind: .Slider, bit: SLIDER },
+    TagSpec { name: "toggle", kind: .Toggle, bit: TOGGLE },
+    TagSpec { name: "checkbox", kind: .Checkbox, bit: CHECKBOX },
+    TagSpec { name: "radio", kind: .Radio, bit: RADIO },
+    TagSpec { name: "stepper", kind: .Stepper, bit: STEPPER },
+    TagSpec { name: "code_editor", kind: .CodeEditor, bit: CODE_EDITOR },
+    TagSpec { name: "progress", kind: .Progress, bit: PROGRESS },
+    TagSpec { name: "select", kind: .Select, bit: SELECT, required: "options" },
+    TagSpec { name: "tabs", kind: .Tabs, bit: TABS, required: "options" },
+    TagSpec { name: "scroll", kind: .Scroll, bit: SCROLL },
+    TagSpec { name: "split", kind: .Split, bit: SPLIT },
+    TagSpec { name: "modal", kind: .Modal, bit: MODAL },
+    TagSpec { name: "icon", kind: .Icon, bit: ICON, required: "svg" },
+    TagSpec { name: "image", kind: .Image, bit: IMAGE, required: "src" },
+]
+
+/// Tag that Rust Mosaic or an earlier version had and this one cannot build.
+priv struct AbsentTag {
+    name: str
+    instead: str
+}
+
+priv const ABSENT_TAGS: [AbsentTag; 3] = [
+    AbsentTag { name: "markdown", instead: "use `text` elements" },
+    AbsentTag { name: "tooltip", instead: "set the `tooltip` attribute on the element it belongs to" },
+    AbsentTag { name: "popover", instead: "put an element with `overlay: true` inside an `if`" },
+]
+
+/// Words an attribute takes.
+@derive(Copy, Eq)
+pub enum WordSet {
+    Align
+    Justify
+    Place
+    Cursor
+    Role
+    Axis
+    Sample
+    Profile
+    Push
+    Ease
+    Effect
+}
+
+/// Value an attribute takes.
+@derive(Copy, Eq)
+pub enum ValueKind {
+    Number
+    /// A whole number from 0.
+    Count
+    /// `12`, `12px`, `50%`, `1fr`, `fill`, `auto`, `min`, or `max`.
+    Length
+    /// Anything with a truth value.
+    Flag
+    /// `true` or `false`, fixed when the view is built.
+    Switch
+    Color
+    /// Anything that can be displayed.
+    Text
+    /// Text that a bare word cannot stand for.
+    Asset
+    TextList
+    /// Track sizes such as `[1fr, 200px, auto]`.
+    Tracks
+    Word(WordSet)
+    /// `(x: 4, y: 8)`
+    Offset
+    /// A color or `(color: #ffffff, width: 2)`
+    Stroke
+    /// A truth value or `(color: #000000, x: 0, y: 4, blur: 12, spread: 0)`
+    Shadow
+    /// `(profile: dome, bezel: 20, thickness: 24, ior: 1.48, dispersion: 0.25)`
+    Refraction
+    /// `(push: inward, amplitude: 18, width: 24, power: 2.6)`
+    Displacement
+    /// `(angle: 1.57, elevation: 0.08, color: #ffffff, intensity: 0.34, wrap: 0.45)`
+    Light
+    /// `0.2`, an easing or spring name, or `(dur: 0.2, ease: ease-out, cascade: true)`
+    Motion
+    /// `fade`, `slide`, `slide-x`, `fly`, or `(kind: fly, dx: 0, dy: 16, dur: 0.2, ease: ease-out, fade: true)`
+    Effect
+    /// A truth value or `overlay`
+    Drag
+}
+
+/// Field of `mosaic_layout.Style`.
+@derive(Copy, Eq)
+pub enum StyleOp {
+    Width
+    Height
+    MinWidth
+    MinHeight
+    MaxWidth
+    MaxHeight
+    Margin
+    Padding
+    PaddingX
+    PaddingY
+    Gap
+    RowGap
+    ColGap
+    Columns
+    Rows
+    InsetX
+    InsetY
+    InsetRight
+    InsetBottom
+    Align
+    AlignSelf
+    Justify
+    Place
+    Wrap
+    ZIndex
+    Shrink
+    Translate
+    AspectRatio
+}
+
+/// Field of `mosaic_widgets.Visual` or of its glass backdrop.
+@derive(Copy, Eq)
+pub enum VisualOp {
+    Fill
+    GradientFrom
+    GradientTo
+    GradientAngle
+    Radius
+    Opacity
+    Clip
+    Rotation
+    Stroke
+    BorderLeft
+    BorderRight
+    BorderTop
+    BorderBottom
+    Shadow
+    Blur
+    Refract
+    Displace
+    Gloss
+    Sample
+    Light
+    Scale
+}
+
+/// Text content, or a field of `InheritedTextStyle` or `TextOptions`.
+@derive(Copy, Eq)
+pub enum TextOp {
+    Content
+    Family
+    Size
+    Weight
+    Italic
+    Color
+    Wrap
+    Ellipsis
+}
+
+/// Argument of a `mount_*` function.
+@derive(Copy, Eq)
+pub enum WidgetArg {
+    Content
+    Min
+    Max
+    Step
+    Value
+    Checked
+    Placeholder
+    Multiline
+    Options
+    Selected
+    Group
+    Index
+    Axis
+    Open
+    Svg
+    Source
+    Size
+    Background
+    Foreground
+    Muted
+    Accent
+    Border
+    Track
+    TrackOff
+    Thumb
+    Knob
+}
+
+/// Setter called on the mounted element.
+@derive(Copy, Eq)
+pub enum ElementCall {
+    Key
+    Slot
+    Disabled
+    Tooltip
+    Cursor
+    Role
+    Name
+    Transition
+    Cascade
+    Effect
+    Overlay
+    Draggable
+    Resizable
+}
+
+/// What an attribute lowers to.
+@derive(Copy, Eq)
+pub enum AttrOp {
+    Style(StyleOp)
+    Visual(VisualOp)
+    Text(TextOp)
+    Widget(WidgetArg)
+    Call(ElementCall)
+}
+
+/// One attribute on the tags in `tags`. A name may have several entries with separate tags.
+pub struct AttrSpec {
+    pub name: str
+    /// Second spelling, or `""`.
+    pub alias: str = ""
+    pub value: ValueKind
+    pub tags: u32
+    pub op: AttrOp
+}
+
+pub const ATTRS: [AttrSpec; 97] = [
+    AttrSpec { name: "w", alias: "width", value: .Length, tags: EVERY, op: .Style(.Width) },
+    AttrSpec { name: "h", alias: "height", value: .Length, tags: EVERY, op: .Style(.Height) },
+    AttrSpec { name: "min_w", value: .Number, tags: EVERY, op: .Style(.MinWidth) },
+    AttrSpec { name: "min_h", value: .Number, tags: EVERY, op: .Style(.MinHeight) },
+    AttrSpec { name: "max_w", alias: "max_width", value: .Number, tags: EVERY, op: .Style(.MaxWidth) },
+    AttrSpec { name: "max_h", value: .Number, tags: EVERY, op: .Style(.MaxHeight) },
+    AttrSpec { name: "margin", value: .Number, tags: EVERY, op: .Style(.Margin) },
+    AttrSpec { name: "pad", alias: "padding", value: .Number, tags: CONTAINERS, op: .Style(.Padding) },
+    AttrSpec { name: "pad_x", value: .Number, tags: CONTAINERS, op: .Style(.PaddingX) },
+    AttrSpec { name: "pad_y", value: .Number, tags: CONTAINERS, op: .Style(.PaddingY) },
+    AttrSpec { name: "gap", value: .Number, tags: BOXES | SCROLL | MODAL, op: .Style(.Gap) },
+    AttrSpec { name: "row_gap", value: .Number, tags: BOXES | SCROLL | MODAL, op: .Style(.RowGap) },
+    AttrSpec { name: "col_gap", value: .Number, tags: BOXES | SCROLL | MODAL, op: .Style(.ColGap) },
+    AttrSpec { name: "cols", value: .Tracks, tags: GRID, op: .Style(.Columns) },
+    AttrSpec { name: "rows", value: .Tracks, tags: GRID, op: .Style(.Rows) },
+    AttrSpec { name: "inset_x", value: .Number, tags: EVERY, op: .Style(.InsetX) },
+    AttrSpec { name: "inset_y", value: .Number, tags: EVERY, op: .Style(.InsetY) },
+    AttrSpec { name: "inset_right", value: .Number, tags: EVERY, op: .Style(.InsetRight) },
+    AttrSpec { name: "inset_bottom", value: .Number, tags: EVERY, op: .Style(.InsetBottom) },
+    AttrSpec { name: "align", value: .Word(.Align), tags: CONTAINERS, op: .Style(.Align) },
+    AttrSpec { name: "align_self", value: .Word(.Align), tags: EVERY, op: .Style(.AlignSelf) },
+    AttrSpec { name: "justify", value: .Word(.Justify), tags: CONTAINERS, op: .Style(.Justify) },
+    AttrSpec { name: "place", value: .Word(.Place), tags: EVERY, op: .Style(.Place) },
+    AttrSpec { name: "wrap", value: .Flag, tags: ROW | COL | CARD, op: .Style(.Wrap) },
+    AttrSpec { name: "z", alias: "z_index", value: .Number, tags: EVERY, op: .Style(.ZIndex) },
+    AttrSpec { name: "shrink", value: .Number, tags: EVERY, op: .Style(.Shrink) },
+    AttrSpec { name: "translate", value: .Offset, tags: EVERY, op: .Style(.Translate) },
+    AttrSpec { name: "aspect_ratio", value: .Number, tags: EVERY, op: .Style(.AspectRatio) },
+
+    AttrSpec { name: "bg", alias: "fill", value: .Color, tags: PAINTED, op: .Visual(.Fill) },
+    AttrSpec { name: "grad_from", value: .Color, tags: PAINTED, op: .Visual(.GradientFrom) },
+    AttrSpec { name: "grad_to", value: .Color, tags: PAINTED, op: .Visual(.GradientTo) },
+    AttrSpec { name: "grad_angle", value: .Number, tags: PAINTED, op: .Visual(.GradientAngle) },
+    AttrSpec { name: "radius", value: .Number, tags: PAINTED | IMAGE, op: .Visual(.Radius) },
+    AttrSpec { name: "opacity", value: .Number, tags: PAINTED | CONTROLS | PROGRESS | ICON | IMAGE, op: .Visual(.Opacity) },
+    AttrSpec { name: "clip", value: .Flag, tags: BOXES | SPLIT, op: .Visual(.Clip) },
+    AttrSpec { name: "rotate", value: .Number, tags: PAINTED | ICON, op: .Visual(.Rotation) },
+    AttrSpec { name: "stroke", value: .Stroke, tags: PAINTED, op: .Visual(.Stroke) },
+    AttrSpec { name: "border_left", value: .Stroke, tags: PAINTED, op: .Visual(.BorderLeft) },
+    AttrSpec { name: "border_right", value: .Stroke, tags: PAINTED, op: .Visual(.BorderRight) },
+    AttrSpec { name: "border_top", value: .Stroke, tags: PAINTED, op: .Visual(.BorderTop) },
+    AttrSpec { name: "border_bottom", value: .Stroke, tags: PAINTED, op: .Visual(.BorderBottom) },
+    AttrSpec { name: "shadow", value: .Shadow, tags: PAINTED, op: .Visual(.Shadow) },
+    AttrSpec { name: "blur", value: .Number, tags: PAINTED, op: .Visual(.Blur) },
+    AttrSpec { name: "refract", value: .Refraction, tags: PAINTED, op: .Visual(.Refract) },
+    AttrSpec { name: "displace", value: .Displacement, tags: PAINTED, op: .Visual(.Displace) },
+    AttrSpec { name: "gloss", value: .Number, tags: PAINTED, op: .Visual(.Gloss) },
+    AttrSpec { name: "sample", value: .Word(.Sample), tags: PAINTED, op: .Visual(.Sample) },
+    AttrSpec { name: "light", value: .Light, tags: PAINTED, op: .Visual(.Light) },
+    AttrSpec { name: "scale", value: .Number, tags: PAINTED, op: .Visual(.Scale) },
+
+    AttrSpec { name: "label", alias: "text", value: .Text, tags: BOXES, op: .Text(.Content) },
+    AttrSpec { name: "font_family", value: .Text, tags: CONTAINERS | INPUT, op: .Text(.Family) },
+    AttrSpec { name: "font_size", value: .Number, tags: CONTAINERS | INPUT, op: .Text(.Size) },
+    AttrSpec { name: "font_weight", value: .Count, tags: CONTAINERS | INPUT, op: .Text(.Weight) },
+    AttrSpec { name: "italic", value: .Flag, tags: CONTAINERS | INPUT, op: .Text(.Italic) },
+    AttrSpec { name: "color", value: .Color, tags: CONTAINERS, op: .Text(.Color) },
+    AttrSpec { name: "wrap", value: .Flag, tags: EL | TEXT | BUTTON, op: .Text(.Wrap) },
+    AttrSpec { name: "ellipsis", value: .Flag, tags: BOXES, op: .Text(.Ellipsis) },
+
+    AttrSpec { name: "label", alias: "text", value: .Text, tags: INPUT | CODE_EDITOR, op: .Widget(.Content) },
+    AttrSpec { name: "min", value: .Number, tags: SLIDER | STEPPER, op: .Widget(.Min) },
+    AttrSpec { name: "max", value: .Number, tags: SLIDER | STEPPER, op: .Widget(.Max) },
+    AttrSpec { name: "step", value: .Number, tags: SLIDER | STEPPER, op: .Widget(.Step) },
+    AttrSpec { name: "value", value: .Number, tags: SLIDER | STEPPER | PROGRESS | SPLIT, op: .Widget(.Value) },
+    AttrSpec { name: "checked", value: .Flag, tags: TOGGLE | CHECKBOX | RADIO, op: .Widget(.Checked) },
+    AttrSpec { name: "selected", value: .Flag, tags: RADIO, op: .Widget(.Checked) },
+    AttrSpec { name: "selected", value: .Count, tags: SELECT | TABS, op: .Widget(.Selected) },
+    AttrSpec { name: "placeholder", value: .Text, tags: INPUT, op: .Widget(.Placeholder) },
+    AttrSpec { name: "multiline", value: .Switch, tags: INPUT, op: .Widget(.Multiline) },
+    AttrSpec { name: "options", value: .TextList, tags: SELECT | TABS, op: .Widget(.Options) },
+    AttrSpec { name: "group", value: .Count, tags: RADIO, op: .Widget(.Group) },
+    AttrSpec { name: "index", value: .Count, tags: RADIO, op: .Widget(.Index) },
+    AttrSpec { name: "axis", value: .Word(.Axis), tags: SCROLL | SPLIT, op: .Widget(.Axis) },
+    AttrSpec { name: "open", value: .Flag, tags: MODAL, op: .Widget(.Open) },
+    AttrSpec { name: "svg", value: .Asset, tags: ICON, op: .Widget(.Svg) },
+    AttrSpec { name: "src", value: .Asset, tags: IMAGE, op: .Widget(.Source) },
+    AttrSpec { name: "size", value: .Number, tags: ICON, op: .Widget(.Size) },
+    AttrSpec { name: "bg", alias: "fill", value: .Color, tags: INPUT | STEPPER | SELECT | TABS | MODAL, op: .Widget(.Background) },
+    AttrSpec { name: "color", value: .Color, tags: INPUT | STEPPER | SELECT | TABS | ICON, op: .Widget(.Foreground) },
+    AttrSpec { name: "placeholder_color", value: .Color, tags: INPUT | TABS, op: .Widget(.Muted) },
+    AttrSpec { name: "accent", value: .Color, tags: INPUT | SLIDER | TOGGLE | CHECKBOX | RADIO | STEPPER | PROGRESS | SELECT | TABS, op: .Widget(.Accent) },
+    AttrSpec { name: "border", value: .Color, tags: INPUT | TOGGLE | CHECKBOX | RADIO | STEPPER | SELECT, op: .Widget(.Border) },
+    AttrSpec { name: "track", value: .Color, tags: SLIDER | PROGRESS, op: .Widget(.Track) },
+    AttrSpec { name: "track_off", value: .Color, tags: TOGGLE, op: .Widget(.TrackOff) },
+    AttrSpec { name: "thumb", value: .Color, tags: SLIDER | SCROLL | SPLIT, op: .Widget(.Thumb) },
+    AttrSpec { name: "knob", value: .Color, tags: TOGGLE, op: .Widget(.Knob) },
+
+    AttrSpec { name: "key", value: .Text, tags: EVERY, op: .Call(.Key) },
+    AttrSpec { name: "slot", value: .Text, tags: EVERY, op: .Call(.Slot) },
+    AttrSpec { name: "disabled", value: .Flag, tags: EVERY, op: .Call(.Disabled) },
+    AttrSpec { name: "tooltip", value: .Text, tags: EVERY, op: .Call(.Tooltip) },
+    AttrSpec { name: "cursor", value: .Word(.Cursor), tags: EVERY, op: .Call(.Cursor) },
+    AttrSpec { name: "role", value: .Word(.Role), tags: EVERY, op: .Call(.Role) },
+    AttrSpec { name: "label", alias: "text", value: .Text, tags: SLIDER | TOGGLE | CHECKBOX | RADIO | STEPPER | PROGRESS | SELECT | TABS | SCROLL | SPLIT | MODAL | ICON | IMAGE, op: .Call(.Name) },
+    AttrSpec { name: "transition", value: .Motion, tags: EVERY, op: .Call(.Transition) },
+    AttrSpec { name: "cascade", value: .Switch, tags: EVERY, op: .Call(.Cascade) },
+    AttrSpec { name: "fx", value: .Effect, tags: EVERY, op: .Call(.Effect) },
+    AttrSpec { name: "overlay", value: .Flag, tags: EVERY, op: .Call(.Overlay) },
+    AttrSpec { name: "draggable", value: .Drag, tags: EVERY, op: .Call(.Draggable) },
+    AttrSpec { name: "resizable", value: .Flag, tags: EVERY, op: .Call(.Resizable) },
+]
+
+/// Field of a record value.
+priv struct FieldSpec {
+    name: str
+    alias: str = ""
+    of: ValueKind
+    value: ValueKind
+}
+
+priv const FIELDS: [FieldSpec; 32] = [
+    FieldSpec { name: "x", of: .Offset, value: .Number },
+    FieldSpec { name: "y", of: .Offset, value: .Number },
+    FieldSpec { name: "color", of: .Stroke, value: .Color },
+    FieldSpec { name: "width", of: .Stroke, value: .Number },
+    FieldSpec { name: "color", of: .Shadow, value: .Color },
+    FieldSpec { name: "x", of: .Shadow, value: .Number },
+    FieldSpec { name: "y", of: .Shadow, value: .Number },
+    FieldSpec { name: "blur", of: .Shadow, value: .Number },
+    FieldSpec { name: "spread", of: .Shadow, value: .Number },
+    FieldSpec { name: "profile", of: .Refraction, value: .Word(.Profile) },
+    FieldSpec { name: "bezel", of: .Refraction, value: .Number },
+    FieldSpec { name: "thickness", of: .Refraction, value: .Number },
+    FieldSpec { name: "ior", alias: "index", of: .Refraction, value: .Number },
+    FieldSpec { name: "dispersion", of: .Refraction, value: .Number },
+    FieldSpec { name: "push", of: .Displacement, value: .Word(.Push) },
+    FieldSpec { name: "amplitude", of: .Displacement, value: .Number },
+    FieldSpec { name: "width", of: .Displacement, value: .Number },
+    FieldSpec { name: "power", of: .Displacement, value: .Number },
+    FieldSpec { name: "angle", of: .Light, value: .Number },
+    FieldSpec { name: "elevation", of: .Light, value: .Number },
+    FieldSpec { name: "color", of: .Light, value: .Color },
+    FieldSpec { name: "intensity", of: .Light, value: .Number },
+    FieldSpec { name: "wrap", of: .Light, value: .Number },
+    FieldSpec { name: "dur", alias: "duration", of: .Motion, value: .Number },
+    FieldSpec { name: "ease", alias: "easing", of: .Motion, value: .Word(.Ease) },
+    FieldSpec { name: "cascade", of: .Motion, value: .Switch },
+    FieldSpec { name: "kind", of: .Effect, value: .Word(.Effect) },
+    FieldSpec { name: "dx", of: .Effect, value: .Number },
+    FieldSpec { name: "dy", of: .Effect, value: .Number },
+    FieldSpec { name: "fade", of: .Effect, value: .Switch },
+    FieldSpec { name: "dur", alias: "duration", of: .Effect, value: .Number },
+    FieldSpec { name: "ease", alias: "easing", of: .Effect, value: .Word(.Ease) },
+]
+
+/// Event an element can report.
+priv struct EventSpec {
+    name: str
+    tags: u32
+}
+
+priv const EVENTS: [EventSpec; 9] = [
+    EventSpec { name: "click", tags: EVERY },
+    EventSpec { name: "secondary_click", tags: EVERY },
+    EventSpec { name: "layout", tags: EVERY },
+    EventSpec { name: "drag", tags: EVERY },
+    EventSpec { name: "resize", tags: EVERY },
+    EventSpec { name: "change", tags: CONTROLS },
+    EventSpec { name: "submit", tags: INPUT },
+    EventSpec { name: "scroll", tags: SCROLL },
+    EventSpec { name: "dismiss", tags: MODAL },
+]
+
+// ---------------------------------------------------------------------------
+// Words
+// ---------------------------------------------------------------------------
+
+/// Word of a `.mosaic` value with the enum variant it stands for, by name and by value.
+priv struct Word<T> {
+    word: str
+    variant: str
+    value: T
+}
+
+priv const LENGTH_WORDS: [Word<mosaic_layout.Dimension>; 6] = [
+    Word { word: "fill", variant: "Fill", value: .Fill },
+    Word { word: "auto", variant: "Auto", value: .Auto },
+    Word { word: "min", variant: "MinContent", value: .MinContent },
+    Word { word: "max", variant: "MaxContent", value: .MaxContent },
+    Word { word: "min_content", variant: "MinContent", value: .MinContent },
+    Word { word: "max_content", variant: "MaxContent", value: .MaxContent },
+]
+
+priv const TRACK_WORDS: [Word<mosaic_layout.TrackSize>; 5] = [
+    Word { word: "auto", variant: "Auto", value: .Auto },
+    Word { word: "min", variant: "MinContent", value: .MinContent },
+    Word { word: "max", variant: "MaxContent", value: .MaxContent },
+    Word { word: "min_content", variant: "MinContent", value: .MinContent },
+    Word { word: "max_content", variant: "MaxContent", value: .MaxContent },
+]
+
+priv const ALIGN_WORDS: [Word<mosaic_layout.Align>; 4] = [
+    Word { word: "start", variant: "Start", value: .Start },
+    Word { word: "center", variant: "Center", value: .Center },
+    Word { word: "end", variant: "End", value: .End },
+    Word { word: "stretch", variant: "Stretch", value: .Stretch },
+]
+
+priv const JUSTIFY_WORDS: [Word<mosaic_layout.Justify>; 6] = [
+    Word { word: "start", variant: "Start", value: .Start },
+    Word { word: "center", variant: "Center", value: .Center },
+    Word { word: "end", variant: "End", value: .End },
+    Word { word: "between", variant: "SpaceBetween", value: .SpaceBetween },
+    Word { word: "around", variant: "SpaceAround", value: .SpaceAround },
+    Word { word: "evenly", variant: "SpaceEvenly", value: .SpaceEvenly },
+]
+
+priv const PLACE_WORDS: [Word<mosaic_layout.Place>; 9] = [
+    Word { word: "top_left", variant: "TopLeft", value: .TopLeft },
+    Word { word: "top_center", variant: "TopCenter", value: .TopCenter },
+    Word { word: "top_right", variant: "TopRight", value: .TopRight },
+    Word { word: "center_left", variant: "CenterLeft", value: .CenterLeft },
+    Word { word: "center", variant: "Center", value: .Center },
+    Word { word: "center_right", variant: "CenterRight", value: .CenterRight },
+    Word { word: "bottom_left", variant: "BottomLeft", value: .BottomLeft },
+    Word { word: "bottom_center", variant: "BottomCenter", value: .BottomCenter },
+    Word { word: "bottom_right", variant: "BottomRight", value: .BottomRight },
+]
+
+priv const CURSOR_WORDS: [Word<mosaic_widgets.ElementCursor>; 8] = [
+    Word { word: "default", variant: "Default", value: .Default },
+    Word { word: "pointer", variant: "Pointer", value: .Pointer },
+    Word { word: "text", variant: "Text", value: .Text },
+    Word { word: "grab", variant: "Grab", value: .Grab },
+    Word { word: "grabbing", variant: "Grabbing", value: .Grabbing },
+    Word { word: "resize_h", variant: "ResizeH", value: .ResizeH },
+    Word { word: "resize_v", variant: "ResizeV", value: .ResizeV },
+    Word { word: "not_allowed", variant: "NotAllowed", value: .NotAllowed },
+]
+
+priv const ROLE_WORDS: [Word<mosaic_widgets.AccessibilityRole>; 14] = [
+    Word { word: "group", variant: "Group", value: .Group },
+    Word { word: "button", variant: "Button", value: .Button },
+    Word { word: "text", variant: "Text", value: .Text },
+    Word { word: "input", variant: "TextInput", value: .TextInput },
+    Word { word: "checkbox", variant: "Checkbox", value: .Checkbox },
+    Word { word: "radio", variant: "RadioButton", value: .RadioButton },
+    Word { word: "slider", variant: "Slider", value: .Slider },
+    Word { word: "switch", variant: "Switch", value: .Switch },
+    Word { word: "list", variant: "List", value: .List },
+    Word { word: "list_item", variant: "ListItem", value: .ListItem },
+    Word { word: "tab", variant: "Tab", value: .Tab },
+    Word { word: "dialog", variant: "Dialog", value: .Dialog },
+    Word { word: "image", variant: "Image", value: .Image },
+    Word { word: "window", variant: "Window", value: .Window },
+]
+
+/// `value` tells whether the axis is horizontal.
+priv const AXIS_WORDS: [Word<bool>; 2] = [
+    Word { word: "vertical", variant: "", value: false },
+    Word { word: "horizontal", variant: "", value: true },
+]
+
+priv const SAMPLE_WORDS: [Word<mosaic_render.BackdropSample>; 2] = [
+    Word { word: "parent", variant: "Parent", value: .Parent },
+    Word { word: "behind", variant: "Behind", value: .Behind },
+]
+
+priv const PROFILE_WORDS: [Word<mosaic_render.SurfaceProfile>; 7] = [
+    Word { word: "dome", variant: "Dome", value: .Dome },
+    Word { word: "convex", variant: "Convex", value: .Convex },
+    Word { word: "concave", variant: "Concave", value: .Concave },
+    Word { word: "lip", variant: "Lip", value: .Lip },
+    Word { word: "cove", variant: "Cove", value: .Cove },
+    Word { word: "cove_lens", variant: "CoveLens", value: .CoveLens },
+    Word { word: "smooth_dome", variant: "SmoothDome", value: .SmoothDome },
+]
+
+priv const PUSH_WORDS: [Word<mosaic_render.DisplacementKind>; 2] = [
+    Word { word: "inward", variant: "Inward", value: .Inward },
+    Word { word: "outward", variant: "Outward", value: .Outward },
+]
+
+/// Reads `word`, with `-` standing for `_`.
+priv fn find_word<T: std.Clone>(table: [Word<T>], word: str) -> Option<T> {
+    let name = word.replace("-", "_")
+    for w in table {
+        if w.word == name { return .Some(w.value.clone()) }
+    }
+    .None
+}
+
+priv fn find_variant<T>(table: [Word<T>], word: str) -> str {
+    let name = word.replace("-", "_")
+    for w in table {
+        if w.word == name { return w.variant.clone() }
+    }
+    ""
+}
+
+priv fn table_words<T>(table: [Word<T>]) -> Vec<str> {
+    [w.word.clone() for w in table]
+}
+
+/// Every word of `set`.
+priv fn words_of(set: WordSet) -> Vec<str> {
+    match set {
+        .Align => table_words(ALIGN_WORDS),
+        .Justify => table_words(JUSTIFY_WORDS),
+        .Place => table_words(PLACE_WORDS),
+        .Cursor => table_words(CURSOR_WORDS),
+        .Role => table_words(ROLE_WORDS),
+        .Axis => table_words(AXIS_WORDS),
+        .Sample => table_words(SAMPLE_WORDS),
+        .Profile => table_words(PROFILE_WORDS),
+        .Push => table_words(PUSH_WORDS),
+        .Ease => ["ease", "linear", "ease_in", "ease_out", "ease_in_out", "spring", "smooth", "snappy", "bouncy"],
+        .Effect => ["fade", "slide", "slide_x", "fly"],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lookups
+// ---------------------------------------------------------------------------
+
+/// Built-in tag called `name`.
+pub fn tag_spec(name: str) -> Option<TagSpec> {
+    for t in TAGS {
+        if t.name == name { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// Kind of the tag called `name`. An unknown tag, which validation reports, builds a plain element.
+priv fn tag_kind(name: str) -> TagKind {
+    match tag_spec(name) {
+        .Some(t) => t.kind,
+        .None => .El,
+    }
+}
+
+priv fn tag_bit(kind: TagKind) -> u32 {
+    for t in TAGS {
+        if t.kind == kind { return t.bit }
+    }
+    0
+}
+
+priv fn known_tags() -> Vec<str> {
+    [t.name.clone() for t in TAGS]
+}
+
+/// What to write in place of a tag this version cannot build.
+priv fn absent_tag_hint(name: str) -> Option<str> {
+    for t in ABSENT_TAGS {
+        if t.name == name { return .Some(t.instead.clone()) }
+    }
+    .None
+}
+
+/// Entry for attribute `name`, in either spelling, on elements of `kind`.
+pub fn attr_spec(name: str, kind: TagKind) -> Option<AttrSpec> {
+    let bit = tag_bit(kind)
+    for a in ATTRS {
+        if (a.name == name || a.alias == name) && a.tags & bit != 0 { return .Some(a.clone()) }
+    }
+    .None
+}
+
+/// Entries for attribute `name` on any tag.
+priv fn attr_entries(name: str) -> Vec<AttrSpec> {
+    [a.clone() for a in ATTRS if a.name == name || a.alias == name]
+}
+
+/// Every attribute name, second spellings included.
+priv fn known_attrs() -> Vec<str> {
+    let out: Vec<str> = []
+    for a in ATTRS {
+        if !name_in(a.name, out) { out.push(a.name.clone()) }
+        if !a.alias.is_empty() && !name_in(a.alias, out) { out.push(a.alias.clone()) }
+    }
+    out
+}
+
+/// Folds second spellings to the first.
+priv fn canonical_attr(name: str) -> str {
+    for a in ATTRS {
+        if a.alias == name { return a.name.clone() }
+    }
+    name.clone()
+}
+
+/// Whether children inside `kind` are built.
+priv fn holds_children(kind: TagKind) -> bool {
+    tag_bit(kind) & CONTAINERS != 0
+}
+
+/// Whether `kind` takes `hover`, `pressed`, and `focused` blocks.
+priv fn has_state_blocks(kind: TagKind) -> bool {
+    tag_bit(kind) & PAINTED != 0
+}

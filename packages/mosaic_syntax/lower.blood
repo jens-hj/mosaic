@@ -124,8 +124,11 @@ priv fn expr_names(e: Expr, known: Vec<str>, mut out: Vec<str>) {
 priv fn node_names(nodes: Vec<Node>, known: Vec<str>, mut out: Vec<str>) {
     for n in nodes {
         match n {
-            .Element { text_arg, attrs, state_blocks, children, args, .. } => {
+            .Element { text_arg, attrs, handlers, state_blocks, children, args, .. } => {
                 if text_arg is .Some(ta) { expr_names(ta, known, mut out) }
+                for h in handlers {
+                    for a in h.args { expr_names(a, known, mut out) }
+                }
                 for a in attrs { expr_names(a.value, known, mut out) }
                 for a in args { expr_names(a, known, mut out) }
                 for sb in state_blocks {
@@ -209,33 +212,41 @@ priv fn global_names(doc: Document) -> Vec<str> {
     out
 }
 
-/// Whether `comp`, or a component it calls, reads any `$state` or `$derived` value.
-priv fn component_reads_state(doc: Document, comp: ComponentDecl) -> bool {
-    let globals = global_names(doc)
-    let names: Vec<str> = []
-    node_names(comp.body, globals, mut names)
-    let called: Vec<str> = []
-    called_components(comp.body, doc, mut called)
-    for c in called {
-        if find_component(doc, c) is .Some(inner) { node_names(inner.body, globals, mut names) }
-    }
-    for n in names {
-        if name_in(n, globals) { return true }
+/// Whether `nodes` hold an element whose key or image has to be told apart from call to call.
+priv fn needs_own_identity(nodes: Vec<Node>) -> bool {
+    for n in nodes {
+        let found = match n {
+            .Element { tag, children, .. } => {
+                let kind = tag_kind(tag)
+                kind == .Image || !auto_key_prefix(kind).is_empty() || needs_own_identity(children)
+            }
+            .If { then_nodes, else_nodes, .. } => needs_own_identity(then_nodes) || needs_own_identity(else_nodes),
+            .ForRange { body, .. } => needs_own_identity(body),
+            .ForEach { body, .. } => needs_own_identity(body),
+            .ChildrenSlot => false,
+        }
+        if found { return true }
     }
     false
 }
 
-/// Components the code generator emits once as a `build_comp_*` function: no parameters and no
-/// children slot. One that reads state from a single root is inlined, so its bindings can be
-/// patched in place.
+/// Components that are built by one function wherever they are called: a single root element, no
+/// parameters or children slot, no state, and nothing that keeps state or images of its own. Calls
+/// to any other are expanded in place, where their bindings can be patched.
 priv fn builder_components(doc: Document) -> Vec<str> {
+    let globals = global_names(doc)
     let out: Vec<str> = []
     for comp in doc.components {
-        let single = comp.body.len() == 1 && comp.body[0] is .Element { .. }
-        let inlined = !comp.params.is_empty()
-            || has_children_slot(comp.body)
-            || (single && component_reads_state(doc, comp) && !component_is_recursive(doc, comp.name))
-        if !inlined { out.push(comp.name.clone()) }
+        let open = !comp.params.is_empty() || has_children_slot(comp.body)
+        if open || component_is_recursive(doc, comp.name) { continue }
+        let alone = doc.clone()
+        alone.roots = comp.body.clone()
+        let body = lower_document(alone, []).roots
+        let names: Vec<str> = []
+        node_names(body, globals, mut names)
+        let reads_state = for n in names { if name_in(n, globals) { break true } } else { false }
+        let single = body.len() == 1 && body[0] is .Element { .. }
+        if single && !reads_state && !needs_own_identity(body) { out.push(comp.name.clone()) }
     }
     out
 }
@@ -244,21 +255,7 @@ priv fn builder_components(doc: Document) -> Vec<str> {
 // Style classes
 // ---------------------------------------------------------------------------
 
-/// Folds attribute aliases to one name.
-priv fn canonical_attr(name: str) -> str {
-    match name {
-        "width" => "w",
-        "height" => "h",
-        "fill" => "bg",
-        "padding" => "pad",
-        "max_width" => "max_w",
-        "z_index" => "z",
-        "text" => "label",
-        _ => name.clone(),
-    }
-}
-
-/// Whether a overlaid attribute `over` replaces an underlying attribute `under`.
+/// Whether an overlaid attribute `over` replaces an underlying attribute `under`.
 priv fn attr_replaces(over: str, under: str) -> bool {
     let o = canonical_attr(over)
     let u = canonical_attr(under)
@@ -415,7 +412,7 @@ priv fn subst_attrs(attrs: Vec<Attr>, cx: LowerCx) -> Vec<Attr> {
     let out: Vec<Attr> = []
     for a in attrs {
         if !is_missing(a.value, cx) {
-            out.push(Attr { name: a.name.clone(), value: subst_expr(a.value, cx) })
+            out.push(Attr { name: a.name.clone(), value: subst_expr(a.value, cx), span: a.span })
         }
     }
     out
@@ -435,7 +432,8 @@ priv fn subst_handlers(handlers: Vec<EventHandler>, cx: LowerCx) -> Vec<EventHan
             .None => { target = .Some(h.handler.clone()) }
         }
         if target is .Some(name) {
-            out.push(EventHandler { event: h.event.clone(), handler: name.clone() })
+            let args = [subst_expr(a, cx) for a in h.args]
+            out.push(EventHandler { event: h.event.clone(), handler: name.clone(), args: move args, span: h.span })
         }
     }
     out
@@ -480,14 +478,14 @@ priv fn lower_node(node: Node, doc: Document, cx: LowerCx, mut out: Vec<Node>) {
         .ChildrenSlot => {
             for n in cx.slot { out.push(n.clone()) }
         }
-        .If { cond, then_nodes, else_nodes, .. } => {
+        .If { cond, then_nodes, else_nodes, span, .. } => {
             let then_out: Vec<Node> = []
             let else_out: Vec<Node> = []
             lower_nodes(then_nodes, doc, cx, mut then_out)
             lower_nodes(else_nodes, doc, cx, mut else_out)
-            out.push(.If { cond: subst_expr(cond, cx), then_nodes: move then_out, else_nodes: move else_out })
+            out.push(.If { cond: subst_expr(cond, cx), then_nodes: move then_out, else_nodes: move else_out, span })
         }
-        .ForRange { var_name, start, end, body, .. } => {
+        .ForRange { var_name, start, end, body, span, .. } => {
             let inner = cx.clone()
             let name = bind_loop_var(var_name, mut inner)
             let body_out: Vec<Node> = []
@@ -497,9 +495,10 @@ priv fn lower_node(node: Node, doc: Document, cx: LowerCx, mut out: Vec<Node>) {
                 start: subst_expr(start, cx),
                 end: subst_expr(end, cx),
                 body: move body_out,
+                span,
             })
         }
-        .ForEach { index_name, var_name, collection, body, .. } => {
+        .ForEach { index_name, var_name, collection, body, span, .. } => {
             let inner = cx.clone()
             let index: Option<str> = match index_name {
                 .Some(ix) => .Some(bind_loop_var(ix, mut inner)),
@@ -513,9 +512,10 @@ priv fn lower_node(node: Node, doc: Document, cx: LowerCx, mut out: Vec<Node>) {
                 var_name: move name,
                 collection: subst_expr(collection, cx),
                 body: move body_out,
+                span,
             })
         }
-        .Element { tag, text_arg, attrs, handlers, state_blocks, children, args, classes, .. } => {
+        .Element { tag, text_arg, attrs, handlers, state_blocks, children, args, classes, span, .. } => {
             let own_attrs = subst_attrs(attrs, cx)
             let own_text: Option<Expr> = match text_arg {
                 .Some(ta) => if is_missing(ta, cx) { .None } else { .Some(subst_expr(ta, cx)) },
@@ -527,6 +527,7 @@ priv fn lower_node(node: Node, doc: Document, cx: LowerCx, mut out: Vec<Node>) {
                 own_states.push(StateStyleBlock {
                     state_name: sb.state_name.clone(),
                     attrs: subst_attrs(sb.attrs, cx),
+                    span: sb.span,
                 })
             }
             let own_children: Vec<Node> = []
@@ -550,6 +551,7 @@ priv fn lower_node(node: Node, doc: Document, cx: LowerCx, mut out: Vec<Node>) {
                         handlers: [],
                         state_blocks: [],
                         children: [],
+                        span,
                     })
                     return
                 }
@@ -580,6 +582,7 @@ priv fn lower_node(node: Node, doc: Document, cx: LowerCx, mut out: Vec<Node>) {
                 handlers: move own_handlers,
                 state_blocks: move own_states,
                 children: move own_children,
+                span,
             })
         }
     }
@@ -604,7 +607,7 @@ priv fn bind_params(comp: ComponentDecl, args: Vec<Expr>, text_arg: Option<Expr>
 /// Layers call-site attributes, handlers, and pseudo-states over a component's root element.
 priv fn restyle_root(root: Node, extra: Vec<Attr>, extra_handlers: Vec<EventHandler>, extra_states: Vec<StateStyleBlock>) -> Node {
     match root {
-        .Element { tag, text_arg, attrs, handlers, state_blocks, children, .. } => {
+        .Element { tag, text_arg, attrs, handlers, state_blocks, children, span, .. } => {
             let all_handlers = handlers.clone()
             for h in extra_handlers { all_handlers.push(h.clone()) }
             let all_states = state_blocks.clone()
@@ -616,6 +619,7 @@ priv fn restyle_root(root: Node, extra: Vec<Attr>, extra_handlers: Vec<EventHand
                 handlers: move all_handlers,
                 state_blocks: move all_states,
                 children: children.clone(),
+                span,
             }
         }
         _ => root.clone(),

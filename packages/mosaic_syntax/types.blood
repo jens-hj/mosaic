@@ -1,0 +1,317 @@
+/// Types of `.mosaic` expressions, shared by validation and code generation, and the checks that a
+/// value suits the attribute it is given to.
+namespace mosaic_syntax
+
+@derive(Eq)
+priv enum Ty {
+    /// A component parameter, whose arguments are checked where it is called.
+    Unknown
+    Int
+    Float
+    Bool
+    Text
+    Color
+    List { item: Ty }
+}
+
+/// Name in scope with its type.
+priv struct Typed {
+    name: str
+    ty: Ty
+}
+
+priv fn lookup_type(scope: Vec<Typed>, name: str) -> Option<Ty> {
+    let found: Option<Ty> = .None
+    for v in scope {
+        if v.name == name { found = .Some(v.ty.clone()) }
+    }
+    found
+}
+
+/// Whether `v` has no fraction and fits an `i64`.
+priv fn is_whole(v: f32) -> bool {
+    std.f32.round(v) == v && std.f32.abs(v) < 9.2e18
+}
+
+priv fn is_comparison(op: str) -> bool {
+    op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">="
+}
+
+priv fn is_numeric(ty: Ty) -> bool {
+    ty == .Int || ty == .Float || ty == .Unknown
+}
+
+/// Whether a value of type `ty` has a displayed form.
+priv fn is_shown(ty: Ty) -> bool {
+    !(ty == .Color || ty is .List { .. })
+}
+
+/// Type of `e`. Unknown names are text, as validation reports them.
+priv fn type_of(e: Expr, scope: Vec<Typed>) -> Ty {
+    match e {
+        .Bool(_) | .Not { .. } => .Bool,
+        .Str(_) | .Template { .. } | .Record { .. } => .Text,
+        .Color(_, _) => .Color,
+        .Num { value, unit: _ } => if is_whole(value) { .Int } else { .Float },
+        .StateRef(name) | .Ident(name) => lookup_type(scope, name) ?? .Text,
+        .List { items } => {
+            let item: Option<Ty> = .None
+            for it in items {
+                let ty = type_of(it, scope)
+                let widens = item is .Some(.Int) && ty == .Float
+                if item is .None || widens { item = .Some(move ty) }
+            }
+            .List { item: item ?? .Text }
+        }
+        .Binary { op, left, right } => {
+            if is_comparison(op) || op == "&&" || op == "||" { return .Bool }
+            let l = type_of(left, scope)
+            let r = type_of(right, scope)
+            if l == .Unknown || r == .Unknown {
+                .Unknown
+            } else if l == .Float || r == .Float {
+                .Float
+            } else {
+                .Int
+            }
+        }
+    }
+}
+
+/// Whether `e` is written out, with no variables.
+priv fn is_constant(e: Expr) -> bool {
+    match e {
+        .Num { .. } | .Str(_) | .Color(_, _) | .Bool(_) | .Ident(_) => true,
+        .StateRef(_) => false,
+        .Record { fields } => for f in fields { if !is_constant(f.value) { break false } } else { true },
+        .List { items } => for it in items { if !is_constant(it) { break false } } else { true },
+        .Not { inner } => is_constant(inner),
+        .Binary { op: _, left, right } => is_constant(left) && is_constant(right),
+        .Template { parts } => for p in parts { if !is_constant(p) { break false } } else { true },
+    }
+}
+
+/// Field `name` of a record value, in either spelling.
+priv fn record_field(e: Expr, name: str, alias: str) -> Option<Expr> {
+    let .Record { fields } = e else { return .None }
+    let found: Option<Expr> = .None
+    for f in fields {
+        if f.name == name || (!alias.is_empty() && f.name == alias) { found = .Some(f.value.clone()) }
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Checks
+// ---------------------------------------------------------------------------
+
+/// What is wrong with `e` itself, whatever it is used for: unknown names and operands that do not
+/// go together.
+priv fn expr_problem(e: Expr, scope: Vec<Typed>) -> Option<str> {
+    match e {
+        .StateRef(name) => {
+            if lookup_type(scope, name) is .Some(_) { return .None }
+            let names = [v.name.clone() for v in scope]
+            .Some(match closest_match(name, names) {
+                .Some(near) => "unknown name '$$${name}'; did you mean '$$${near}'?",
+                .None => "unknown name '$$${name}'",
+            })
+        }
+        .Num { .. } | .Str(_) | .Color(_, _) | .Bool(_) | .Ident(_) => .None,
+        .Record { fields } => {
+            for f in fields {
+                if expr_problem(f.value, scope) is .Some(p) { return .Some(p) }
+            }
+            .None
+        }
+        .List { items } => {
+            for it in items {
+                if expr_problem(it, scope) is .Some(p) { return .Some(p) }
+            }
+            .None
+        }
+        .Template { parts } => {
+            for p in parts {
+                if expr_problem(p, scope) is .Some(problem) { return .Some(problem) }
+            }
+            .None
+        }
+        .Not { inner } => match expr_problem(inner, scope) {
+            .Some(p) => .Some(p),
+            .None => truth_problem(inner, scope),
+        },
+        .Binary { op, left, right } => {
+            if expr_problem(left, scope) is .Some(p) { return .Some(p) }
+            if expr_problem(right, scope) is .Some(p) { return .Some(p) }
+            if op == "&&" || op == "||" {
+                return match truth_problem(left, scope) {
+                    .Some(p) => .Some(p),
+                    .None => truth_problem(right, scope),
+                }
+            }
+            let l = type_of(left, scope)
+            let r = type_of(right, scope)
+            if is_numeric(l) && is_numeric(r) { return .None }
+            let equality = op == "==" || op == "!="
+            if equality && (l == r || l == .Unknown || r == .Unknown) && !(l is .List { .. }) { return .None }
+            .Some("`$op` does not go between ${type_words(l)} and ${type_words(r)}")
+        }
+    }
+}
+
+/// Reports a value that is neither true nor false.
+priv fn truth_problem(e: Expr, scope: Vec<Typed>) -> Option<str> {
+    let truthy = match e {
+        .Color(_, _) | .Record { .. } | .Template { .. } | .List { .. } | .Str(_) => false,
+        .Ident(name) => lookup_type(scope, name) is .Some(ty) && ty != .Color,
+        _ => type_of(e, scope) != .Color,
+    }
+    if truthy { .None } else { .Some("expected something true or false") }
+}
+
+/// `a number`, `text`, and so on.
+priv fn type_words(ty: Ty) -> str {
+    match ty {
+        .Unknown => "a parameter",
+        .Int | .Float => "a number",
+        .Bool => "true or false",
+        .Text => "text",
+        .Color => "a color",
+        .List { .. } => "a list",
+    }
+}
+
+/// What `kind` takes, for `'gap' takes ...`.
+priv fn value_words(kind: ValueKind) -> str {
+    match kind {
+        .Number => "a number",
+        .Count => "a whole number from 0",
+        .Length => "a length such as `120px`, `50%`, `1fr`, `fill`, `auto`, `min-content`, or `max-content`",
+        .Flag => "true or false",
+        .Switch => "`true` or `false` that does not depend on state",
+        .Color => "a color such as `#89b4fa`",
+        .Text => "text",
+        .Asset => "a quoted string or a `$$name`",
+        .TextList => "a list of strings",
+        .Tracks => "a list of track sizes such as `[1fr, 200px, auto]`",
+        .Word(set) => "one of ${std.text.join(words_of(set), ", ")}",
+        .Offset => "`(x: 4, y: 8)`",
+        .Stroke => "a color or `(color: #ffffff, width: 2)`",
+        .Shadow => "true, false, or `(color: #000000, x: 0, y: 4, blur: 12, spread: 0)`",
+        .Refraction => "`(profile: dome, bezel: 20, thickness: 24, ior: 1.48, dispersion: 0.25)`",
+        .Displacement => "`(push: inward, amplitude: 18, width: 24, power: 2.6)`",
+        .Light => "`(angle: 1.57, elevation: 0.08, color: #ffffff, intensity: 0.34, wrap: 0.45)`",
+        .Motion => "seconds, an easing, or `(dur: 0.2, ease: ease-out, cascade: true)`",
+        .Effect => "fade, slide, slide-x, fly, or `(kind: fly, dx: 0, dy: 16, dur: 0.2, ease: ease-out, fade: true)`",
+        .Drag => "true, false, or `overlay`",
+    }
+}
+
+/// What is wrong with `e` as a value of `kind`, worded to follow `'name' `.
+priv fn value_problem(kind: ValueKind, e: Expr, scope: Vec<Typed>) -> Option<str> {
+    if expr_problem(e, scope) is .Some(p) { return .Some("has an error: $p") }
+    if e is .Record { fields } { return record_problem(kind, fields, scope) }
+    if suits(kind, e, scope) { .None } else { .Some("takes ${value_words(kind)}") }
+}
+
+priv fn record_problem(kind: ValueKind, fields: Vec<RecordField>, scope: Vec<Typed>) -> Option<str> {
+    let names: Vec<str> = []
+    for s in FIELDS {
+        if s.of == kind { names.push(s.name.clone()) }
+    }
+    if names.is_empty() { return .Some("takes ${value_words(kind)}") }
+    for f in fields {
+        let spec: Option<FieldSpec> = for s in FIELDS {
+            if s.of == kind && (s.name == f.name || s.alias == f.name) { break .Some(s.clone()) }
+        } else {
+            .None
+        }
+        let .Some(field) = spec else {
+            return .Some("has no field '${f.name}'; it takes ${std.text.join(names, ", ")}")
+        }
+        // Motion is set up once, when the element is mounted.
+        let fixed = kind == .Motion || kind == .Effect
+        if fixed && !is_constant(f.value) { return .Some("field '${f.name}' cannot depend on state") }
+        if value_problem(field.value, f.value, scope) is .Some(p) { return .Some("field '${f.name}' $p") }
+    }
+    if kind == .Effect && !(for f in fields { if f.name == "kind" { break true } } else { false }) {
+        return .Some("needs a `kind`")
+    }
+    .None
+}
+
+/// Whether `e`, which is not a record, is a value of `kind`.
+priv fn suits(kind: ValueKind, e: Expr, scope: Vec<Typed>) -> bool {
+    let ty = type_of(e, scope)
+    // A bare word that names nothing.
+    let word: Option<str> = match e {
+        .Ident(name) if lookup_type(scope, name) is .None => .Some(name.clone()),
+        _ => .None,
+    }
+    if ty == .Unknown { return kind != .Switch && kind != .Motion && kind != .Effect && kind != .Tracks }
+    match kind {
+        .Number => match e {
+            .Num { value: _, unit } => unit == .None || unit == .Px,
+            _ => is_numeric(ty),
+        },
+        .Count => match e {
+            .Num { value, unit } => unit == .None && value >= 0.0 && is_whole(value),
+            _ => ty == .Int,
+        },
+        .Length => match word {
+            .Some(w) => find_word(LENGTH_WORDS, w) is .Some(_),
+            .None => is_numeric(ty),
+        },
+        .Flag => truth_problem(e, scope) is .None,
+        .Switch => e is .Bool(_),
+        .Color => ty == .Color,
+        .Text => is_shown(ty),
+        .Asset => word is .None && ty == .Text,
+        .TextList => match ty {
+            .List { item } => item == .Text || item == .Unknown || list_is_empty(e),
+            _ => false,
+        },
+        .Tracks => match e {
+            .List { items } => !items.is_empty() && for it in items {
+                let ok = match it {
+                    .Num { value, .. } => value >= 0.0,
+                    .Ident(w) => find_word(TRACK_WORDS, w) is .Some(_),
+                    _ => false,
+                }
+                if !ok { break false }
+            } else {
+                true
+            },
+            _ => false,
+        },
+        .Word(set) => match word {
+            .Some(w) => name_in(w.replace("-", "_"), words_of(set)),
+            .None => false,
+        },
+        .Stroke => ty == .Color,
+        .Shadow => truth_problem(e, scope) is .None,
+        .Drag => match word {
+            .Some(w) => w == "overlay",
+            .None => truth_problem(e, scope) is .None,
+        },
+        .Motion => match e {
+            .Num { value, unit } => unit == .None && value >= 0.0,
+            _ => match word {
+                .Some(w) => name_in(w.replace("-", "_"), words_of(.Ease)),
+                .None => false,
+            },
+        },
+        .Effect => match word {
+            .Some(w) => name_in(w.replace("-", "_"), words_of(.Effect)),
+            .None => false,
+        },
+        .Offset | .Refraction | .Displacement | .Light => false,
+    }
+}
+
+priv fn list_is_empty(e: Expr) -> bool {
+    match e {
+        .List { items } => items.is_empty(),
+        _ => false,
+    }
+}

@@ -1,4 +1,5 @@
-/// Diagnostics for parsed `.mosaic` documents: names, arguments, and style classes nothing defines.
+/// Diagnostics for parsed `.mosaic` documents: unknown names, values of the wrong kind, attributes and
+/// events an element does not have, and component calls that cannot be expanded as written.
 namespace mosaic_syntax
 
 /// Computes Levenshtein edit distance between two ASCII identifiers for "did you mean?" diagnostics.
@@ -24,34 +25,6 @@ pub fn levenshtein(a: str, b: str) -> u64 {
     prev[n]
 }
 
-/// Built-in element tags.
-priv fn known_tags() -> Vec<str> {
-    [
-        "el", "row", "col", "stack", "grid", "card", "text", "button", "input", "slider",
-        "toggle", "checkbox", "radio", "stepper", "code_editor", "progress", "select",
-        "tabs", "modal", "popover", "tooltip", "scroll", "split", "icon", "image", "markdown",
-    ]
-}
-
-priv fn known_attrs() -> Vec<str> {
-    [
-        "w", "width", "h", "height", "min_w", "max_w", "max_width", "min_h", "max_h",
-        "margin", "pad", "padding", "pad_x", "pad_y", "gap", "row_gap", "col_gap",
-        "cols", "rows", "inset_x", "inset_y", "inset_right", "inset_bottom",
-        "align", "align_self", "justify", "place", "wrap", "z", "z_index", "shrink",
-        "translate", "aspect_ratio", "bg", "fill", "radius", "opacity", "clip", "rotate",
-        "blur", "refract", "displace", "gloss", "sample", "light", "shadow", "stroke",
-        "transition", "tooltip", "cursor", "role", "label", "text", "scale",
-        "font_size", "font_weight", "font_family", "color", "italic", "svg", "src", "size",
-        "min", "max", "step", "value", "checked", "placeholder", "placeholder_color",
-        "accent", "multiline", "track", "thumb", "border", "track_off", "knob",
-        "axis", "options", "selected", "group", "index", "key", "disabled",
-        "slot", "grad_from", "grad_to", "grad_angle",
-        "border_left", "border_right", "border_top", "border_bottom",
-        "ellipsis", "fx", "cascade", "overlay", "draggable", "resizable",
-    ]
-}
-
 priv fn closest_match(name: str, vocab: Vec<str>) -> Option<str> {
     let best_d: u64 = 3
     let best: Option<str> = .None
@@ -72,115 +45,302 @@ priv fn name_in(name: str, vocab: Vec<str>) -> bool {
     false
 }
 
-priv fn push_at(span: SrcSpan, move message: str, mut diags: Vec<LintDiagnostic>) {
-    diags.push(LintDiagnostic { message: move message, line: span.line, col: span.col })
+/// Checks one document. `scope` holds the names an expression may use.
+priv struct Checker {
+    doc: Document
+    diags: Vec<LintDiagnostic>
 }
 
-/// Appends an "unknown" diagnostic with the closest known name.
-priv fn push_unknown(
-    span: SrcSpan,
-    what: str,
-    name: str,
-    place: str,
-    vocab: Vec<str>,
-    mut diags: Vec<LintDiagnostic>,
-) {
+/// Adds a problem once, however many expansions of a component run into it.
+priv fn Checker.report(mut c: Checker, span: SrcSpan, move message: str) {
+    c.add(LintDiagnostic { message: move message, line: span.line, col: span.col })
+}
+
+priv fn Checker.add(mut c: Checker, move d: LintDiagnostic) {
+    if !c.diags.contains(d) { c.diags.push(move d) }
+}
+
+/// Reports a name that is not in `vocab`, with the closest one that is.
+priv fn Checker.report_unknown(mut c: Checker, span: SrcSpan, what: str, name: str, place: str, vocab: Vec<str>) {
     let sug = closest_match(name, vocab)
     let msg = match sug {
         .Some(s) => "unknown $what '$name'$place; did you mean '$s'?",
         .None => "unknown $what '$name'$place",
     }
-    diags.push(LintDiagnostic { message: move msg, suggestion: move sug, line: span.line, col: span.col })
+    c.add(LintDiagnostic { message: move msg, suggestion: move sug, line: span.line, col: span.col })
 }
 
-priv fn validate_attrs(
+/// Checks an attribute of an element of `kind`, or of a style that any element may use when `kind`
+/// is `.None`.
+priv fn Checker.attr(mut c: Checker, a: Attr, tag: str, kind: Option<TagKind>, place: str, scope: Vec<Typed>) {
+    let entries = attr_entries(a.name)
+    if entries.is_empty() {
+        c.report_unknown(a.span, "attribute", a.name, place, known_attrs())
+        return
+    }
+    if kind is .Some(k) {
+        let .Some(spec) = attr_spec(a.name, k) else {
+            c.report(a.span, "'${a.name}' does not apply to '$tag'")
+            return
+        }
+        entries = [spec.clone()]
+    }
+    let problem: Option<str> = .None
+    for spec in entries {
+        problem = value_problem(spec.value, a.value, scope)
+        if problem is .None { return }
+    }
+    if problem is .Some(p) { c.report(a.span, "'${a.name}' $p") }
+}
+
+/// Checks the attributes and pseudo-state blocks of an element or, without a `kind`, of a style.
+priv fn Checker.attrs(
+    mut c: Checker,
     attrs: Vec<Attr>,
     state_blocks: Vec<StateStyleBlock>,
-    vocab: Vec<str>,
-    mut diags: Vec<LintDiagnostic>,
+    tag: str,
+    kind: Option<TagKind>,
+    scope: Vec<Typed>,
 ) {
-    for a in attrs {
-        if !name_in(a.name, vocab) {
-            push_unknown(a.span, "attribute", a.name, "", vocab, mut diags)
-        } else if a.name == "fx" && parse_fx(a.value) is .None {
-            push_at(a.span, "unknown `fx` effect; use fade, slide, slide-x, or fly", mut diags)
-        }
-    }
+    for a in attrs { c.attr(a, tag, kind, "", scope) }
     for sb in state_blocks {
+        if kind is .Some(k) && !has_state_blocks(k) {
+            c.report(sb.span, "'$tag' has no '${sb.state_name}' style")
+            continue
+        }
         for a in sb.attrs {
-            if !name_in(a.name, vocab) {
-                push_unknown(a.span, "attribute", a.name, " in ${sb.state_name}", vocab, mut diags)
+            if canonical_attr(a.name) == "bg" {
+                c.attr(a, tag, .Some(.El), "", scope)
+            } else if attr_entries(a.name).is_empty() {
+                c.report_unknown(a.span, "attribute", a.name, " in ${sb.state_name}", known_attrs())
+            } else {
+                c.report(a.span, "'${sb.state_name}' only changes 'bg', not '${a.name}'")
             }
         }
     }
 }
 
-priv fn validate_nodes(nodes: Vec<Node>, doc: Document, mut diags: Vec<LintDiagnostic>) {
+priv fn Checker.handlers(mut c: Checker, handlers: Vec<EventHandler>, tag: str, kind: Option<TagKind>, scope: Vec<Typed>) {
+    let known = [e.name.clone() for e in EVENTS]
+    for h in handlers {
+        let spec: Option<EventSpec> = for e in EVENTS {
+            if e.name == h.event { break .Some(e.clone()) }
+        } else {
+            .None
+        }
+        match spec {
+            .None => c.report_unknown(h.span, "event", h.event, "", known),
+            .Some(e) => {
+                if kind is .Some(k) && e.tags & tag_bit(k) == 0 {
+                    c.report(h.span, "'$tag' has no '${h.event}' event")
+                }
+            }
+        }
+        for a in h.args {
+            if value_problem(.Text, a, scope) is .Some(p) { c.report(h.span, "argument of '${h.handler}' $p") }
+        }
+    }
+}
+
+/// Checks the names an element and its component call use. `whole` is false for the body of a
+/// component, where parameters stand for unknown values and classes are not merged yet.
+priv fn Checker.element(mut c: Checker, node: Node, scope: Vec<Typed>, whole: bool) {
+    let .Element { tag, text_arg, attrs, handlers, state_blocks, children, args, classes, span, class_spans, .. } = node else {
+        return
+    }
+    let styles = [s.name.clone() for s in c.doc.styles]
+    for i in 0..classes.len() {
+        if !name_in(classes[i], styles) {
+            let at = if i < class_spans.list.len() { class_spans.list[i] } else { span }
+            c.report_unknown(at, "style class", classes[i], "", styles)
+        }
+    }
+    if text_arg is .Some(ta) && value_problem(.Text, ta, scope) is .Some(p) {
+        c.report(span, "text of '$tag' $p")
+    }
+
+    if find_component(c.doc, tag) is .Some(comp) {
+        c.call(comp, node, scope)
+        c.nodes(children, scope, whole)
+        return
+    }
+    let kind: Option<TagKind> = match tag_spec(tag) {
+        .Some(t) => .Some(t.kind),
+        .None => .None,
+    }
+    if kind is .None {
+        if absent_tag_hint(tag) is .Some(hint) {
+            c.report(span, "there is no '$tag' element; $hint")
+        } else {
+            let tags = known_tags()
+            for comp in c.doc.components { tags.push(comp.name.clone()) }
+            c.report_unknown(span, "tag", tag, "", tags)
+        }
+    }
+    c.attrs(attrs, state_blocks, tag, kind, scope)
+    c.handlers(handlers, tag, kind, scope)
+    if tag_spec(tag) is .Some(spec) {
+        let given = for a in attrs { if a.name == spec.required { break true } } else { !classes.is_empty() }
+        if !spec.required.is_empty() && !given { c.report(span, "'$tag' needs '${spec.required}'") }
+        if !holds_children(spec.kind) && !children.is_empty() {
+            c.report(span, "'$tag' holds no children")
+        }
+        if spec.kind == .Split && children.len() != 2 && whole {
+            c.report(span, "'split' needs exactly two children, got ${children.len()}")
+        }
+    }
+    c.nodes(children, scope, whole)
+}
+
+/// Checks a component call.
+priv fn Checker.call(mut c: Checker, comp: ComponentDecl, node: Node, scope: Vec<Typed>) {
+    let .Element { attrs, handlers, state_blocks, children, args, classes, span, .. } = node else { return }
+    let name = comp.name.clone()
+    if args.len() > comp.params.len() {
+        c.report(span, "component '$name' takes ${comp.params.len()} arguments, got ${args.len()}")
+    }
+    for a in args {
+        if expr_problem(a, scope) is .Some(p) { c.report(span, "argument of '$name' has an error: $p") }
+    }
+    if !children.is_empty() && !has_children_slot(comp.body) {
+        c.report(span, "component '$name' has no `<children />` slot; its children are dropped")
+    }
+
+    let extras: Vec<str> = ["#$cl" for cl in classes]
+    for a in attrs {
+        if name_in(a.name, comp.params) {
+            if expr_problem(a.value, scope) is .Some(p) { c.report(a.span, "'${a.name}' has an error: $p") }
+        } else if attr_entries(a.name).is_empty() {
+            let vocab = known_attrs()
+            for p in comp.params { vocab.push(p.clone()) }
+            c.report_unknown(a.span, "attribute", a.name, "", vocab)
+        } else {
+            extras.push(a.name.clone())
+        }
+    }
+    for h in handlers { extras.push("@${h.event}") }
+    for sb in state_blocks { extras.push(sb.state_name.clone()) }
+    if !extras.is_empty() && !has_single_root(c.doc, comp) {
+        let list = std.text.join(extras, ", ")
+        c.report(span, "component '$name' has no single root element to apply $list to; wrap its body in a `col`")
+    }
+}
+
+priv fn Checker.nodes(mut c: Checker, nodes: Vec<Node>, scope: Vec<Typed>, whole: bool) {
     for n in nodes {
         match n {
-            .Element { tag, attrs, state_blocks, children, args, classes, span, class_spans, .. } => {
-                let vocab = known_attrs()
-                if find_component(doc, tag) is .Some(comp) {
-                    for p in comp.params { vocab.push(p.clone()) }
-                    if args.len() > comp.params.len() {
-                        push_at(span, "component '$tag' takes ${comp.params.len()} arguments, got ${args.len()}", mut diags)
-                    }
-                    if !children.is_empty() && !has_children_slot(comp.body) {
-                        push_at(span, "component '$tag' has no `<children />` slot; its children are dropped", mut diags)
-                    }
-                } else {
-                    let tags = known_tags()
-                    if !name_in(tag, tags) {
-                        for c in doc.components { tags.push(c.name.clone()) }
-                        push_unknown(span, "tag", tag, "", tags, mut diags)
-                    }
-                }
-                validate_attrs(attrs, state_blocks, vocab, mut diags)
-                let style_names: Vec<str> = []
-                for st in doc.styles { style_names.push(st.name.clone()) }
-                for i in 0..classes.len() {
-                    if !name_in(classes[i], style_names) {
-                        let at = if i < class_spans.list.len() { class_spans.list[i] } else { span }
-                        push_unknown(at, "style class", classes[i], "", style_names, mut diags)
-                    }
-                }
-                validate_nodes(children, doc, mut diags)
+            .Element { .. } => c.element(n, scope, whole),
+            .If { cond, then_nodes, else_nodes, span, .. } => {
+                let problem = expr_problem(cond, scope)
+                if problem is .None { problem = truth_problem(cond, scope) }
+                if problem is .Some(p) { c.report(span, "condition of `if` has an error: $p") }
+                c.nodes(then_nodes, scope, whole)
+                c.nodes(else_nodes, scope, whole)
             }
-            .If { then_nodes, else_nodes, .. } => {
-                validate_nodes(then_nodes, doc, mut diags)
-                validate_nodes(else_nodes, doc, mut diags)
-            }
-            .ForRange { body, .. } => {
-                validate_nodes(body, doc, mut diags)
-            }
-            .ForEach { collection, body, span, .. } => {
-                if collection is .StateRef(name) {
-                    for st in doc.states {
-                        if st.name == name && !(st.initial is .List { .. }) {
-                            push_at(span, "`for` over '$name' needs a list `$$state`", mut diags)
-                        }
-                    }
+            .ForRange { var_name, start, end, body, span, .. } => {
+                for bound in [start.clone(), end.clone()] {
+                    if value_problem(.Number, bound, scope) is .Some(p) { c.report(span, "bound of `for` $p") }
                 }
-                validate_nodes(body, doc, mut diags)
+                let inner = scope.clone()
+                inner.push(Typed { name: var_name.clone(), ty: .Int })
+                c.nodes(body, inner, whole)
+            }
+            .ForEach { index_name, var_name, collection, body, span, .. } => {
+                let item: Ty = match type_of(collection, scope) {
+                    .List { item: of } => of.clone(),
+                    _ => .Unknown,
+                }
+                if expr_problem(collection, scope) is .Some(p) {
+                    c.report(span, "`for` has an error: $p")
+                } else if !(type_of(collection, scope) is .List { .. }) && type_of(collection, scope) != .Unknown {
+                    let what = match collection {
+                        .StateRef(name) => " over '$name'",
+                        _ => "",
+                    }
+                    c.report(span, "`for`$what needs a list `$$state`")
+                }
+                let inner = scope.clone()
+                if index_name is .Some(ix) { inner.push(Typed { name: ix.clone(), ty: .Int }) }
+                inner.push(Typed { name: var_name.clone(), ty: move item })
+                c.nodes(body, inner, whole)
             }
             .ChildrenSlot => {}
         }
     }
 }
 
-/// Validates tag, attribute, style-class, and component usage across a `.mosaic` document,
-/// returning Levenshtein diagnostics.
-pub fn validate_document(doc: Document) -> Vec<LintDiagnostic> {
-    let diags: Vec<LintDiagnostic> = []
-    for st in doc.styles {
-        validate_attrs(st.attrs, st.state_blocks, known_attrs(), mut diags)
-    }
-    for comp in doc.components {
-        if component_is_recursive(doc, comp.name) {
-            push_at(comp.span, "component '${comp.name}' contains itself", mut diags)
+/// Checks `$state` and `$derived` declarations and returns their types.
+priv fn Checker.declarations(mut c: Checker) -> Vec<Typed> {
+    let scope: Vec<Typed> = []
+    let states = c.doc.states.clone()
+    for st in states {
+        if lookup_type(scope, st.name) is .Some(_) { c.report(st.span, "'$$${st.name}' is declared twice") }
+        if !is_constant(st.initial) || st.initial is .Record { .. } {
+            c.report(st.span, "'$$${st.name}' needs a constant to start from")
+        } else if st.initial is .List { items } {
+            let ty = type_of(st.initial, [])
+            for it in items {
+                let of: Ty = .List { item: type_of(it, []) }
+                let widened = of == .List { item: .Int } && ty == .List { item: .Float }
+                if of != ty && !widened { c.report(st.span, "'$$${st.name}' mixes values of different types") }
+            }
         }
-        validate_nodes(comp.body, doc, mut diags)
+        scope.push(Typed { name: st.name.clone(), ty: type_of(st.initial, []) })
     }
-    validate_nodes(doc.roots, doc, mut diags)
+    let derived = c.doc.derived.clone()
+    for dv in derived {
+        if lookup_type(scope, dv.name) is .Some(_) { c.report(dv.span, "'$$${dv.name}' is declared twice") }
+        if expr_problem(dv.expr, scope) is .Some(p) {
+            c.report(dv.span, "'$$${dv.name}' has an error: $p")
+        } else if dv.expr is .Record { .. } {
+            c.report(dv.span, "'$$${dv.name}' needs a value, not fields")
+        }
+        scope.push(Typed { name: dv.name.clone(), ty: type_of(dv.expr, scope) })
+    }
+    scope
+}
+
+/// Whether `comp` always expands to exactly one element, which a call can restyle.
+priv fn has_single_root(doc: Document, comp: ComponentDecl) -> bool {
+    if component_is_recursive(doc, comp.name) { return true }
+    if comp.body.len() != 1 { return false }
+    match comp.body[0] {
+        .Element { tag, .. } => match find_component(doc, tag) {
+            .Some(inner) => has_single_root(doc, inner),
+            .None => true,
+        },
+        _ => false,
+    }
+}
+
+/// Checks tags, attributes and their values, events, style classes, and component calls across a
+/// `.mosaic` document. The result is in source order and empty when both back ends can build it.
+pub fn validate_document(doc: Document) -> Vec<LintDiagnostic> {
+    let c = Checker { doc: doc.clone(), diags: [] }
+    let scope = c.declarations()
+    for sc in doc.schemes {
+        for e in sc.entries {
+            if !(e.value is .Color(_, _)) { c.report(e.span, "'${e.name}' takes ${value_words(.Color)}") }
+        }
+    }
+    for st in doc.styles {
+        c.attrs(st.attrs, st.state_blocks, "style", .None, scope)
+    }
+    let recursive = false
+    for comp in doc.components {
+        if tag_spec(comp.name) is .Some(_) { c.report(comp.span, "component '${comp.name}' has the name of a built-in element") }
+        if component_is_recursive(doc, comp.name) {
+            c.report(comp.span, "component '${comp.name}' contains itself")
+            recursive = true
+        }
+        let inner = scope.clone()
+        for p in comp.params { inner.push(Typed { name: p.clone(), ty: .Unknown }) }
+        c.nodes(comp.body, inner, false)
+    }
+    c.nodes(doc.roots, scope, false)
+    // Classes and arguments only meet the element they end up on once everything is expanded.
+    if !recursive { c.nodes(lower_document(doc, []).roots, scope, true) }
+    let diags = move c.diags
+    diags.sort_by_key({ d => (d.line, d.col) })
     diags
 }
