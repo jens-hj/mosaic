@@ -732,26 +732,15 @@ pub fn UiTree.set_disabled(mut ui: UiTree, id: ElementId, disabled: bool) {
     if ui.elements[idx].disabled == disabled { return }
     ui.elements[idx].disabled = disabled
     ui.elements[idx].a11y_state.disabled = disabled
-    if disabled {
-        if ui.focused == .Some(id) { ui.focused = .None }
-        if ui.hovered == .Some(id) { change_hovered(mut ui, .None) }
-        if ui.captured == .Some(id) { change_captured(mut ui, .None) }
-    }
+    if disabled { release_subtree_input(mut ui, id) }
     ui.dirty = true
 }
 
-/// Programmatically moves keyboard focus to `id` (or clears focus when `.None`).
+/// Programmatically moves keyboard focus to `id` (or clears focus when `.None`). Focus is cleared
+/// as well when `id` or an ancestor is disabled, hidden, or exiting.
 pub fn UiTree.set_focused(mut ui: UiTree, id: Option<ElementId>) {
-    let prev = ui.focused
-    let next: Option<ElementId> = match id {
-        .Some(eid) => if ui.alive(eid) && !ui.elements[eid.index.to_u64()].disabled { .Some(eid) } else { .None },
-        .None => .None,
-    }
-    if prev == next { return }
-    ui.focused = next
-    if prev is .Some(pf) { ui.sync_text_input_display(pf) }
-    if next is .Some(nf) { ui.sync_text_input_display(nf) }
-    ui.dirty = true
+    let next: Option<ElementId> = if id is .Some(eid) && is_unblocked(ui, eid) { id } else { .None }
+    let _ = move_focus(mut ui, next)
 }
 
 pub fn UiTree.set_transition(mut ui: UiTree, id: ElementId, move tr: ElementTransition) {
@@ -955,6 +944,7 @@ pub fn UiTree.set_visible(mut ui: UiTree, id: ElementId, visible: bool) {
     let idx = id.index.to_u64()
     if ui.elements[idx].visible != visible {
         ui.elements[idx].visible = visible
+        if !visible { release_subtree_input(mut ui, id) }
         ui.dirty = true
     }
 }
@@ -982,46 +972,42 @@ pub fn UiTree.set_accessibility_state(mut ui: UiTree, id: ElementId, state: Acce
     ui.elements[id.index.to_u64()].a11y_state = state
 }
 
-priv fn UiTree.collect_a11y(ui: UiTree, id: ElementId, mut out: Vec<AccessibilityNode>) {
-    if !ui.alive(id) {
-        return
-    }
+/// `disabled` tells whether an ancestor is disabled, which `id` inherits.
+priv fn UiTree.collect_a11y(ui: UiTree, id: ElementId, disabled: bool, mut out: Vec<AccessibilityNode>) {
     let idx = id.index.to_u64()
-    if !ui.elements[idx].visible || ui.elements[idx].disabled || ui.elements[idx].exiting {
-        return
-    }
-    let visible_children: Vec<ElementId> = []
+    let children: Vec<ElementId> = []
     for c in ui.elements[idx].children {
-        if ui.alive(c) && ui.elements[c.index.to_u64()].visible && !ui.elements[c.index.to_u64()].exiting {
-            visible_children.push(c)
-        }
+        if ui.alive(c) && !is_leaving(ui, c.index.to_u64()) { children.push(c) }
     }
     let st = ui.elements[idx].a11y_state
+    let off = disabled || ui.elements[idx].disabled
     out.push(AccessibilityNode {
         id,
         role: ui.elements[idx].a11y_role,
         label: ui.elements[idx].a11y_label.clone(),
         bounds: ui.layout_rect(id),
-        focused: ui.is_focused(id),
-        disabled: st.disabled,
+        focused: ui.is_focused(id) && !off,
+        disabled: off || st.disabled,
         selected: st.selected,
         toggled: st.toggled,
         expanded: st.expanded,
         value_num: st.value_num,
         min_num: st.min_num,
         max_num: st.max_num,
-        children: visible_children.clone(),
+        children: children.clone(),
     })
-    for c in visible_children {
-        ui.collect_a11y(c, mut out)
+    for c in children {
+        ui.collect_a11y(c, off, mut out)
     }
 }
 
-/// Projects the visible retained tree into a flat `AccessibilityTree` snapshot.
+/// Projects the visible retained tree into a flat `AccessibilityTree` snapshot. Every child and
+/// focus reference names a node of the snapshot. Disabled elements are part of it, marked as such.
 pub fn UiTree.build_accessibility_tree(ui: UiTree, root: ElementId) -> AccessibilityTree {
     let nodes: Vec<AccessibilityNode> = []
-    ui.collect_a11y(root, mut nodes)
-    AccessibilityTree { root, focused: ui.focused, nodes: move nodes }
+    if ui.alive(root) && !is_leaving(ui, root.index.to_u64()) { ui.collect_a11y(root, false, mut nodes) }
+    let focused: Option<ElementId> = for n in nodes { if n.focused { break .Some(n.id) } } else { .None }
+    AccessibilityTree { root, focused, nodes: move nodes }
 }
 
 /// Attaches a pre-shaped `TextRun` (and optional underline/strikethrough rects) and updates intrinsic layout size.
@@ -1171,17 +1157,29 @@ priv fn hit_layers(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Option<
     hit_subtree(ui, root, p)
 }
 
+/// Shape that clips the children of `id`, as currently animated, or `.None` when it does not clip.
+/// Painting and hit-testing share it, so invisible corners do not take clicks.
+priv fn clip_shape_of(ui: UiTree, id: ElementId) -> Option<mosaic_render.ClipShape> {
+    let idx = id.index.to_u64()
+    if !ui.elements[idx].visual.clip_children && !slide_active(ui, idx) { return .None }
+    .Some(mosaic_render.ClipShape {
+        rect: ui.layout_rect(id),
+        radii: quad_radii(ui.elements[idx].anim.anim_radii.current),
+        exps: quad_exps(ui.elements[idx].anim.anim_exps.current),
+        rotation: ui.elements[idx].anim.anim_rot.current,
+    })
+}
+
 priv fn hit_subtree(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Option<ElementId> {
     if !ui.alive(root) {
         return .None
     }
     let idx = root.index.to_u64()
-    if !ui.elements[idx].visible || ui.elements[idx].disabled || ui.elements[idx].exiting {
+    if blocks_input(ui, idx) {
         return .None
     }
     let rect = ui.layout_rect(root)
-    let clips = ui.elements[idx].visual.clip_children || slide_active(ui, idx)
-    if clips && !rect.contains(p) {
+    if clip_shape_of(ui, root) is .Some(clip) && !clip.contains(p) {
         return .None
     }
     if ui.hits_widget_scrollbar(root, rect, p) {
@@ -1233,8 +1231,7 @@ pub fn UiTree.dispatch_pointer_down(mut ui: UiTree, root: ElementId, pos: mosaic
         .Some(id) => if ui.alive(id) && ui.elements[id.index.to_u64()].focusable { .Some(id) } else { .None },
         .None => .None,
     }
-    let focus_changed = ui.focused != next_focus
-    ui.focused = next_focus
+    let focus_changed = move_focus(mut ui, next_focus)
     ui.focus_via_keyboard = if next_focus is .Some(nf) { takes_text(ui, nf) } else { false }
     let changed = hit is .Some(_) || focus_changed
     if changed {
@@ -1270,7 +1267,7 @@ priv fn UiTree.collect_focusable(ui: UiTree, id: ElementId, mut out: Vec<Element
         return
     }
     let idx = id.index.to_u64()
-    if !ui.elements[idx].visible || ui.elements[idx].disabled || ui.elements[idx].exiting {
+    if blocks_input(ui, idx) {
         return
     }
     if ui.elements[idx].focusable {
@@ -1314,23 +1311,15 @@ pub fn UiTree.dispatch_tab(mut ui: UiTree, root: ElementId, reverse: bool) -> In
             }
         }
     }
-    let changed = ui.focused != .Some(next)
-    ui.focused = .Some(next)
-    if changed {
-        ui.dirty = true
-    }
+    let changed = move_focus(mut ui, .Some(next))
     InputOutcome { consumed: true, clicked: .None, dirty: changed }
 }
 
 /// Keyboard activation (Enter / Space) synthesizes a click on the currently focused element.
 pub fn UiTree.dispatch_key_activate(mut ui: UiTree) -> InputOutcome {
-    if ui.focused is .Some(id) {
-        if ui.alive(id) && ui.elements[id.index.to_u64()].visible {
-            ui.dirty = true
-            return InputOutcome { consumed: true, clicked: .Some(id), dirty: true }
-        }
-    }
-    InputOutcome {}
+    let .Some(id) = live_focus(ui) else { return InputOutcome {} }
+    ui.dirty = true
+    InputOutcome { consumed: true, clicked: .Some(id), dirty: true }
 }
 
 priv fn UiTree.ordered_children(ui: UiTree, idx: u64) -> Vec<ElementId> {
@@ -1461,9 +1450,6 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     vis.rotation = ui.elements[idx].anim.anim_rot.current
     vis.shadows = ui.elements[idx].anim.anim_shadow.current.clone()
     vis.backdrop = ui.elements[idx].anim.anim_backdrop.current.clone()
-    if slide_active(ui, idx) {
-        vis.clip_children = true
-    }
     let eff_opacity = std.f32.clamp(ui.elements[idx].anim.anim_opacity.current, 0.0, 1.0)
     if ui.elements[idx].fx is .Some(fx) && fx.fade {
         eff_opacity = eff_opacity * std.f32.clamp(ui.elements[idx].anim.fx_progress.current, 0.0, 1.0)
@@ -1692,23 +1678,15 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     }
 
     // 4. Descendants sorted by z_index (with optional analytical SDF clip).
-    if vis.clip_children {
-        scene.push_clip(mosaic_render.ClipShape {
-            rect,
-            radii: vis.radii,
-            exps: vis.exps,
-            rotation: vis.rotation,
-        })
-    }
+    let clip = clip_shape_of(ui, root)
+    if clip is .Some(shape) { scene.push_clip(shape) }
     let ordered = ui.ordered_children(idx)
     for c in ordered {
         if ui.alive(c) && !is_promoted(ui, c.index.to_u64()) {
             ui.paint(c, mut scene)
         }
     }
-    if vis.clip_children {
-        scene.pop_clip()
-    }
+    if clip is .Some(_) { scene.pop_clip() }
 
     // 4b. ScrollView overlay scrollbar painted above clipped children.
     ui.paint_widget_after_children(root, rect, mut scene)

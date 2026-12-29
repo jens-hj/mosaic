@@ -398,7 +398,7 @@ pub struct TextPressPoint {
 /// Applies a press on a `TextInput`: one press places the caret and starts a drag selection, two
 /// select the word, three select the line (multiline) or everything.
 pub fn UiTree.press_text_input(mut ui: UiTree, id: ElementId, at: TextPressPoint, press_count: u32) {
-    if !ui.alive(id) { return }
+    if !ui.alive(id) || !is_operable(ui, tree_root(ui, id), id) { return }
     let idx = id.index.to_u64()
     let multiline = is_multiline(ui, id)
     let password = ui.elements[idx].input.password
@@ -430,6 +430,7 @@ pub fn UiTree.press_text_input(mut ui: UiTree, id: ElementId, at: TextPressPoint
 /// Extends the selection of the `TextInput` being dragged to character boundary `caret`.
 pub fn UiTree.drag_text_input(mut ui: UiTree, id: ElementId, caret: u64) {
     if !ui.alive(id) || !ui.elements[id.index.to_u64()].input.dragging { return }
+    if !is_operable(ui, tree_root(ui, id), id) { return }
     let moved = edit_input(mut ui, id) { buffer =>
         let before = buffer.cursor
         if before != caret { buffer.set_cursor(caret, true) }
@@ -526,8 +527,8 @@ priv fn wheel_text_input(mut ui: UiTree, id: ElementId, delta_y: f32) -> bool {
 /// Deletes the selection of the focused `TextInput` or `CodeEditor`. Returns the removed text and
 /// the change event, or `.None` without a selection or in a password field.
 pub fn UiTree.cut_focused_selection(mut ui: UiTree) -> Option<(str, UiEvent)> {
-    let .Some(id) = ui.focused else { return .None }
-    if !ui.alive(id) || ui.elements[id.index.to_u64()].input.password { return .None }
+    let .Some(id) = live_focus(ui) else { return .None }
+    if ui.elements[id.index.to_u64()].input.password { return .None }
     let rect = ui.layout_rect(id)
     let taken: Option<(str, str)> = edit_input(mut ui, id) { buffer => cut_selection(mut buffer) }
         ?? edit_code_editor(mut ui, id) { state =>
@@ -546,4 +547,12 @@ pub fn UiTree.cut_focused_selection(mut ui: UiTree) -> Option<(str, UiEvent)> {
 priv fn cut_selection(mut buffer: EditBuffer) -> Option<(str, str)> {
     let cut = buffer.selected_str()
     if buffer.delete_selection() { .Some((move cut, buffer.to_str())) } else { .None }
+}
+
+/// Ends the selection and scrollbar drags of the `CodeEditor` `id`.
+priv fn release_code_editor(mut ui: UiTree, id: ElementId) {
+    let _ = edit_code_editor(mut ui, id) { state =>
+        state.scroll.end_dual_thumb_drag()
+        state.dragging_sel = false
+    }
 }

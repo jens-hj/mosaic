@@ -1079,13 +1079,14 @@ priv fn UiTree.restore_node_state(mut ui: UiTree, id: ElementId, snap: UiTreeSna
     let idx = id.index.to_u64()
     let k = ui.elements[idx].key.clone()
     if !k.is_empty() {
-        if snap.focused_key is .Some(fk) && fk == k && !ui.elements[idx].disabled {
+        let operable = is_operable(ui, tree_root(ui, id), id)
+        if snap.focused_key is .Some(fk) && fk == k && operable {
             ui.focused = .Some(id)
         }
-        if snap.hovered_key is .Some(hk) && hk == k && !ui.elements[idx].disabled {
+        if snap.hovered_key is .Some(hk) && hk == k && operable {
             change_hovered(mut ui, .Some(id))
         }
-        if snap.gesture is .Some((gk, old)) && gk == k {
+        if snap.gesture is .Some((gk, old)) && gk == k && operable {
             let resumed = old
             resumed.id = id
             resumed.container = id
@@ -1468,8 +1469,7 @@ pub fn UiTree.focused_text_input_area(ui: UiTree) -> Option<(mosaic_core.Rect, f
 /// returned.
 pub fn UiTree.focused_copy_text(ui: UiTree) -> str {
     let static_text = ui.selected_static_text()
-    let .Some(fid) = ui.focused else { return static_text }
-    if !ui.alive(fid) { return static_text }
+    let .Some(fid) = live_focus(ui) else { return static_text }
     let idx = fid.index.to_u64()
     let (selected, full): (str, str) = match ui.elements[idx].widget {
         .TextInput { buffer, .. } => {
@@ -1623,31 +1623,177 @@ pub fn UiTree.tick_widgets(mut ui: UiTree, dt: f32) -> bool {
 // Unified UiInput -> UiEvent dispatch
 // ---------------------------------------------------------------------------
 
-priv fn UiTree.find_open_select(ui: UiTree) -> Option<ElementId> {
+/// Edits the state of the `Select` `id` in place. Returns `.None` for any other element.
+priv fn edit_select<R>(mut ui: UiTree, id: ElementId, edit: (mut SelectState) -> R) -> Option<R> {
+    if !ui.alive(id) { return .None }
+    let idx = id.index.to_u64()
+    if !(ui.elements[idx].widget is .Select { .. }) { return .None }
+    match move std.mem.replace(mut ui.elements[idx].widget, .None) {
+        .Select { state, bg, border, accent, text_color } => {
+            let next = state
+            let result = edit(mut next)
+            ui.elements[idx].widget = .Select { state: move next, bg, border, accent, text_color }
+            ui.dirty = true
+            .Some(move result)
+        }
+        other => {
+            ui.elements[idx].widget = move other
+            .None
+        }
+    }
+}
+
+/// `edit_select` for a `ReorderList`.
+priv fn edit_reorder_list<R>(mut ui: UiTree, id: ElementId, edit: (mut ReorderListState) -> R) -> Option<R> {
+    if !ui.alive(id) { return .None }
+    let idx = id.index.to_u64()
+    if !(ui.elements[idx].widget is .ReorderList { .. }) { return .None }
+    match move std.mem.replace(mut ui.elements[idx].widget, .None) {
+        .ReorderList { state, labels, accent, card_bg, border, text_color } => {
+            let next = state
+            let result = edit(mut next)
+            ui.elements[idx].widget = .ReorderList { state: move next, labels, accent, card_bg, border, text_color }
+            ui.dirty = true
+            .Some(move result)
+        }
+        other => {
+            ui.elements[idx].widget = move other
+            .None
+        }
+    }
+}
+
+priv fn has_open_menu(ui: UiTree, idx: u64) -> bool {
+    match ui.elements[idx].widget {
+        .Select { state, .. } => state.open,
+        .Popover { state, .. } => state.open,
+        _ => false,
+    }
+}
+
+priv fn close_menu(mut ui: UiTree, id: ElementId) {
+    let _ = edit_select(mut ui, id) { state => state.close() }
+    ui.popover_set_open(id, false)
+}
+
+/// Closes the open menus of `id` and everything below it, except in the subtree `keep`.
+priv fn close_menus(mut ui: UiTree, id: ElementId, keep: Option<ElementId>) {
+    if !ui.alive(id) || keep == .Some(id) { return }
+    let idx = id.index.to_u64()
+    if has_open_menu(ui, idx) { close_menu(mut ui, id) }
+    for i in 0..ui.elements[idx].children.len() {
+        close_menus(mut ui, ui.elements[idx].children[i], keep)
+    }
+}
+
+/// The open select or popover below `root` that input may reach.
+priv fn open_menu(ui: UiTree, root: ElementId) -> Option<ElementId> {
     for i in 0..ui.elements.len() {
-        if !ui.elements[i].alive || !ui.elements[i].visible { continue }
-        if ui.elements[i].widget is .Select { state, bg: _, border: _, accent: _, text_color: _ } {
-            if state.open {
-                return .Some(ElementId { index: i.to_u32(), gen: ui.elements[i].gen })
-            }
+        if !ui.elements[i].alive || !has_open_menu(ui, i) { continue }
+        let id = ElementId { index: i.to_u32(), gen: ui.elements[i].gen }
+        if is_operable(ui, root, id) { return .Some(id) }
+    }
+    .None
+}
+
+/// The open select below `root` under whose menu options input may land, and the option at `pos`.
+priv fn open_select_at(
+    ui: UiTree,
+    root: ElementId,
+    pos: mosaic_core.Point,
+    viewport: mosaic_core.Size,
+) -> Option<(ElementId, Option<u64>)> {
+    for i in 0..ui.elements.len() {
+        if !ui.elements[i].alive { continue }
+        if ui.elements[i].widget is .Select { state, .. } && state.open {
+            let id = ElementId { index: i.to_u32(), gen: ui.elements[i].gen }
+            if !is_operable(ui, root, id) { continue }
+            return .Some((id, state.hit_test_option(state.menu_rect(ui.layout_rect(id), viewport), pos)))
         }
     }
     .None
 }
 
-priv fn UiTree.select_radio_in_group(mut ui: UiTree, target_group: u32, picked: ElementId) {
-    for i in 0..ui.elements.len() {
-        if !ui.elements[i].alive { continue }
-        let eid = ElementId { index: i.to_u32(), gen: ui.elements[i].gen }
-        if ui.elements[i].widget is .Radio { group_id, index, selected: _, accent, border } {
-            if group_id == target_group {
-                let sel = eid == picked
-                ui.elements[i].widget = .Radio { group_id, index, selected: sel, accent, border }
-                ui.set_accessibility_state(eid, AccessibilityState { selected: sel })
-            }
+/// Radio buttons of `group` below `id`, in tree order.
+priv fn collect_radios(ui: UiTree, id: ElementId, group: u32, mut out: Vec<ElementId>) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].widget is .Radio { group_id, .. } && group_id == group { out.push(id) }
+    for c in ui.elements[idx].children {
+        collect_radios(ui, c, group, mut out)
+    }
+}
+
+/// Selects `picked` and clears the other radio buttons of its group in the same tree.
+priv fn select_radio(mut ui: UiTree, picked: ElementId, mut events: Vec<UiEvent>) {
+    let .Radio { group_id: group, index: picked_index, .. } = ui.elements[picked.index.to_u64()].widget else { return }
+    let radios: Vec<ElementId> = []
+    collect_radios(ui, tree_root(ui, picked), group, mut radios)
+    for id in radios {
+        let i = id.index.to_u64()
+        if ui.elements[i].widget is .Radio { group_id, index, accent, border, .. } {
+            let selected = id == picked
+            ui.elements[i].widget = .Radio { group_id, index, selected, accent, border }
+            ui.set_accessibility_state(id, AccessibilityState { selected })
         }
     }
     ui.dirty = true
+    events.push(.ChangedIndex { id: picked, index: picked_index })
+}
+
+/// Moves focus and selection to the next (`forward`) or previous operable radio button of the
+/// group, wrapping around.
+priv fn step_radio(mut ui: UiTree, root: ElementId, from: ElementId, forward: bool, mut events: Vec<UiEvent>) {
+    let .Radio { group_id: group, .. } = ui.elements[from.index.to_u64()].widget else { return }
+    let radios: Vec<ElementId> = []
+    collect_radios(ui, tree_root(ui, from), group, mut radios)
+    radios.retain { id => is_operable(ui, root, id) }
+    let n = radios.len()
+    for i in 0..n {
+        if radios[i] != from || n < 2 { continue }
+        let next = radios[if forward { (i + 1) % n } else { (i + n - 1) % n }]
+        let _ = move_focus(mut ui, .Some(next))
+        ui.focus_via_keyboard = true
+        select_radio(mut ui, next, mut events)
+        return
+    }
+}
+
+/// Ends the drag that widget `id` runs itself, keeping its current value. Returns whether `id` is
+/// a widget with such drags.
+priv fn end_widget_drag(mut ui: UiTree, id: ElementId) -> bool {
+    if !ui.alive(id) { return false }
+    let idx = id.index.to_u64()
+    ui.elements[idx].input.dragging = false
+    match ui.elements[idx].widget {
+        .Slider { state, accent, track, thumb, track_h, thumb_r } => {
+            let next = state
+            next.dragging = false
+            ui.elements[idx].widget = .Slider { state: next, accent, track, thumb, track_h, thumb_r }
+        }
+        .ColorPicker { state } => {
+            let next = state
+            next.end_drag()
+            put_color_picker(mut ui, id, next)
+        }
+        .ScrollView { state, idle_timer, .. } => {
+            let next = state
+            next.end_thumb_drag()
+            put_scroll(mut ui, id, next, if state.dragging_thumb { 0.0 } else { idle_timer })
+        }
+        .SplitPane { state, handle_color } => {
+            let next = state
+            next.end_drag()
+            ui.elements[idx].widget = .SplitPane { state: next, handle_color }
+        }
+        .CodeEditor { .. } => release_code_editor(mut ui, id),
+        .ReorderList { .. } => {
+            let _ = edit_reorder_list(mut ui, id) { state => state.end_drag() }
+            ui.set_cursor(id, .Grab)
+        }
+        _ => return false,
+    }
+    true
 }
 
 priv fn UiTree.sync_split_children(mut ui: UiTree, id: ElementId, sp: SplitPaneState) {
@@ -1722,39 +1868,17 @@ priv fn activate_widget(mut ui: UiTree, cid: ElementId, pos: mosaic_core.Point, 
             ui.set_accessibility_state(cid, AccessibilityState { toggled: .Some(chk) })
             events.push(.ChangedBool { id: cid, value: chk })
         }
-        .Radio { group_id, index, selected: _, accent: _, border: _ } => {
-            ui.select_radio_in_group(group_id, cid)
-            events.push(.ChangedIndex { id: cid, index })
-        }
-        .Tabs { state, accent, surface, text_color, muted_color } => {
+        .Radio { .. } => select_radio(mut ui, cid, mut events),
+        .Tabs { state, .. } => {
             let n = state.labels.len()
             if n > 0 && rect.width > 0.0 {
-                let seg_w = rect.width / n.to_f32()
                 let rel = std.f32.clamp(pos.x - rect.x, 0.0, rect.width - 0.1)
-                let seg = std.num.min(std.f32.floor(rel / seg_w).to_u64(), n - 1)
-                let next = Tabs {
-                    labels: state.labels.clone(),
-                    active: state.active,
-                    indicator: state.indicator,
-                }
-                if next.select(seg) {
-                    events.push(.ChangedIndex { id: cid, index: seg })
-                }
-                ui.elements[idx].widget = .Tabs { state: move next, accent, surface, text_color, muted_color }
+                let seg = std.num.min(std.f32.floor(rel * n.to_f32() / rect.width).to_u64(), n - 1)
+                select_tab(mut ui, cid, seg, mut events)
             }
         }
-        .Select { state, bg, border, accent, text_color } => {
-            let next = SelectState {
-                options: state.options.clone(),
-                selected: state.selected,
-                highlighted: state.highlighted,
-                open: state.open,
-                item_height: state.item_height,
-                opacity: state.opacity,
-            }
-            next.toggle()
-            ui.elements[idx].widget = .Select { state: move next, bg, border, accent, text_color }
-            ui.dirty = true
+        .Select { .. } => {
+            let _ = edit_select(mut ui, cid) { state => state.toggle() }
         }
         .Popover { state, content_size } => {
             let next = state
@@ -1772,6 +1896,130 @@ priv fn activate_widget(mut ui: UiTree, cid: ElementId, pos: mosaic_core.Point, 
     }
 }
 
+/// Picks up the card of a `ReorderList` at `y`.
+priv fn grab_card(mut ui: UiTree, id: ElementId, y: f32) {
+    if y < 0.0 { return }
+    let grabbed = edit_reorder_list(mut ui, id) { state =>
+        state.begin_drag(std.f32.floor(y / state.stride()).to_u64(), y)
+        state.dragging_slot is .Some(_)
+    }
+    if grabbed == .Some(true) { ui.set_cursor(id, .Grabbing) }
+}
+
+/// Moves the dragged card of a `ReorderList`. Returns the new order when cards traded places.
+priv fn drag_reorder_list(mut ui: UiTree, id: ElementId, y: f32) -> Option<Vec<u64>> {
+    edit_reorder_list(mut ui, id) { state => reorder_step(mut state, y) } ?? .None
+}
+
+priv fn reorder_step(mut state: ReorderListState, y: f32) -> Option<Vec<u64>> {
+    if state.update_drag(y) { .Some(state.order.clone()) } else { .None }
+}
+
+/// Ends a press whose element stopped taking input, however that happened.
+priv fn drop_blocked_press(mut ui: UiTree) {
+    let blocked = (ui.captured is .Some(c) && !is_unblocked(ui, c)) || (ui.gesture is .Some(g) && !is_unblocked(ui, g.id))
+    if blocked { end_pointer_drags(mut ui) }
+}
+
+priv fn highlight_option(mut ui: UiTree, id: ElementId, opt: u64) {
+    if ui.elements[id.index.to_u64()].widget is .Select { state, .. } && state.highlighted == opt { return }
+    let _ = edit_select(mut ui, id) { state => state.highlighted = opt }
+}
+
+/// Chooses option `opt` of select `id`, closing its menu.
+priv fn pick_option(mut ui: UiTree, id: ElementId, opt: u64, mut events: Vec<UiEvent>) {
+    let label = edit_select(mut ui, id) { state =>
+        state.selected = opt
+        state.highlighted = opt
+        state.close()
+        state.selected_label()
+    }
+    if label is .Some(text) {
+        ui.set_text(id, text)
+        events.push(.ChangedIndex { id, index: opt })
+    }
+}
+
+/// Enter or Space confirms or opens the menu of select `id`; Up and Down move its highlight.
+priv fn press_select_key(mut ui: UiTree, id: ElementId, keycode: u32, mut events: Vec<UiEvent>) -> bool {
+    let .Select { state, .. } = ui.elements[id.index.to_u64()].widget else { return false }
+    let open = state.open
+    let choice: Option<u64> = if state.options.is_empty() || state.highlighted == state.selected {
+        .None
+    } else {
+        .Some(state.highlighted)
+    }
+    let confirms = keycode == 13 || keycode == 32
+    if confirms && open && choice is .Some(opt) {
+        pick_option(mut ui, id, opt, mut events)
+    } else if confirms {
+        let _ = edit_select(mut ui, id) { s => s.toggle() }
+    } else if open && (keycode == 1073741906 || keycode == 1073741905) {
+        let step: i32 = if keycode == 1073741905 { 1 } else { -1 }
+        let _ = edit_select(mut ui, id) { s => s.move_highlight(step) }
+    } else {
+        return false
+    }
+    true
+}
+
+/// Handles a key press in the focused widget `id`. Returns whether it used the key.
+priv fn press_widget_key(
+    mut ui: UiTree,
+    root: ElementId,
+    id: ElementId,
+    keycode: u32,
+    mods: u32,
+    mut events: Vec<UiEvent>,
+) -> bool {
+    let left = keycode == 1073741904
+    let right = keycode == 1073741903
+    match ui.elements[id.index.to_u64()].widget {
+        .TextInput { .. } => return press_input_key(mut ui, id, keycode, mods, mut events),
+        .CodeEditor { .. } => return press_editor_key(mut ui, id, keycode, mods, mut events),
+        .Select { .. } => return press_select_key(mut ui, id, keycode, mut events),
+        .ColorPicker { state } => {
+            let next = state
+            if !picker_key(mut next, keycode, (mods & 1) != 0) { return false }
+            if next != state {
+                put_color_picker(mut ui, id, next)
+                events.push(.ChangedColor { id, color: next.color() })
+            }
+            return true
+        }
+        .Tabs { state, .. } => {
+            let last = std.num.max(state.labels.len(), 1) - 1
+            match keycode {
+                1073741898 => select_tab(mut ui, id, 0, mut events),
+                1073741901 => select_tab(mut ui, id, last, mut events),
+                _ => {
+                    if !left && !right { return false }
+                    nudge_value(mut ui, id, if right { 1.0 } else { -1.0 }, mut events)
+                }
+            }
+            return true
+        }
+        .Slider { .. } | .Stepper { .. } => {
+            if !left && !right { return false }
+            nudge_value(mut ui, id, if right { 1.0 } else { -1.0 }, mut events)
+            return true
+        }
+        .Radio { .. } => {
+            let next = right || keycode == 1073741905
+            if next || left || keycode == 1073741906 {
+                step_radio(mut ui, root, id, next, mut events)
+                return true
+            }
+        }
+        .Modal { .. } => return false,
+        _ => {}
+    }
+    if keycode != 13 && keycode != 32 { return false }
+    activate_widget(mut ui, id, ui.layout_rect(id).center(), mut events)
+    ui.dirty = true
+    true
+}
+
 /// Dispatches any platform input event through `UiTree` and all mounted interactive widgets,
 /// returning `(consumed, events)`.
 pub fn UiTree.dispatch_input(
@@ -1781,6 +2029,7 @@ pub fn UiTree.dispatch_input(
     viewport: mosaic_core.Size,
 ) -> (bool, Vec<UiEvent>) {
     let events: Vec<UiEvent> = []
+    drop_blocked_press(mut ui)
     match input {
         .PointerMove(pos) => {
             // 0. A drag, resize, or reorder past its threshold owns the pointer.
@@ -1834,29 +2083,9 @@ pub fn UiTree.dispatch_input(
                         }
                         return (true, move events)
                     }
-                    .ReorderList { state, labels, accent, card_bg, border, text_color } => {
-                        let next = ReorderListState {
-                            order: state.order.clone(),
-                            item_height: state.item_height,
-                            gap: state.gap,
-                            dragging_slot: state.dragging_slot,
-                            drag_start_y: state.drag_start_y,
-                            drag_offset_y: state.drag_offset_y,
-                            offsets: state.offsets.clone(),
-                        }
-                        let swapped = next.update_drag(pos.y - rect.y)
-                        let new_order = next.order.clone()
-                        ui.elements[idx].widget = .ReorderList {
-                            state: move next,
-                            labels: labels.clone(),
-                            accent,
-                            card_bg,
-                            border,
-                            text_color,
-                        }
-                        ui.dirty = true
-                        if swapped {
-                            events.push(.Reordered { id: cid, order: move new_order })
+                    .ReorderList { .. } => {
+                        if drag_reorder_list(mut ui, cid, pos.y - rect.y) is .Some(order) {
+                            events.push(.Reordered { id: cid, order })
                         }
                         return (true, move events)
                     }
@@ -1865,79 +2094,33 @@ pub fn UiTree.dispatch_input(
             }
 
             // 2. Open Select menu hover highlighting.
-            if ui.find_open_select() is .Some(sid) {
-                let sidx = sid.index.to_u64()
-                let anchor = ui.layout_rect(sid)
-                if ui.elements[sidx].widget is .Select { state, bg, border, accent, text_color } {
-                    let menu = state.menu_rect(anchor, viewport)
-                    if state.hit_test_option(menu, pos) is .Some(opt) {
-                        if opt != state.highlighted {
-                            let next = SelectState {
-                                options: state.options.clone(),
-                                selected: state.selected,
-                                highlighted: opt,
-                                open: state.open,
-                                item_height: state.item_height,
-                                opacity: state.opacity,
-                            }
-                            ui.elements[sidx].widget = .Select { state: move next, bg, border, accent, text_color }
-                            ui.dirty = true
-                        }
-                        return (true, move events)
-                    }
-                }
+            if open_select_at(ui, root, pos, viewport) is .Some((sid, .Some(opt))) {
+                highlight_option(mut ui, sid, opt)
+                return (true, move events)
             }
 
             let out = ui.dispatch_pointer_move(root, pos)
             (out.consumed, move events)
         }
         .PointerDown { pos, button } => {
-            let prev_focused = ui.focused
             // 1. Intercept clicks on an open Select dropdown overlay before base hit-test.
             if button == 1 {
                 // A lost release must not leave the previous drag armed.
                 ui.gesture = .None
-                if ui.find_open_select() is .Some(sid) {
-                    let sidx = sid.index.to_u64()
-                    let anchor = ui.layout_rect(sid)
-                    if ui.elements[sidx].widget is .Select { state, bg, border, accent, text_color } {
-                        let menu = state.menu_rect(anchor, viewport)
-                        if state.hit_test_option(menu, pos) is .Some(opt) {
-                            let next = SelectState {
-                                options: state.options.clone(),
-                                selected: opt,
-                                highlighted: opt,
-                                open: false,
-                                item_height: state.item_height,
-                                opacity: state.opacity,
-                            }
-                            let lbl = next.selected_label()
-                            ui.elements[sidx].widget = .Select { state: move next, bg, border, accent, text_color }
-                            ui.set_text(sid, lbl)
-                            events.push(.ChangedIndex { id: sid, index: opt })
-                            ui.dirty = true
-                            return (true, move events)
-                        } else if !anchor.contains(pos) {
-                            let next = SelectState {
-                                options: state.options.clone(),
-                                selected: state.selected,
-                                highlighted: state.highlighted,
-                                open: false,
-                                item_height: state.item_height,
-                                opacity: state.opacity,
-                            }
-                            ui.elements[sidx].widget = .Select { state: move next, bg, border, accent, text_color }
-                            ui.dirty = true
-                        }
+                match open_select_at(ui, root, pos, viewport) {
+                    .Some((sid, .Some(opt))) => {
+                        pick_option(mut ui, sid, opt, mut events)
+                        return (true, move events)
                     }
+                    .Some((sid, .None)) => {
+                        // Pressing the select itself toggles it on release.
+                        if !ui.layout_rect(sid).contains(pos) { close_menu(mut ui, sid) }
+                    }
+                    .None => {}
                 }
             }
 
             let out = ui.dispatch_pointer_down(root, pos, button)
-            if prev_focused != ui.focused {
-                if prev_focused is .Some(pf) { ui.sync_text_input_display(pf) }
-                if ui.focused is .Some(nf) { ui.sync_text_input_display(nf) }
-            }
             if button == 1 {
                 if ui.captured is .Some(cid) && ui.alive(cid) {
                     let idx = cid.index.to_u64()
@@ -1981,44 +2164,11 @@ pub fn UiTree.dispatch_input(
                             let _ = next.begin_drag(rect, pos)
                             ui.elements[idx].widget = .SplitPane { state: next, handle_color }
                         }
-                        .ReorderList { state, labels, accent, card_bg, border, text_color } => {
-                            let rel_y = pos.y - rect.y
-                            let stride = state.stride()
-                            if rel_y >= 0.0 && stride > 0.0 {
-                                let slot = std.f32.floor(rel_y / stride).to_u64()
-                                if slot < state.order.len() {
-                                    let next = ReorderListState {
-                                        order: state.order.clone(),
-                                        item_height: state.item_height,
-                                        gap: state.gap,
-                                        dragging_slot: state.dragging_slot,
-                                        drag_start_y: state.drag_start_y,
-                                        drag_offset_y: state.drag_offset_y,
-                                        offsets: state.offsets.clone(),
-                                    }
-                                    next.begin_drag(slot, rel_y)
-                                    ui.elements[idx].widget = .ReorderList {
-                                        state: move next,
-                                        labels: labels.clone(),
-                                        accent,
-                                        card_bg,
-                                        border,
-                                        text_color,
-                                    }
-                                    ui.set_cursor(cid, .Grabbing)
-                                    ui.dirty = true
-                                }
-                            }
-                        }
-                        .Modal { state, scrim } => {
+                        .ReorderList { .. } => grab_card(mut ui, cid, pos.y - rect.y),
+                        .Modal { state, .. } => {
                             if state.open {
-                                let next = state
-                                next.set_open(false)
-                                ui.elements[idx].widget = .Modal { state: next, scrim }
-                                ui.set_hit_testable(cid, false)
-                                leave_modal(mut ui, cid)
+                                ui.modal_set_open(cid, false)
                                 events.push(.Dismissed(cid))
-                                ui.dirty = true
                             }
                         }
                         _ => {}
@@ -2039,72 +2189,11 @@ pub fn UiTree.dispatch_input(
                 return (true, move events)
             }
             let was_cap = ui.captured
-            if button == 1 && ui.dragging_text_input() is .Some(tid) {
-                ui.elements[tid.index.to_u64()].input.dragging = false
-            }
             let out = ui.dispatch_pointer_up(root, pos, button)
             if button == 1 {
-                if was_cap is .Some(cid) && ui.alive(cid) {
-                    let idx = cid.index.to_u64()
-                    match ui.elements[idx].widget {
-                        .Slider { state, accent, track, thumb, track_h, thumb_r } => {
-                            let next = state
-                            next.dragging = false
-                            ui.elements[idx].widget = .Slider { state: next, accent, track, thumb, track_h, thumb_r }
-                            return (true, move events)
-                        }
-                        .ColorPicker { state } => {
-                            let next = state
-                            next.end_drag()
-                            put_color_picker(mut ui, cid, next)
-                            return (true, move events)
-                        }
-                        .ScrollView { state, idle_timer, .. } => {
-                            let next = state
-                            next.end_thumb_drag()
-                            put_scroll(mut ui, cid, next, if state.dragging_thumb { 0.0 } else { idle_timer })
-                            return (true, move events)
-                        }
-                        .CodeEditor { .. } => {
-                            let _ = edit_code_editor(mut ui, cid) { state =>
-                                state.scroll.end_dual_thumb_drag()
-                                state.dragging_sel = false
-                            }
-                            return (true, move events)
-                        }
-                        .SplitPane { state, handle_color } => {
-                            let next = state
-                            next.end_drag()
-                            ui.elements[idx].widget = .SplitPane { state: next, handle_color }
-                            return (true, move events)
-                        }
-                        .ReorderList { state, labels, accent, card_bg, border, text_color } => {
-                            let next = ReorderListState {
-                                order: state.order.clone(),
-                                item_height: state.item_height,
-                                gap: state.gap,
-                                dragging_slot: state.dragging_slot,
-                                drag_start_y: state.drag_start_y,
-                                drag_offset_y: state.drag_offset_y,
-                                offsets: state.offsets.clone(),
-                            }
-                            next.end_drag()
-                            ui.elements[idx].widget = .ReorderList {
-                                state: move next,
-                                labels: labels.clone(),
-                                accent,
-                                card_bg,
-                                border,
-                                text_color,
-                            }
-                            ui.set_cursor(cid, .Grab)
-                            ui.dirty = true
-                            return (true, move events)
-                        }
-                        _ => {}
-                    }
+                if was_cap is .Some(cid) && end_widget_drag(mut ui, cid) {
+                    return (true, move events)
                 }
-
                 if out.clicked is .Some(cid) && ui.alive(cid) {
                     activate_widget(mut ui, cid, pos, mut events)
                 }
@@ -2116,7 +2205,7 @@ pub fn UiTree.dispatch_input(
             let hit = ui.hit_test(root, pos)
             if hit is .Some(hid) {
                 let fallback_hscroll: Option<ElementId> = .None
-                for anc in ui.ancestors(hid) {
+                for anc in input_path(ui, hid) {
                     let aidx = anc.index.to_u64()
                     if ui.elements[aidx].widget is .ScrollView { state, .. } {
                         let next = state
@@ -2191,39 +2280,21 @@ pub fn UiTree.dispatch_input(
             let ctrl = (mods & 2) != 0
             // Tab / Shift+Tab focus traversal (except plain Tab inside a focused CodeEditor inserts 4 spaces).
             if keycode == 9 {
-                if !shift && !ctrl {
-                    if ui.focused is .Some(fid) && ui.alive(fid) {
-                        let fidx = fid.index.to_u64()
-                        if ui.elements[fidx].widget is .CodeEditor { .. } {
-                            let consumed = enter_text(mut ui, fid, "    ", mut events)
-                            return (consumed, move events)
-                        }
+                if !shift && !ctrl && operable_focus(ui, root) is .Some(fid) {
+                    if ui.elements[fid.index.to_u64()].widget is .CodeEditor { .. } {
+                        let consumed = enter_text(mut ui, fid, "    ", mut events)
+                        return (consumed, move events)
                     }
                 }
-                let prev = ui.focused
                 let out = ui.dispatch_tab(root, shift)
-                if prev is .Some(pf) { ui.sync_text_input_display(pf) }
-                if ui.focused is .Some(nf) { ui.sync_text_input_display(nf) }
                 return (out.consumed, move events)
             }
             // Escape closes open Select, Popover, or Modal.
             if keycode == 27 {
-                if ui.find_open_select() is .Some(sid) {
-                    let sidx = sid.index.to_u64()
-                    if ui.elements[sidx].widget is .Select { state, bg, border, accent, text_color } {
-                        let next = SelectState {
-                            options: state.options.clone(),
-                            selected: state.selected,
-                            highlighted: state.highlighted,
-                            open: false,
-                            item_height: state.item_height,
-                            opacity: state.opacity,
-                        }
-                        ui.elements[sidx].widget = .Select { state: move next, bg, border, accent, text_color }
-                        ui.dirty = true
-                        events.push(.Dismissed(sid))
-                        return (true, move events)
-                    }
+                if open_menu(ui, root) is .Some(menu) {
+                    close_menu(mut ui, menu)
+                    events.push(.Dismissed(menu))
+                    return (true, move events)
                 }
                 if ui.active_modal(root) is .Some(mid) {
                     ui.modal_set_open(mid, false)
@@ -2234,145 +2305,16 @@ pub fn UiTree.dispatch_input(
             }
 
             // Focused widget keyboard handling.
-            let .Some(fid) = ui.focused else { return (false, move events) }
-            if !ui.alive(fid) { return (false, move events) }
-            let fidx = fid.index.to_u64()
-            match ui.elements[fidx].widget {
-                .TextInput { .. } => {
-                    let handled = press_input_key(mut ui, fid, keycode, mods, mut events)
-                    return (handled, move events)
-                }
-                .Select { state, bg, border, accent, text_color } => {
-                    let next = SelectState {
-                        options: state.options.clone(),
-                        selected: state.selected,
-                        highlighted: state.highlighted,
-                        open: state.open,
-                        item_height: state.item_height,
-                        opacity: state.opacity,
-                    }
-                    let handled = false
-                    let picked = false
-                    if keycode == 13 || keycode == 32 {
-                        if next.open {
-                            picked = next.confirm()
-                        } else {
-                            next.toggle()
-                        }
-                        handled = true
-                    } else if keycode == 1073741906 && next.open { // Up
-                        next.move_highlight(-1)
-                        handled = true
-                    } else if keycode == 1073741905 && next.open { // Down
-                        next.move_highlight(1)
-                        handled = true
-                    }
-                    let sel_idx = next.selected
-                    let sel_lbl = next.selected_label()
-                    ui.elements[fidx].widget = .Select { state: move next, bg, border, accent, text_color }
-                    if picked {
-                        ui.set_text(fid, sel_lbl)
-                        events.push(.ChangedIndex { id: fid, index: sel_idx })
-                    }
-                    if handled { ui.dirty = true }
-                    return (handled, move events)
-                }
-                .CodeEditor { .. } => {
-                    let handled = press_editor_key(mut ui, fid, keycode, mods, mut events)
-                    return (handled, move events)
-                }
-                .Toggle { state, accent, track_off, knob, border } => {
-                    if keycode == 13 || keycode == 32 {
-                        let next = state
-                        next.flip()
-                        let on = next.on
-                        ui.elements[fidx].widget = .Toggle { state: next, accent, track_off, knob, border }
-                        ui.set_accessibility_state(fid, AccessibilityState { toggled: .Some(on) })
-                        events.push(.ChangedBool { id: fid, value: on })
-                        ui.dirty = true
-                        return (true, move events)
-                    }
-                }
-                .Stepper { value, min, max, step, bg, border, accent, text_color } => {
-                    if keycode == 1073741904 || keycode == 1073741903 {
-                        let dir: f32 = if keycode == 1073741903 { 1.0 } else { -1.0 }
-                        let next_val = std.f32.clamp(value + dir * step, min, max)
-                        if std.f32.abs(next_val - value) > 1e-5 {
-                            ui.elements[fidx].widget = .Stepper {
-                                value: next_val,
-                                min,
-                                max,
-                                step,
-                                bg,
-                                border,
-                                accent,
-                                text_color,
-                            }
-                            ui.set_accessibility_state(fid, AccessibilityState {
-                                value_num: .Some(next_val),
-                                min_num: .Some(min),
-                                max_num: .Some(max),
-                            })
-                            events.push(.ChangedF32 { id: fid, value: next_val })
-                            ui.dirty = true
-                        }
-                        return (true, move events)
-                    }
-                }
-                .Checkbox { state, accent, border } => {
-                    if keycode == 13 || keycode == 32 {
-                        let next = state
-                        next.toggle()
-                        let chk = next.checked
-                        ui.elements[fidx].widget = .Checkbox { state: next, accent, border }
-                        ui.set_accessibility_state(fid, AccessibilityState { toggled: .Some(chk) })
-                        events.push(.ChangedBool { id: fid, value: chk })
-                        ui.dirty = true
-                        return (true, move events)
-                    }
-                }
-                .Slider { state, accent, track, thumb, track_h, thumb_r } => {
-                    if keycode == 1073741904 || keycode == 1073741903 {
-                        let next = state
-                        let inc = if next.step > 0.0 { next.step } else { (next.max - next.min) * 0.05 }
-                        let dir: f32 = if keycode == 1073741903 { 1.0 } else { -1.0 }
-                        next.value = std.f32.clamp(next.value + dir * inc, next.min, next.max)
-                        ui.elements[fidx].widget = .Slider { state: next, accent, track, thumb, track_h, thumb_r }
-                        ui.set_accessibility_state(fid, slider_a11y(next))
-                        events.push(.ChangedF32 { id: fid, value: next.value })
-                        ui.dirty = true
-                        return (true, move events)
-                    }
-                }
-                .ColorPicker { state } => {
-                    let next = state
-                    if picker_key(mut next, keycode, shift) {
-                        if next != state {
-                            put_color_picker(mut ui, fid, next)
-                            events.push(.ChangedColor { id: fid, color: next.color() })
-                        }
-                        return (true, move events)
-                    }
-                }
-                _ => {
-                    if keycode == 13 || keycode == 32 {
-                        let act = ui.dispatch_key_activate()
-                        if act.clicked is .Some(cid) {
-                            events.push(.Click(cid))
-                            return (true, move events)
-                        }
-                    }
-                }
-            }
-            (false, move events)
+            let .Some(fid) = operable_focus(ui, root) else { return (false, move events) }
+            (press_widget_key(mut ui, root, fid, keycode, mods, mut events), move events)
         }
         .TextInput(text) => {
-            let .Some(fid) = ui.focused else { return (false, move events) }
+            let .Some(fid) = operable_focus(ui, root) else { return (false, move events) }
             let consumed = enter_text(mut ui, fid, text, mut events)
             (consumed, move events)
         }
         .ImePreedit(text) => {
-            let .Some(fid) = ui.focused else { return (false, move events) }
+            let .Some(fid) = operable_focus(ui, root) else { return (false, move events) }
             (compose_text(mut ui, fid, text), move events)
         }
     }

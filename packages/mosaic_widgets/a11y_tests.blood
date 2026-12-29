@@ -112,6 +112,61 @@ test "scroll into view reveals an element below the fold" {
     assert ui.scroll_offset_y(view) > 100.0
 }
 
+test "R-A11Y-01 disabled nodes stay in the snapshot and nothing it names is missing" {
+    let ui = UiTree.new()
+    let ink = mosaic_core.COLOR_WHITE
+    let root = ui.container(mosaic_layout.Style.col())
+    let panel = ui.container(mosaic_layout.Style.col())
+    let field = ui.mount_text_input("", "Name", false, ink, ink, ink, ink, ink, mosaic_layout.Style.fixed(100.0, 30.0))
+    let gone = ui.button(mosaic_layout.Style.fixed(100.0, 30.0), Visual.none())
+    ui.set_children(panel, [field])
+    ui.set_children(root, [panel, gone])
+    let vp = mosaic_core.Size.new(400.0, 300.0)
+    ui.compute_layout(root, vp)
+    ui.set_disabled(field, true)
+    ui.set_visible(gone, false)
+
+    let one = ui.build_accessibility_tree(root)
+    assert one.nodes.len() == 3
+    assert one.nodes[0].children == [panel] && one.nodes[1].children == [field]
+    assert one.nodes[2].id == field && one.nodes[2].disabled && !one.nodes[1].disabled
+
+    // Descendants inherit the state.
+    ui.set_disabled(field, false)
+    ui.set_disabled(panel, true)
+    let two = ui.build_accessibility_tree(root)
+    assert two.nodes.len() == 3 && two.nodes[1].disabled && two.nodes[2].disabled
+
+    // Focus on something the snapshot leaves out is not reported.
+    ui.focused = .Some(gone)
+    assert ui.build_accessibility_tree(root).focused is .None
+    ui.focused = .Some(field)
+    assert ui.build_accessibility_tree(root).focused is .None
+    ui.set_disabled(panel, false)
+    ui.set_focused(.Some(field))
+    assert ui.build_accessibility_tree(root).focused == .Some(field)
+}
+
+test "R-A11Y-01 scroll into view is refused behind a modal" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let view = ui.mount_scroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(200.0, 100.0))
+    let spacer = ui.container(mosaic_layout.Style.fixed(100.0, 400.0))
+    let low = ui.button(mosaic_layout.Style.fixed(100.0, 30.0), Visual.none())
+    let modal = ui.mount_modal(mosaic_core.COLOR_BLACK, mosaic_layout.Style.stack())
+    ui.set_children(view, [spacer, low])
+    ui.set_children(root, [view, modal])
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+    ui.modal_set_open(modal, true)
+    let _ = ui.dispatch_a11y_action(root, .ScrollIntoView(low))
+    for _ in 0..60 { let _ = ui.tick(0.016) }
+    assert ui.scroll_offset_y(view) == 0.0
+    ui.modal_set_open(modal, false)
+    let _ = ui.dispatch_a11y_action(root, .ScrollIntoView(low))
+    for _ in 0..60 { let _ = ui.tick(0.016) }
+    assert ui.scroll_offset_y(view) > 100.0
+}
+
 test "R-ED-04 setting a single-line value keeps it on one line and can be undone" {
     let ui = UiTree.new()
     let id = input_fixture(mut ui, "old", false)

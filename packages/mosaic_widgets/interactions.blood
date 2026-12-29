@@ -74,6 +74,111 @@ priv fn gesture_owns(ui: UiTree, id: ElementId) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Operability
+// ---------------------------------------------------------------------------
+
+/// Whether the element at `idx` and everything below it is hidden or on its way out.
+priv fn is_leaving(ui: UiTree, idx: u64) -> bool {
+    if !ui.elements[idx].visible || ui.elements[idx].exiting { return true }
+    // A closed modal is still visible while it fades.
+    if ui.elements[idx].widget is .Modal { state, .. } { !state.open } else { false }
+}
+
+/// Whether the element at `idx` keeps input away from itself and everything below it.
+priv fn blocks_input(ui: UiTree, idx: u64) -> bool {
+    ui.elements[idx].disabled || is_leaving(ui, idx)
+}
+
+/// Whether neither `id` nor an ancestor blocks input. Ignores modals, unlike `is_operable`.
+priv fn is_unblocked(ui: UiTree, id: ElementId) -> bool {
+    if !ui.alive(id) { return false }
+    for anc in ui.ancestors(id) {
+        if blocks_input(ui, anc.index.to_u64()) { return false }
+    }
+    true
+}
+
+/// Whether a user could operate `id` below `root` right now: shown, enabled, and not behind an
+/// open modal. Every input route and accessibility action asks this.
+priv fn is_operable(ui: UiTree, root: ElementId, id: ElementId) -> bool {
+    if !is_unblocked(ui, id) || !in_subtree(ui, id, root) { return false }
+    if ui.active_modal(root) is .Some(modal) { in_subtree(ui, id, modal) } else { true }
+}
+
+/// The focused element, if keyboard and text input below `root` may reach it.
+priv fn operable_focus(ui: UiTree, root: ElementId) -> Option<ElementId> {
+    let .Some(id) = ui.focused else { return .None }
+    if is_operable(ui, root, id) { .Some(id) } else { .None }
+}
+
+/// Root of the tree that holds `id`.
+priv fn tree_root(ui: UiTree, id: ElementId) -> ElementId {
+    let root = id
+    for anc in ui.ancestors(id) { root = anc }
+    root
+}
+
+/// `operable_focus` for callers that are not told the root.
+priv fn live_focus(ui: UiTree) -> Option<ElementId> {
+    let .Some(id) = ui.focused else { return .None }
+    operable_focus(ui, tree_root(ui, id))
+}
+
+/// `id` and the ancestors its input bubbles to. An open modal around `id` is the last one.
+priv fn input_path(ui: UiTree, id: ElementId) -> Vec<ElementId> {
+    let modal = ui.active_modal(tree_root(ui, id))
+    let path: Vec<ElementId> = []
+    for anc in ui.ancestors(id) {
+        path.push(anc)
+        if modal == .Some(anc) { break }
+    }
+    path
+}
+
+/// Moves focus and ends the composition of the field that had it. Returns whether focus changed.
+priv fn move_focus(mut ui: UiTree, next: Option<ElementId>) -> bool {
+    let prev = ui.focused
+    if prev == next { return false }
+    ui.focused = next
+    if prev is .Some(p) {
+        let _ = compose_text(mut ui, p, "")
+        ui.sync_text_input_display(p)
+    }
+    if next is .Some(n) { ui.sync_text_input_display(n) }
+    ui.dirty = true
+    true
+}
+
+/// Ends what the pointer is dragging. Values that already changed stay, since their events were
+/// sent, but nothing more is committed.
+priv fn end_pointer_drags(mut ui: UiTree) {
+    if ui.gesture is .Some(g) {
+        ui.gesture = .None
+        settle_gesture(mut ui, g)
+    }
+    if ui.captured is .Some(c) {
+        change_captured(mut ui, .None)
+        let _ = end_widget_drag(mut ui, c)
+    }
+}
+
+/// Lets go of everything the user is doing inside `id`, or with `outside` everywhere else: hover,
+/// press, drag, focus, composition, and open menus.
+priv fn release_input(mut ui: UiTree, id: ElementId, outside: bool) {
+    let pressed = ui.captured is .Some(c) && in_subtree(ui, c, id) != outside
+    let dragged = ui.gesture is .Some(g) && in_subtree(ui, g.id, id) != outside
+    if pressed || dragged { end_pointer_drags(mut ui) }
+    if ui.hovered is .Some(h) && in_subtree(ui, h, id) != outside { change_hovered(mut ui, .None) }
+    if ui.focused is .Some(f) && in_subtree(ui, f, id) != outside { let _ = move_focus(mut ui, .None) }
+    if outside { close_menus(mut ui, tree_root(ui, id), .Some(id)) } else { close_menus(mut ui, id, .None) }
+}
+
+/// Called when `id` is disabled, hidden, or about to go away.
+priv fn release_subtree_input(mut ui: UiTree, id: ElementId) {
+    release_input(mut ui, id, false)
+}
+
+// ---------------------------------------------------------------------------
 // Overlay promotion
 // ---------------------------------------------------------------------------
 
@@ -100,8 +205,7 @@ priv fn is_promoted(ui: UiTree, idx: u64) -> bool {
 priv fn collect_promoted(ui: UiTree, id: ElementId, for_hit: bool, mut out: Vec<ElementId>) {
     if !ui.alive(id) { return }
     let idx = id.index.to_u64()
-    if !ui.elements[idx].visible { return }
-    if for_hit && (ui.elements[idx].disabled || ui.elements[idx].exiting) { return }
+    if !ui.elements[idx].visible || (for_hit && blocks_input(ui, idx)) { return }
     for c in ui.elements[idx].children {
         if ui.alive(c) && is_promoted(ui, c.index.to_u64()) {
             out.push(c)
@@ -193,21 +297,19 @@ pub fn UiTree.active_modal(ui: UiTree, root: ElementId) -> Option<ElementId> {
     best
 }
 
-/// Remembers and releases focus behind a modal that is about to open.
+/// Releases everything behind a modal that is about to open and remembers what had focus.
 priv fn enter_modal(mut ui: UiTree, id: ElementId) {
-    let .Some(f) = ui.focused else { return }
-    if in_subtree(ui, f, id) { return }
-    ui.modal_return_focus = .Some(f)
-    ui.set_focused(.None)
+    let prev = ui.focused
+    release_input(mut ui, id, true)
+    if prev is .Some(f) && !in_subtree(ui, f, id) { ui.modal_return_focus = .Some(f) }
 }
 
 /// Returns focus to where it was before modal `id` opened, unless it has already moved elsewhere.
 priv fn leave_modal(mut ui: UiTree, id: ElementId) {
+    release_subtree_input(mut ui, id)
     let prev = ui.modal_return_focus
     ui.modal_return_focus = .None
-    if ui.focused is .Some(f) && !in_subtree(ui, f, id) { return }
-    let back: Option<ElementId> = if prev is .Some(p) && ui.alive(p) { .Some(p) } else { .None }
-    ui.set_focused(back)
+    if ui.focused is .None { ui.set_focused(prev) }
 }
 
 // ---------------------------------------------------------------------------
@@ -292,7 +394,7 @@ pub fn UiTree.bubble_event(ui: UiTree, mut ctx: EventCtx, visit: (mut EventCtx) 
 /// Applies what handlers requested while bubbling: a claimed pointer captures `ctx.current`, and
 /// a suppressed click drops the `Click` of the press in progress.
 pub fn UiTree.apply_event_ctx(mut ui: UiTree, ctx: EventCtx) {
-    if ctx.claimed_pointer && ui.alive(ctx.current) {
+    if ctx.claimed_pointer && is_operable(ui, tree_root(ui, ctx.current), ctx.current) {
         change_captured(mut ui, .Some(ctx.current))
     }
     if ctx.suppressed_click {
@@ -376,10 +478,10 @@ priv fn edges_at(rect: mosaic_core.Rect, mask: u8, band: f32, p: mosaic_core.Poi
 
 /// Innermost resizable ancestor of `hit` whose edge band contains `p`.
 priv fn resize_target(ui: UiTree, hit: ElementId, p: mosaic_core.Point) -> Option<(ElementId, u8)> {
-    for a in ui.ancestors(hit) {
+    for a in input_path(ui, hit) {
         let idx = a.index.to_u64()
         let mask = ui.elements[idx].interactions.resize_mask
-        if mask == 0 || ui.elements[idx].disabled { continue }
+        if mask == 0 { continue }
         let edges = edges_at(ui.layout_rect(a), mask, ui.elements[idx].interactions.resize_px, p)
         if edges != 0 { return .Some((a, edges)) }
     }
@@ -438,7 +540,7 @@ pub fn UiTree.drag_scroll_touch(mut ui: UiTree, start: mosaic_core.Point, pos: m
     if !ui.alive(hit) || ui.gesture is .Some(_) || widget_owns_drag(ui, hit) { return .None }
     let delta = if ui.suppress_click { pos.sub(ui.pointer) } else { pos.sub(start) }
     if !ui.suppress_click && delta.length() < DRAG_THRESHOLD { return .None }
-    for id in ui.ancestors(hit) {
+    for id in input_path(ui, hit) {
         let idx = id.index.to_u64()
         if ui.elements[idx].widget is .ScrollView { state, .. } {
             let rect = ui.layout_rect(id)
@@ -524,9 +626,8 @@ priv fn begin_gesture(mut ui: UiTree, hit: ElementId, pos: mosaic_core.Point, mu
         return
     }
     let on_handle = false
-    for a in ui.ancestors(hit) {
+    for a in input_path(ui, hit) {
         let idx = a.index.to_u64()
-        if ui.elements[idx].disabled { return }
         if ui.elements[idx].interactions.reorder_slot is .Some(_) && (on_handle || !has_handle_below(ui, a)) {
             if reorder_container_of(ui, a) is .Some(container) {
                 let items = reorder_siblings(ui, a)
@@ -649,6 +750,19 @@ priv fn end_gesture(mut ui: UiTree, pos: mosaic_core.Point, mut events: Vec<UiEv
         .Reorder => drop_reorder(mut ui, g, mut events),
     }
     true
+}
+
+/// Lets a gesture that ended without a release come to rest where it started.
+priv fn settle_gesture(mut ui: UiTree, g: Gesture) {
+    if !g.active || !ui.alive(g.id) { return }
+    if g.kind == .Reorder {
+        let back = g
+        back.to = g.from
+        let unmoved: Vec<UiEvent> = []
+        drop_reorder(mut ui, back, mut unmoved)
+    }
+    refresh_animating(mut ui, g.id)
+    ui.dirty = true
 }
 
 /// Commits a reorder: moves the item in the child list, renumbers slots, and turns each item's

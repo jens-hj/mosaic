@@ -4,6 +4,164 @@ namespace mosaic_widgets
 
 priv const OPS_VP: mosaic_core.Size = mosaic_core.Size { width: 400.0, height: 600.0 }
 
+priv const KEY_ENTER: u32 = 13
+priv const KEY_SPACE: u32 = 32
+priv const KEY_RIGHT: u32 = 1073741903
+priv const KEY_LEFT: u32 = 1073741904
+priv const KEY_DOWN: u32 = 1073741905
+priv const KEY_UP: u32 = 1073741906
+priv const KEY_HOME: u32 = 1073741898
+priv const KEY_END: u32 = 1073741901
+
+priv fn send(mut ui: UiTree, root: ElementId, input: UiInput) -> Vec<UiEvent> {
+    let (_, events) = ui.dispatch_input(root, input, OPS_VP)
+    events
+}
+
+priv fn send_key(mut ui: UiTree, root: ElementId, keycode: u32) -> Vec<UiEvent> {
+    send(mut ui, root, .KeyDown { keycode, mods: 0, repeat: false })
+}
+
+priv fn press_at(mut ui: UiTree, root: ElementId, pos: mosaic_core.Point) -> Vec<UiEvent> {
+    send(mut ui, root, .PointerDown { pos, button: 1 })
+}
+
+priv fn click_at(mut ui: UiTree, root: ElementId, pos: mosaic_core.Point) -> Vec<UiEvent> {
+    let events = press_at(mut ui, root, pos)
+    events.append_move(send(mut ui, root, .PointerUp { pos, button: 1 }))
+    events
+}
+
+priv fn mount_field(mut ui: UiTree, text: str, multiline: bool) -> ElementId {
+    let ink = mosaic_core.COLOR_WHITE
+    ui.mount_text_input(text, "", multiline, ink, ink, ink, ink, ink, mosaic_layout.Style.fixed(200.0, 36.0))
+}
+
+priv fn mount_options(mut ui: UiTree) -> ElementId {
+    let ink = mosaic_core.COLOR_WHITE
+    ui.mount_select(["one", "two", "three"], 0, ink, ink, ink, ink, mosaic_layout.Style.fixed(200.0, 36.0))
+}
+
+test "R-UI-01 a disabled or hidden ancestor keeps text out of its fields" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.col())
+    let panel = ui.container(mosaic_layout.Style.col())
+    let inside = mount_field(mut ui, "", false)
+    let hidden = mount_field(mut ui, "", false)
+    ui.set_children(panel, [inside])
+    ui.set_children(root, [panel, hidden])
+    ui.compute_layout(root, OPS_VP)
+
+    ui.set_focused(.Some(inside))
+    ui.set_disabled(panel, true)
+    assert ui.focused_element() is .None
+    // Even focus that slipped through does not take text.
+    ui.focused = .Some(inside)
+    assert send(mut ui, root, .TextInput("oops")).is_empty()
+    assert ui.text_input_str(inside) == ""
+
+    ui.set_focused(.Some(hidden))
+    ui.set_visible(hidden, false)
+    assert ui.focused_element() is .None
+    ui.focused = .Some(hidden)
+    assert send(mut ui, root, .TextInput("oops")).is_empty()
+    assert ui.text_input_str(hidden) == ""
+}
+
+test "R-UI-02 a modal over an open select takes the click, and disabling closes the menu" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let page = ui.container(mosaic_layout.Style.col())
+    let select = mount_options(mut ui)
+    let modal = ui.mount_modal(mosaic_core.COLOR_BLACK, mosaic_layout.Style { width: .Fill, height: .Fill })
+    ui.set_children(page, [select])
+    ui.set_children(root, [page, modal])
+    ui.compute_layout(root, OPS_VP)
+    let anchor = ui.layout_rect(select)
+    let option = mosaic_core.Point.new(anchor.x + 20.0, anchor.max_y() + 60.0)
+
+    let _ = click_at(mut ui, root, anchor.center())
+    assert is_menu_open(ui, select)
+    ui.modal_set_open(modal, true)
+    ui.compute_layout(root, OPS_VP)
+    assert press_at(mut ui, root, option) == [.Dismissed(modal)]
+    assert ui.select_selected(select) == 0
+
+    let _ = send(mut ui, root, .PointerUp { pos: option, button: 1 })
+    let _ = click_at(mut ui, root, anchor.center())
+    assert is_menu_open(ui, select)
+    ui.set_disabled(page, true)
+    assert !is_menu_open(ui, select)
+    assert click_at(mut ui, root, option).is_empty() && ui.select_selected(select) == 0
+}
+
+priv fn is_menu_open(ui: UiTree, id: ElementId) -> bool {
+    match ui.elements[id.index.to_u64()].widget {
+        .Select { state, .. } => state.open,
+        .Popover { state, .. } => state.open,
+        _ => false,
+    }
+}
+
+test "R-UI-03 radios and tabs work from the keyboard" {
+    let ui = UiTree.new()
+    let ink = mosaic_core.COLOR_WHITE
+    let cell = mosaic_layout.Style.fixed(24.0, 24.0)
+    let root = ui.container(mosaic_layout.Style.col())
+    let a = ui.mount_radio(1, 0, true, ink, ink, cell.clone())
+    let b = ui.mount_radio(1, 1, false, ink, ink, cell.clone())
+    let off = ui.mount_radio(1, 2, false, ink, ink, cell.clone())
+    let other = ui.mount_radio(2, 0, false, ink, ink, cell.clone())
+    let tabs = ui.mount_tabs(["x", "y", "z"], 0, ink, ink, ink, ink, mosaic_layout.Style.fixed(300.0, 30.0))
+    ui.set_children(root, [a, b, off, other, tabs])
+    ui.set_disabled(off, true)
+    ui.compute_layout(root, OPS_VP)
+
+    ui.set_focused(.Some(b))
+    assert send_key(mut ui, root, KEY_SPACE) == [.ChangedIndex { id: b, index: 1 }]
+    assert ui.radio_selected(b) && !ui.radio_selected(a) && !ui.radio_selected(other)
+    ui.set_focused(.Some(a))
+    assert send_key(mut ui, root, KEY_ENTER) == [.ChangedIndex { id: a, index: 0 }]
+    assert ui.radio_selected(a) && !ui.radio_selected(b)
+
+    // Arrows move focus and selection inside the group, skip disabled items, and wrap around.
+    assert send_key(mut ui, root, KEY_DOWN) == [.ChangedIndex { id: b, index: 1 }]
+    assert ui.radio_selected(b) && ui.focused_element() == .Some(b)
+    assert send_key(mut ui, root, KEY_RIGHT) == [.ChangedIndex { id: a, index: 0 }]
+    assert send_key(mut ui, root, KEY_UP) == [.ChangedIndex { id: b, index: 1 }]
+    assert send_key(mut ui, root, KEY_LEFT) == [.ChangedIndex { id: a, index: 0 }]
+    assert !ui.radio_selected(off) && !ui.radio_selected(other)
+
+    ui.set_focused(.Some(tabs))
+    assert send_key(mut ui, root, KEY_RIGHT) == [.ChangedIndex { id: tabs, index: 1 }]
+    assert send_key(mut ui, root, KEY_END) == [.ChangedIndex { id: tabs, index: 2 }]
+    assert send_key(mut ui, root, KEY_RIGHT).is_empty() && ui.tabs_active(tabs) == 2
+    assert send_key(mut ui, root, KEY_LEFT) == [.ChangedIndex { id: tabs, index: 1 }]
+    assert send_key(mut ui, root, KEY_HOME) == [.ChangedIndex { id: tabs, index: 0 }]
+    assert send_key(mut ui, root, KEY_LEFT).is_empty() && ui.tabs_active(tabs) == 0
+}
+
+test "R-UI-04 a click in the transparent corner of a rounded clip misses the child" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let card = ui.add_element(
+        mosaic_layout.Style.fixed(100.0, 100.0),
+        Visual { clip_children: true, radii: mosaic_render.CornerRadii.all(40.0) },
+        INTERACTION_NONE,
+    )
+    let child = ui.button(mosaic_layout.Style.fixed(100.0, 100.0), Visual.none())
+    ui.set_children(card, [child])
+    ui.set_children(root, [card])
+    ui.compute_layout(root, OPS_VP)
+    let r = ui.layout_rect(card)
+    let near = mosaic_core.Point.new(r.x + 4.0, r.y + 4.0)
+    let inside = mosaic_core.Point.new(r.x + 14.0, r.y + 14.0)
+    assert ui.hit_test(root, near) is .None
+    assert ui.hit_test(root, inside) == .Some(child)
+    assert click_at(mut ui, root, near).is_empty()
+    assert click_at(mut ui, root, inside) == [.Click(child)]
+}
+
 /// How often `child` appears as a child in the retained tree and whether `parent` is its only one.
 priv fn only_parent(ui: UiTree, child: ElementId, parent: ElementId) -> bool {
     let edges: u64 = 0
@@ -66,4 +224,241 @@ test "R-UI-09 wrapping a child in its own parent keeps it alive" {
     ui.append_child(wrapper, child)
     ui.replace_children(root, [wrapper])
     assert only_parent(ui, child, wrapper) && only_parent(ui, wrapper, root)
+}
+
+@derive(Copy, Eq)
+priv enum Blocked {
+    DisabledSelf
+    DisabledAncestor
+    HiddenSelf
+    HiddenAncestor
+    Exiting
+    BehindModal
+}
+
+priv fn block_kinds() -> Vec<(str, Blocked)> {
+    [
+        ("disabled", .DisabledSelf),
+        ("disabled ancestor", .DisabledAncestor),
+        ("hidden", .HiddenSelf),
+        ("hidden ancestor", .HiddenAncestor),
+        ("exiting", .Exiting),
+        ("behind a modal", .BehindModal),
+    ]
+}
+
+priv struct Page {
+    root: ElementId
+    panel: ElementId
+    modal: ElementId
+    /// One of every widget that takes input.
+    widgets: Vec<ElementId>
+}
+
+priv fn mount_page(mut ui: UiTree) -> Page {
+    let ink = mosaic_core.COLOR_WHITE
+    let bar = mosaic_layout.Style.fixed(200.0, 30.0)
+    let root = ui.container(mosaic_layout.Style.stack())
+    let panel = ui.container(mosaic_layout.Style { direction: .Col, gap: 4.0 })
+    let scroll = ui.mount_scroll_view(ink, mosaic_layout.Style.fixed(200.0, 40.0))
+    let tall = ui.container(mosaic_layout.Style.fixed(100.0, 400.0))
+    ui.set_children(scroll, [tall])
+    let split = ui.mount_split_pane(false, 0.5, ink, mosaic_layout.Style.fixed(200.0, 30.0))
+    let half = ui.container(mosaic_layout.Style.fixed(96.0, 30.0))
+    let rest = ui.container(mosaic_layout.Style.fixed(96.0, 30.0))
+    ui.set_children(split, [half, rest])
+    let radio = ui.mount_radio(9, 0, true, ink, ink, bar.clone())
+    let radio2 = ui.mount_radio(9, 1, false, ink, ink, bar.clone())
+    let plain = ui.button(bar.clone(), Visual.none())
+    ui.set_draggable(plain, .InPlace)
+    let widgets: Vec<ElementId> = [
+        mount_field(mut ui, "field", false),
+        mount_field(mut ui, "area", true),
+        ui.mount_code_editor("code", 0, CodeEditorTheme.dark(), mosaic_layout.Style.fixed(200.0, 60.0)),
+        ui.mount_slider(0.0, 100.0, 1.0, 20.0, ink, bar.clone()),
+        ui.mount_toggle(false, ink, bar.clone()),
+        ui.mount_checkbox(false, ink, ink, bar.clone()),
+        radio,
+        radio2,
+        ui.mount_stepper(0.0, 10.0, 1.0, 5.0, ink, ink, ink, ink, bar.clone()),
+        ui.mount_tabs(["a", "b", "c"], 1, ink, ink, ink, ink, bar.clone()),
+        mount_options(mut ui),
+        ui.mount_popover(mosaic_core.Size.new(50.0, 50.0), bar.clone()),
+        ui.mount_reorder_list([0, 1], ["p", "q"], 14.0, 2.0, ink, ink, ink, ink, bar.clone()),
+        scroll,
+        split,
+        plain,
+    ]
+    let modal = ui.mount_modal(mosaic_core.COLOR_BLACK, mosaic_layout.Style { width: .Fill, height: .Fill })
+    ui.set_children(panel, widgets.clone())
+    ui.set_children(root, [panel, modal])
+    ui.compute_layout(root, OPS_VP)
+    Page { root, panel, modal, widgets: move widgets }
+}
+
+/// Everything on the page that input can change.
+priv fn page_state(ui: UiTree, page: Page) -> str {
+    let out = ""
+    for id in page.widgets {
+        let part = match ui.elements[id.index.to_u64()].widget {
+            .TextInput { buffer, .. } => "${buffer.to_str()}/${buffer.preedit}/${buffer.cursor}/${buffer.anchor}",
+            .CodeEditor { state, .. } => {
+                let b = state.buffer
+                "${b.to_str()}/${b.preedit}/${b.cursor}/${b.anchor}/${state.scroll.target_y}"
+            }
+            .Slider { state, .. } => "${state.value}",
+            .Toggle { state, .. } => "${state.on}",
+            .Checkbox { state, .. } => "${state.checked}",
+            .Radio { selected, .. } => "$selected",
+            .Stepper { value, .. } => "$value",
+            .Tabs { state, .. } => "${state.active}",
+            .Select { state, .. } => "${state.selected}/${state.highlighted}/${state.open}",
+            .Popover { state, .. } => "${state.open}",
+            .ReorderList { state, .. } => "${state.order[0]}/${state.drag_offset_y}",
+            .ScrollView { state, .. } => "${state.target_y}",
+            .SplitPane { state, .. } => "${state.ratio}",
+            _ => "",
+        }
+        out.push("$part;")
+    }
+    out
+}
+
+priv fn block(mut ui: UiTree, page: Page, target: ElementId, how: Blocked) {
+    let fx = EnterExitFx.fade(.Spring(mosaic_core.Spring.snappy()))
+    match how {
+        .DisabledSelf => ui.set_disabled(target, true),
+        .DisabledAncestor => ui.set_disabled(page.panel, true),
+        .HiddenSelf => ui.set_visible(target, false),
+        .HiddenAncestor => ui.set_visible(page.panel, false),
+        .Exiting => {
+            ui.set_fx(page.panel, fx)
+            ui.begin_exit(page.panel)
+        }
+        .BehindModal => ui.modal_set_open(page.modal, true),
+    }
+}
+
+/// Number of ways `drive` can address an element.
+priv const ROUTES: u64 = 19
+
+/// Sends input along route `route`, as if stale focus still pointed at `id`.
+priv fn drive(mut ui: UiTree, page: Page, id: ElementId, route: u64) -> Vec<UiEvent> {
+    let root = page.root
+    let at = ui.layout_rect(id).center()
+    let aside = mosaic_core.Point.new(at.x + 30.0, at.y + 6.0)
+    ui.focused = .Some(id)
+    match route {
+        0 => {
+            let events = press_at(mut ui, root, at)
+            events.append_move(send(mut ui, root, .PointerMove(aside)))
+            events.append_move(send(mut ui, root, .PointerUp { pos: aside, button: 1 }))
+            events
+        }
+        1 => click_at(mut ui, root, mosaic_core.Point.new(at.x + 80.0, at.y)),
+        2 => send(mut ui, root, .MouseWheel { pos: at, delta_x: 0.0, delta_y: 1.0 }),
+        3 => send(mut ui, root, .TextInput("oops")),
+        4 => send(mut ui, root, .ImePreedit("oops")),
+        5 => send(mut ui, root, .PointerDown { pos: at, button: 3 }),
+        6 => {
+            let events = send_key(mut ui, root, KEY_DOWN)
+            events.append_move(send_key(mut ui, root, KEY_RIGHT))
+            events.append_move(send_key(mut ui, root, KEY_LEFT))
+            events.append_move(send_key(mut ui, root, KEY_LEFT))
+            events
+        }
+        7 => send_key(mut ui, root, KEY_ENTER),
+        8 => send_key(mut ui, root, KEY_SPACE),
+        9 => send_key(mut ui, root, 8),
+        10 => {
+            let events = send(mut ui, root, .KeyDown { keycode: 97, mods: 2, repeat: false })
+            if ui.cut_focused_selection() is .Some((_, changed)) { events.push(changed) }
+            events
+        }
+        11 => ui.dispatch_a11y_action(root, .Click(id)),
+        12 => ui.dispatch_a11y_action(root, .Focus(id)),
+        13 => ui.dispatch_a11y_action(root, .SetValue { id, value: "2" }),
+        14 => ui.dispatch_a11y_action(root, .Increment(id)),
+        15 => ui.dispatch_a11y_action(root, .Decrement(id)),
+        16 => ui.dispatch_a11y_action(root, .ScrollIntoView(id)),
+        17 => {
+            let act = ui.dispatch_key_activate()
+            if act.clicked is .Some(clicked) { [.Click(clicked)] } else { [] }
+        }
+        _ => {
+            ui.press_text_input(id, at_char(1), 1)
+            ui.drag_text_input(id, 3)
+            []
+        }
+    }
+}
+
+test "the route matrix works on operable widgets" {
+    let changed: u64 = 0
+    let n = { let ui = UiTree.new(); mount_page(mut ui).widgets.len() }
+    for w in 0..n {
+        for route in 0..ROUTES {
+            let ui = UiTree.new()
+            let page = mount_page(mut ui)
+            let before = page_state(ui, page)
+            let events = drive(mut ui, page, page.widgets[w], route)
+            if !events.is_empty() || page_state(ui, page) != before { changed += 1 }
+        }
+    }
+    // Without a block most combinations do something, so the next test is not vacuous.
+    assert changed > n * 6
+}
+
+priv fn came_from(event: UiEvent, id: ElementId) -> bool {
+    match event {
+        .Dismissed(from) => from == id,
+        .SecondaryClick { id: from, .. } => from == id,
+        _ => false,
+    }
+}
+
+test "no input route reaches a disabled, hidden, exiting, or modal-blocked element" {
+    let n = { let ui = UiTree.new(); mount_page(mut ui).widgets.len() }
+    let leaks: Vec<str> = []
+    for (name, how) in block_kinds() {
+        for w in 0..n {
+            for route in 0..ROUTES {
+                let ui = UiTree.new()
+                let page = mount_page(mut ui)
+                block(mut ui, page, page.widgets[w], how)
+                let before = page_state(ui, page)
+                let events = drive(mut ui, page, page.widgets[w], route)
+                // The modal itself may answer.
+                events.retain { e => !came_from(e, page.modal) }
+                if !events.is_empty() || page_state(ui, page) != before {
+                    leaks.push("$name: widget $w route $route")
+                }
+            }
+        }
+    }
+    assert leaks == []
+}
+
+test "blocking an element ends the press that is dragging it" {
+    let n = { let ui = UiTree.new(); mount_page(mut ui).widgets.len() }
+    let leaks: Vec<str> = []
+    for (name, how) in block_kinds() {
+        for w in 0..n {
+            let ui = UiTree.new()
+            let page = mount_page(mut ui)
+            let id = page.widgets[w]
+            let at = ui.layout_rect(id).center()
+            let _ = press_at(mut ui, page.root, at)
+            block(mut ui, page, id, how)
+            let before = page_state(ui, page)
+            let to = mosaic_core.Point.new(at.x + 40.0, at.y + 12.0)
+            let events = send(mut ui, page.root, .PointerMove(to))
+            events.append_move(send(mut ui, page.root, .PointerUp { pos: to, button: 1 }))
+            let held = ui.captured_element() is .Some(_) || ui.focused_element() is .Some(_)
+            if held || !events.is_empty() || page_state(ui, page) != before {
+                leaks.push("$name: widget $w")
+            }
+        }
+    }
+    assert leaks == []
 }

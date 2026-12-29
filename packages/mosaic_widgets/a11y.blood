@@ -153,17 +153,6 @@ pub fn AccessibilityTree.to_json(tree: AccessibilityTree) -> str {
 // Actions
 // ---------------------------------------------------------------------------
 
-/// Whether a user could operate `id` right now: shown, enabled, and not behind an open modal.
-priv fn a11y_operable(ui: UiTree, root: ElementId, id: ElementId) -> bool {
-    if !ui.alive(id) || !in_subtree(ui, id, root) { return false }
-    for anc in ui.ancestors(id) {
-        let idx = anc.index.to_u64()
-        if !ui.elements[idx].visible || ui.elements[idx].disabled || ui.elements[idx].exiting { return false }
-    }
-    if ui.active_modal(root) is .Some(modal) { return in_subtree(ui, id, modal) }
-    true
-}
-
 priv fn a11y_focus(mut ui: UiTree, id: ElementId) {
     if !ui.elements[id.index.to_u64()].focusable { return }
     ui.set_focused(.Some(id))
@@ -219,7 +208,8 @@ priv fn a11y_set_number(mut ui: UiTree, id: ElementId, value: f32, mut events: V
     }
 }
 
-priv fn a11y_select_tab(mut ui: UiTree, id: ElementId, tab: u64, mut events: Vec<UiEvent>) {
+/// Selects tab `tab` for the pointer, the keyboard, and assistive technology alike.
+priv fn select_tab(mut ui: UiTree, id: ElementId, tab: u64, mut events: Vec<UiEvent>) {
     let idx = id.index.to_u64()
     if ui.elements[idx].widget is .Tabs { state, accent, surface, text_color, muted_color } {
         let next = state.clone()
@@ -231,7 +221,7 @@ priv fn a11y_select_tab(mut ui: UiTree, id: ElementId, tab: u64, mut events: Vec
 }
 
 /// Moves a value by one step in direction `dir` (`1.0` or `-1.0`).
-priv fn a11y_nudge(mut ui: UiTree, id: ElementId, dir: f32, mut events: Vec<UiEvent>) {
+priv fn nudge_value(mut ui: UiTree, id: ElementId, dir: f32, mut events: Vec<UiEvent>) {
     let idx = id.index.to_u64()
     let target: Option<f32> = match ui.elements[idx].widget {
         .Slider { state, .. } => {
@@ -248,9 +238,9 @@ priv fn a11y_nudge(mut ui: UiTree, id: ElementId, dir: f32, mut events: Vec<UiEv
     if ui.elements[idx].widget is .Tabs { state, .. } {
         let active = state.active
         if dir > 0.0 {
-            a11y_select_tab(mut ui, id, active + 1, mut events)
+            select_tab(mut ui, id, active + 1, mut events)
         } else if active > 0 {
-            a11y_select_tab(mut ui, id, active - 1, mut events)
+            select_tab(mut ui, id, active - 1, mut events)
         }
     }
 }
@@ -306,7 +296,7 @@ priv fn a11y_set_value(mut ui: UiTree, id: ElementId, value: str, mut events: Ve
         ui.dirty = true
         if changed { events.push(.ChangedIndex { id, index: picked }) }
     } else if ui.elements[idx].widget is .Tabs { state, .. } {
-        if label_index(state.labels, value) is .Some(tab) { a11y_select_tab(mut ui, id, tab, mut events) }
+        if label_index(state.labels, value) is .Some(tab) { select_tab(mut ui, id, tab, mut events) }
     } else if ui.elements[idx].widget is .Toggle { .. } {
         let on = value == "true"
         if (!on && value != "false") || ui.toggle_on(id) == on { return }
@@ -332,22 +322,22 @@ pub fn UiTree.dispatch_a11y_action(mut ui: UiTree, root: ElementId, action: Acce
     let events: Vec<UiEvent> = []
     match action {
         .Click(id) => {
-            if a11y_operable(ui, root, id) { a11y_click(mut ui, id, mut events) }
+            if is_operable(ui, root, id) { a11y_click(mut ui, id, mut events) }
         }
         .Focus(id) => {
-            if a11y_operable(ui, root, id) { a11y_focus(mut ui, id) }
+            if is_operable(ui, root, id) { a11y_focus(mut ui, id) }
         }
         .SetValue { id, value } => {
-            if a11y_operable(ui, root, id) { a11y_set_value(mut ui, id, value, mut events) }
+            if is_operable(ui, root, id) { a11y_set_value(mut ui, id, value, mut events) }
         }
         .Increment(id) => {
-            if a11y_operable(ui, root, id) { a11y_nudge(mut ui, id, 1.0, mut events) }
+            if is_operable(ui, root, id) { nudge_value(mut ui, id, 1.0, mut events) }
         }
         .Decrement(id) => {
-            if a11y_operable(ui, root, id) { a11y_nudge(mut ui, id, -1.0, mut events) }
+            if is_operable(ui, root, id) { nudge_value(mut ui, id, -1.0, mut events) }
         }
         .ScrollIntoView(id) => {
-            if in_subtree(ui, id, root) {
+            if is_operable(ui, root, id) {
                 ui.reveal_element(id)
                 ui.dirty = true
             }
