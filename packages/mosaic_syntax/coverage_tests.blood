@@ -1,0 +1,227 @@
+/// Vocabulary coverage (R-DSL-03): every entry of the tables in `spec.blood`, on every tag it is
+/// allowed on, changes both what is generated and what is evaluated.
+namespace mosaic_syntax
+
+/// `.mosaic` source of a value of `kind` that no element has by itself.
+priv fn sample_value(kind: ValueKind) -> str {
+    match kind {
+        .Number => "7",
+        .Count => "1",
+        .Length => "33px",
+        .Flag | .Switch | .Drag => "true",
+        .Color => "#123456",
+        .Text => "\"sample\"",
+        .Asset => "\"<svg><path d='M0 0 L9 0 L9 9 Z'/></svg>\"",
+        .TextList => "[\"One\", \"Two\", \"Three\"]",
+        .Tracks => "[40px, 1fr]",
+        .Word(set) => match set {
+            .Align => "end",
+            .Justify => "between",
+            .Place => "bottom_right",
+            .Cursor => "grab",
+            .Role => "list",
+            .Axis => "vertical",
+            .Sample => "behind",
+            .Profile => "lip",
+            .Push => "outward",
+            .Ease => "linear",
+            .Effect => "slide",
+        },
+        .Offset => "(x: 3, y: 4)",
+        .Stroke => "(color: #123456, width: 3)",
+        .Shadow => "(color: #123456, x: 1, y: 2, blur: 3)",
+        .Refraction => "(profile: lip, bezel: 9)",
+        .Displacement => "(push: outward, amplitude: 9)",
+        .Light => "(angle: 0.5, intensity: 0.9)",
+        .Motion => "0.9",
+        .Effect => "fly",
+    }
+}
+
+/// Value for `a` where the one of its kind would not show.
+priv fn sample_for(a: AttrSpec, kind: TagKind) -> str {
+    match a.name {
+        "opacity" | "gloss" => "0.5",
+        "value" => "0.3",
+        "font_weight" => "900",
+        "axis" if kind == .Scroll => "horizontal",
+        _ => sample_value(a.value),
+    }
+}
+
+/// Attributes without which `name` has nothing to act on.
+priv fn context_for(name: str, kind: TagKind) -> str {
+    match name {
+        "grad_to" => "grad_from: #ff0000",
+        "grad_from" => "grad_to: #00ff00",
+        "grad_angle" => "grad_from: #ff0000 grad_to: #00ff00",
+        "refract" | "displace" | "gloss" | "sample" | "light" | "scale" => "blur: 6",
+        "cascade" => "transition: 0.4",
+        "placeholder_color" if kind == .Input => "placeholder: \"Type\"",
+        "color" if kind == .Input => "label: \"typed\"",
+        "accent" if kind == .Toggle || kind == .Checkbox || kind == .Radio => "checked: true",
+        "open" => "",
+        _ if kind == .Modal => "open: true",
+        _ => "",
+    }
+}
+
+/// A document holding one `tag` element with `attrs`.
+priv fn document_with(tag: TagSpec, attrs: str) -> Document fails { ParseError } {
+    let given = attrs.contains("${tag.required}: ")
+    let needed = match tag.required {
+        _ if given => "",
+        "" => "",
+        "options" => "options: [\"A\", \"B\"]",
+        "svg" => "svg: \"<svg><path d='M0 0 L4 4 L0 4 Z'/></svg>\"",
+        name => "$name: \"picture.png\"",
+    }
+    let own = if (tag.kind == .Text || tag.kind == .Button) && !attrs.contains("label: ") { "\"own\"" } else { "" }
+    let kids = match tag.kind {
+        .Scroll => "{ hover { bg: #778899 } el w: 900px h: 900px bg: #445566 }",
+        .Split => "{ hover { bg: #778899 } el bg: #445566 el bg: #665544 }",
+        .Modal => "{ el w: 40px h: 40px }",
+        _ if holds_children(tag.kind) => "{ text \"inner\" hover { bg: #778899 } }",
+        _ => "",
+    }
+    parse("col w: 400px h: 300px { ${tag.name} $own $needed $attrs $kids radio group: 0 index: 5 checked: true }")?
+}
+
+priv struct Built {
+    code: str
+    dump: ViewDump
+    problems: str
+}
+
+priv fn build_both(doc: Document) -> Built {
+    let ui = mosaic_widgets.UiTree.new()
+    let view = eval_view(mut ui, doc, EvalEnv.new())
+    let problems = [d.message.clone() for d in view.diagnostics]
+    Built { code: codegen_blood(doc, "sample"), dump: dump_view(mut ui, built_by_eval(view)), problems: std.text.join(problems, "; ") }
+}
+
+/// What `with` leaves out compared with `without`, or `""`.
+priv fn missing_from(with: Built, without: Built) -> str {
+    if !with.problems.is_empty() { return with.problems.clone() }
+    let out: Vec<str> = []
+    if with.code == without.code { out.push("generated code") }
+    if first_difference(with.dump, without.dump).is_empty() { out.push("evaluated view") }
+    std.text.join(out, " and ")
+}
+
+/// Checks the entries whose tag is in `kinds`. The tags are split over several tests to run at once.
+priv fn uncovered(kinds: Vec<TagKind>) -> str fails { ParseError } {
+    let out: Vec<str> = []
+    for tag in TAGS {
+        if !kinds.contains(tag.kind) { continue }
+        let plain = build_both(document_with(tag, "")?)
+        if !plain.problems.is_empty() { out.push("${tag.name}: ${plain.problems}") }
+        for a in ATTRS {
+            if a.tags & tag.bit == 0 { continue }
+            let context = context_for(a.name, tag.kind)
+            let base = if context.is_empty() { "" } else { context }
+            let without = if base.is_empty() { build_both(document_with(tag, "")?) } else { build_both(document_with(tag, base)?) }
+            let with = build_both(document_with(tag, "$base ${a.name}: ${sample_for(a, tag.kind)}")?)
+            let missing = missing_from(with, without)
+            if !missing.is_empty() { out.push("${tag.name} ${a.name}: $missing") }
+        }
+        for e in EVENTS {
+            if e.tags & tag.bit == 0 { continue }
+            let with = build_both(document_with(tag, "@${e.name}: run")?)
+            let missing = missing_from(with, plain)
+            if !missing.is_empty() { out.push("${tag.name} @${e.name}: $missing") }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The view of `src`, laid out, with the pointer over its root.
+priv fn pointed_at(src: str) -> (mosaic_widgets.UiTree, mosaic_widgets.ElementId) fails { ParseError } {
+    let ui = mosaic_widgets.UiTree.new()
+    let view = eval_view(mut ui, parse(src)?, EvalEnv.new())
+    lay_out(mut ui, view.root)
+    let _ = ui.dispatch_pointer_move(view.root, mosaic_core.Point.new(5.0, 5.0))
+    (move ui, view.root)
+}
+
+test "R-DSL-03 what reacts to the pointer gets it without a handler" {
+    for tag in ["el", "row", "text", "icon svg: \"\"", "progress"] {
+        let (hinted, a) = pointed_at("$tag w: 90px h: 40px tooltip: \"Hint\"")?
+        assert hinted.is_hovered(a)
+        assert hinted.hovered_tooltip() == .Some("Hint")
+        let (pointing, _) = pointed_at("$tag w: 90px h: 40px cursor: grab")?
+        assert pointing.active_cursor() == .Grab
+        // An element that asks for nothing stays out of the way of what is behind it.
+        let (plain, b) = pointed_at("$tag w: 90px h: 40px")?
+        assert !plain.is_hovered(b)
+    }
+    for state in ["hover", "pressed"] {
+        let (lit, a) = pointed_at("el w: 90px h: 40px { $state { bg: #ffffff } }")?
+        assert lit.is_hovered(a)
+    }
+}
+
+test "R-DSL-03 both back ends lower every state block" {
+    let out: Vec<str> = []
+    for tag in TAGS {
+        if !has_state_blocks(tag.kind) { continue }
+        let kids = if tag.kind == .Split { "el el" } else { "" }
+        let plain = build_both(parse("${tag.name} w: 90px h: 40px { $kids }")?)
+        for state in ["hover", "pressed", "focused"] {
+            let with = build_both(parse("${tag.name} w: 90px h: 40px { $kids $state { bg: #123456 } }")?)
+            let missing = missing_from(with, plain)
+            if !missing.is_empty() { out.push("${tag.name} $state: $missing") }
+        }
+    }
+    assert std.text.join(out, "\n") == ""
+}
+
+test "R-DSL-03 both back ends lower every attribute and event of containers" {
+    assert uncovered([.El, .Row, .Col, .Stack])? == ""
+}
+
+test "R-DSL-03 both back ends lower every attribute and event of cards and text" {
+    assert uncovered([.Grid, .Card, .Text, .Button])? == ""
+}
+
+test "R-DSL-03 both back ends lower every attribute and event of controls" {
+    assert uncovered([.Input, .Slider, .Toggle, .Checkbox, .Radio, .Stepper, .CodeEditor, .Progress, .Select, .Tabs])? == ""
+}
+
+test "R-DSL-03 both back ends lower every attribute and event of panes and pictures" {
+    assert uncovered([.Scroll, .Split, .Modal, .Icon, .Image])? == ""
+}
+
+/// Attribute that takes a record of `kind`.
+priv fn attribute_taking(kind: ValueKind) -> str {
+    for a in ATTRS {
+        if a.value == kind { return a.name.clone() }
+    }
+    ""
+}
+
+test "R-DSL-03 both back ends lower every field of a record" {
+    let out: Vec<str> = []
+    for f in FIELDS {
+        let name = attribute_taking(f.of)
+        let first = if f.of == .Effect { "kind: fly, dx: 3" } else if f.of == .Motion { "dur: 0.6" } else { "" }
+        let context = context_for(name, .El)
+        let value = match f.name {
+            "kind" => "slide",
+            "dispersion" | "wrap" | "elevation" | "intensity" => "0.7",
+            "fade" => "false",
+            _ => sample_value(f.value),
+        }
+        let without = if first.is_empty() { "$context $name: ()" } else { "$context $name: ($first)" }
+        let with = if first.is_empty() {
+            "$context $name: (${f.name}: $value)"
+        } else if f.name == "kind" || (f.name == "dur" && f.of == .Motion) {
+            "$context $name: (${f.name}: $value)"
+        } else {
+            "$context $name: ($first, ${f.name}: $value)"
+        }
+        let missing = missing_from(build_both(document_with(TAGS[0], with)?), build_both(document_with(TAGS[0], without)?))
+        if !missing.is_empty() { out.push("$name.${f.name}: $missing") }
+    }
+    assert std.text.join(out, "\n") == ""
+}

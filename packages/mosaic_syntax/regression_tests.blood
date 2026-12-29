@@ -84,6 +84,24 @@ test "R-DSL-04 generated handlers keep the event name" {
     assert out.contains("event: \"layout\", handler: \"resized\"")
 }
 
+test "R-DSL-04 a handler is found by its element and event" {
+    let ui = mosaic_widgets.UiTree.new()
+    let view = mosaic_syntax.corpus_group_events.build_view_with_state(mut ui, mosaic_syntax.corpus_group_events.ViewState.new())
+    let kids = ui.children_of(view.root)
+    assert view.handler(kids[0], "click") == .Some("open")
+    assert view.handler(kids[0], "layout") == .Some("laid")
+    assert view.handler(kids[0], "secondary_click") == .Some("menu")
+    assert view.handler(kids[0], "change") is .None
+    // The first of several handlers wins, and all of them are listed in source order.
+    assert view.handler(kids[1], "click") == .Some("first")
+    assert [h.handler.clone() for h in view.handlers if h.id == kids[1]] == ["first", "second"]
+    // The arguments tell the iterations of a loop apart.
+    assert [h.args.clone() for h in view.handlers if h.handler == "pick"] == [["0"], ["1"], ["2"]]
+    // An element that reuses the slot of a removed one has none of its handlers.
+    let reused = mosaic_widgets.ElementId { index: kids[0].index, gen: kids[0].gen + 1 }
+    assert view.handler(reused, "click") is .None
+}
+
 // ---------------------------------------------------------------------------
 // R-DSL-05: the evaluator mounts what generated code mounts
 // ---------------------------------------------------------------------------
@@ -104,6 +122,29 @@ test "R-DSL-05 the evaluator mounts native controls" {
     let kids = ui.children_of(root)
     assert ui.text_input_str(kids[0]) == "hello"
     assert ui.slider_value(kids[1]) == 4.0
+}
+
+test "R-DSL-05 using a bound control changes its state" {
+    let doc = parse("$$state level = 2\n$$state on = false\ncol w: 200px { slider max: 10 value: $$level h: 20px toggle checked: $$on toggle checked: !$$on }")?
+    let ui = mosaic_widgets.UiTree.new()
+    let env = EvalEnv.new()
+    let view = eval_view(mut ui, doc, env)
+    let kids = ui.children_of(view.root)
+    // `!$$on` is not a state that a control could write to.
+    assert view.bound == [BoundControl { id: kids[0], state: "level" }, BoundControl { id: kids[1], state: "on" }]
+
+    ui.compute_layout(view.root, mosaic_core.Size.new(200.0, 200.0))
+    let at = ui.layout_rect(kids[0]).center()
+    let (_, events) = ui.dispatch_input(view.root, .PointerDown { pos: at, button: 1 }, mosaic_core.Size.new(200.0, 200.0))
+    let changed = [e.clone() for e in events if view.apply_event(e, mut env)]
+    assert changed.len() == 1
+    let level = if env.value("level") is .Some(.Float(v)) { v } else if env.value("level") is .Some(.Int(v)) { v.to_f32() } else { 0.0 }
+    assert level > 4.0 && level < 6.0
+    assert !view.apply_event(.ChangedBool { id: kids[2], value: false }, mut env)
+    assert env.value("on") is .None
+
+    let again = eval_view(mut ui, doc, env)
+    assert ui.slider_value(ui.children_of(again.root)[0]) == level
 }
 
 // ---------------------------------------------------------------------------
@@ -143,6 +184,21 @@ test "R-DSL-08 a range past 4096 renders every row" {
     let ui = mosaic_widgets.UiTree.new()
     let root = eval_into_ui(parse("col { for i in 0..4097 { text \"row $$i\" } }")?, EvalEnv.new(), mut ui)
     assert ui.children_of(root).len() == 4097
+}
+
+test "R-DSL-08 a view past the loop limit fails and says where" {
+    // Neither loop is too long by itself.
+    let doc = parse("col {\n    text \"kept\"\n    for i in 0..400 {\n        for j in 0..300 { text \"cell\" }\n    }\n}")?
+    let ui = mosaic_widgets.UiTree.new()
+    let view = eval_view(mut ui, doc, EvalEnv.new())
+    assert ui.children_of(view.root).is_empty()
+    assert view.handlers.is_empty()
+    assert view.diagnostics.len() == 1
+    assert (view.diagnostics[0].line, view.diagnostics[0].col) == (4u32, 9u32)
+    assert view.diagnostics[0].message.contains("100000")
+
+    let whole = eval_view(mut ui, parse("col { for i in 0..100000 { } }")?, EvalEnv.new())
+    assert whole.diagnostics.is_empty()
 }
 
 // ---------------------------------------------------------------------------
