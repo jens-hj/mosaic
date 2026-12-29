@@ -871,7 +871,7 @@ pub fn UiTree.code_editor_set_text(mut ui: UiTree, id: ElementId, text: str) {
         let buf = EditBuffer.from_str(text)
         buf.set_cursor(0, false)
         next.buffer = move buf
-        next.active_match = .None
+        next.set_active_match(.None)
         ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
         ui.dirty = true
     }
@@ -938,14 +938,15 @@ pub fn UiTree.code_editor_set_find(mut ui: UiTree, id: ElementId, query: str, ma
         next.find_query = query.clone()
         next.match_case = match_case
         if query.is_empty() {
-            next.active_match = .None
+            next.set_active_match(.None)
         } else {
-            next.active_match = find_next(
+            let found = find_next(
                 next.buffer.to_str(),
                 query,
                 next.buffer.cursor,
                 FindOptions { backwards: false, match_case },
             )
+            next.set_active_match(found)
         }
         ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
         ui.dirty = true
@@ -967,7 +968,7 @@ pub fn UiTree.code_editor_find_next(mut ui: UiTree, id: ElementId, backwards: bo
             FindOptions { backwards, match_case: next.match_case },
         )
         if hit is .Some((lo, hi)) {
-            next.active_match = .Some((lo, hi))
+            next.set_active_match(.Some((lo, hi)))
             next.buffer.anchor = lo
             next.buffer.cursor = hi
             next.ensure_cursor_visible(ui.layout_rect(id))
@@ -975,7 +976,7 @@ pub fn UiTree.code_editor_find_next(mut ui: UiTree, id: ElementId, backwards: bo
             ui.dirty = true
             return true
         }
-        next.active_match = .None
+        next.set_active_match(.None)
         ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
     }
     false
@@ -995,11 +996,10 @@ pub fn UiTree.code_editor_replace_current(mut ui: UiTree, id: ElementId, replace
     if ui.elements[idx].widget is .CodeEditor { state, theme } {
         let next = state.clone()
         let ok = next.replace_current(replacement)
-        if ok {
-            next.ensure_cursor_visible(ui.layout_rect(id))
-            ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-            ui.dirty = true
-        }
+        // Without a selected match this selects the next one, so keep the state either way.
+        next.ensure_cursor_visible(ui.layout_rect(id))
+        ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
+        ui.dirty = true
         return ok
     }
     false
@@ -2803,7 +2803,7 @@ pub fn UiTree.paint_widget(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mu
                     let (ml0, mc0) = state.buffer.line_col(m.0)
                     let (ml1, mc1) = state.buffer.line_col(m.1)
                     if ml1 < first_line || ml0 > last_line { continue }
-                    let is_act = state.active_match == .Some(m)
+                    let is_act = state.active_match() == .Some(m)
                     let hcol = if is_act { theme.find_current_bg } else { theme.find_match_bg }
                     let end_col = if ml1 == ml0 { mc1 } else { mc0 + 1 }
                     let mx = text_origin_x + mc0.to_f32() * cw

@@ -6,6 +6,35 @@ priv fn select(mut b: EditBuffer, lo: u64, hi: u64) {
     b.set_cursor(hi, true)
 }
 
+test "R-ED-01 replace never overwrites text at a stale match" {
+    let st = CodeEditorState.new("abcXYZ", CODE_LANG_PLAIN)
+    st.find_query = "XYZ"
+    st.set_active_match(.Some((3, 6)))
+    st.buffer.insert_str("new")
+    assert st.active_match() is .None
+    // The first call only selects the match, the second one replaces it.
+    assert !st.replace_current("T")
+    assert st.buffer.to_str() == "newabcXYZ" && st.buffer.selected_str() == "XYZ"
+    assert st.active_match() == .Some((6, 9))
+    assert st.replace_current("T")
+    assert st.buffer.to_str() == "newabcT"
+}
+
+test "R-ED-02 an empty replacement deletes the match" {
+    let st = CodeEditorState.new("cat bat", CODE_LANG_PLAIN)
+    st.find_query = "cat"
+    select(mut st.buffer, 0, 3)
+    assert st.replace_current("")
+    assert st.buffer.to_str() == " bat"
+
+    let all = CodeEditorState.new("a", CODE_LANG_PLAIN)
+    all.find_query = "a"
+    assert all.replace_all("") == 1
+    assert all.buffer.to_str() == ""
+    assert all.buffer.undo()
+    assert all.buffer.to_str() == "a"
+}
+
 test "R-ED-03 tabs replace a selection and keep pasted indentation" {
     let ui = UiTree.new()
     let vp = mosaic_core.Size.new(400.0, 200.0)
@@ -38,6 +67,17 @@ test "R-ED-05 backspace deletes whole graphemes" {
     let b = EditBuffer.from_str("a\u{200D}b")
     assert b.backspace()
     assert b.to_str() == "a\u{200D}"
+}
+
+test "R-ED-06 case-insensitive search folds beyond ASCII" {
+    assert find_matches("Ä", "ä", false) == [(0, 1)]
+    assert find_matches("ΣΑΣ σας", "σασ", false) == [(0, 3), (4, 7)]
+    assert find_matches("Ä", "ä", true).is_empty()
+    let st = CodeEditorState.new("Ärger", CODE_LANG_PLAIN)
+    st.find_query = "ä"
+    select(mut st.buffer, 0, 1)
+    assert st.replace_current("Ae")
+    assert st.buffer.to_str() == "Aerger"
 }
 
 /// Moves the caret and types one character, so nothing coalesces.
@@ -83,6 +123,12 @@ test "text without insertable characters deletes nothing" {
     // Only an explicit replacement with nothing deletes.
     assert b.replace_range(1, 3, "", INSERT_KEEP)
     assert b.to_str() == "kp" && b.cursor == 1 && !b.has_selection()
+
+    let st = CodeEditorState.new("cat", CODE_LANG_PLAIN)
+    st.find_query = "cat"
+    st.buffer.select_all()
+    assert !st.replace_current("\u{1}") && st.replace_all("\u{1}") == 0
+    assert st.buffer.to_str() == "cat"
 }
 
 test "retyping the selected text collapses the selection" {
@@ -252,4 +298,46 @@ test "word selection and vertical movement never split a grapheme" {
     c.set_cursor(1, false)
     c.move_down(false)
     assert c.cursor == 3
+}
+
+test "replace all is one step and leaves other text alone" {
+    let st = CodeEditorState.new("a\r\nA\r\nb", CODE_LANG_PLAIN)
+    st.find_query = "a"
+    assert st.replace_all("x\ty") == 2
+    assert st.buffer.to_str() == "x\ty\r\nx\ty\r\nb"
+    assert st.active_match() is .None && st.buffer.undo_len() == 1
+    assert st.buffer.undo()
+    assert st.buffer.to_str() == "a\r\nA\r\nb"
+}
+
+test "replace current walks through the matches" {
+    let ui = UiTree.new()
+    let ed = ui.mount_code_editor("one ONE two", CODE_LANG_PLAIN, CodeEditorTheme.dark(), mosaic_layout.Style.fixed(400.0, 200.0))
+    ui.compute_layout(ed, mosaic_core.Size.new(400.0, 200.0))
+    ui.code_editor_set_find(ed, "one", false)
+    // The mounted editor keeps the selection made by a call that replaces nothing.
+    assert !ui.code_editor_replace_current(ed, "1")
+    assert ui.code_editor_replace_current(ed, "1") && ui.code_editor_replace_current(ed, "1")
+    assert !ui.code_editor_replace_current(ed, "1")
+    assert ui.code_editor_text(ed) == "1 1 two"
+}
+
+test "editor lines show the composition at the caret and drop it when cancelled" {
+    let st = CodeEditorState.new("ab\ncd\n", CODE_LANG_PLAIN)
+    st.buffer.set_cursor(4, false)
+    st.buffer.set_preedit("に\nほ")
+    let line = st.display_line(1)
+    assert line.text == "cに ほd" && line.composition == .Some((1, 4)) && line.caret == .Some(4)
+    assert st.display_cursor() == (1, 4)
+    let other = st.display_line(0)
+    assert other.text == "ab" && other.composition is .None && other.caret is .None
+    let visible = st.buffer.composed_lines(1, 5)
+    assert visible.len() == 2 && visible[0].text == "cに ほd" && visible[1].text == ""
+    assert st.display_line(9).text == ""
+    assert st.buffer.to_str() == "ab\ncd\n"
+
+    st.buffer.clear_preedit()
+    let plain = st.display_line(1)
+    assert plain.text == "cd" && plain.composition is .None && plain.caret == .Some(1)
+    assert st.display_cursor() == (1, 1)
 }

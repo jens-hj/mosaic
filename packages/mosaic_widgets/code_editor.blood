@@ -149,7 +149,9 @@ pub struct CodeEditorState {
     pub dragging_sel: bool = false
     pub find_query: str = ""
     pub match_case: bool = false
-    pub active_match: Option<(u64, u64)> = .None
+    /// Range of the active find match and the buffer revision it was found at.
+    priv found: Option<(u64, u64)> = .None
+    priv found_revision: u64 = 0
 }
 
 pub fn CodeEditorState.new(initial: str, lang: u8) -> CodeEditorState {
@@ -160,6 +162,17 @@ pub fn CodeEditorState.new(initial: str, lang: u8) -> CodeEditorState {
         scroll: ScrollState {},
         lang,
     }
+}
+
+/// The active find match. Any change of the text drops it.
+pub fn CodeEditorState.active_match(st: CodeEditorState) -> Option<(u64, u64)> {
+    if st.found_revision == st.buffer.revision() { st.found } else { .None }
+}
+
+/// Makes `found` the active match of the current text.
+pub fn CodeEditorState.set_active_match(mut st: CodeEditorState, found: Option<(u64, u64)>) {
+    st.found = found
+    st.found_revision = st.buffer.revision()
 }
 
 priv fn ed_is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
@@ -555,8 +568,17 @@ priv fn str_to_scalars(s: str) -> Vec<u32> {
     out
 }
 
-priv fn fold_ascii_scalar(cp: u32) -> u32 {
-    if cp >= 65 && cp <= 90 { cp + 32 } else { cp }
+/// Simple case folding maps one scalar to one scalar, so match offsets stay valid.
+priv fn fold_scalar(cp: u32) -> u32 {
+    if std.text.Char.check(cp) is .Some(c) { std.text.fold_char(c) } else { cp }
+}
+
+priv fn search_scalars(text: Vec<u32>, match_case: bool) -> Vec<u32> {
+    let out = text.clone()
+    if !match_case {
+        for i in 0..out.len() { out[i] = fold_scalar(out[i]) }
+    }
+    out
 }
 
 /// Converts a 0-based char index in `text` to 1-based `(line, col)`.
@@ -599,33 +621,22 @@ pub fn char_at_line_col(text: str, line0: u64, col0: u64) -> u64 {
 }
 
 /// Returns all non-overlapping char-index `(start, end)` match ranges of `query` in `text`.
+/// Without `match_case`, both sides are case-folded.
 pub fn find_matches(text: str, query: str, match_case: bool) -> Vec<(u64, u64)> {
+    match_ranges(str_to_scalars(text), query, match_case)
+}
+
+priv fn match_ranges(text: Vec<u32>, query: str, match_case: bool) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
-    if query.is_empty() { return out }
-    let hay = str_to_scalars(text)
-    let ndl = str_to_scalars(query)
-    let hn = hay.len()
+    let ndl = search_scalars(str_to_scalars(query), match_case)
     let nn = ndl.len()
-    if nn == 0 || nn > hn { return out }
+    if nn == 0 || nn > text.len() { return out }
+    let hay = search_scalars(text, match_case)
     let i: u64 = 0
-    loop () {
-        if i + nn > hn { break }
-        let matched = for j in 0..nn {
-            let a = if match_case { hay[i + j] } else { fold_ascii_scalar(hay[i + j]) }
-            let b = if match_case { ndl[j] } else { fold_ascii_scalar(ndl[j]) }
-            if a != b {
-                break false
-            }
-        } else {
-            true
-        }
-        if matched {
-            out.push((i, i + nn))
-            i = i + nn
-        } else {
-            i = i + 1
-        }
-        continue()
+    while i + nn <= hay.len() {
+        let matched = for j in 0..nn { if hay[i + j] != ndl[j] { break false } } else { true }
+        if matched { out.push((i, i + nn)) }
+        i += if matched { nn } else { 1 }
     }
     out
 }
@@ -688,12 +699,10 @@ pub fn CodeEditorState.move_line_end(mut st: CodeEditorState, extend_selection: 
 pub fn CodeEditorState.insert_newline_with_indent(mut st: CodeEditorState) {
     let (line0, col0) = st.buffer.line_col(st.buffer.cursor)
     let line_start = st.buffer.index_from_line_col(line0, 0)
-    let full = st.buffer.to_str()
-    let chars = str_to_scalars(full)
     let indent = "\n"
-    let limit = std.num.min(line_start + col0, chars.len())
+    let limit = std.num.min(line_start + col0, st.buffer.len_chars())
     for i in line_start..limit {
-        let cp = chars[i]
+        let cp = st.buffer.chars[i]
         if cp == 32 || cp == 9 {
             std.text.push_scalar(mut indent, cp)
         } else {
@@ -703,78 +712,75 @@ pub fn CodeEditorState.insert_newline_with_indent(mut st: CodeEditorState) {
     st.buffer.insert_str(indent)
 }
 
-priv fn str_eq_case(a: str, b: str, match_case: bool) -> bool {
-    if match_case { return a == b }
-    let sa = str_to_scalars(a)
-    let sb = str_to_scalars(b)
-    if sa.len() != sb.len() { return false }
-    for i in 0..sa.len() {
-        if fold_ascii_scalar(sa[i]) != fold_ascii_scalar(sb[i]) {
-            return false
-        }
-    }
-    true
+/// Whether the selection is a match of the find query.
+priv fn selection_matches(st: CodeEditorState) -> bool {
+    let sel = str_to_scalars(st.buffer.selected_str())
+    search_scalars(sel, st.match_case) == search_scalars(str_to_scalars(st.find_query), st.match_case)
 }
 
-/// Replaces the currently selected / active find match with `replacement`, then advances to the next match.
+/// Selects the first match at or after `from`, wrapping around.
+priv fn select_match_from(mut st: CodeEditorState, from: u64) {
+    let options = FindOptions { backwards: false, match_case: st.match_case }
+    let found = find_next(st.buffer.to_str(), st.find_query, from, options)
+    st.set_active_match(found)
+    if found is .Some((lo, hi)) {
+        st.buffer.set_cursor(lo, false)
+        st.buffer.set_cursor(hi, true)
+    }
+}
+
+/// Replaces the selection with `replacement` when it matches the find query, and selects the next
+/// match. Otherwise it only selects the next match and returns `false`, so text the user has not
+/// seen highlighted is never replaced.
 pub fn CodeEditorState.replace_current(mut st: CodeEditorState, replacement: str) -> bool {
     if st.find_query.is_empty() { return false }
-    let sel = st.buffer.selected_str()
-    if !st.buffer.has_selection() || !str_eq_case(sel, st.find_query, st.match_case) {
-        let target: Option<(u64, u64)> = match st.active_match {
-            .Some(m) => .Some(m),
-            .None => find_next(
-                st.buffer.to_str(),
-                st.find_query,
-                st.buffer.cursor,
-                FindOptions { backwards: false, match_case: st.match_case },
-            ),
-        }
-        let .Some((lo, hi)) = target else { return false }
-        st.buffer.anchor = lo
-        st.buffer.cursor = hi
+    let (lo, hi) = st.buffer.selection_range()
+    if !selection_matches(st) {
+        select_match_from(mut st, hi)
+        return false
     }
-    let (lo, _) = st.buffer.selection_range()
-    st.buffer.insert_str(replacement)
-    let after = lo + str_to_scalars(replacement).len()
-    let next_m = find_next(
-        st.buffer.to_str(),
-        st.find_query,
-        after,
-        FindOptions { backwards: false, match_case: st.match_case },
-    )
-    st.active_match = next_m
-    if next_m is .Some((nlo, nhi)) {
-        st.buffer.anchor = nlo
-        st.buffer.cursor = nhi
-    }
+    let _ = st.buffer.replace_range(lo, hi, replacement, INSERT_KEEP)
+    // Still selected: nothing of the replacement can be inserted.
+    if st.buffer.has_selection() { return false }
+    st.buffer.seal_undo()
+    let after = st.buffer.cursor
+    select_match_from(mut st, after)
     true
 }
 
-/// Replaces all occurrences of `st.find_query` with `replacement` in one atomic undoable edit.
+/// Replaces all matches of the find query with `replacement` in one undo step. Returns how many.
 pub fn CodeEditorState.replace_all(mut st: CodeEditorState, replacement: str) -> u64 {
-    if st.find_query.is_empty() { return 0 }
-    let text = st.buffer.to_str()
-    let matches = find_matches(text, st.find_query, st.match_case)
+    let with = insertable_scalars(str_to_scalars(replacement), INSERT_KEEP)
+    if with.is_empty() && !replacement.is_empty() { return 0 }
+    let matches = match_ranges(st.buffer.chars, st.find_query, st.match_case)
     let count = matches.len()
     if count == 0 { return 0 }
-    let chars = str_to_scalars(text)
-    let out = ""
-    let pos: u64 = 0
-    for m in matches {
-        for i in pos..m.0 {
-            std.text.push_scalar(mut out, chars[i])
-        }
-        out.push(replacement)
-        pos = m.1
+    // Text between the matches is copied as it is. Passing it through the insert policy would
+    // rewrite line endings the user did not touch.
+    let start = matches[0].0
+    let out: Vec<u32> = []
+    let pos = start
+    for (lo, hi) in matches {
+        for i in pos..lo { out.push(st.buffer.chars[i]) }
+        out.append_copy(with)
+        pos = hi
     }
-    for i in pos..chars.len() {
-        std.text.push_scalar(mut out, chars[i])
-    }
-    st.buffer.select_all()
-    st.buffer.insert_str(out)
-    st.active_match = .None
+    let _ = replace_scalars(mut st.buffer, start, pos, move out)
+    st.buffer.seal_undo()
+    st.set_active_match(.None)
     count
+}
+
+/// Line `line0` as painted, with the IME composition inserted at the caret.
+pub fn CodeEditorState.display_line(st: CodeEditorState, line0: u64) -> ComposedText {
+    let lines = st.buffer.composed_lines(line0, 1)
+    lines.get_cloned(0) ?? ComposedText { text: "", composition: .None, caret: .None }
+}
+
+/// 0-based `(line, column)` where the caret is painted, behind any IME composition.
+pub fn CodeEditorState.display_cursor(st: CodeEditorState) -> (u64, u64) {
+    let (line, col) = st.buffer.line_col(st.buffer.cursor)
+    (line, col + composition_scalars(st.buffer).len())
 }
 
 /// Returns the longest line length in characters across the buffer.

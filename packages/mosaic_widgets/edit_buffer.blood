@@ -602,3 +602,56 @@ pub fn EditBuffer.display_str(b: EditBuffer, show_caret: bool) -> str {
     }
     out
 }
+
+/// Text as painted while the user composes with an IME.
+pub struct ComposedText {
+    pub text: str
+    /// Characters of `text` that belong to the composition, to underline.
+    pub composition: Option<(u64, u64)>
+    /// Caret position in `text`, `.None` when the caret is on another line.
+    pub caret: Option<u64>
+}
+
+/// Characters of the composition as painted. It stays on one line.
+priv fn composition_scalars(b: EditBuffer) -> Vec<u32> {
+    if b.preedit.is_empty() { return [] }
+    insertable_scalars(str_to_scalars(b.preedit), INSERT_SINGLE_LINE)
+}
+
+/// Characters `[lo, hi]` with the composition inserted at the caret.
+priv fn compose_range(b: EditBuffer, lo: u64, hi: u64, pre: Vec<u32>) -> ComposedText {
+    let chars = b.chars.view_of()
+    let cur = std.num.min(b.cursor, b.chars.len())
+    if cur < lo || cur > hi {
+        return ComposedText { text: scalars_to_str(chars, lo, hi), composition: .None, caret: .None }
+    }
+    let text = scalars_to_str(chars, lo, cur)
+    text.push(scalars_to_str(pre.view_of(), 0, pre.len()))
+    text.push(scalars_to_str(chars, cur, hi))
+    let at = cur - lo
+    let end = at + pre.len()
+    ComposedText { text: move text, composition: if pre.is_empty() { .None } else { .Some((at, end)) }, caret: .Some(end) }
+}
+
+/// The whole text with the composition inserted at the caret.
+pub fn EditBuffer.composed(b: EditBuffer) -> ComposedText {
+    compose_range(b, 0, b.chars.len(), composition_scalars(b))
+}
+
+/// Up to `count` lines from 0-based `first`, with the composition inserted at the caret. Reads the
+/// buffer once, so painting asks for all visible lines together.
+pub fn EditBuffer.composed_lines(b: EditBuffer, first: u64, count: u64) -> Vec<ComposedText> {
+    let out: Vec<ComposedText> = []
+    let pre = composition_scalars(b)
+    let line: u64 = 0
+    let start: u64 = 0
+    let n = b.chars.len()
+    for i in 0..=n {
+        if out.len() >= count { break }
+        if i < n && b.chars[i] != 10 { continue }
+        if line >= first { out.push(compose_range(b, start, i, pre)) }
+        line += 1
+        start = i + 1
+    }
+    out
+}
