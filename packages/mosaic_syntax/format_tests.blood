@@ -1,0 +1,414 @@
+/// Property and placement tests for the `.mosaic` formatter.
+namespace mosaic_syntax
+
+/// Deterministic source of random documents.
+@derive(Copy)
+priv struct DocGen {
+    seed: u64
+    /// Comments placed so far.
+    comments: u64 = 0
+}
+
+/// Uniform number below `n`.
+priv fn DocGen.below(mut g: DocGen, n: u64) -> u64 {
+    // xorshift64, which never leaves zero, so seeds start at 1.
+    g.seed = g.seed ^ (g.seed << 13)
+    g.seed = g.seed ^ (g.seed >> 7)
+    g.seed = g.seed ^ (g.seed << 17)
+    (g.seed >> 11) % n
+}
+
+priv fn DocGen.one_of(mut g: DocGen, choices: Vec<str>) -> str {
+    choices[g.below(choices.len())].clone()
+}
+
+priv fn DocGen.name(mut g: DocGen) -> str {
+    let stem = g.one_of(["alpha", "beta-x", "gamma_y", "delta9", "w", "bg", "font_size"])
+    let n = g.below(9)
+    "${stem}$n"
+}
+
+/// Any finite, non-negative f32, so every exponent and digit count comes up.
+priv fn DocGen.number(mut g: DocGen) -> f32 {
+    if g.below(3) == 0 { return g.below(2000).to_f32() / 8.0 }
+    let v = std.f32.from_bits(g.below(0x7f800000).to_u32())
+    if std.f32.is_finite(v) { v } else { 1.0 }
+}
+
+priv fn DocGen.text(mut g: DocGen) -> str {
+    let out = ""
+    for _ in 0..g.below(7) {
+        out.push(g.one_of(["a", " ", "\"", "\\", "\n", "\t", "é", "日本", "\\n", "$$count", "$${x}", "//", "{", "#"]))
+    }
+    out
+}
+
+priv fn DocGen.primary(mut g: DocGen, depth: u64) -> Expr {
+    let kinds: u64 = if depth == 0 { 6 } else { 8 }
+    match g.below(kinds) {
+        0 => {
+            let unit: Unit = match g.below(4) {
+                0 => .None,
+                1 => .Px,
+                2 => .Pct,
+                _ => .Fr,
+            }
+            .Num { value: g.number(), unit }
+        }
+        1 => .Str(g.text()),
+        2 => .Color((g.below(0x1000000)).to_u32(), g.below(256).to_u8()),
+        3 => .Bool(g.below(2) == 0),
+        4 => .Ident(g.name()),
+        5 => .StateRef(g.name()),
+        6 => {
+            let fields: Vec<RecordField> = []
+            for _ in 0..g.below(4) { fields.push(RecordField { name: g.name(), value: g.expr(depth - 1) }) }
+            .Record { fields: move fields }
+        }
+        _ => {
+            let items: Vec<Expr> = []
+            for _ in 0..g.below(4) { items.push(g.expr(depth - 1)) }
+            .List { items: move items }
+        }
+    }
+}
+
+/// An operand of `+` and `-`: a value, its negation, or its complement.
+priv fn DocGen.operand(mut g: DocGen, depth: u64) -> Expr {
+    match g.below(6) {
+        0 => .Not { inner: g.primary(depth) },
+        1 => match g.primary(depth) {
+            .Num { value, unit } => .Num { value: -value, unit },
+            other => .Binary { op: "-", left: .Num { value: 0.0, unit: .None }, right: other.clone() },
+        },
+        _ => g.primary(depth),
+    }
+}
+
+priv fn DocGen.sum(mut g: DocGen, depth: u64) -> Expr {
+    let out = g.operand(depth)
+    for _ in 0..g.below(3) {
+        let op = g.one_of(["+", "-"])
+        out = .Binary { op: move op, left: move out, right: g.operand(depth) }
+    }
+    out
+}
+
+priv fn DocGen.comparison(mut g: DocGen, depth: u64) -> Expr {
+    let left = g.sum(depth)
+    if g.below(4) != 0 { return left }
+    let op = g.one_of(["==", "!=", "<", "<=", ">", ">="])
+    .Binary { op: move op, left: move left, right: g.sum(depth) }
+}
+
+priv fn DocGen.expr(mut g: DocGen, depth: u64) -> Expr {
+    let out = g.comparison(depth)
+    if g.below(5) == 0 {
+        let op = g.one_of(["&&", "||"])
+        out = .Binary { op: move op, left: move out, right: g.comparison(depth) }
+    }
+    out
+}
+
+priv fn DocGen.comment(mut g: DocGen) -> str {
+    let n = g.comments
+    g.comments = n + 1
+    let body = g.one_of(["note", "\"quoted\"", "{ brace", "é", "$$state x = 1"])
+    "//@$n $body"
+}
+
+priv fn DocGen.lines(mut g: DocGen) -> Vec<str> {
+    let out: Vec<str> = []
+    if g.below(4) == 0 {
+        for _ in 0..(1 + g.below(2)) { out.push(g.comment()) }
+    }
+    out
+}
+
+priv fn DocGen.behind(mut g: DocGen) -> Option<str> {
+    if g.below(6) == 0 { .Some(g.comment()) } else { .None }
+}
+
+priv fn DocGen.line_notes(mut g: DocGen) -> Trivia {
+    Trivia { before: g.lines(), after: g.behind() }
+}
+
+/// Notes of a block. `has_slot` tells whether it holds a children placeholder.
+priv fn DocGen.block_notes(mut g: DocGen, has_slot: bool) -> Trivia {
+    let notes = Trivia { before: g.lines(), after: g.behind(), end: g.lines(), close: g.behind() }
+    if has_slot { notes.slot = g.lines() }
+    notes
+}
+
+priv fn holds_slot(nodes: Vec<Node>) -> bool {
+    for n in nodes {
+        if n is .ChildrenSlot { return true }
+    }
+    false
+}
+
+priv fn DocGen.attrs(mut g: DocGen, with_notes: bool) -> Vec<Attr> {
+    let out: Vec<Attr> = []
+    for _ in 0..g.below(4) {
+        out.push(Attr {
+            name: g.name(),
+            value: g.expr(2),
+            notes: if with_notes { g.line_notes() } else { Trivia {} },
+        })
+    }
+    out
+}
+
+priv fn DocGen.state_blocks(mut g: DocGen) -> Vec<StateStyleBlock> {
+    let out: Vec<StateStyleBlock> = []
+    for _ in 0..g.below(3) {
+        out.push(StateStyleBlock {
+            state_name: g.one_of(["hover", "pressed", "focused"]),
+            attrs: g.attrs(true),
+            notes: g.block_notes(false),
+        })
+    }
+    out
+}
+
+priv fn DocGen.nodes(mut g: DocGen, depth: u64) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for _ in 0..g.below(4) { out.push(g.node(depth)) }
+    out
+}
+
+priv fn DocGen.element(mut g: DocGen, depth: u64) -> Node {
+    let tag = g.one_of(["row", "text", "button", "Card", "slider", "el"])
+    let text_arg: Option<Expr> = match g.below(3) {
+        0 => .Some(.Str(g.text())),
+        1 => .Some(.StateRef(g.name())),
+        _ => .None,
+    }
+    let args: Vec<Expr> = []
+    let classes: Vec<str> = []
+    let handlers: Vec<EventHandler> = []
+    for _ in 0..g.below(3) { args.push(g.expr(1)) }
+    for _ in 0..g.below(3) { classes.push(g.one_of(["Panel", "facade", "Big-one"])) }
+    for _ in 0..g.below(3) {
+        let handler_args: Vec<Expr> = []
+        for _ in 0..g.below(3) { handler_args.push(g.expr(1)) }
+        handlers.push(EventHandler { event: g.name(), handler: g.name(), args: move handler_args })
+    }
+    let children: Vec<Node> = if depth == 0 { [] } else { g.nodes(depth - 1) }
+    let notes = g.block_notes(holds_slot(children))
+    .Element {
+        tag: move tag,
+        text_arg: move text_arg,
+        attrs: g.attrs(false),
+        handlers: move handlers,
+        state_blocks: g.state_blocks(),
+        children: move children,
+        args: move args,
+        classes: move classes,
+        notes: move notes,
+    }
+}
+
+priv fn DocGen.node(mut g: DocGen, depth: u64) -> Node {
+    if depth == 0 { return g.element(0) }
+    match g.below(8) {
+        0 => {
+            let then_nodes = g.nodes(depth - 1)
+            let else_nodes = g.nodes(depth - 1)
+            let notes = g.block_notes(holds_slot(then_nodes))
+            let else_notes = Trivia {}
+            if !else_nodes.is_empty() {
+                else_notes = g.block_notes(holds_slot(else_nodes))
+                g.comments = g.comments - else_notes.before.len()
+                else_notes.before = []
+                if notes.close is .Some(_) { g.comments = g.comments - 1 }
+                notes.close = .None
+            }
+            .If {
+                cond: g.expr(1),
+                then_nodes: move then_nodes,
+                else_nodes: move else_nodes,
+                notes: move notes,
+                else_notes: move else_notes,
+            }
+        }
+        1 => {
+            let body = g.nodes(depth - 1)
+            let notes = g.block_notes(holds_slot(body))
+            .ForRange {
+                var_name: g.name(),
+                start: .Num { value: g.below(9).to_f32(), unit: .None },
+                end: .StateRef(g.name()),
+                body: move body,
+                notes: move notes,
+            }
+        }
+        2 => {
+            let body = g.nodes(depth - 1)
+            let notes = g.block_notes(holds_slot(body))
+            .ForEach {
+                index_name: if g.below(2) == 0 { .Some(g.name()) } else { .None },
+                var_name: g.name(),
+                collection: .StateRef(g.name()),
+                body: move body,
+                notes: move notes,
+            }
+        }
+        3 => .ChildrenSlot,
+        _ => g.element(depth),
+    }
+}
+
+priv fn DocGen.document(mut g: DocGen) -> Document {
+    let doc = Document { states: [], components: [], roots: [] }
+    for _ in 0..(1 + g.below(3)) {
+        doc.states.push(StateDecl { name: g.name(), initial: g.expr(2), notes: g.line_notes() })
+    }
+    for _ in 0..g.below(3) { doc.derived.push(DerivedDecl { name: g.name(), expr: g.expr(2), notes: g.line_notes() }) }
+    for _ in 0..g.below(2) {
+        doc.schemes.push(SchemeDecl { name: g.name(), entries: g.attrs(true), notes: g.block_notes(false) })
+    }
+    for _ in 0..g.below(3) {
+        doc.styles.push(StyleDecl {
+            name: g.name(),
+            attrs: g.attrs(true),
+            state_blocks: g.state_blocks(),
+            notes: g.block_notes(false),
+        })
+    }
+    for _ in 0..g.below(3) {
+        let body = g.nodes(2)
+        let notes = g.block_notes(holds_slot(body))
+        let params: Vec<str> = [g.name() for _ in 0..g.below(3)]
+        doc.components.push(ComponentDecl { name: g.name(), params: move params, body: move body, notes: move notes })
+    }
+    doc.roots = g.nodes(3)
+    doc.notes = Trivia { before: g.lines(), end: g.lines() }
+    if holds_slot(doc.roots) { doc.notes.slot = g.lines() }
+    doc
+}
+
+test "R-DSL-01 formatting any document parses back to it and keeps its comments" {
+    let broken: Vec<str> = []
+    for seed in 1..301 {
+        let g = DocGen { seed: seed * 0x9e3779b97f4a }
+        let doc = g.document()
+        let once = format_document(doc)
+        let again = parse(once)?
+        if again != doc { broken.push("seed $seed changed") }
+        if format_document(again) != once { broken.push("seed $seed is not idempotent") }
+        if once.split("//@").len() - 1 != g.comments { broken.push("seed $seed lost a comment") }
+    }
+    let none: Vec<str> = []
+    assert broken == none
+}
+
+test "R-DSL-01 any finite number survives formatting" {
+    let g = DocGen { seed: 77 }
+    for _ in 0..20000 {
+        let v = g.number()
+        let s = format_num(v)
+        assert !s.contains("e")
+        assert std.num.parse_f32(s)? == v
+    }
+    assert format_num(1e-7) == "0.0000001"
+    assert format_num(1.5e-7) == "0.00000015"
+    assert format_num(-2.5e20) == "-250000000000000000000"
+    assert format_num(-0.0) == "0"
+    assert format_f32_blood(1e-7) == "0.0000001"
+    assert format_f32_blood(1e20) == "100000000000000000000.0"
+}
+
+test "comments stay with what they describe" {
+    let src = """
+// Counter example.
+// Second line.
+
+// How often.
+$$state count = 0 // starts empty
+@scheme Mocha {
+    // Base surface.
+    base: #1e1e2e, // dark
+    // no more
+}
+
+// The page.
+col gap: 4 { // stacked
+    // The headline
+    text "Hi" // shown first
+        // big
+        font_size: 20
+    hover { // lifted
+        bg: #ff0000 // red
+    }
+    if $$count { // some
+        text "Some"
+    } // or
+    else { // none
+        // nothing yet
+    }
+    // last
+} // page
+// The end.
+"""
+    let expected = """
+// Counter example.
+// Second line.
+
+// How often.
+$$state count = 0 // starts empty
+
+@scheme Mocha {
+    // Base surface.
+    base: #1e1e2e // dark
+    // no more
+}
+
+// The page.
+col gap: 4 { // stacked
+    hover { // lifted
+        bg: #ff0000 // red
+    }
+    // The headline
+    // shown first
+    // big
+    text "Hi" font_size: 20
+    if $$count { // some
+        text "Some"
+        // or
+    } else { // none
+        // nothing yet
+    }
+    // last
+} // page
+
+// The end.
+"""
+    let once = format_document(parse(src)?)
+    assert once == "${std.text.trim_start(expected)}\n"
+    assert format_document(parse(once)?) == once
+}
+
+test "spans and comments do not affect equality" {
+    let a = parse("row gap: 4 { text \"Hi\" }")?
+    let b = parse("// Moved down.\n\nrow\n    gap: 4 {\n  text \"Hi\" // hello\n}")?
+    assert a == b
+    assert a != parse("row gap: 5 { text \"Hi\" }")?
+}
+
+test "declarations, elements, attributes, and handlers know where they start" {
+    let doc = parse("$$state count = 0\ncol {\n    button \"é\" @click: inc bg: #ff0000\n}")?
+    assert doc.states[0].span.line == 1
+    assert doc.states[0].span.col == 8
+    let checked = false
+    if doc.roots[0] is .Element { children, .. } {
+        if children[0] is .Element { attrs, handlers, span, .. } {
+            assert span.line == 3
+            assert span.col == 5
+            assert handlers[0].span.col == 16
+            assert attrs[0].span.col == 28
+            checked = true
+        }
+    }
+    assert checked
+}

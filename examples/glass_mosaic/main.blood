@@ -12,6 +12,15 @@ priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
     0
 }
 
+/// Brings `view` from `prev` to `next`, in place unless the change needs other elements.
+priv fn refresh(mut ui: mosaic_widgets.UiTree, mut view: ViewBindings, prev: ViewState, next: ViewState) {
+    if patch_view(mut ui, view, prev, next) { return }
+    let snap = ui.capture_state(view.root)
+    ui.remove_element(view.root)
+    view = build_view_with_state(mut ui, next)
+    ui.restore_state(view.root, snap)
+}
+
 pub fn main() -> u8 needs { std.sys.Env } {
     provide {
         mosaic_platform.PlatformSys,
@@ -36,7 +45,7 @@ priv fn run_studio() -> u8 needs {
 
     let state = ViewState.new()
     let view = build_view_with_state(mut rt.ui, state)
-    let dirty = false
+    let shown = state
     let active = true
 
     loop () {
@@ -52,22 +61,23 @@ priv fn run_studio() -> u8 needs {
             for uev in rt.dispatch_ui_event(view.root, ev) {
                 match uev {
                     .Click(cid) => {
-                        if view.handlers.lookup(cid.index) is .Some(action) && action == "pulse" {
+                        if view.handler(cid, "click") == .Some("pulse") {
                             state.pulses = state.pulses + 1
-                            dirty = true
                         }
                     }
                     .ChangedF32 { id, value } => {
-                        if view.handlers.lookup(id.index) is .Some(action) {
-                            if action == "set_bezel" { state.bezel = value; dirty = true }
-                            else if action == "set_thickness" { state.thickness = value; dirty = true }
-                            else if action == "set_blur" { state.blur = value; dirty = true }
+                        if view.handler(id, "change") is .Some(action) {
+                            match action {
+                                "set_bezel" => { state.bezel = value }
+                                "set_thickness" => { state.thickness = value }
+                                "set_blur" => { state.blur = value }
+                                _ => {}
+                            }
                         }
                     }
                     .ChangedBool { id, value } => {
-                        if view.handlers.lookup(id.index) is .Some(action) && action == "set_focus" {
+                        if view.handler(id, "change") == .Some("set_focus") {
                             state.focus_mode = value
-                            dirty = true
                         }
                     }
                     _ => {}
@@ -78,10 +88,9 @@ priv fn run_studio() -> u8 needs {
         }
         if !rt.running { break }
 
-        if dirty {
-            dirty = false
-            rt.ui.remove_element(view.root)
-            view = build_view_with_state(mut rt.ui, state)
+        if state != shown {
+            refresh(mut rt.ui, mut view, shown, state)
+            shown = state
         }
 
         let (_, rt_anim) = rt.tick_frame()

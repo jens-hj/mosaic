@@ -1,0 +1,215 @@
+/// Regressions for the audit's DSL findings (R-DSL-01 to R-DSL-09).
+namespace mosaic_syntax
+
+/// Messages of every diagnostic for `src`.
+priv fn lint_messages(src: str) -> Vec<str> fails { ParseError } {
+    let doc = parse(src)?
+    [d.message.clone() for d in validate_document(doc)]
+}
+
+/// Number of times `needle` occurs in `text`.
+priv fn occurrences(text: str, needle: str) -> u64 {
+    text.split(needle).len() - 1
+}
+
+// ---------------------------------------------------------------------------
+// R-DSL-01: formatting keeps strings, numbers, and comments
+// ---------------------------------------------------------------------------
+
+test "R-DSL-01 formatting keeps escapes inside strings" {
+    let doc = parse("text \"he said \\\"hi\\\" \\\\ then\\n\\tleft\"")?
+    let once = format_document(doc)
+    assert once.contains("\"he said \\\"hi\\\" \\\\ then\\n\\tleft\"")
+    assert parse(once)? == doc
+}
+
+test "R-DSL-01 formatting keeps every digit of a number" {
+    let doc = parse("el w: 12.345678px h: 0.0000001 margin: 16777216")?
+    let once = format_document(doc)
+    assert once.contains("w: 12.345678px")
+    assert once.contains("h: 0.0000001")
+    assert parse(once)? == doc
+    assert codegen_blood(doc, "precise").contains(".Px(12.345678)")
+}
+
+test "R-DSL-01 formatting keeps comments" {
+    let src = "// Title card.\ntext \"Hello\" // greeting\n// The end.\n"
+    let once = format_document(parse(src)?)
+    assert once.contains("// Title card.")
+    assert once.contains("// greeting")
+    assert once.contains("// The end.")
+}
+
+test "R-DSL-01 an escaped multi-byte character stays whole" {
+    let doc = parse("text \"caf\\é\"")?
+    assert doc == parse("text \"café\"")?
+}
+
+// ---------------------------------------------------------------------------
+// R-DSL-03: every accepted attribute is lowered
+// ---------------------------------------------------------------------------
+
+const WRAPPED_ROW: str = "row wrap: true row_gap: 9 col_gap: 8 aspect_ratio: 2 z: 8 { image src: \"foo.png\" }"
+
+test "R-DSL-03 codegen lowers flex wrap, split gaps, aspect ratio, z, and images" {
+    let out = codegen_blood(parse(WRAPPED_ROW)?, "wrapped")
+    assert out.contains("wrap: true")
+    assert out.contains("row_gap: .Some(9.0)")
+    assert out.contains("col_gap: .Some(8.0)")
+    assert out.contains("aspect_ratio: .Some(2.0)")
+    assert out.contains("z_index: 8")
+    assert out.contains("ui.mount_image(")
+    assert !out.contains("TextOptions")
+}
+
+test "R-DSL-03 the evaluator mounts an image" {
+    let ui = mosaic_widgets.UiTree.new()
+    let root = eval_into_ui(parse(WRAPPED_ROW)?, EvalEnv.new(), mut ui)
+    let kids = ui.children_of(root)
+    assert kids.len() == 1
+    let label = match ui.element_info(kids[0]) {
+        .Some(info) => info.kind_label.clone(),
+        .None => "",
+    }
+    assert label == "Image"
+}
+
+// ---------------------------------------------------------------------------
+// R-DSL-04: handlers for different events on one element
+// ---------------------------------------------------------------------------
+
+test "R-DSL-04 generated handlers keep the event name" {
+    let out = codegen_blood(parse("button \"go\" @click: run @layout: resized")?, "handled")
+    assert out.contains("event: \"click\", handler: \"run\"")
+    assert out.contains("event: \"layout\", handler: \"resized\"")
+}
+
+test "R-DSL-04 a handler is found by its element and event" {
+    let ui = mosaic_widgets.UiTree.new()
+    let view = mosaic_syntax.corpus_group_events.build_view_with_state(mut ui, mosaic_syntax.corpus_group_events.ViewState.new())
+    let kids = ui.children_of(view.root)
+    assert view.handler(kids[0], "click") == .Some("open")
+    assert view.handler(kids[0], "layout") == .Some("laid")
+    assert view.handler(kids[0], "secondary_click") == .Some("menu")
+    assert view.handler(kids[0], "change") is .None
+    // The first of several handlers wins, and all of them are listed in source order.
+    assert view.handler(kids[1], "click") == .Some("first")
+    assert [h.handler.clone() for h in view.handlers if h.id == kids[1]] == ["first", "second"]
+    // The arguments tell the iterations of a loop apart.
+    assert [h.args.clone() for h in view.handlers if h.handler == "pick"] == [["0"], ["1"], ["2"]]
+    // An element that reuses the slot of a removed one has none of its handlers.
+    let reused = mosaic_widgets.ElementId { index: kids[0].index, gen: kids[0].gen + 1 }
+    assert view.handler(reused, "click") is .None
+}
+
+// ---------------------------------------------------------------------------
+// R-DSL-05: the evaluator mounts what generated code mounts
+// ---------------------------------------------------------------------------
+
+test "R-DSL-05 the evaluator sets keys and disables controls" {
+    let doc = parse("button \"Go\" key: \"test-key\" disabled: true w: 120px h: 40px")?
+    let ui = mosaic_widgets.UiTree.new()
+    let root = eval_into_ui(doc, EvalEnv.new(), mut ui)
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+    assert ui.key_of(root) == "test-key"
+    assert ui.hit_test(root, mosaic_core.Point.new(10.0, 10.0)) is .None
+}
+
+test "R-DSL-05 the evaluator mounts native controls" {
+    let doc = parse("col { input \"hello\" w: 200px h: 40px slider min: 0 max: 10 value: 4 }")?
+    let ui = mosaic_widgets.UiTree.new()
+    let root = eval_into_ui(doc, EvalEnv.new(), mut ui)
+    let kids = ui.children_of(root)
+    assert ui.text_input_str(kids[0]) == "hello"
+    assert ui.slider_value(kids[1]) == 4.0
+}
+
+test "R-DSL-05 using a bound control changes its state" {
+    let doc = parse("$$state level = 2\n$$state on = false\ncol w: 200px { slider max: 10 value: $$level h: 20px toggle checked: $$on toggle checked: !$$on }")?
+    let ui = mosaic_widgets.UiTree.new()
+    let env = EvalEnv.new()
+    let view = eval_view(mut ui, doc, env)
+    let kids = ui.children_of(view.root)
+    // `!$$on` is not a state that a control could write to.
+    assert view.bound == [BoundControl { id: kids[0], state: "level" }, BoundControl { id: kids[1], state: "on" }]
+
+    ui.compute_layout(view.root, mosaic_core.Size.new(200.0, 200.0))
+    let at = ui.layout_rect(kids[0]).center()
+    let (_, events) = ui.dispatch_input(view.root, .PointerDown { pos: at, button: 1 }, mosaic_core.Size.new(200.0, 200.0))
+    let changed = [e.clone() for e in events if view.apply_event(e, mut env)]
+    assert changed.len() == 1
+    let level = if env.value("level") is .Some(.Float(v)) { v } else if env.value("level") is .Some(.Int(v)) { v.to_f32() } else { 0.0 }
+    assert level > 4.0 && level < 6.0
+    assert !view.apply_event(.ChangedBool { id: kids[2], value: false }, mut env)
+    assert env.value("on") is .None
+
+    let again = eval_view(mut ui, doc, env)
+    assert ui.slider_value(ui.children_of(again.root)[0]) == level
+}
+
+// ---------------------------------------------------------------------------
+// R-DSL-06: extras on a component without a single root
+// ---------------------------------------------------------------------------
+
+test "R-DSL-06 extras on a multi-root component are an error" {
+    let messages = lint_messages("@component Pair() { text \"A\" text \"B\" }\ncol { Pair bg: #ff0000 @click: run }")?
+    assert messages.len() == 1
+    assert messages[0].contains("Pair")
+    assert messages[0].contains("col")
+}
+
+// ---------------------------------------------------------------------------
+// R-DSL-07: no patch behind a rebuild on the same state
+// ---------------------------------------------------------------------------
+
+test "R-DSL-07 no generated patch is unreachable" {
+    let src = "$$state blur = 8.5\n$$state count = 0\ncol { card blur: $$blur { text \"Blur $$blur\" } slider value: $$blur text \"Count $$count\" }"
+    let out = codegen_blood(parse(src)?, "patched")
+    assert !out.contains("if prev.blur != next.blur { return false }")
+    assert out.contains("ui.set_visual(id, ")
+    assert out.contains("ui.set_slider_value(id, next.blur)")
+    assert out.contains("ui.set_text(id, \"Count $${next.count}\")")
+
+    // A rebuild on `n` leaves nothing to patch on `n` alone.
+    let forced = codegen_blood(parse("$$state n = 1\ncol { el w: $$n text \"N $$n\" for i in 0..$$n { text \"Row\" } }")?, "forced")
+    assert forced.contains("return false")
+    assert occurrences(forced, "if prev.n != next.n {\n") == 0
+}
+
+// ---------------------------------------------------------------------------
+// R-DSL-08: long loops
+// ---------------------------------------------------------------------------
+
+test "R-DSL-08 a range past 4096 renders every row" {
+    let ui = mosaic_widgets.UiTree.new()
+    let root = eval_into_ui(parse("col { for i in 0..4097 { text \"row $$i\" } }")?, EvalEnv.new(), mut ui)
+    assert ui.children_of(root).len() == 4097
+}
+
+test "R-DSL-08 a view past the loop limit fails and says where" {
+    // Neither loop is too long by itself.
+    let doc = parse("col {\n    text \"kept\"\n    for i in 0..400 {\n        for j in 0..300 { text \"cell\" }\n    }\n}")?
+    let ui = mosaic_widgets.UiTree.new()
+    let view = eval_view(mut ui, doc, EvalEnv.new())
+    assert ui.children_of(view.root).is_empty()
+    assert view.handlers.is_empty()
+    assert view.diagnostics.len() == 1
+    assert (view.diagnostics[0].line, view.diagnostics[0].col) == (4u32, 9u32)
+    assert view.diagnostics[0].message.contains("100000")
+
+    let whole = eval_view(mut ui, parse("col { for i in 0..100000 { } }")?, EvalEnv.new())
+    assert whole.diagnostics.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// R-DSL-09: diagnostics point at what causes them
+// ---------------------------------------------------------------------------
+
+test "R-DSL-09 a label holding the misspelled word does not steal the diagnostic" {
+    let doc = parse("col {\n    text \"buton widht\"\n    buton \"hello\" widht: 120px\n}")?
+    let diags = validate_document(doc)
+    assert [(d.line, d.col) for d in diags] == [(3u32, 5u32), (3u32, 19u32)]
+    let found = [d.suggestion.clone() ?? "" for d in diags]
+    assert found.contains("button")
+    assert found.contains("width")
+}

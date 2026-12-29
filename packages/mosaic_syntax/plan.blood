@@ -1,0 +1,1146 @@
+/// What a lowered document builds, with every default filled in and every attribute resolved to a
+/// field, an argument, or a call. The code generator prints a plan and the live evaluator runs it,
+/// so neither decides what an attribute means.
+namespace mosaic_syntax
+
+/// Horizontal and vertical inset.
+@derive(Eq)
+priv struct Inset {
+    x: Expr
+    y: Expr
+}
+
+/// Main-axis share of a child of a split.
+@derive(Eq)
+priv struct Share {
+    horizontal: bool
+    ratio: Expr
+    /// Whether this is the second child, which gets what the first leaves.
+    rest: bool
+}
+
+@derive(Eq)
+priv struct StylePlan {
+    direction: Option<mosaic_layout.Direction> = .None
+    width: Option<Expr> = .None
+    height: Option<Expr> = .None
+    share: Option<Share> = .None
+    min_width: Option<Expr> = .None
+    min_height: Option<Expr> = .None
+    max_width: Option<Expr> = .None
+    max_height: Option<Expr> = .None
+    margin: Option<Expr> = .None
+    padding: Option<Inset> = .None
+    gap: Option<Expr> = .None
+    row_gap: Option<Expr> = .None
+    col_gap: Option<Expr> = .None
+    align: Option<Expr> = .None
+    align_self: Option<Expr> = .None
+    justify: Option<Expr> = .None
+    place: Option<Expr> = .None
+    wrap: Option<Expr> = .None
+    z_index: Option<Expr> = .None
+    shrink: Option<Expr> = .None
+    aspect_ratio: Option<Expr> = .None
+    translate: Option<Inset> = .None
+    inset_x: Option<Expr> = .None
+    inset_y: Option<Expr> = .None
+    inset_right: Option<Expr> = .None
+    inset_bottom: Option<Expr> = .None
+    grid_cols: Option<Expr> = .None
+    grid_rows: Option<Expr> = .None
+}
+
+@derive(Eq)
+priv enum FillPlan {
+    Solid(Expr)
+    Gradient { from: Expr, to: Expr, angle: Expr }
+}
+
+@derive(Eq)
+priv struct StrokePlan {
+    color: Expr
+    width: Expr
+    /// Edges as in `mosaic_render.Stroke.edge_mask`.
+    edges: u32
+}
+
+@derive(Eq)
+priv struct ShadowPlan {
+    /// Condition the shadow depends on.
+    when: Option<Expr> = .None
+    color: Expr
+    x: Expr
+    y: Expr
+    blur: Expr
+    spread: Expr
+}
+
+@derive(Eq)
+priv struct RefractionPlan {
+    profile: Expr
+    bezel: Expr
+    thickness: Expr
+    index: Expr
+    dispersion: Expr
+}
+
+@derive(Eq)
+priv struct DisplacementPlan {
+    push: Expr
+    amplitude: Expr
+    width: Expr
+    power: Expr
+}
+
+@derive(Eq)
+priv struct LightPlan {
+    angle: Expr
+    elevation: Expr
+    color: Expr
+    intensity: Expr
+    wrap: Expr
+}
+
+/// Liquid Glass backdrop. Its tint is the element's `bg` and its border the first `stroke`.
+@derive(Eq)
+priv struct GlassPlan {
+    blur: Expr
+    gloss: Expr
+    scale: Option<Expr>
+    sample: Option<Expr>
+    refraction: Option<RefractionPlan>
+    displacement: Option<DisplacementPlan>
+    light: LightPlan
+    tint: Option<Expr>
+    border: Option<StrokePlan>
+}
+
+/// Text insets in the order of `mosaic_core.Edges.new`.
+@derive(Eq)
+priv enum TextPad {
+    None
+    Inset(Inset)
+    Edges { top: f32, right: f32, bottom: f32, left: f32 }
+}
+
+@derive(Eq)
+priv struct IconPlan {
+    svg: Expr
+    ink: Expr
+}
+
+@derive(Eq)
+priv struct VisualPlan {
+    fill: Option<FillPlan> = .None
+    hover: Option<Expr> = .None
+    press: Option<Expr> = .None
+    focus: Option<Expr> = .None
+    radius: Option<Expr> = .None
+    rotation: Option<Expr> = .None
+    opacity: Option<Expr> = .None
+    clip: Option<Expr> = .None
+    strokes: Vec<StrokePlan> = []
+    shadow: Option<ShadowPlan> = .None
+    glass: Option<GlassPlan> = .None
+    text_pad: TextPad = .None
+    icon: Option<IconPlan> = .None
+}
+
+@derive(Eq)
+priv struct FontPlan {
+    family: Option<Expr> = .None
+    size: Option<Expr> = .None
+    weight: Option<Expr> = .None
+    italic: Option<Expr> = .None
+    color: Option<Expr> = .None
+}
+
+@derive(Eq)
+priv struct A11yPlan {
+    role: Expr
+    name: Expr
+}
+
+/// Call on an element after it is mounted, in the order both back ends make them.
+@derive(Eq)
+priv enum Step {
+    /// `ElementPlan.visual`, for elements whose mount function brings a visual of its own.
+    Visual
+    Font(FontPlan)
+    TextOptions { wrap: Option<Expr>, ellipsis: Option<Expr> }
+    Content(Expr)
+    Key(Expr)
+    /// Key of an element that keeps state across rebuilds and was given none. Its loop counters
+    /// follow.
+    AutoKey(str)
+    Slot(Expr)
+    Disabled(Expr)
+    Tooltip(Expr)
+    Cursor(Expr)
+    Accessibility(A11yPlan)
+    Transition(TransitionSpec)
+    Effect(FxSpec)
+    Overlay(Expr)
+    Draggable(Expr)
+    Resizable(Expr)
+    /// For an element that would let the pointer through, but whose handlers, `hover` or `pressed`
+    /// block, tooltip, or cursor need it.
+    HitTestable
+}
+
+/// Mount function of an element with its arguments.
+@derive(Eq)
+priv enum WidgetPlan {
+    Element
+    Input { text: Expr, placeholder: Expr, multiline: bool, bg: Expr, border: Expr, accent: Expr, ink: Expr, muted: Expr }
+    Slider { min: Expr, max: Expr, step: Expr, value: Expr, accent: Expr, track: Expr, thumb: Expr }
+    Toggle { on: Expr, accent: Expr, track_off: Expr, knob: Expr, border: Expr }
+    Checkbox { on: Expr, accent: Expr, border: Expr }
+    Radio { group: Expr, index: Expr, on: Expr, accent: Expr, border: Expr }
+    Stepper { min: Expr, max: Expr, step: Expr, value: Expr, bg: Expr, border: Expr, accent: Expr, ink: Expr }
+    CodeEditor { text: Expr }
+    Progress { value: Expr, track: Expr, accent: Expr }
+    Select { options: Expr, selected: Expr, bg: Expr, border: Expr, accent: Expr, ink: Expr }
+    Tabs { options: Expr, selected: Expr, accent: Expr, bg: Expr, ink: Expr, muted: Expr }
+    Scroll { horizontal: bool, thumb: Expr }
+    Split { horizontal: bool, ratio: Expr, thumb: Expr }
+    Modal { scrim: Expr, open: Expr }
+    /// `size` when nothing else about the element is set.
+    Icon { size: Option<Expr> }
+    Image { src: Expr }
+}
+
+@derive(Eq)
+priv struct ElementPlan {
+    kind: TagKind
+    style: StylePlan
+    visual: VisualPlan
+    widget: WidgetPlan
+    steps: Vec<Step>
+    handlers: Vec<EventHandler>
+    /// Whether a generic element reacts like a button.
+    interactive: bool
+}
+
+/// Node of a planned view. `id` numbers elements in source order, so both back ends name an element
+/// alike.
+priv enum PlanNode {
+    Element { id: u64, plan: ElementPlan, children: Vec<PlanNode> }
+    /// Call of a component that is built by a function of its own.
+    Call { id: u64, name: str }
+    If { cond: Expr, then_nodes: Vec<PlanNode>, else_nodes: Vec<PlanNode> }
+    ForRange { var_name: str, start: Expr, end: Expr, body: Vec<PlanNode>, span: SrcSpan }
+    ForEach {
+        index_name: Option<str>
+        var_name: str
+        collection: Expr
+        body: Vec<PlanNode>
+        span: SrcSpan
+        /// Number of the first element inside.
+        first_id: u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Defaults
+// ---------------------------------------------------------------------------
+
+priv fn num(value: f32) -> Expr { .Num { value, unit: .None } }
+
+priv fn hex(rgb: u32) -> Expr { .Color(rgb, 255) }
+
+priv fn white(alpha: u8) -> Expr { .Color(0xffffff, alpha) }
+
+priv fn word(name: str) -> Expr { .Ident(name.clone()) }
+
+/// Width and height of an element that sets neither.
+priv fn default_size(kind: TagKind) -> (Expr, Expr) {
+    match kind {
+        .Text | .Button => (word("auto"), word("auto")),
+        .Row | .Card => (word("fill"), word("auto")),
+        .El | .Col | .Stack | .Grid | .CodeEditor | .Scroll | .Split | .Modal | .Image => (word("fill"), word("fill")),
+        .Slider => (word("fill"), num(24.0)),
+        .Toggle => (num(48.0), num(26.0)),
+        .Checkbox => (num(22.0), num(22.0)),
+        .Radio => (num(20.0), num(20.0)),
+        .Stepper => (num(104.0), num(30.0)),
+        .Progress => (word("fill"), num(8.0)),
+        .Input | .Select | .Tabs => (word("fill"), num(36.0)),
+        .Icon => (num(16.0), num(16.0)),
+    }
+}
+
+/// Role and name an element has unless its attributes say otherwise. The name is `.None` for
+/// elements that are named by the text they show.
+priv fn default_a11y(kind: TagKind, interactive: bool) -> (str, Option<str>) {
+    match kind {
+        .El | .Row | .Col | .Stack | .Grid | .Card | .Text | .Button => (if interactive { "button" } else { "group" }, .None),
+        .Input => ("input", .None),
+        .Slider => ("slider", .Some("Slider")),
+        .Toggle => ("switch", .Some("Toggle")),
+        .Checkbox => ("checkbox", .Some("Checkbox")),
+        .Radio => ("radio", .Some("Radio")),
+        .Stepper => ("slider", .Some("Stepper")),
+        .CodeEditor => ("input", .Some("Code Editor")),
+        .Progress | .Scroll | .Split => ("group", .Some("")),
+        .Select => ("button", .Some("Select")),
+        .Tabs => ("tab", .Some("Tabs")),
+        .Modal => ("dialog", .Some("Modal")),
+        .Icon | .Image => ("image", .Some("")),
+    }
+}
+
+/// Prefix of the key given to an element whose state a rebuild must not lose.
+priv fn auto_key_prefix(kind: TagKind) -> str {
+    match kind {
+        .Input => "input",
+        .CodeEditor => "code_editor",
+        .Scroll => "scroll",
+        .El | .Row | .Col | .Stack | .Grid | .Card | .Text | .Button | .Slider | .Toggle | .Checkbox
+        | .Radio | .Stepper | .Progress | .Select | .Tabs | .Split | .Modal | .Icon | .Image => "",
+    }
+}
+
+/// Whether the pointer passes through `kind` unless something asks for it.
+priv fn ignores_pointer(kind: TagKind) -> bool {
+    match kind {
+        .El | .Row | .Col | .Stack | .Grid | .Card | .Text | .Progress | .Icon | .Image => true,
+        .Button | .Input | .Slider | .Toggle | .Checkbox | .Radio | .Stepper | .CodeEditor | .Select | .Tabs
+        | .Scroll | .Split | .Modal => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Attributes
+// ---------------------------------------------------------------------------
+
+/// Padding attributes before they are combined.
+priv struct PadAttrs {
+    all: Option<Expr> = .None
+    x: Option<Expr> = .None
+    y: Option<Expr> = .None
+}
+
+/// Paint attributes before they are combined.
+priv struct PaintAttrs {
+    fill: Option<Expr> = .None
+    from: Option<Expr> = .None
+    to: Option<Expr> = .None
+    angle: Option<Expr> = .None
+    strokes: Vec<StrokePlan> = []
+    borders: Vec<StrokePlan> = []
+    blur: Option<Expr> = .None
+    refract: Option<Expr> = .None
+    displace: Option<Expr> = .None
+    gloss: Option<Expr> = .None
+    sample: Option<Expr> = .None
+    light: Option<Expr> = .None
+    scale: Option<Expr> = .None
+}
+
+/// Arguments of a `mount_*` function that were given.
+priv struct WidgetArgs {
+    content: Option<Expr> = .None
+    min: Option<Expr> = .None
+    max: Option<Expr> = .None
+    step: Option<Expr> = .None
+    value: Option<Expr> = .None
+    checked: Option<Expr> = .None
+    placeholder: Option<Expr> = .None
+    multiline: Option<Expr> = .None
+    options: Option<Expr> = .None
+    selected: Option<Expr> = .None
+    group: Option<Expr> = .None
+    index: Option<Expr> = .None
+    axis: Option<Expr> = .None
+    open: Option<Expr> = .None
+    svg: Option<Expr> = .None
+    src: Option<Expr> = .None
+    size: Option<Expr> = .None
+    bg: Option<Expr> = .None
+    ink: Option<Expr> = .None
+    muted: Option<Expr> = .None
+    accent: Option<Expr> = .None
+    border: Option<Expr> = .None
+    track: Option<Expr> = .None
+    track_off: Option<Expr> = .None
+    thumb: Option<Expr> = .None
+    knob: Option<Expr> = .None
+}
+
+/// Text attributes before they become steps.
+priv struct TextAttrs {
+    content: Option<Expr> = .None
+    font: FontPlan = FontPlan {}
+    wrap: Option<Expr> = .None
+    ellipsis: Option<Expr> = .None
+}
+
+/// Attributes that are calls on the mounted element.
+priv struct CallAttrs {
+    key: Option<Expr> = .None
+    slot: Option<Expr> = .None
+    disabled: Option<Expr> = .None
+    tooltip: Option<Expr> = .None
+    cursor: Option<Expr> = .None
+    role: Option<Expr> = .None
+    name: Option<Expr> = .None
+    transition: Option<TransitionSpec> = .None
+    cascade: Option<Expr> = .None
+    fx: Option<FxSpec> = .None
+    overlay: Option<Expr> = .None
+    drag: Option<Expr> = .None
+    resize: Option<Expr> = .None
+}
+
+/// Everything an element's attributes set, sorted by what they lower to.
+priv struct Picked {
+    style: StylePlan = StylePlan {}
+    pad: PadAttrs = PadAttrs {}
+    visual: VisualPlan = VisualPlan {}
+    paint: PaintAttrs = PaintAttrs {}
+    text: TextAttrs = TextAttrs {}
+    args: WidgetArgs = WidgetArgs {}
+    calls: CallAttrs = CallAttrs {}
+    /// Whether any style or visual field was given.
+    styled: bool = false
+}
+
+/// Field of a record value, or `fallback`.
+priv fn field_or(e: Expr, name: str, alias: str, fallback: Expr) -> Expr {
+    record_field(e, name, alias) ?? fallback.clone()
+}
+
+priv fn stroke_plan(e: Expr, edges: u32) -> StrokePlan {
+    let color = if e is .Record { .. } { white(64) } else { e.clone() }
+    StrokePlan {
+        color: field_or(e, "color", "", color),
+        width: field_or(e, "width", "", num(1.0)),
+        edges,
+    }
+}
+
+priv fn shadow_plan(e: Expr) -> Option<ShadowPlan> {
+    if e == .Bool(false) { return .None }
+    let constant = e is .Record { .. } || e == .Bool(true)
+    .Some(ShadowPlan {
+        when: if constant { .None } else { .Some(e.clone()) },
+        color: field_or(e, "color", "", .Color(0x000000, 89)),
+        x: field_or(e, "x", "", num(0.0)),
+        y: field_or(e, "y", "", num(10.0)),
+        blur: field_or(e, "blur", "", num(22.0)),
+        spread: field_or(e, "spread", "", num(0.0)),
+    })
+}
+
+priv fn Picked.take_style(mut p: Picked, op: StyleOp, value: Expr) {
+    let v: Option<Expr> = .Some(value.clone())
+    match op {
+        .Width => { p.style.width = v }
+        .Height => { p.style.height = v }
+        .MinWidth => { p.style.min_width = v }
+        .MinHeight => { p.style.min_height = v }
+        .MaxWidth => { p.style.max_width = v }
+        .MaxHeight => { p.style.max_height = v }
+        .Margin => { p.style.margin = v }
+        .Padding => { p.pad.all = v }
+        .PaddingX => { p.pad.x = v }
+        .PaddingY => { p.pad.y = v }
+        .Gap => { p.style.gap = v }
+        .RowGap => { p.style.row_gap = v }
+        .ColGap => { p.style.col_gap = v }
+        .Columns => { p.style.grid_cols = v }
+        .Rows => { p.style.grid_rows = v }
+        .InsetX => { p.style.inset_x = v }
+        .InsetY => { p.style.inset_y = v }
+        .InsetRight => { p.style.inset_right = v }
+        .InsetBottom => { p.style.inset_bottom = v }
+        .Align => { p.style.align = v }
+        .AlignSelf => { p.style.align_self = v }
+        .Justify => { p.style.justify = v }
+        .Place => { p.style.place = v }
+        .Wrap => { p.style.wrap = v }
+        .ZIndex => { p.style.z_index = v }
+        .Shrink => { p.style.shrink = v }
+        .Translate => {
+            p.style.translate = .Some(Inset {
+                x: field_or(value, "x", "", num(0.0)),
+                y: field_or(value, "y", "", num(0.0)),
+            })
+        }
+        .AspectRatio => { p.style.aspect_ratio = v }
+    }
+}
+
+priv fn Picked.take_visual(mut p: Picked, op: VisualOp, value: Expr) {
+    let v: Option<Expr> = .Some(value.clone())
+    match op {
+        .Fill => { p.paint.fill = v }
+        .GradientFrom => { p.paint.from = v }
+        .GradientTo => { p.paint.to = v }
+        .GradientAngle => { p.paint.angle = v }
+        .Radius => { p.visual.radius = v }
+        .Opacity => { p.visual.opacity = v }
+        .Clip => { p.visual.clip = v }
+        .Rotation => { p.visual.rotation = v }
+        .Stroke => p.paint.strokes.push(stroke_plan(value, 15)),
+        .BorderLeft => p.paint.borders.push(stroke_plan(value, 1)),
+        .BorderRight => p.paint.borders.push(stroke_plan(value, 2)),
+        .BorderTop => p.paint.borders.push(stroke_plan(value, 4)),
+        .BorderBottom => p.paint.borders.push(stroke_plan(value, 8)),
+        .Shadow => { p.visual.shadow = shadow_plan(value) }
+        .Blur => { p.paint.blur = v }
+        .Refract => { p.paint.refract = v }
+        .Displace => { p.paint.displace = v }
+        .Gloss => { p.paint.gloss = v }
+        .Sample => { p.paint.sample = v }
+        .Light => { p.paint.light = v }
+        .Scale => { p.paint.scale = v }
+    }
+}
+
+priv fn Picked.take_text(mut p: Picked, op: TextOp, value: Expr) {
+    let v: Option<Expr> = .Some(value.clone())
+    match op {
+        .Content => { p.text.content = v }
+        .Family => { p.text.font.family = v }
+        .Size => { p.text.font.size = v }
+        .Weight => { p.text.font.weight = v }
+        .Italic => { p.text.font.italic = v }
+        .Color => { p.text.font.color = v }
+        .Wrap => { p.text.wrap = v }
+        .Ellipsis => { p.text.ellipsis = v }
+    }
+}
+
+priv fn Picked.take_arg(mut p: Picked, arg: WidgetArg, value: Expr) {
+    let v: Option<Expr> = .Some(value.clone())
+    match arg {
+        .Content => { p.args.content = v }
+        .Min => { p.args.min = v }
+        .Max => { p.args.max = v }
+        .Step => { p.args.step = v }
+        .Value => { p.args.value = v }
+        .Checked => { p.args.checked = v }
+        .Placeholder => { p.args.placeholder = v }
+        .Multiline => { p.args.multiline = v }
+        .Options => { p.args.options = v }
+        .Selected => { p.args.selected = v }
+        .Group => { p.args.group = v }
+        .Index => { p.args.index = v }
+        .Axis => { p.args.axis = v }
+        .Open => { p.args.open = v }
+        .Svg => { p.args.svg = v }
+        .Source => { p.args.src = v }
+        .Size => { p.args.size = v }
+        .Background => { p.args.bg = v }
+        .Foreground => { p.args.ink = v }
+        .Muted => { p.args.muted = v }
+        .Accent => { p.args.accent = v }
+        .Border => { p.args.border = v }
+        .Track => { p.args.track = v }
+        .TrackOff => { p.args.track_off = v }
+        .Thumb => { p.args.thumb = v }
+        .Knob => { p.args.knob = v }
+    }
+}
+
+priv fn Picked.take_call(mut p: Picked, call: ElementCall, value: Expr) {
+    let v: Option<Expr> = .Some(value.clone())
+    match call {
+        .Key => { p.calls.key = v }
+        .Slot => { p.calls.slot = v }
+        .Disabled => { p.calls.disabled = v }
+        .Tooltip => { p.calls.tooltip = v }
+        .Cursor => { p.calls.cursor = v }
+        .Role => { p.calls.role = v }
+        .Name => { p.calls.name = v }
+        .Transition => { p.calls.transition = parse_transition(value) }
+        .Cascade => { p.calls.cascade = v }
+        .Effect => { p.calls.fx = parse_fx(value) }
+        .Overlay => { p.calls.overlay = v }
+        .Draggable => { p.calls.drag = if value == .Bool(false) { .None } else { v } }
+        .Resizable => { p.calls.resize = if value == .Bool(false) { .None } else { v } }
+    }
+}
+
+/// Value of an attribute, or `fallback` when it was not given.
+priv fn given(value: Option<Expr>, move fallback: Expr) -> Expr {
+    match value {
+        .Some(v) => v.clone(),
+        .None => fallback,
+    }
+}
+
+/// Sorts `attrs` by what they lower to. The last of several values for one attribute wins, except
+/// that every `stroke` is kept. Attributes `kind` does not have, which validation reports, are
+/// skipped.
+priv fn pick_attrs(kind: TagKind, attrs: Vec<Attr>) -> Picked {
+    let p = Picked {}
+    for a in attrs {
+        let .Some(spec) = attr_spec(a.name, kind) else { continue }
+        match spec.op {
+            .Style(op) => {
+                p.styled = true
+                p.take_style(op, a.value)
+            }
+            .Visual(op) => {
+                p.styled = true
+                p.take_visual(op, a.value)
+            }
+            .Text(op) => p.take_text(op, a.value),
+            .Widget(arg) => p.take_arg(arg, a.value),
+            .Call(call) => p.take_call(call, a.value),
+        }
+    }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Elements
+// ---------------------------------------------------------------------------
+
+priv fn glass_plan(attrs: PaintAttrs) -> Option<GlassPlan> {
+    let paint = attrs.clone()
+    let plain = paint.blur is .None && paint.refract is .None && paint.displace is .None && paint.gloss is .None
+        && paint.sample is .None && paint.light is .None && paint.scale is .None
+    if plain { return .None }
+    let refraction: Option<RefractionPlan> = match paint.refract {
+        .Some(r) => .Some(RefractionPlan {
+            profile: field_or(r, "profile", "", word("dome")),
+            bezel: field_or(r, "bezel", "", num(20.0)),
+            thickness: field_or(r, "thickness", "", num(24.0)),
+            index: field_or(r, "ior", "index", num(1.48)),
+            dispersion: field_or(r, "dispersion", "", num(0.25)),
+        }),
+        .None => .None,
+    }
+    let displacement: Option<DisplacementPlan> = match paint.displace {
+        .Some(d) => .Some(DisplacementPlan {
+            push: field_or(d, "push", "", word("inward")),
+            amplitude: field_or(d, "amplitude", "", num(18.0)),
+            width: field_or(d, "width", "", num(24.0)),
+            power: field_or(d, "power", "", num(2.6)),
+        }),
+        .None => .None,
+    }
+    let light: Expr = given(paint.light, .Record { fields: [] })
+    .Some(GlassPlan {
+        blur: given(paint.blur, num(4.0)),
+        gloss: given(paint.gloss, num(0.28)),
+        scale: paint.scale,
+        sample: paint.sample,
+        refraction: move refraction,
+        displacement: move displacement,
+        light: LightPlan {
+            angle: field_or(light, "angle", "", num(1.5707964)),
+            elevation: field_or(light, "elevation", "", num(0.08)),
+            color: field_or(light, "color", "", hex(0xffffff)),
+            intensity: field_or(light, "intensity", "", num(0.34)),
+            wrap: field_or(light, "wrap", "", num(0.45)),
+        },
+        tint: paint.fill,
+        border: if attrs.strokes.is_empty() { .None } else { .Some(attrs.strokes[0].clone()) },
+    })
+}
+
+/// Combines paint attributes: a gradient covers a plain color, and glass takes the color as its tint
+/// and the first stroke as its border.
+priv fn finish_visual(move visual: VisualPlan, paint: PaintAttrs) -> VisualPlan {
+    let out = visual
+    out.glass = glass_plan(paint)
+    let glass = out.glass is .Some(_)
+    if paint.from is .Some(from) && paint.to is .Some(to) {
+        out.fill = .Some(.Gradient { from: from.clone(), to: to.clone(), angle: given(paint.angle, num(135.0)) })
+    } else if !glass && paint.fill is .Some(color) {
+        out.fill = .Some(.Solid(color.clone()))
+    }
+    for i in 0..paint.strokes.len() {
+        if i > 0 || !glass { out.strokes.push(paint.strokes[i].clone()) }
+    }
+    for b in paint.borders { out.strokes.push(b.clone()) }
+    out
+}
+
+/// Pads on both axes, where a missing axis takes the padding of all sides.
+priv fn finish_pad(pad: PadAttrs) -> Option<Inset> {
+    if pad.all is .None && pad.x is .None && pad.y is .None { return .None }
+    let all = given(pad.all, num(0.0))
+    .Some(Inset { x: given(pad.x, all.clone()), y: given(pad.y, all.clone()) })
+}
+
+priv fn widget_plan(kind: TagKind, a: WidgetArgs, styled: bool) -> WidgetPlan {
+    let accent = given(a.accent, hex(0x89b4fa))
+    let ink = given(a.ink, hex(0xcdd6f4))
+    let border = given(a.border, hex(0x585b70))
+    let horizontal = a.axis is .Some(.Ident(axis)) && find_word(AXIS_WORDS, axis) == .Some(true)
+    let thumb = given(a.thumb, white(64))
+    let min = given(a.min, num(0.0))
+    let max = given(a.max, num(100.0))
+    let step = given(a.step, num(1.0))
+    let value = given(a.value, num(50.0))
+    let on: Expr = given(a.checked, .Bool(false))
+    let options: Expr = given(a.options, .List { items: [] })
+    let selected = given(a.selected, num(0.0))
+    match kind {
+        .El | .Row | .Col | .Stack | .Grid | .Card | .Text | .Button => .Element,
+        .Input => .Input {
+            text: given(a.content, .Str("")),
+            placeholder: given(a.placeholder, .Str("Type here...")),
+            multiline: a.multiline == .Some(.Bool(true)),
+            bg: given(a.bg, hex(0x262119)),
+            border: move border,
+            accent: move accent,
+            ink: move ink,
+            muted: given(a.muted, hex(0x9399b2)),
+        },
+        .Slider => .Slider {
+            min: move min,
+            max: move max,
+            step: move step,
+            value: move value,
+            accent: move accent,
+            track: given(a.track, white(41)),
+            thumb: given(a.thumb, hex(0xffffff)),
+        },
+        .Toggle => .Toggle {
+            on: move on,
+            accent: move accent,
+            track_off: given(a.track_off, white(51)),
+            knob: given(a.knob, hex(0xffffff)),
+            border: given(a.border, white(64)),
+        },
+        .Checkbox => .Checkbox { on: move on, accent: move accent, border: move border },
+        .Radio => .Radio {
+            group: given(a.group, num(0.0)),
+            index: given(a.index, num(0.0)),
+            on: move on,
+            accent: move accent,
+            border: move border,
+        },
+        .Stepper => .Stepper {
+            min: move min,
+            max: move max,
+            step: move step,
+            value: move value,
+            bg: given(a.bg, hex(0x1e1e2e)),
+            border: move border,
+            accent: move accent,
+            ink: move ink,
+        },
+        .CodeEditor => .CodeEditor { text: given(a.content, .Str("")) },
+        .Progress => .Progress { value: move value, track: given(a.track, hex(0x313244)), accent: move accent },
+        .Select => .Select {
+            options: move options,
+            selected: move selected,
+            bg: given(a.bg, hex(0x1e1e2e)),
+            border: move border,
+            accent: move accent,
+            ink: move ink,
+        },
+        .Tabs => .Tabs {
+            options: move options,
+            selected: move selected,
+            accent: move accent,
+            bg: given(a.bg, hex(0x1e1e2e)),
+            ink: given(a.ink, hex(0x11111b)),
+            muted: given(a.muted, hex(0xcdd6f4)),
+        },
+        .Scroll => .Scroll { horizontal, thumb: move thumb },
+        // Panes lie side by side unless the axis says otherwise.
+        .Split => .Split { horizontal: horizontal || a.axis is .None, ratio: given(a.value, num(0.5)), thumb: move thumb },
+        .Modal => .Modal { scrim: given(a.bg, .Color(0x000000, 128)), open: given(a.open, .Bool(false)) },
+        .Icon => .Icon { size: if styled { .None } else { .Some(given(a.size, num(16.0))) } },
+        .Image => .Image { src: given(a.src, .Str("")) },
+    }
+}
+
+priv fn direction_of(kind: TagKind) -> Option<mosaic_layout.Direction> {
+    match kind {
+        .Row => .Some(.Row),
+        .Stack => .Some(.Stack),
+        .Grid => .Some(.Grid),
+        .El | .Col | .Card | .Text | .Button => .Some(.Col),
+        .Input | .Slider | .Toggle | .Checkbox | .Radio | .Stepper | .CodeEditor | .Progress | .Select | .Tabs
+        | .Scroll | .Split | .Modal | .Icon | .Image => .None,
+    }
+}
+
+/// Background of the last `hover`, `pressed`, or `focused` block that sets one.
+priv fn state_fill(blocks: Vec<StateStyleBlock>, state: str) -> Option<Expr> {
+    let found: Option<Expr> = .None
+    for sb in blocks {
+        if sb.state_name == state && attr_value(sb.attrs, "bg") is .Some(v) { found = .Some(v) }
+    }
+    found
+}
+
+/// Resolves one lowered element. `share` is its part of the split around it.
+priv fn plan_element(
+    tag: str,
+    text_arg: Option<Expr>,
+    attrs: Vec<Attr>,
+    handlers: Vec<EventHandler>,
+    state_blocks: Vec<StateStyleBlock>,
+    share: Option<Share>,
+    id: u64,
+) -> ElementPlan {
+    let kind = tag_kind(tag)
+    // `Tag "text"` is short for a `label`, which an attribute overrides.
+    let all: Vec<Attr> = match text_arg {
+        .Some(ta) => [Attr { name: "label", value: ta.clone() }],
+        .None => [],
+    }
+    for a in attrs { all.push(a.clone()) }
+    let p = pick_attrs(kind, all)
+    let widget = widget_plan(kind, p.args, p.styled)
+    let is_box = widget == .Element
+
+    let style = p.style.clone()
+    let (width, height) = default_size(kind)
+    if p.args.size is .Some(size) {
+        width = size.clone()
+        height = size.clone()
+    }
+    // Wrapping text needs a width to wrap at.
+    let wraps = p.text.wrap is .Some(w) && w != .Bool(false)
+    if wraps { width = word("fill") }
+    style.direction = direction_of(kind)
+    style.width = .Some(given(p.style.width, width))
+    style.height = .Some(given(p.style.height, height))
+    style.share = share.clone()
+    if widget is .Split { horizontal, .. } {
+        style.direction = .Some(if horizontal { .Row } else { .Col })
+        // As wide as the handle between the panes.
+        style.gap = .Some(num(8.0))
+    }
+
+    let visual = finish_visual(p.visual.clone(), p.paint)
+    visual.hover = state_fill(state_blocks, "hover")
+    visual.press = state_fill(state_blocks, "pressed")
+    visual.focus = state_fill(state_blocks, "focused")
+    let padded = finish_pad(p.pad)
+    if kind == .Text || kind == .Button {
+        // Space around the label is part of the text, so `pad_x` and `pad_y` belong to it.
+        let split_pad = p.pad.x is .Some(_) || p.pad.y is .Some(_)
+        if split_pad && padded is .Some(inset) {
+            visual.text_pad = .Inset(inset.clone())
+        } else {
+            style.padding = padded.clone()
+            if kind == .Button { visual.text_pad = .Inset(Inset { x: num(18.0), y: num(10.0) }) }
+        }
+    } else {
+        style.padding = padded.clone()
+    }
+    if widget is .Input { multiline, .. } {
+        visual.text_pad = .Inset(Inset { x: num(10.0), y: num(if multiline { 8.0 } else { 4.0 }) })
+    }
+    if kind == .Select { visual.text_pad = .Edges { top: 6.0, right: 28.0, bottom: 6.0, left: 12.0 } }
+    if kind == .Scroll || kind == .CodeEditor { visual.clip = .Some(.Bool(true)) }
+    if kind == .Icon {
+        visual.icon = .Some(IconPlan { svg: given(p.args.svg, .Str("")), ink: given(p.args.ink, hex(0xffffff)) })
+    }
+
+    let clicks = for h in handlers { if h.event != "layout" { break true } } else { false }
+    let interactive = is_box && (kind == .Button || clicks)
+    let steps: Vec<Step> = []
+    // Generic elements and icons are created with their visual.
+    if !is_box && kind != .Icon && has_paint(kind, p.visual, p.paint, state_blocks) { steps.push(.Visual) }
+    push_text_steps(p.text, mut steps)
+    for step in call_steps(kind, p, widget, handlers, interactive, id) { steps.push(step.clone()) }
+    let shows_pointer = visual.hover is .Some(_) || visual.press is .Some(_) || p.calls.tooltip is .Some(_) || p.calls.cursor is .Some(_)
+    if !interactive && ignores_pointer(kind) && (clicks || shows_pointer) { steps.push(.HitTestable) }
+    ElementPlan {
+        kind,
+        style: move style,
+        visual: move visual,
+        widget: move widget,
+        steps: move steps,
+        handlers: handlers.clone(),
+        interactive,
+    }
+}
+
+/// Whether an element was given paint that its mount function does not take.
+priv fn has_paint(kind: TagKind, visual: VisualPlan, paint: PaintAttrs, state_blocks: Vec<StateStyleBlock>) -> bool {
+    let taken = if kind == .Image { VisualPlan { radius: visual.radius.clone() } } else { VisualPlan {} }
+    visual != taken || finish_visual(VisualPlan {}, paint) != (VisualPlan {}) || !state_blocks.is_empty()
+}
+
+priv fn push_text_steps(t: TextAttrs, mut out: Vec<Step>) {
+    if t.font != (FontPlan {}) { out.push(.Font(t.font.clone())) }
+    if t.wrap is .Some(_) || t.ellipsis is .Some(_) {
+        out.push(.TextOptions { wrap: t.wrap.clone(), ellipsis: t.ellipsis.clone() })
+    }
+    if t.content is .Some(content) { out.push(.Content(content.clone())) }
+}
+
+/// Key of an element that has to be found again after a rebuild.
+priv fn auto_key(kind: TagKind, handlers: Vec<EventHandler>, id: u64) -> str {
+    let prefix = auto_key_prefix(kind)
+    if prefix.is_empty() { return "" }
+    // The handler keeps a field from taking over another one's state when the document is edited.
+    let handler = for h in handlers {
+        if h.event == "change" { break "_${h.handler}" }
+    } else {
+        ""
+    }
+    "${prefix}${handler}_el_${id}"
+}
+
+priv fn call_steps(
+    kind: TagKind,
+    p: Picked,
+    widget: WidgetPlan,
+    handlers: Vec<EventHandler>,
+    interactive: bool,
+    id: u64,
+) -> Vec<Step> {
+    let c = p.calls.clone()
+    let out: Vec<Step> = []
+    let own_key = auto_key(kind, handlers, id)
+    if c.key is .Some(key) {
+        out.push(.Key(key))
+    } else if !own_key.is_empty() {
+        out.push(if c.slot is .Some(slot) { .Key(slot.clone()) } else { .AutoKey(own_key.clone()) })
+    }
+    if c.slot is .Some(slot) { out.push(.Slot(slot)) }
+    if c.disabled is .Some(disabled) { out.push(.Disabled(disabled)) }
+    if c.tooltip is .Some(tooltip) { out.push(.Tooltip(tooltip)) }
+    if c.cursor is .Some(cursor) { out.push(.Cursor(cursor)) }
+    if c.role is .Some(_) || c.name is .Some(_) {
+        let (role, name) = default_a11y(kind, interactive)
+        let shown: Expr = match name {
+            .Some(n) => .Str(n),
+            .None => match widget {
+                .Input { placeholder, .. } => placeholder.clone(),
+                _ => given(p.text.content, .Str("")),
+            },
+        }
+        out.push(.Accessibility(A11yPlan { role: given(c.role, word(role)), name: given(c.name, shown) }))
+    }
+    if c.transition is .Some(spec) {
+        let own = spec.clone()
+        if c.cascade is .Some(.Bool(cascade)) { own.cascade = cascade }
+        out.push(.Transition(move own))
+    }
+    if c.fx is .Some(fx) { out.push(.Effect(fx)) }
+    if c.overlay is .Some(overlay) { out.push(.Overlay(overlay)) }
+    if c.drag is .Some(drag) { out.push(.Draggable(drag)) }
+    if c.resize is .Some(resize) { out.push(.Resizable(resize)) }
+    out
+}
+
+/// Plans lowered nodes in source order, numbering their elements from `next_id`.
+priv fn plan_nodes(nodes: Vec<Node>, builders: Vec<str>, split: Option<Share>, mut next_id: u64) -> Vec<PlanNode> {
+    let out: Vec<PlanNode> = []
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            .Element { tag, text_arg, attrs, handlers, state_blocks, children, .. } => {
+                let id = next_id
+                next_id = next_id + 1
+                if name_in(tag, builders) {
+                    out.push(.Call { id, name: tag.clone() })
+                    continue
+                }
+                let share: Option<Share> = if i > 1 { .None } else {
+                    match split {
+                        .Some(s) => .Some(Share { horizontal: s.horizontal, ratio: s.ratio.clone(), rest: i == 1 }),
+                        .None => .None,
+                    }
+                }
+                let plan = plan_element(tag, text_arg, attrs, handlers, state_blocks, share, id)
+                let inner: Option<Share> = match plan.widget {
+                    .Split { horizontal, ratio, .. } => .Some(Share { horizontal, ratio: ratio.clone(), rest: false }),
+                    _ => .None,
+                }
+                let kids = if holds_children(plan.kind) { plan_nodes(children, builders, inner, mut next_id) } else { [] }
+                out.push(.Element { id, plan: move plan, children: move kids })
+            }
+            .If { cond, then_nodes, else_nodes, .. } => {
+                let yes = plan_nodes(then_nodes, builders, .None, mut next_id)
+                let no = plan_nodes(else_nodes, builders, .None, mut next_id)
+                out.push(.If { cond: cond.clone(), then_nodes: move yes, else_nodes: move no })
+            }
+            .ForRange { var_name, start, end, body, span, .. } => {
+                let inner = plan_nodes(body, builders, .None, mut next_id)
+                out.push(.ForRange {
+                    var_name: var_name.clone(),
+                    start: start.clone(),
+                    end: end.clone(),
+                    body: move inner,
+                    span,
+                })
+            }
+            .ForEach { index_name, var_name, collection, body, span, .. } => {
+                let first_id = next_id
+                let inner = plan_nodes(body, builders, .None, mut next_id)
+                out.push(.ForEach {
+                    index_name: index_name.clone(),
+                    var_name: var_name.clone(),
+                    collection: collection.clone(),
+                    body: move inner,
+                    span,
+                    first_id,
+                })
+            }
+            // Lowering replaced every slot with the caller's children.
+            .ChildrenSlot => {}
+        }
+    }
+    out
+}
+
+/// Component that is built by a function of its own.
+priv struct PlannedComponent {
+    name: str
+    root: PlanNode
+}
+
+/// Everything both back ends need to build a document.
+priv struct ViewPlan {
+    states: Vec<StateDecl>
+    derived: Vec<DerivedDecl>
+    schemes: Vec<SchemeDecl>
+    components: Vec<PlannedComponent>
+    roots: Vec<PlanNode>
+}
+
+priv fn plan_document(doc: Document) -> ViewPlan {
+    let builders = builder_components(doc)
+    let low = lower_document(doc, builders)
+    let components: Vec<PlannedComponent> = []
+    for comp in low.components {
+        let id: u64 = 0
+        let body = plan_nodes(comp.body, builders, .None, mut id)
+        if body.len() == 1 { components.push(PlannedComponent { name: comp.name.clone(), root: body[0].clone() }) }
+    }
+    let id: u64 = 0
+    ViewPlan {
+        states: low.states.clone(),
+        derived: low.derived.clone(),
+        schemes: low.schemes.clone(),
+        components: move components,
+        roots: plan_nodes(low.roots, builders, .None, mut id),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Values a plan depends on
+// ---------------------------------------------------------------------------
+
+priv fn push_all(mut out: Vec<Expr>, values: Vec<Option<Expr>>) {
+    for v in values {
+        if v is .Some(e) { out.push(e.clone()) }
+    }
+}
+
+priv fn push_inset(mut out: Vec<Expr>, inset: Option<Inset>) {
+    if inset is .Some(i) {
+        out.push(i.x.clone())
+        out.push(i.y.clone())
+    }
+}
+
+priv fn style_values(s: StylePlan) -> Vec<Expr> {
+    let StylePlan {
+        direction: _, width, height, share, min_width, min_height, max_width, max_height, margin, padding, gap,
+        row_gap, col_gap, align, align_self, justify, place, wrap, z_index, shrink, aspect_ratio, translate,
+        inset_x, inset_y, inset_right, inset_bottom, grid_cols, grid_rows,
+    } = s.clone()
+    let out: Vec<Expr> = []
+    push_all(mut out, [width, height, min_width, min_height, max_width, max_height, margin, gap, row_gap, col_gap])
+    push_all(mut out, [align, align_self, justify, place, wrap, z_index, shrink, aspect_ratio])
+    push_all(mut out, [inset_x, inset_y, inset_right, inset_bottom, grid_cols, grid_rows])
+    push_inset(mut out, padding)
+    push_inset(mut out, translate)
+    if share is .Some(sh) { out.push(sh.ratio) }
+    out
+}
+
+priv fn fill_values(fill: Option<FillPlan>) -> Vec<Expr> {
+    match fill {
+        .Some(.Solid(color)) => [color.clone()],
+        .Some(.Gradient { from, to, angle }) => [from.clone(), to.clone(), angle.clone()],
+        .None => [],
+    }
+}
+
+/// Everything in `v` besides its fill.
+priv fn paint_values(v: VisualPlan) -> Vec<Expr> {
+    let VisualPlan {
+        fill: _, hover, press, focus, radius, rotation, opacity, clip, strokes, shadow, glass, text_pad, icon,
+    } = v.clone()
+    let out: Vec<Expr> = []
+    push_all(mut out, [hover, press, focus, radius, rotation, opacity, clip])
+    for s in strokes { push_all(mut out, [.Some(s.color.clone()), .Some(s.width.clone())]) }
+    if shadow is .Some(s) {
+        push_all(mut out, [s.when, .Some(s.color), .Some(s.x), .Some(s.y), .Some(s.blur), .Some(s.spread)])
+    }
+    if text_pad is .Inset(inset) { push_inset(mut out, .Some(inset)) }
+    if icon is .Some(i) { push_all(mut out, [.Some(i.svg), .Some(i.ink)]) }
+    if glass is .Some(g) {
+        let GlassPlan { blur, gloss, scale, sample, refraction, displacement, light, tint, border } = g
+        push_all(mut out, [.Some(blur), .Some(gloss), scale, sample, tint])
+        push_all(mut out, [.Some(light.angle), .Some(light.elevation), .Some(light.color), .Some(light.intensity), .Some(light.wrap)])
+        if refraction is .Some(r) {
+            push_all(mut out, [.Some(r.profile), .Some(r.bezel), .Some(r.thickness), .Some(r.index), .Some(r.dispersion)])
+        }
+        if displacement is .Some(d) {
+            push_all(mut out, [.Some(d.push), .Some(d.amplitude), .Some(d.width), .Some(d.power)])
+        }
+        if border is .Some(b) { push_all(mut out, [.Some(b.color), .Some(b.width)]) }
+    }
+    out
+}
+
+priv fn step_values(step: Step) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    match step.clone() {
+        .Font(f) => push_all(mut out, [f.family, f.size, f.weight, f.italic, f.color]),
+        .TextOptions { wrap, ellipsis } => push_all(mut out, [wrap, ellipsis]),
+        .Accessibility(a) => push_all(mut out, [.Some(a.role), .Some(a.name)]),
+        .Content(e) | .Key(e) | .Slot(e) | .Disabled(e) | .Tooltip(e) | .Cursor(e) | .Overlay(e) | .Draggable(e)
+        | .Resizable(e) => out.push(e),
+        // The visual is patched as a whole, and the rest cannot depend on state.
+        .Visual | .AutoKey(_) | .Transition(_) | .Effect(_) | .HitTestable => {}
+    }
+    out
+}
+
+/// Value of a control that its user changes, or whether a modal is open.
+priv fn live_value(w: WidgetPlan) -> Option<Expr> {
+    match w {
+        .Input { text, .. } | .CodeEditor { text } => .Some(text.clone()),
+        .Slider { value, .. } | .Stepper { value, .. } | .Progress { value, .. } => .Some(value.clone()),
+        .Toggle { on, .. } | .Checkbox { on, .. } | .Radio { on, .. } => .Some(on.clone()),
+        .Select { selected, .. } | .Tabs { selected, .. } => .Some(selected.clone()),
+        .Split { ratio, .. } => .Some(ratio.clone()),
+        .Modal { open, .. } => .Some(open.clone()),
+        .Element | .Scroll { .. } | .Icon { .. } | .Image { .. } => .None,
+    }
+}
+
+/// Arguments of a mount function other than its live value.
+priv fn fixed_values(w: WidgetPlan) -> Vec<Expr> {
+    match w.clone() {
+        .Element => [],
+        .Input { text: _, placeholder, multiline: _, bg, border, accent, ink, muted } => [placeholder, bg, border, accent, ink, muted],
+        .Slider { min, max, step, value: _, accent, track, thumb } => [min, max, step, accent, track, thumb],
+        .Toggle { on: _, accent, track_off, knob, border } => [accent, track_off, knob, border],
+        .Checkbox { on: _, accent, border } => [accent, border],
+        .Radio { group, index, on: _, accent, border } => [group, index, accent, border],
+        .Stepper { min, max, step, value: _, bg, border, accent, ink } => [min, max, step, bg, border, accent, ink],
+        .CodeEditor { text: _ } => [],
+        .Progress { value: _, track, accent } => [track, accent],
+        .Select { options, selected: _, bg, border, accent, ink } => [options, bg, border, accent, ink],
+        .Tabs { options, selected: _, accent, bg, ink, muted } => [options, accent, bg, ink, muted],
+        .Scroll { horizontal: _, thumb } => [thumb],
+        .Split { horizontal: _, ratio: _, thumb } => [thumb],
+        .Modal { scrim, open: _ } => [scrim],
+        // `VisualPlan.icon` and the style hold the rest.
+        .Icon { size: _ } => [],
+        .Image { src } => [src],
+    }
+}

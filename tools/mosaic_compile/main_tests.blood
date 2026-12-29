@@ -1,0 +1,94 @@
+/// Regressions for the compiler's command line (R-DSL-02, R-DSL-09).
+namespace mosaic_compile
+
+const TYPOS: str = "text \"buton\"\nbuton \"hello\" widht: 120px\n"
+
+/// What one run of the compiler did.
+priv struct Outcome {
+    code: u8
+    out: str
+    err: str
+    /// Contents of `out.blood`, if the run wrote it.
+    file: Option<str>
+    /// `view.mosaic` after the run.
+    source: str
+}
+
+/// Runs the compiler with `args` over an in-memory `view.mosaic` holding `src`.
+priv fn compile(src: str, args: Vec<str>) -> Outcome fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("view.mosaic", src)?
+        for a in args { std.sys.Env.Test.push_arg(a) }
+        let code = run()
+        Outcome {
+            code,
+            out: std.sys.Stdio.Capture.stdout_text()?,
+            err: std.sys.Stdio.Capture.stderr_text()?,
+            file: if std.sys.Fs.exists("out.blood")? { .Some(std.sys.Fs.read_text("out.blood")?) } else { .None },
+            source: std.sys.Fs.read_text("view.mosaic")?,
+        }
+    }
+}
+
+test "R-DSL-02 misspelled names stop the compiler" {
+    let o = compile(TYPOS, ["view.mosaic", "-o", "out.blood"])?
+    assert o.code == 1
+    assert o.err.contains("view.mosaic:2:1: ")
+    assert o.err.contains("did you mean 'button'?")
+    assert o.err.contains("view.mosaic:2:15: ")
+    assert o.err.contains("did you mean 'width'?")
+    assert o.file is .None
+    assert o.out == ""
+}
+
+test "R-DSL-02 a recursive component stops the compiler" {
+    let o = compile("@component A { col { A } }\nA\n", ["view.mosaic", "-o", "out.blood"])?
+    assert o.code == 1
+    assert o.err.contains("view.mosaic:1:")
+    assert o.err.contains("A")
+    assert o.file is .None
+}
+
+test "R-DSL-02 a syntax error names its place" {
+    let o = compile("col {\n    text \"a\"\n", ["view.mosaic", "-o", "out.blood"])?
+    assert o.code == 1
+    assert o.err.contains("view.mosaic:3:1: ")
+    assert o.file is .None
+}
+
+test "R-DSL-02 formatting leaves a file with errors alone" {
+    let o = compile(TYPOS, ["--fmt", "view.mosaic", "-o", "view.mosaic"])?
+    assert o.code == 1
+    assert o.source == TYPOS
+}
+
+test "R-DSL-09 unusable arguments are usage errors" {
+    let cases: Vec<(Vec<str>, str)> = [
+        (["--frobnicate", "view.mosaic"], "--frobnicate"),
+        (["view.mosaic", "other.mosaic"], "other.mosaic"),
+        (["view.mosaic", "-o"], "-o"),
+        (["view.mosaic", "--namespace"], "--namespace"),
+        (["-o", "--fmt", "view.mosaic"], "-o"),
+        ([], "usage"),
+    ]
+    for (args, named) in cases {
+        let o = compile("text \"ok\"\n", args)?
+        assert o.code == 2
+        assert o.err.contains(named)
+        assert o.err.contains("usage: mosaic_compile")
+        assert o.file is .None
+        assert o.out == ""
+    }
+}
+
+test "a valid file compiles and formats" {
+    let src = "text   \"ok\"\n"
+    let built = compile(src, ["view.mosaic", "--namespace", "ok_view", "-o", "out.blood"])?
+    assert built.code == 0
+    assert (built.file ?? "").contains("namespace ok_view")
+    let shown = compile(src, ["--fmt", "view.mosaic"])?
+    assert shown.code == 0
+    assert shown.out == "text \"ok\"\n"
+    assert shown.source == src
+    assert compile(src, ["gone.mosaic"])?.code == 1
+}

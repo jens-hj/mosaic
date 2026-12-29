@@ -1,0 +1,220 @@
+/// Syntax tree of the `.mosaic` declarative UI DSL.
+namespace mosaic_syntax
+
+/// Where a construct starts in its source. Spans never make two trees differ, so `==` on the AST
+/// compares structure only. `line` is 0 for constructs that were not parsed.
+@derive(Copy)
+pub struct SrcSpan {
+    pub line: u32 = 0
+    pub col: u32 = 0
+}
+
+impl std.Eq for SrcSpan {
+    fn eq(_a: SrcSpan, _b: SrcSpan) -> bool { true }
+}
+
+/// Spans of a list of names, equal to any other for the same reason as `SrcSpan`.
+pub struct SrcSpans {
+    pub list: Vec<SrcSpan> = []
+}
+
+impl std.Eq for SrcSpans {
+    fn eq(_a: SrcSpans, _b: SrcSpans) -> bool { true }
+}
+
+/// Comments around a construct, each with its slashes. Like spans, they never make trees differ.
+pub struct Trivia {
+    /// On their own lines above the construct. An empty string is a blank line.
+    pub before: Vec<str> = []
+    /// At the end of its first line.
+    pub after: Option<str> = .None
+    /// Above the closing brace.
+    pub end: Vec<str> = []
+    /// Behind the closing brace.
+    pub close: Option<str> = .None
+    /// Above the first `<children />` directly inside it.
+    pub slot: Vec<str> = []
+}
+
+impl std.Eq for Trivia {
+    fn eq(_a: Trivia, _b: Trivia) -> bool { true }
+}
+
+/// Dimension or scalar unit suffix (`px`, `%`, `fr`, or unitless).
+@derive(Copy, Eq)
+pub enum Unit {
+    None
+    Px
+    Pct
+    Fr
+}
+
+/// Named field inside a composite record value, e.g. `stroke:(color:#fff, width:1.5)`.
+@derive(Eq)
+pub struct RecordField {
+    pub name: str
+    pub value: Expr
+}
+
+/// Attribute or control-flow expression in `.mosaic`.
+@derive(Eq)
+pub enum Expr {
+    Num { value: f32, unit: Unit }
+    Str(str)
+    Color(u32, u8)
+    Bool(bool)
+    Ident(str)
+    StateRef(str)
+    Record { fields: Vec<RecordField> }
+    List { items: Vec<Expr> }
+    Not { inner: Expr }
+    Binary { op: str, left: Expr, right: Expr }
+    /// Concatenated text pieces, produced when a component argument is substituted into a string.
+    Template { parts: Vec<Expr> }
+}
+
+/// Attribute on a view element (`width: 240px`, `fill: #1e1e2e`, `refract:(...)`).
+@derive(Eq)
+pub struct Attr {
+    pub name: str
+    pub value: Expr
+    pub span: SrcSpan = SrcSpan {}
+    /// Set where attributes have lines of their own: in schemes, styles, and pseudo-state blocks.
+    pub notes: Trivia = Trivia {}
+}
+
+/// Interactive pseudo-state block inside an element (`hover { fill: #334155 }`, `pressed { ... }`).
+@derive(Eq)
+pub struct StateStyleBlock {
+    pub state_name: str
+    pub attrs: Vec<Attr>
+    pub span: SrcSpan = SrcSpan {}
+    pub notes: Trivia = Trivia {}
+}
+
+/// Event handler binding on an element (`@click: submit`, `@click: open($index)`).
+@derive(Eq)
+pub struct EventHandler {
+    pub event: str
+    pub handler: str
+    /// Values passed along with the handler name.
+    pub args: Vec<Expr> = []
+    pub span: SrcSpan = SrcSpan {}
+}
+
+/// Declarative UI tree node.
+@derive(Eq)
+pub enum Node {
+    Element {
+        tag: str
+        text_arg: Option<Expr>
+        attrs: Vec<Attr>
+        handlers: Vec<EventHandler>
+        state_blocks: Vec<StateStyleBlock>
+        children: Vec<Node>
+        /// Positional arguments of a component call, `Card("Title", $count)`.
+        args: Vec<Expr> = []
+        /// `#Name` style classes in source order.
+        classes: Vec<str> = []
+        span: SrcSpan = SrcSpan {}
+        class_spans: SrcSpans = SrcSpans {}
+        notes: Trivia = Trivia {}
+    }
+    If {
+        cond: Expr
+        then_nodes: Vec<Node>
+        else_nodes: Vec<Node>
+        span: SrcSpan = SrcSpan {}
+        notes: Trivia = Trivia {}
+        else_notes: Trivia = Trivia {}
+    }
+    ForRange {
+        var_name: str
+        start: Expr
+        end: Expr
+        body: Vec<Node>
+        span: SrcSpan = SrcSpan {}
+        notes: Trivia = Trivia {}
+    }
+    /// `for item in $list { ... }` or `for (index, item) in $list { ... }`.
+    ForEach {
+        index_name: Option<str>
+        var_name: str
+        collection: Expr
+        body: Vec<Node>
+        span: SrcSpan = SrcSpan {}
+        notes: Trivia = Trivia {}
+    }
+    /// `<children />` placeholder inside a component body.
+    ChildrenSlot
+}
+
+/// Top-level reactive state binding (`$state count = 0`).
+@derive(Eq)
+pub struct StateDecl {
+    pub name: str
+    pub initial: Expr
+    pub span: SrcSpan = SrcSpan {}
+    pub notes: Trivia = Trivia {}
+}
+
+/// Top-level reactive derived binding (`$derived doubled = $count + $count`).
+@derive(Eq)
+pub struct DerivedDecl {
+    pub name: str
+    pub expr: Expr
+    pub span: SrcSpan = SrcSpan {}
+    pub notes: Trivia = Trivia {}
+}
+
+/// Top-level semantic color scheme declaration (`@scheme Mocha { bg: #1e1e2e }`).
+@derive(Eq)
+pub struct SchemeDecl {
+    pub name: str
+    pub entries: Vec<Attr>
+    pub span: SrcSpan = SrcSpan {}
+    pub notes: Trivia = Trivia {}
+}
+
+/// Reusable `@component Name(p1, p2) { ... }` declaration.
+@derive(Eq)
+pub struct ComponentDecl {
+    pub name: str
+    pub params: Vec<str>
+    pub body: Vec<Node>
+    pub span: SrcSpan = SrcSpan {}
+    pub notes: Trivia = Trivia {}
+}
+
+/// Reusable `style Name { ... }` class applied to elements with `#Name`.
+@derive(Eq)
+pub struct StyleDecl {
+    pub name: str
+    pub attrs: Vec<Attr>
+    pub state_blocks: Vec<StateStyleBlock> = []
+    pub span: SrcSpan = SrcSpan {}
+    pub notes: Trivia = Trivia {}
+}
+
+/// Parsed `.mosaic` source document.
+@derive(Eq)
+pub struct Document {
+    pub states: Vec<StateDecl>
+    pub derived: Vec<DerivedDecl> = []
+    pub schemes: Vec<SchemeDecl> = []
+    pub components: Vec<ComponentDecl>
+    pub roots: Vec<Node>
+    pub styles: Vec<StyleDecl> = []
+    /// `before` holds the comment that opens the file and `end` the ones after the last item.
+    pub notes: Trivia = Trivia {}
+}
+
+/// A problem in a document, at the 1-based position of what causes it, with the closest known name
+/// when one is near.
+@derive(Eq)
+pub struct LintDiagnostic {
+    pub message: str
+    pub suggestion: Option<str> = .None
+    pub line: u32 = 0
+    pub col: u32 = 0
+}

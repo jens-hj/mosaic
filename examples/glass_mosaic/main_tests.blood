@@ -1,0 +1,53 @@
+/// Regression for dragging the studio's sliders (R-WIN-01).
+namespace glass_mosaic
+
+/// The element naming `handler` for its change event.
+priv fn control(view: ViewBindings, handler: str) -> Option<mosaic_widgets.ElementId> {
+    for h in view.handlers {
+        if h.event == "change" && h.handler == handler { return .Some(h.id) }
+    }
+    .None
+}
+
+/// Attributes of `id` and everything below it, in tree order.
+priv fn attributes(ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId) -> Vec<Vec<mosaic_widgets.InspectedAttr>> {
+    let own = match mosaic_widgets.inspect_element_details(ui, id) {
+        .Some(details) => details.attrs.clone(),
+        .None => [],
+    }
+    let out = [own]
+    for kid in ui.children_of(id) {
+        for below in attributes(ui, kid) { out.push(below.clone()) }
+    }
+    out
+}
+
+test "R-WIN-01 moving a slider updates the glass and keeps every element" {
+    let ui = mosaic_widgets.UiTree.new()
+    let before = ViewState.new()
+    let view = build_view_with_state(mut ui, before)
+    let slider = control(view, "set_bezel")
+    let old = attributes(ui, view.root)
+    let after = ViewState { bezel: 30.0, blur: 2.0, ..before }
+    refresh(mut ui, mut view, before, after)
+    assert control(view, "set_bezel") == slider
+    let shown = if slider is .Some(id) && ui.alive(id) { ui.slider_value(id) } else { 0.0 }
+    assert shown == 30.0
+    assert attributes(ui, view.root) != old
+
+    let fresh = mosaic_widgets.UiTree.new()
+    let built = build_view_with_state(mut fresh, after)
+    assert attributes(ui, view.root) == attributes(fresh, built.root)
+}
+
+test "a change of shape rebuilds the studio around the control in use" {
+    let ui = mosaic_widgets.UiTree.new()
+    let before = ViewState.new()
+    let view = build_view_with_state(mut ui, before)
+    let old = view.root
+    let after = ViewState { focus_mode: !before.focus_mode, ..before }
+    refresh(mut ui, mut view, before, after)
+    assert view.root != old
+    assert !ui.alive(old)
+    assert control(view, "set_focus") is .Some(_)
+}

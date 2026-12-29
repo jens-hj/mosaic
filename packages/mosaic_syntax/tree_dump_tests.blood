@@ -1,0 +1,241 @@
+/// Neutral description of a built view, used by tests to compare what generated code and the
+/// evaluator build without going through element ids.
+namespace mosaic_syntax
+
+/// Size views are laid out in.
+priv fn page() -> mosaic_core.Size { mosaic_core.Size.new(800.0, 600.0) }
+
+/// Handler of an element at `path`.
+priv fn handler_line(path: str, event: str, handler: str, args: Vec<str>) -> str {
+    "$path @$event: $handler(${std.text.join(args, ", ")})"
+}
+
+/// A built view with what names its elements.
+priv struct BuiltView {
+    root: mosaic_widgets.ElementId
+    handlers: Vec<HandlerBinding>
+    slots: Map<str, mosaic_widgets.ElementId>
+    images: Vec<ImageSource>
+}
+
+priv fn built_by_eval(view: EvalView) -> BuiltView {
+    BuiltView {
+        root: view.root,
+        handlers: view.handlers.clone(),
+        slots: view.slots.clone(),
+        images: view.image_sources.clone(),
+    }
+}
+
+/// Everything a user or an app can tell about a view.
+priv struct ViewDump {
+    /// One line per property, handler, slot, and image.
+    lines: Vec<str>
+    /// The view as it enters, at rest, with each element focused, with the pointer moving onto each,
+    /// and after each was used.
+    pictures: Vec<Picture>
+}
+
+@derive(Eq)
+priv struct Picture {
+    commands: Vec<mosaic_render.PaintCmd>
+    /// Texts that widgets draw themselves.
+    texts: Vec<str>
+}
+
+/// Elements below `id`, itself included, with their paths of child positions.
+priv fn paths_below(ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId, path: str, mut out: Vec<(str, mosaic_widgets.ElementId)>) {
+    out.push((path.clone(), id))
+    let kids = ui.children_of(id)
+    for i in 0..kids.len() { paths_below(ui, kids[i], "$path/$i", mut out) }
+}
+
+priv fn path_of(id: mosaic_widgets.ElementId, elements: Vec<(str, mosaic_widgets.ElementId)>) -> str {
+    for (path, at) in elements {
+        if at == id { return path.clone() }
+    }
+    "outside the view"
+}
+
+priv fn hex_of(c: mosaic_core.Color) -> str {
+    "${format_num(c.r)} ${format_num(c.g)} ${format_num(c.b)} ${format_num(c.a)}"
+}
+
+/// Lays the view out as the runtime does, with every character half as wide as it is tall.
+priv fn lay_out(mut ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId) {
+    for after_layout in [false, true] {
+        let reqs: Vec<mosaic_widgets.TextShapeReq> = []
+        ui.collect_text_reqs(root, 1.0, after_layout, mut reqs)
+        for req in reqs {
+            let run = mosaic_render.TextRun {
+                origin: mosaic_core.POINT_ZERO,
+                paint: .Solid(req.style.font_color),
+                rotation: 0.0,
+                glyphs: [],
+            }
+            let size = mosaic_core.Size.new(req.text.len().to_f32() * req.style.font_size * 0.5, req.style.font_size)
+            ui.set_shaped_text_decorated(req.id, move run, [], size, req.max_width, 1.0)
+        }
+        ui.compute_layout(root, page())
+    }
+}
+
+priv fn picture(mut ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId) -> Picture {
+    lay_out(mut ui, root)
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    ui.paint(root, mut scene)
+    ui.paint_overlays(root, page(), mut scene)
+    let draws: Vec<mosaic_widgets.WidgetTextDraw> = []
+    ui.collect_widget_text_draws(root, page(), mut draws)
+    Picture {
+        commands: move scene.commands,
+        texts: ["'${d.text}' at ${format_num(d.origin.x)} ${format_num(d.origin.y)} in ${hex_of(d.color)}" for d in draws],
+    }
+}
+
+priv fn number_or_none(n: Option<f32>) -> str {
+    match n {
+        .Some(v) => format_num(v),
+        .None => "none",
+    }
+}
+
+priv fn flag_or_none(f: Option<bool>) -> str {
+    match f {
+        .Some(v) => "$v",
+        .None => "none",
+    }
+}
+
+priv fn event_line(event: mosaic_widgets.UiEvent, elements: Vec<(str, mosaic_widgets.ElementId)>) -> str {
+    match event {
+        .Click(id) => "click ${path_of(id, elements)}",
+        .ChangedF32 { id, value } => "change ${path_of(id, elements)} to ${format_num(value)}",
+        .ChangedBool { id, value } => "change ${path_of(id, elements)} to $value",
+        .ChangedIndex { id, index } => "change ${path_of(id, elements)} to $index",
+        .ChangedText { id, text } => "change ${path_of(id, elements)} to '$text'",
+        .Submit { id, text } => "submit ${path_of(id, elements)} '$text'",
+        .Scrolled { id, offset_y } => "scroll ${path_of(id, elements)} to ${format_num(offset_y)}",
+        .Dismissed(id) => "dismiss ${path_of(id, elements)}",
+        .DragStart { id, .. } => "drag ${path_of(id, elements)}",
+        .DragMove { id, delta, .. } => "drag ${path_of(id, elements)} by ${format_num(delta.x)} ${format_num(delta.y)}",
+        .DragEnd { id, .. } => "drop ${path_of(id, elements)}",
+        .ResizeStart { id, edge_mask, .. } => "resize ${path_of(id, elements)} at $edge_mask",
+        .ResizeMove { id, delta, .. } => "resize ${path_of(id, elements)} by ${format_num(delta.x)} ${format_num(delta.y)}",
+        .ResizeEnd { id, .. } => "resized ${path_of(id, elements)}",
+        .SecondaryClick { id, .. } => "secondary click ${path_of(id, elements)}",
+        .Reordered { .. } | .CursorMoved { .. } | .ChangedColor { .. } | .Pinch { .. } => "other",
+    }
+}
+
+/// What the user can do to an element that no property shows: click its middle and right end, and
+/// drag it by its middle and its corner. Returns the view during and after each.
+priv fn use_element(
+    mut ui: mosaic_widgets.UiTree,
+    root: mosaic_widgets.ElementId,
+    path: str,
+    id: mosaic_widgets.ElementId,
+    elements: Vec<(str, mosaic_widgets.ElementId)>,
+    mut out: Vec<str>,
+) -> Vec<Picture> {
+    let pictures: Vec<Picture> = []
+    let r = ui.layout_rect(id)
+    if r.width < 1.0 || r.height < 1.0 { return move pictures }
+    let middle = mosaic_core.Point.new(r.x + r.width / 2.0, r.y + r.height / 2.0)
+    let corner = mosaic_core.Point.new(r.x + r.width - 1.0, r.y + r.height - 1.0)
+    let end = mosaic_core.Point.new(r.x + r.width - 4.0, middle.y)
+    for (from, by) in [(middle, 0.0f32), (end, 0.0), (middle, 24.0), (corner, 24.0)] {
+        let to = mosaic_core.Point.new(from.x + by, from.y + by)
+        let steps: Vec<mosaic_widgets.UiInput> = [
+            .PointerMove(from),
+            .PointerDown { pos: from, button: 1 },
+            .PointerMove(to),
+            .PointerUp { pos: to, button: 1 },
+        ]
+        for step in steps {
+            let (_, events) = ui.dispatch_input(root, step, page())
+            for event in events { out.push("$path used: ${event_line(event, elements)}") }
+            if step is .PointerDown { .. } { pictures.push(picture(mut ui, root)) }
+        }
+        pictures.push(picture(mut ui, root))
+    }
+    pictures
+}
+
+priv fn a11y_line(path: str, n: mosaic_widgets.AccessibilityNode) -> str {
+    let out = "$path reads '${n.label}' disabled ${n.disabled} selected ${n.selected}"
+    out.push(" toggled ${flag_or_none(n.toggled)} expanded ${flag_or_none(n.expanded)}")
+    out.push(" value ${number_or_none(n.value_num)} of ${number_or_none(n.min_num)} to ${number_or_none(n.max_num)}")
+    out
+}
+
+priv fn advance(mut ui: mosaic_widgets.UiTree, seconds: f32) {
+    for _ in 0..(seconds / 0.05).to_u64() {
+        let _ = ui.tick(0.05)
+        let _ = ui.tick_widgets(0.05)
+    }
+}
+
+/// Lays `view` out and describes it. The view has changed afterwards.
+priv fn dump_view(mut ui: mosaic_widgets.UiTree, view: BuiltView) -> ViewDump {
+    let root = view.root
+    let lines: Vec<str> = []
+    let pictures: Vec<Picture> = []
+    lay_out(mut ui, root)
+    let elements: Vec<(str, mosaic_widgets.ElementId)> = []
+    paths_below(ui, root, "root", mut elements)
+
+    for (path, id) in elements {
+        let .Some(d) = mosaic_widgets.inspect_element_details(ui, id) else { continue }
+        lines.push("$path is ${d.info.kind_label} '${d.info.key}' ${d.role_label} '${d.a11y_label}'")
+        for a in d.attrs {
+            // The scope's name holds an element id.
+            if a.name != "theme-scope" { lines.push("$path ${a.name}: ${a.value}") }
+        }
+        let at = ui.text_origin(id)
+        lines.push("$path text at ${format_num(at.x)} ${format_num(at.y)}, code '${ui.code_editor_text(id)}'")
+    }
+    let tree = ui.build_accessibility_tree(root)
+    for n in tree.nodes { lines.push(a11y_line(path_of(n.id, elements), n)) }
+    for h in view.handlers { lines.push(handler_line(path_of(h.id, elements), h.event, h.handler, h.args)) }
+    let names = [name.clone() for name in view.slots.keys()]
+    names.sort()
+    for name in names {
+        if view.slots.lookup(name) is .Some(id) { lines.push("slot $name is ${path_of(id, elements)}") }
+    }
+    for i in view.images { lines.push("image ${i.key} is ${i.src}") }
+
+    for _ in 0..4 {
+        pictures.push(picture(mut ui, root))
+        advance(mut ui, 0.1)
+    }
+    advance(mut ui, 4.0)
+    pictures.push(picture(mut ui, root))
+    for (path, id) in elements {
+        ui.set_focused(.Some(id))
+        ui.focus_via_keyboard = true
+        pictures.push(picture(mut ui, root))
+        ui.focus_via_keyboard = false
+        ui.set_focused(.None)
+        let r = ui.layout_rect(id)
+        let _ = ui.dispatch_pointer_move(root, mosaic_core.Point.new(r.x + 2.0, r.y + 2.0))
+        advance(mut ui, 0.1)
+        pictures.push(picture(mut ui, root))
+        advance(mut ui, 2.0)
+        for used in use_element(mut ui, root, path, id, elements, mut lines) { pictures.push(used.clone()) }
+    }
+    ViewDump { lines: move lines, pictures: move pictures }
+}
+
+/// First difference between two views, or `""`.
+priv fn first_difference(a: ViewDump, b: ViewDump) -> str {
+    for i in 0..std.num.min(a.lines.len(), b.lines.len()) {
+        if a.lines[i] != b.lines[i] { return "'${a.lines[i]}' against '${b.lines[i]}'" }
+    }
+    if a.lines.len() != b.lines.len() { return "${a.lines.len()} lines against ${b.lines.len()}" }
+    if a.pictures.len() != b.pictures.len() { return "${a.pictures.len()} pictures against ${b.pictures.len()}" }
+    for i in 0..a.pictures.len() {
+        if a.pictures[i] != b.pictures[i] { return "picture $i" }
+    }
+    ""
+}

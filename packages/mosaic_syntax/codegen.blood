@@ -1,0 +1,1383 @@
+/// Blood `v0.0.25` code generator for `.mosaic` documents: prints the plan of a document as the
+/// functions that build and patch it.
+namespace mosaic_syntax
+
+/// `f32` literal of exactly `v` for generated code.
+pub fn format_f32_blood(v: f32) -> str {
+    let s = format_num(v)
+    if s.contains(".") { s } else { "${s}.0" }
+}
+
+priv fn escape_blood_str(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("$$", "$$$$").replace("\n", "\\n").replace("\t", "\\t")
+}
+
+/// Variable visible to generated code: a `$state` field, a `$derived` method, or a loop variable.
+priv struct GenVar {
+    name: str
+    ty: Ty
+    /// Expression that reads the variable, such as `state.count` or `item`.
+    access: str
+    /// Member of `ViewState` behind it (`count`, `doubled()`). Empty for loop variables.
+    dep: str
+    /// `$state` fields the value comes from.
+    bases: Vec<str>
+}
+
+/// Enclosing loop, re-emitted around patch statements for elements built inside it.
+priv enum LoopFrame {
+    Range { name: str, start: Expr, end: Expr }
+    Each { at: str, list: str, item: str, item_ty: Ty, index: Option<str>, collection: Expr }
+}
+
+/// Name resolution context for one emitted function body.
+priv struct GenCx {
+    /// `ViewState` value read by this code: `state`, `prev`, `next`, or `s`.
+    root: str
+    vars: Vec<GenVar>
+    loops: Vec<LoopFrame>
+    /// Whether elements built here can be recorded in `ViewBindings`.
+    patchable: bool
+}
+
+/// Source text under construction.
+priv struct Gen {
+    out: str = ""
+    /// Conditions over `prev` and `next` that force a rebuild.
+    rebuild: Vec<str> = []
+    /// Body of `patch_view`.
+    patches: str = ""
+    /// `ViewState` members whose every change rebuilds, as found so far.
+    forced: Vec<str> = []
+    /// All of them, known from an earlier run. Nothing is patched behind these.
+    settled: Vec<str> = []
+}
+
+priv fn Gen.line(mut g: Gen, depth: u64, text: str) {
+    push_indent(mut g.out, depth)
+    g.out.push(text)
+    g.out.push("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------
+
+/// Context with no variables, for constant initializers.
+priv fn empty_cx(root: str) -> GenCx {
+    GenCx { root: root.clone(), vars: [], loops: [], patchable: false }
+}
+
+/// Context resolving every state and derived value of `view` against `root`.
+priv fn gen_cx(view: ViewPlan, root: str) -> GenCx {
+    let cx = empty_cx(root)
+    for st in view.states {
+        cx.vars.push(GenVar {
+            name: st.name.clone(),
+            ty: type_of(st.initial, []),
+            access: "${root}.${st.name}",
+            dep: st.name.clone(),
+            bases: [st.name.clone()],
+        })
+    }
+    for dv in view.derived {
+        let ty = type_of(dv.expr, cx.scope())
+        let bases = state_bases(dv.expr, cx)
+        cx.vars.push(GenVar {
+            name: dv.name.clone(),
+            ty: move ty,
+            access: "${root}.${dv.name}()",
+            dep: "${dv.name}()",
+            bases: move bases,
+        })
+    }
+    cx
+}
+
+priv fn GenCx.scope(cx: GenCx) -> Vec<Typed> {
+    [Typed { name: v.name.clone(), ty: v.ty.clone() } for v in cx.vars]
+}
+
+/// Same scope as `cx`, reading state from `root` instead.
+priv fn rerooted(cx: GenCx, root: str) -> GenCx {
+    let out = cx.clone()
+    out.root = root.clone()
+    for i in 0..out.vars.len() {
+        let dep = out.vars[i].dep.clone()
+        if !dep.is_empty() { out.vars[i].access = "${root}.${dep}" }
+    }
+    out
+}
+
+priv fn cx_var(cx: GenCx, name: str) -> Option<GenVar> {
+    let found: Option<GenVar> = .None
+    for v in cx.vars {
+        if v.name == name { found = .Some(v.clone()) }
+    }
+    found
+}
+
+/// Expression reading `name`. An undeclared name, which validation reports, reads a `ViewState`
+/// field, so the generated code does not compile either.
+priv fn access_of(cx: GenCx, name: str) -> str {
+    match cx_var(cx, name) {
+        .Some(v) => v.access.clone(),
+        .None => "${cx.root}.${name}",
+    }
+}
+
+priv fn cx_names(cx: GenCx) -> Vec<str> {
+    [v.name.clone() for v in cx.vars]
+}
+
+/// Names whose values can be interpolated into text.
+priv fn text_names(cx: GenCx) -> Vec<str> {
+    [v.name.clone() for v in cx.vars if is_shown(v.ty)]
+}
+
+priv fn GenCx.type_of(cx: GenCx, e: Expr) -> Ty {
+    type_of(e, cx.scope())
+}
+
+/// Blood spelling of a type.
+priv fn blood_type(ty: Ty) -> str {
+    match ty {
+        .Int | .Unknown => "i64",
+        .Float => "f32",
+        .Bool => "bool",
+        .Text => "str",
+        .Color => "mosaic_core.Color",
+        .List { item } => "Vec<${blood_type(item)}>",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+/// `f32` expression.
+priv fn gen_num(e: Expr, cx: GenCx) -> str {
+    match e {
+        .Num { value, unit: _ } => format_f32_blood(value),
+        .StateRef(name) | .Ident(name) => match cx.type_of(e) {
+            .Float => access_of(cx, name),
+            .Int | .Unknown => "${access_of(cx, name)}.to_f32()",
+            .Bool | .Text | .Color | .List { .. } => "0.0",
+        },
+        .Binary { op, left, right } => if op == "+" || op == "-" {
+            "(${gen_num(left, cx)} ${op} ${gen_num(right, cx)})"
+        } else {
+            "0.0"
+        },
+        .Str(_) | .Color(_, _) | .Bool(_) | .Record { .. } | .List { .. } | .Not { .. } | .Template { .. } => "0.0",
+    }
+}
+
+/// `i64` expression.
+priv fn gen_int(e: Expr, cx: GenCx) -> str {
+    match e {
+        .Num { value, unit: _ } => "${value.to_i64()}",
+        _ => if cx.type_of(e) == .Float { "${gen_num(e, cx)}.to_i64()" } else { gen_value(e, cx) },
+    }
+}
+
+/// Unsigned expression of type `ty`, such as `u32`.
+priv fn gen_count(e: Expr, ty: str, cx: GenCx) -> str {
+    match e {
+        .Num { value, unit: _ } => "${std.f32.max(value, 0.0).to_u64()}${ty}",
+        _ => "${gen_int(e, cx)}.to_${ty}()",
+    }
+}
+
+/// Tests an expression of type `ty`: nonzero numbers and nonempty text or lists are true.
+priv fn gen_truth(value: str, ty: Ty) -> str {
+    match ty {
+        .Int | .Unknown => "($value != 0)",
+        .Float => "($value != 0.0)",
+        .Text | .List { .. } => "(!${value}.is_empty())",
+        .Bool => value.clone(),
+        .Color => "false",
+    }
+}
+
+/// `bool` expression.
+priv fn gen_flag(e: Expr, cx: GenCx) -> str {
+    match e {
+        .Bool(b) => "$b",
+        .StateRef(name) => gen_truth(access_of(cx, name), cx.type_of(e)),
+        .Ident(name) => match cx_var(cx, name) {
+            .Some(v) => gen_truth(v.access, v.ty),
+            .None => "false",
+        },
+        .Str(s) => "${!s.is_empty()}",
+        .Num { value, unit: _ } => "${value != 0.0}",
+        .Not { inner } => "(!${gen_flag(inner, cx)})",
+        .Binary { .. } => gen_truth(gen_value(e, cx), cx.type_of(e)),
+        .Color(_, _) | .Record { .. } | .List { .. } | .Template { .. } => "false",
+    }
+}
+
+priv fn gen_color(e: Expr, cx: GenCx) -> str {
+    match e {
+        .Color(rgb, a) => {
+            let hex = "0x"
+            push_hex_byte(mut hex, ((rgb >> 16) & 0xff).to_u8())
+            push_hex_byte(mut hex, ((rgb >> 8) & 0xff).to_u8())
+            push_hex_byte(mut hex, (rgb & 0xff).to_u8())
+            if a == 255 {
+                "mosaic_core.Color.from_hex($hex)"
+            } else {
+                push_hex_byte(mut hex, a)
+                "mosaic_core.Color.from_hex_alpha($hex)"
+            }
+        }
+        .StateRef(name) => access_of(cx, name),
+        .Ident(name) => match cx_var(cx, name) {
+            .Some(v) => v.access.clone(),
+            .None => "mosaic_core.COLOR_WHITE",
+        },
+        .Num { .. } | .Str(_) | .Bool(_) | .Record { .. } | .List { .. } | .Not { .. } | .Binary { .. } | .Template { .. } => {
+            "mosaic_core.COLOR_WHITE"
+        }
+    }
+}
+
+/// Contents of a Blood string literal (without quotes) that displays `e`.
+priv fn gen_text_body(e: Expr, cx: GenCx) -> str {
+    match e {
+        .Str(s) => {
+            let out = ""
+            for part in split_interp(s, text_names(cx)) {
+                match part {
+                    .Lit(t) => out.push(escape_blood_str(t)),
+                    .Var(name) => out.push("$${${access_of(cx, name)}}"),
+                }
+            }
+            out
+        }
+        .StateRef(name) => "$${${access_of(cx, name)}}",
+        .Ident(name) => match cx_var(cx, name) {
+            .Some(v) => "$${${v.access}}",
+            .None => escape_blood_str(name),
+        },
+        .Num { value, unit: _ } => format_num(value),
+        .Bool(b) => "$b",
+        .Template { parts } => {
+            let out = ""
+            for p in parts { out.push(gen_text_body(p, cx)) }
+            out
+        }
+        .Not { .. } | .Binary { .. } => "$${${gen_value(e, cx)}}",
+        .Color(_, _) | .Record { .. } | .List { .. } => "",
+    }
+}
+
+/// Owned `str` expression that displays `e`, interpolating `$name` references in literals.
+priv fn gen_text(e: Expr, cx: GenCx) -> str {
+    "\"${gen_text_body(e, cx)}\""
+}
+
+/// `str` expression for an argument that is only borrowed.
+priv fn gen_str(e: Expr, cx: GenCx) -> str {
+    match e {
+        .StateRef(name) | .Ident(name) => match cx_var(cx, name) {
+            .Some(v) if v.ty == .Text => v.access.clone(),
+            _ => gen_text(e, cx),
+        },
+        _ => gen_text(e, cx),
+    }
+}
+
+/// Expression of the type `e` has by itself.
+priv fn gen_value(e: Expr, cx: GenCx) -> str {
+    match e {
+        .Bool(_) | .Not { .. } => gen_flag(e, cx),
+        .Str(_) | .Template { .. } => gen_text(e, cx),
+        .Color(_, _) => gen_color(e, cx),
+        .Num { value, unit: _ } => if is_whole(value) { "${value.to_i64()}" } else { format_f32_blood(value) },
+        .Ident(name) => match cx_var(cx, name) {
+            .Some(v) => v.access.clone(),
+            .None => gen_text(e, cx),
+        },
+        .StateRef(name) => access_of(cx, name),
+        .Binary { op, left, right } => {
+            if op == "&&" || op == "||" {
+                return "(${gen_flag(left, cx)} ${op} ${gen_flag(right, cx)})"
+            }
+            if cx.type_of(left) == .Float || cx.type_of(right) == .Float {
+                "(${gen_num(left, cx)} ${op} ${gen_num(right, cx)})"
+            } else {
+                "(${gen_value(left, cx)} ${op} ${gen_value(right, cx)})"
+            }
+        }
+        .List { .. } => gen_typed(e, cx.type_of(e), cx),
+        .Record { .. } => "0",
+    }
+}
+
+/// Emits `e` as an owned value of type `ty`.
+priv fn gen_typed(e: Expr, ty: Ty, cx: GenCx) -> str {
+    match ty {
+        .Text => gen_text(e, cx),
+        .Float => gen_num(e, cx),
+        .List { item } => match e {
+            .List { items } => {
+                let parts = [gen_typed(it, item, cx) for it in items]
+                "[${std.text.join(parts, ", ")}]"
+            }
+            _ => "${gen_value(e, cx)}.clone()",
+        },
+        .Int | .Unknown | .Bool | .Color => gen_value(e, cx),
+    }
+}
+
+priv fn gen_dim(e: Expr, cx: GenCx) -> str {
+    match e {
+        .Num { value, unit } => match unit {
+            .Px | .None => ".Px(${format_f32_blood(value)})",
+            .Pct => ".Pct(${format_f32_blood(value)})",
+            .Fr => ".Fr(${format_f32_blood(value)})",
+        },
+        .Ident(name) if cx_var(cx, name) is .None => gen_word(LENGTH_WORDS, e),
+        _ => ".Px(${gen_num(e, cx)})",
+    }
+}
+
+priv fn gen_tracks(e: Expr) -> str {
+    let .List { items } = e else { return "[]" }
+    let parts: Vec<str> = []
+    for it in items {
+        parts.push(match it {
+            .Num { value, unit } => match unit {
+                .Fr => ".Fr(${format_f32_blood(value)})",
+                .Px | .None => ".Px(${format_f32_blood(value)})",
+                .Pct => ".Fr(${format_f32_blood(value / 100.0)})",
+            },
+            _ => gen_word(TRACK_WORDS, it),
+        })
+    }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+/// Enum variant that a word in `table` stands for, or the first one.
+priv fn gen_word<T>(table: [Word<T>], e: Expr) -> str {
+    let found = match e {
+        .Ident(word) => find_variant(table, word),
+        _ => "",
+    }
+    if found.is_empty() { ".${table[0].variant}" } else { ".$found" }
+}
+
+/// `mosaic_core.Transition` expression for a parsed motion spec.
+priv fn emit_motion(spec: TransitionSpec) -> str {
+    if spec.ease == "smooth" || spec.ease == "snappy" || spec.ease == "bouncy" {
+        return "mosaic_core.Transition.spring(mosaic_core.Spring.${spec.ease}())"
+    }
+    let easing = if spec.ease == "linear" {
+        ".Linear"
+    } else if spec.ease == "ease-in" {
+        ".EaseIn"
+    } else if spec.ease == "ease-out" {
+        ".EaseOut"
+    } else {
+        ".EaseInOut"
+    }
+    "mosaic_core.Transition.timed(${format_f32_blood(spec.secs)}, $easing)"
+}
+
+/// `mosaic_widgets.EnterExitFx` expression for a parsed effect spec.
+priv fn emit_fx(spec: FxSpec) -> str {
+    let motion = emit_motion(spec.motion)
+    if spec.kind == "fade" { return "mosaic_widgets.EnterExitFx.fade($motion)" }
+    let base = if spec.kind == "slide" {
+        "mosaic_widgets.EnterExitFx.slide($motion)"
+    } else if spec.kind == "slide-x" {
+        "mosaic_widgets.EnterExitFx.slide_x($motion)"
+    } else {
+        "mosaic_widgets.EnterExitFx.fly(${format_f32_blood(spec.dx)}, ${format_f32_blood(spec.dy)}, $motion)"
+    }
+    if spec.fade { "${base}.with_fade()" } else { base }
+}
+
+// ---------------------------------------------------------------------------
+// Struct literals
+// ---------------------------------------------------------------------------
+
+/// Fields of a struct literal under construction.
+priv struct Fields {
+    list: Vec<str> = []
+}
+
+priv fn Fields.put(mut f: Fields, name: str, value: str) {
+    f.list.push("${name}: ${value}")
+}
+
+/// `Name { a: 1, b: 2 }`
+priv fn Fields.finish(f: Fields, name: str) -> str {
+    if f.list.is_empty() { "$name {}" } else { "$name { ${std.text.join(f.list, ", ")} }" }
+}
+
+priv fn gen_inset(inset: Inset, cx: GenCx) -> str {
+    let x = gen_num(inset.x, cx)
+    let y = gen_num(inset.y, cx)
+    if x == y { "mosaic_core.Edges.all($x)" } else { "mosaic_core.Edges.xy($x, $y)" }
+}
+
+/// Main-axis size of a split's child, within the limits of `SplitPaneState`.
+priv fn gen_share(share: Share, cx: GenCx) -> str {
+    let ratio = match share.ratio {
+        .Num { value, unit: _ } => {
+            let own = std.f32.clamp(value, 0.15, 0.85)
+            return ".Fr(${format_f32_blood(if share.rest { 1.0 - own } else { own })})"
+        }
+        _ => "std.f32.clamp(${gen_num(share.ratio, cx)}, 0.15, 0.85)",
+    }
+    if share.rest { ".Fr(1.0 - $ratio)" } else { ".Fr($ratio)" }
+}
+
+/// `mosaic_layout.Style` literal.
+priv fn gen_style(s: StylePlan, cx: GenCx) -> str {
+    let StylePlan {
+        direction, width, height, share, min_width, min_height, max_width, max_height, margin, padding, gap,
+        row_gap, col_gap, align, align_self, justify, place, wrap, z_index, shrink, aspect_ratio, translate,
+        inset_x, inset_y, inset_right, inset_bottom, grid_cols, grid_rows,
+    } = s.clone()
+    let f = Fields {}
+    if direction is .Some(d) {
+        f.put("direction", match d { .Row => ".Row", .Col => ".Col", .Stack => ".Stack", .Grid => ".Grid" })
+    }
+    let own_width: Option<str> = match width { .Some(e) => .Some(gen_dim(e, cx)), .None => .None }
+    let own_height: Option<str> = match height { .Some(e) => .Some(gen_dim(e, cx)), .None => .None }
+    if share is .Some(sh) {
+        if sh.horizontal { own_width = .Some(gen_share(sh, cx)) } else { own_height = .Some(gen_share(sh, cx)) }
+    }
+    if own_width is .Some(v) { f.put("width", v) }
+    if own_height is .Some(v) { f.put("height", v) }
+    if min_width is .Some(e) { f.put("min_width", gen_num(e, cx)) }
+    if min_height is .Some(e) { f.put("min_height", gen_num(e, cx)) }
+    if max_width is .Some(e) { f.put("max_width", gen_num(e, cx)) }
+    if max_height is .Some(e) { f.put("max_height", gen_num(e, cx)) }
+    if shrink is .Some(e) { f.put("shrink", gen_num(e, cx)) }
+    if margin is .Some(e) { f.put("margin", "mosaic_core.Edges.all(${gen_num(e, cx)})") }
+    if padding is .Some(inset) { f.put("padding", gen_inset(inset, cx)) }
+    if gap is .Some(e) { f.put("gap", gen_num(e, cx)) }
+    if row_gap is .Some(e) { f.put("row_gap", ".Some(${gen_num(e, cx)})") }
+    if col_gap is .Some(e) { f.put("col_gap", ".Some(${gen_num(e, cx)})") }
+    if wrap is .Some(e) { f.put("wrap", gen_flag(e, cx)) }
+    if align is .Some(e) { f.put("align", gen_word(ALIGN_WORDS, e)) }
+    if align_self is .Some(e) { f.put("align_self", ".Some(${gen_word(ALIGN_WORDS, e)})") }
+    if justify is .Some(e) { f.put("justify", gen_word(JUSTIFY_WORDS, e)) }
+    if place is .Some(e) { f.put("place", ".Some(${gen_word(PLACE_WORDS, e)})") }
+    if z_index is .Some(e) { f.put("z_index", gen_z(e, cx)) }
+    if aspect_ratio is .Some(e) { f.put("aspect_ratio", ".Some(${gen_num(e, cx)})") }
+    if translate is .Some(t) { f.put("translate", "mosaic_core.Vec2.new(${gen_num(t.x, cx)}, ${gen_num(t.y, cx)})") }
+    if inset_x is .Some(e) { f.put("inset_x", ".Some(${gen_num(e, cx)})") }
+    if inset_y is .Some(e) { f.put("inset_y", ".Some(${gen_num(e, cx)})") }
+    if inset_right is .Some(e) { f.put("inset_right", ".Some(${gen_num(e, cx)})") }
+    if inset_bottom is .Some(e) { f.put("inset_bottom", ".Some(${gen_num(e, cx)})") }
+    if grid_cols is .Some(e) { f.put("grid_cols", gen_tracks(e)) }
+    if grid_rows is .Some(e) { f.put("grid_rows", gen_tracks(e)) }
+    f.finish("mosaic_layout.Style")
+}
+
+priv fn gen_z(e: Expr, cx: GenCx) -> str {
+    match e {
+        .Num { value, unit: _ } => "${value.to_i64()}",
+        _ => "${gen_int(e, cx)}.to_i32()",
+    }
+}
+
+/// `Option<Paint>` expression.
+priv fn gen_fill(fill: Option<FillPlan>, cx: GenCx) -> str {
+    match fill {
+        .Some(.Solid(color)) => ".Some(.Solid(${gen_color(color, cx)}))",
+        .Some(.Gradient { from, to, angle }) => {
+            let stops = "[mosaic_render.ColorStop.new(0.0, ${gen_color(from, cx)}), mosaic_render.ColorStop.new(1.0, ${gen_color(to, cx)})]"
+            ".Some(.LinearGradientAngle { angle_deg: ${gen_num(angle, cx)}, stops: $stops })"
+        }
+        .None => ".None",
+    }
+}
+
+priv fn gen_stroke(s: StrokePlan, cx: GenCx) -> str {
+    let color = gen_color(s.color, cx)
+    if s.edges == 15 { return "mosaic_render.Stroke.inset($color, ${gen_num(s.width, cx)})" }
+    let offset = match s.width {
+        .Num { value, unit: _ } => format_f32_blood(value * -0.5),
+        _ => "${gen_num(s.width, cx)} * -0.5",
+    }
+    "mosaic_render.Stroke { paint: .Solid($color), width: ${gen_num(s.width, cx)}, offset: $offset, edge_mask: ${s.edges} }"
+}
+
+/// `Vec<Shadow>` expression.
+priv fn gen_shadow(s: ShadowPlan, cx: GenCx) -> str {
+    let f = Fields {}
+    f.put("color", gen_color(s.color, cx))
+    f.put("offset", "mosaic_core.Vec2.new(${gen_num(s.x, cx)}, ${gen_num(s.y, cx)})")
+    f.put("blur", gen_num(s.blur, cx))
+    if s.spread != num(0.0) { f.put("spread", gen_num(s.spread, cx)) }
+    let shadow = f.finish("mosaic_render.Shadow")
+    match s.when {
+        .Some(cond) => "if ${gen_flag(cond, cx)} { [$shadow] } else { [] }",
+        .None => "[$shadow]",
+    }
+}
+
+/// `BackdropFilter` literal.
+priv fn gen_glass(g: GlassPlan, radius: Option<Expr>, cx: GenCx) -> str {
+    let GlassPlan { blur, gloss, scale, sample, refraction, displacement, light, tint, border } = g.clone()
+    let f = Fields {}
+    f.put("rect", "mosaic_core.RECT_ZERO")
+    if radius is .Some(e) { f.put("radii", "mosaic_render.CornerRadii.all(${gen_num(e, cx)})") }
+    f.put("blur_sigma", gen_num(blur, cx))
+    if scale is .Some(e) { f.put("scale", gen_num(e, cx)) }
+    if sample is .Some(e) { f.put("sample", gen_word(SAMPLE_WORDS, e)) }
+    if refraction is .Some(r) {
+        f.put("refraction", ".Some(mosaic_render.Refraction { profile: ${gen_word(PROFILE_WORDS, r.profile)}, bezel: ${gen_num(r.bezel, cx)}, thickness: ${gen_num(r.thickness, cx)}, index: ${gen_num(r.index, cx)}, dispersion: ${gen_num(r.dispersion, cx)} })")
+    }
+    if displacement is .Some(d) {
+        f.put("displacement", ".Some(mosaic_render.Displacement { kind: ${gen_word(PUSH_WORDS, d.push)}, amplitude: ${gen_num(d.amplitude, cx)}, width: ${gen_num(d.width, cx)}, power: ${gen_num(d.power, cx)} })")
+    }
+    f.put("gloss", gen_num(gloss, cx))
+    f.put("lights", "[mosaic_render.Light { kind: .Directional { angle: ${gen_num(light.angle, cx)}, elevation: ${gen_num(light.elevation, cx)} }, color: ${gen_color(light.color, cx)}, intensity: ${gen_num(light.intensity, cx)}, wrap: ${gen_num(light.wrap, cx)} }]")
+    if tint is .Some(e) { f.put("tint", ".Some(${gen_color(e, cx)})") }
+    if border is .Some(b) { f.put("border", ".Some(${gen_stroke(b, cx)})") }
+    f.finish("mosaic_render.BackdropFilter")
+}
+
+/// `mosaic_widgets.Visual` literal.
+priv fn gen_visual(v: VisualPlan, cx: GenCx) -> str {
+    let VisualPlan {
+        fill, hover, press, focus, radius, rotation, opacity, clip, strokes, shadow, glass, text_pad, icon,
+    } = v.clone()
+    let f = Fields {}
+    if fill is .Some(_) { f.put("fill", gen_fill(fill, cx)) }
+    if hover is .Some(e) { f.put("hover_fill", ".Some(.Solid(${gen_color(e, cx)}))") }
+    if press is .Some(e) { f.put("press_fill", ".Some(.Solid(${gen_color(e, cx)}))") }
+    if focus is .Some(e) { f.put("focus_stroke", ".Some(mosaic_render.Stroke.inset(${gen_color(e, cx)}, 2.0))") }
+    if radius is .Some(e) { f.put("radii", "mosaic_render.CornerRadii.all(${gen_num(e, cx)})") }
+    if rotation is .Some(e) { f.put("rotation", gen_num(e, cx)) }
+    if opacity is .Some(e) { f.put("opacity", gen_num(e, cx)) }
+    if clip is .Some(e) { f.put("clip_children", gen_flag(e, cx)) }
+    if !strokes.is_empty() {
+        let list = [gen_stroke(s, cx) for s in strokes]
+        f.put("strokes", "[${std.text.join(list, ", ")}]")
+    }
+    if shadow is .Some(s) { f.put("shadows", gen_shadow(s, cx)) }
+    match text_pad {
+        .None => {}
+        .Inset(inset) => f.put("text_padding", gen_inset(inset, cx)),
+        .Edges { top, right, bottom, left } => {
+            f.put("text_padding", "mosaic_core.Edges.new(${format_f32_blood(top)}, ${format_f32_blood(right)}, ${format_f32_blood(bottom)}, ${format_f32_blood(left)})")
+        }
+    }
+    if icon is .Some(i) {
+        f.put("icon", ".Some(mosaic_render.SvgIcon.parse(${gen_str(i.svg, cx)}))")
+        f.put("icon_color", ".Some(${gen_color(i.ink, cx)})")
+    }
+    if glass is .Some(g) { f.put("backdrop", ".Some(${gen_glass(g, radius, cx)})") }
+    if f.list.is_empty() { "mosaic_widgets.Visual.none()" } else { f.finish("mosaic_widgets.Visual") }
+}
+
+priv fn gen_font(font: FontPlan, cx: GenCx) -> str {
+    let FontPlan { family, size, weight, italic, color } = font.clone()
+    let f = Fields {}
+    if family is .Some(e) { f.put("font_family", ".Some(${gen_text(e, cx)})") }
+    if size is .Some(e) { f.put("font_size", ".Some(${gen_num(e, cx)})") }
+    if weight is .Some(e) { f.put("font_weight", ".Some(${gen_count(e, "u16", cx)})") }
+    if italic is .Some(e) { f.put("font_italic", ".Some(${gen_flag(e, cx)})") }
+    if color is .Some(e) { f.put("font_color", ".Some(${gen_color(e, cx)})") }
+    f.finish("mosaic_widgets.InheritedTextStyle")
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+/// Call that mounts a widget. Generic elements are created by `Gen.element`.
+priv fn gen_mount(plan: ElementPlan, cx: GenCx) -> str {
+    let style = gen_style(plan.style, cx)
+    match plan.widget {
+        .Element => "ui.add_element($style, ${gen_visual(plan.visual, cx)}, ${gen_interaction(plan)})",
+        .Input { text, placeholder, multiline, bg, border, accent, ink, muted } => {
+            "ui.mount_text_input(${gen_str(text, cx)}, ${gen_str(placeholder, cx)}, $multiline, ${gen_color(bg, cx)}, ${gen_color(border, cx)}, ${gen_color(accent, cx)}, ${gen_color(ink, cx)}, ${gen_color(muted, cx)}, $style)"
+        }
+        .Slider { min, max, step, value, accent, track, thumb } => {
+            "ui.mount_slider_styled(${gen_num(min, cx)}, ${gen_num(max, cx)}, ${gen_num(step, cx)}, ${gen_num(value, cx)}, ${gen_color(accent, cx)}, ${gen_color(track, cx)}, ${gen_color(thumb, cx)}, 6.0, 8.5, $style)"
+        }
+        .Toggle { on, accent, track_off, knob, border } => {
+            "ui.mount_toggle_styled(${gen_flag(on, cx)}, ${gen_color(accent, cx)}, ${gen_color(track_off, cx)}, ${gen_color(knob, cx)}, ${gen_color(border, cx)}, $style)"
+        }
+        .Checkbox { on, accent, border } => {
+            "ui.mount_checkbox(${gen_flag(on, cx)}, ${gen_color(accent, cx)}, ${gen_color(border, cx)}, $style)"
+        }
+        .Radio { group, index, on, accent, border } => {
+            "ui.mount_radio(${gen_count(group, "u32", cx)}, ${gen_count(index, "u64", cx)}, ${gen_flag(on, cx)}, ${gen_color(accent, cx)}, ${gen_color(border, cx)}, $style)"
+        }
+        .Stepper { min, max, step, value, bg, border, accent, ink } => {
+            "ui.mount_stepper(${gen_num(min, cx)}, ${gen_num(max, cx)}, ${gen_num(step, cx)}, ${gen_num(value, cx)}, ${gen_color(bg, cx)}, ${gen_color(border, cx)}, ${gen_color(accent, cx)}, ${gen_color(ink, cx)}, $style)"
+        }
+        .CodeEditor { text } => {
+            "ui.mount_code_editor(${gen_str(text, cx)}, 0u8, mosaic_widgets.CodeEditorTheme.dark(), $style)"
+        }
+        .Progress { value, track, accent } => {
+            "ui.mount_progress(${gen_num(value, cx)}, ${gen_color(track, cx)}, ${gen_color(accent, cx)}, $style)"
+        }
+        .Select { options, selected, bg, border, accent, ink } => {
+            "ui.mount_select(${gen_typed(options, .List { item: .Text }, cx)}, ${gen_count(selected, "u64", cx)}, ${gen_color(bg, cx)}, ${gen_color(border, cx)}, ${gen_color(accent, cx)}, ${gen_color(ink, cx)}, $style)"
+        }
+        .Tabs { options, selected, accent, bg, ink, muted } => {
+            "ui.mount_tabs(${gen_typed(options, .List { item: .Text }, cx)}, ${gen_count(selected, "u64", cx)}, ${gen_color(accent, cx)}, ${gen_color(bg, cx)}, ${gen_color(ink, cx)}, ${gen_color(muted, cx)}, $style)"
+        }
+        .Scroll { horizontal, thumb } => {
+            let mount = if horizontal { "mount_hscroll_view" } else { "mount_scroll_view" }
+            "ui.${mount}(${gen_color(thumb, cx)}, $style)"
+        }
+        .Split { horizontal, ratio, thumb } => {
+            "ui.mount_split_pane(${!horizontal}, ${gen_num(ratio, cx)}, ${gen_color(thumb, cx)}, $style)"
+        }
+        .Modal { scrim, open: _ } => "ui.mount_modal(${gen_color(scrim, cx)}, $style)",
+        .Icon { size } => {
+            if size is .Some(side) && plan.visual.icon is .Some(i) {
+                "ui.icon(${gen_num(side, cx)}, mosaic_render.SvgIcon.parse(${gen_str(i.svg, cx)}), ${gen_color(i.ink, cx)})"
+            } else {
+                "ui.add_element($style, ${gen_visual(plan.visual, cx)}, mosaic_widgets.INTERACTION_NONE)"
+            }
+        }
+        .Image { src } => {
+            let radii = match plan.visual.radius {
+                .Some(e) => "mosaic_render.CornerRadii.all(${gen_num(e, cx)})",
+                .None => "mosaic_render.CORNER_RADII_ZERO",
+            }
+            "ui.mount_image(image_key(${gen_str(src, cx)}), mosaic_core.SIZE_ZERO, .Fill, $radii, $style)"
+        }
+    }
+}
+
+priv fn gen_interaction(plan: ElementPlan) -> str {
+    if plan.interactive { "mosaic_widgets.INTERACTION_BUTTON" } else { "mosaic_widgets.INTERACTION_NONE" }
+}
+
+/// Statement that makes one step on the element `target`.
+priv fn gen_step(step: Step, plan: ElementPlan, target: str, cx: GenCx) -> str {
+    match step {
+        .Visual => "ui.set_visual($target, ${gen_visual(plan.visual, cx)})",
+        .Font(font) => {
+            let style = "ui.set_text_style($target, ${gen_font(font, cx)})"
+            // The text color of an input follows whether it shows its placeholder.
+            if plan.kind == .Input { "$style\n    ui.sync_text_input_display($target)" } else { style }
+        }
+        .TextOptions { wrap, ellipsis } => {
+            let f = Fields {}
+            if wrap is .Some(e) { f.put("wrap", gen_flag(e, cx)) }
+            if ellipsis is .Some(e) { f.put("ellipsis", gen_flag(e, cx)) }
+            "ui.set_text_options($target, ${f.finish("mosaic_widgets.TextOptions")})"
+        }
+        .Content(e) => "ui.set_text($target, ${gen_text(e, cx)})",
+        .Key(e) => "ui.set_key($target, ${gen_str(e, cx)})",
+        .AutoKey(key) => "ui.set_key($target, \"${binding_key(key, cx)}\")",
+        .Slot(e) => "slots.insert(${gen_text(e, cx)}, $target)",
+        .Disabled(e) => "ui.set_disabled($target, ${gen_flag(e, cx)})",
+        .Tooltip(e) => "ui.set_tooltip($target, .Some(${gen_text(e, cx)}))",
+        .Cursor(e) => "ui.set_cursor($target, ${gen_word(CURSOR_WORDS, e)})",
+        .Accessibility(a) => "ui.set_accessibility($target, ${gen_word(ROLE_WORDS, a.role)}, ${gen_str(a.name, cx)})",
+        .Transition(spec) => {
+            let own = "ui.set_transition($target, mosaic_widgets.ElementTransition.all(${emit_motion(spec)}))"
+            if spec.cascade {
+                "$own\n    ui.set_inherited_transition($target, mosaic_widgets.ElementTransition.all(${emit_motion(spec)}))"
+            } else {
+                own
+            }
+        }
+        .Effect(spec) => "ui.set_fx($target, ${emit_fx(spec)})",
+        .Overlay(e) => "ui.set_overlay($target, ${gen_flag(e, cx)})",
+        .Draggable(e) => "ui.set_draggable($target, ${gen_drag(e, cx)})",
+        .Resizable(e) => "ui.set_resizable($target, ${gen_resize(e, cx)}, 6.0)",
+        .HitTestable => "ui.set_hit_testable($target, true)",
+    }
+}
+
+/// `DragMode` expression.
+priv fn gen_drag(e: Expr, cx: GenCx) -> str {
+    match e {
+        .Bool(true) => ".InPlace",
+        .Ident("overlay") if cx_var(cx, "overlay") is .None => ".Overlay",
+        _ => "if ${gen_flag(e, cx)} { .InPlace } else { .Disabled }",
+    }
+}
+
+/// Edge mask expression.
+priv fn gen_resize(e: Expr, cx: GenCx) -> str {
+    if e == .Bool(true) { return "mosaic_widgets.RESIZE_EDGE_ALL" }
+    "if ${gen_flag(e, cx)} { mosaic_widgets.RESIZE_EDGE_ALL } else { 0u8 }"
+}
+
+/// Statement that gives a mounted widget its live value again, or `""` when it has no setter.
+priv fn gen_live(widget: WidgetPlan, value: Expr, cx: GenCx) -> str {
+    match widget {
+        .Input { .. } => "if ui.text_input_str(id) != ${gen_text(value, cx)} { ui.set_text_input_str(id, ${gen_str(value, cx)}) }",
+        .CodeEditor { .. } => "if ui.code_editor_text(id) != ${gen_text(value, cx)} { ui.code_editor_set_text(id, ${gen_str(value, cx)}) }",
+        .Slider { .. } => "ui.set_slider_value(id, ${gen_num(value, cx)})",
+        .Stepper { .. } => "ui.set_stepper_value(id, ${gen_num(value, cx)})",
+        .Progress { .. } => "ui.progress_set(id, ${gen_num(value, cx)})",
+        .Toggle { .. } => "ui.set_toggle_on(id, ${gen_flag(value, cx)})",
+        .Checkbox { .. } => "ui.set_checkbox_checked(id, ${gen_flag(value, cx)})",
+        .Modal { .. } => "ui.modal_set_open(id, ${gen_flag(value, cx)})",
+        .Element | .Radio { .. } | .Select { .. } | .Tabs { .. } | .Scroll { .. } | .Split { .. } | .Icon { .. }
+        | .Image { .. } => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-place patches
+// ---------------------------------------------------------------------------
+
+/// `ViewState` members that `e` reads.
+priv fn state_deps(e: Expr, cx: GenCx) -> Vec<str> {
+    let names: Vec<str> = []
+    expr_names(e, cx_names(cx), mut names)
+    let out: Vec<str> = []
+    for n in names {
+        if cx_var(cx, n) is .Some(v) && !v.dep.is_empty() && !name_in(v.dep, out) { out.push(v.dep.clone()) }
+    }
+    out
+}
+
+/// `$state` fields that decide the value of `e`.
+priv fn state_bases(e: Expr, cx: GenCx) -> Vec<str> {
+    let names: Vec<str> = []
+    expr_names(e, cx_names(cx), mut names)
+    let out: Vec<str> = []
+    for n in names {
+        if cx_var(cx, n) is .Some(v) {
+            for b in v.bases { if !name_in(b, out) { out.push(b.clone()) } }
+        }
+    }
+    out
+}
+
+priv fn uses_loop_var(e: Expr, cx: GenCx) -> bool {
+    let names: Vec<str> = []
+    expr_names(e, cx_names(cx), mut names)
+    for n in names {
+        if cx_var(cx, n) is .Some(v) && v.dep.is_empty() { return true }
+    }
+    false
+}
+
+/// Condition that is true when any of `deps` differs between `prev` and `next`.
+priv fn changed_any(deps: Vec<str>) -> str {
+    std.text.join(["prev.${d} != next.${d}" for d in deps], " || ")
+}
+
+/// Whether every change of all `bases` already rebuilds the view.
+priv fn Gen.rebuilds_for(g: Gen, bases: Vec<str>) -> bool {
+    !bases.is_empty() && for b in bases { if !name_in(b, g.settled) { break false } } else { true }
+}
+
+/// Whether a change of `dep` always rebuilds the view, so nothing needs to be patched for it.
+priv fn Gen.is_settled(g: Gen, dep: str, cx: GenCx) -> bool {
+    for v in cx.vars {
+        if v.dep == dep { return name_in(dep, g.settled) || g.rebuilds_for(v.bases) }
+    }
+    false
+}
+
+priv fn Gen.rebuild_when(mut g: Gen, move cond: str) {
+    if !name_in(cond, g.rebuild) { g.rebuild.push(move cond) }
+}
+
+/// Forces a rebuild when any state read by `e` changes.
+priv fn Gen.rebuild_on_change(mut g: Gen, e: Expr, cx: GenCx) {
+    for d in state_deps(e, cx) {
+        if !name_in(d, g.forced) { g.forced.push(d.clone()) }
+        // A derived value cannot change on its own.
+        let derived = d.ends_with("()")
+        let implied = derived && for v in cx.vars {
+            if v.dep == d { break g.rebuilds_for(v.bases) }
+        } else {
+            false
+        }
+        if !implied { g.rebuild_when("prev.${d} != next.${d}") }
+    }
+}
+
+/// Forces a rebuild when the truth of an `if` condition changes.
+priv fn Gen.rebuild_on_branch(mut g: Gen, cond: Expr, cx: GenCx) {
+    // Negation changes exactly when what it negates does.
+    if cond is .Not { inner } {
+        g.rebuild_on_branch(inner, cx)
+        return
+    }
+    let deps = state_deps(cond, cx)
+    if deps.is_empty() { return }
+    let whole = cx.type_of(cond) == .Bool && (cond is .StateRef(_) || cond is .Ident(_))
+    if whole || uses_loop_var(cond, cx) {
+        g.rebuild_on_change(cond, cx)
+        return
+    }
+    if g.rebuilds_for(state_bases(cond, cx)) { return }
+    g.rebuild_when("${gen_flag(cond, rerooted(cx, "prev"))} != ${gen_flag(cond, rerooted(cx, "next"))}")
+}
+
+/// Forces a rebuild when a loop bound changes.
+priv fn Gen.rebuild_on_bound(mut g: Gen, bound: Expr, cx: GenCx) {
+    if state_deps(bound, cx).is_empty() { return }
+    let whole = cx.type_of(bound) == .Int && (bound is .StateRef(_) || bound is .Ident(_))
+    if whole || uses_loop_var(bound, cx) {
+        g.rebuild_on_change(bound, cx)
+        return
+    }
+    if g.rebuilds_for(state_bases(bound, cx)) { return }
+    g.rebuild_when("${gen_int(bound, rerooted(cx, "prev"))} != ${gen_int(bound, rerooted(cx, "next"))}")
+}
+
+/// One in-place update of an element when any of `values` changes.
+priv struct ElementPatch {
+    /// `ViewBindings` map holding the element.
+    map: str
+    values: Vec<Expr>
+    /// Statement over `ui`, `id`, and `next`. Empty when a change needs a rebuild.
+    stmt: str
+}
+
+/// Updates of an element whose attributes depend on state, in the order they are applied.
+priv fn element_patches(plan: ElementPlan, cx: GenCx) -> Vec<ElementPatch> {
+    let next = rerooted(cx, "next")
+    let out: Vec<ElementPatch> = []
+    // A scroll view keeps its offset in its style, and a split sizes its children itself.
+    let style_owned = plan.widget is .Scroll { .. } || plan.widget is .Split { .. } || plan.style.share is .Some(_)
+    out.push(ElementPatch {
+        map: "prop_bindings",
+        values: style_values(plan.style),
+        stmt: if style_owned { "" } else { "ui.set_style(id, ${gen_style(plan.style, next)})" },
+    })
+
+    let set_visual = "ui.set_visual(id, ${gen_visual(plan.visual, next)})"
+    let paint = paint_values(plan.visual)
+    let repaints = for v in paint { if !state_deps(v, cx).is_empty() { break true } } else { false }
+    let icon_only = plan.visual.icon is .Some(i) && paint_values(VisualPlan { icon: plan.visual.icon.clone() }) == paint
+    if icon_only && plan.visual.icon is .Some(i) {
+        out.push(ElementPatch {
+            map: "prop_bindings",
+            values: move paint,
+            stmt: "ui.set_icon(id, mosaic_render.SvgIcon.parse(${gen_str(i.svg, next)}), .Some(${gen_color(i.ink, next)}))",
+        })
+    } else if repaints {
+        for v in fill_values(plan.visual.fill) { paint.push(v.clone()) }
+        out.push(ElementPatch { map: "prop_bindings", values: move paint, stmt: move set_visual })
+    } else {
+        out.push(ElementPatch {
+            map: "fill_bindings",
+            values: fill_values(plan.visual.fill),
+            stmt: "ui.set_fill(id, ${gen_fill(plan.visual.fill, next)})",
+        })
+    }
+
+    for v in fixed_values(plan.widget) { out.push(ElementPatch { map: "", values: [v.clone()], stmt: "" }) }
+    if live_value(plan.widget) is .Some(value) {
+        let text = plan.widget is .Input { .. } || plan.widget is .CodeEditor { .. }
+        out.push(ElementPatch {
+            map: if text { "text_bindings" } else { "prop_bindings" },
+            values: [value.clone()],
+            stmt: gen_live(plan.widget, value, next),
+        })
+    }
+    for step in plan.steps {
+        let identity = step is .Key(_) || step is .Slot(_)
+        let stmt = if identity { "" } else { gen_step(step, plan, "id", next) }
+        if step is .Font(font) && font.color is .Some(color) {
+            let rest = font.clone()
+            rest.color = .None
+            let others = step_values(.Font(rest))
+            let only_color = for v in others { if !state_deps(v, cx).is_empty() { break false } } else { plan.kind != .Input }
+            if only_color { stmt = "ui.set_text_color(id, ${gen_color(color, next)})" }
+        }
+        out.push(ElementPatch {
+            map: if step is .Content(_) { "text_bindings" } else { "prop_bindings" },
+            values: step_values(step),
+            stmt: move stmt,
+        })
+    }
+    // `ViewBindings` holds the arguments, which a patch leaves alone.
+    for h in plan.handlers { out.push(ElementPatch { map: "", values: h.args.clone(), stmt: "" }) }
+    out
+}
+
+/// Opens a generated loop. `used` names decide which per-iteration locals are declared.
+priv fn open_loop(frame: LoopFrame, cx: GenCx, used: Vec<str>, depth: u64, mut out: str) {
+    match frame {
+        .Range { name, start, end } => {
+            // Two literal bounds give the counter no other type.
+            let suffix = if start is .Num { .. } && end is .Num { .. } { "i64" } else { "" }
+            push_indent(mut out, depth)
+            out.push("for $name in (${gen_int(start, cx)}${suffix})..(${gen_int(end, cx)}${suffix}) {\n")
+        }
+        .Each { at, list, item, item_ty, index, collection } => {
+            let source = if collection is .List { .. } {
+                push_indent(mut out, depth)
+                let list_ty: Ty = .List { item: item_ty.clone() }
+                out.push("let $list: ${blood_type(list_ty)} = ${gen_typed(collection, list_ty, cx)}\n")
+                list.clone()
+            } else {
+                gen_value(collection, cx)
+            }
+            push_indent(mut out, depth)
+            out.push("for $at in 0..${source}.len() {\n")
+            if name_in(item, used) {
+                let owned = item_ty == .Text || item_ty is .List { .. }
+                let tail = if owned { ".clone()" } else { "" }
+                push_indent(mut out, depth + 1)
+                out.push("let $item = ${source}[$at]${tail}\n")
+            }
+            if index is .Some(ix) && name_in(ix, used) {
+                push_indent(mut out, depth + 1)
+                out.push("let $ix = ${at}.to_i64()\n")
+            }
+        }
+    }
+}
+
+/// Adds the frame's own expressions to the names its enclosing loops must declare.
+priv fn frame_names(frame: LoopFrame, known: Vec<str>, mut out: Vec<str>) {
+    match frame {
+        .Range { name: _, start, end } => {
+            expr_names(start, known, mut out)
+            expr_names(end, known, mut out)
+        }
+        .Each { collection, .. } => expr_names(collection, known, mut out),
+    }
+}
+
+/// `name` followed by one counter per enclosing loop, which tells the elements of a loop apart.
+priv fn binding_key(name: str, cx: GenCx) -> str {
+    let key = escape_blood_str(name)
+    for fr in cx.loops {
+        let counter = match fr {
+            .Range { name: var_name, .. } => var_name.clone(),
+            .Each { at, .. } => at.clone(),
+        }
+        key.push(":$${${counter}}")
+    }
+    key
+}
+
+/// Records an element in the binding maps its patches need and appends the patches to `patch_view`.
+priv fn Gen.patch_element(mut g: Gen, plan: ElementPlan, var_name: str, cx: GenCx, depth: u64) {
+    let key = binding_key(var_name, cx)
+    let recorded: Vec<str> = []
+    for ap in element_patches(plan, cx) {
+        let deps: Vec<str> = []
+        for v in ap.values {
+            for d in state_deps(v, cx) {
+                if !name_in(d, deps) && !g.is_settled(d, cx) { deps.push(d.clone()) }
+            }
+        }
+        if ap.stmt.is_empty() || !cx.patchable {
+            for v in ap.values { g.rebuild_on_change(v, cx) }
+            continue
+        }
+        if deps.is_empty() { continue }
+        if !name_in(ap.map, recorded) {
+            recorded.push(ap.map.clone())
+            g.line(depth, "${ap.map}.insert(\"$key\", $var_name)")
+        }
+        g.patch(ap, deps, key, cx)
+    }
+}
+
+/// Appends one patch, repeating the loops that enclose the element.
+priv fn Gen.patch(mut g: Gen, ap: ElementPatch, deps: Vec<str>, key: str, cx: GenCx) {
+    let next = rerooted(cx, "next")
+    let known = cx_names(cx)
+    let used: Vec<str> = []
+    for v in ap.values { expr_names(v, known, mut used) }
+    for fr in cx.loops { frame_names(fr, known, mut used) }
+
+    let body = "    if ${changed_any(deps)} {\n"
+    let depth: u64 = 2
+    for fr in cx.loops {
+        open_loop(fr, next, used, depth, mut body)
+        depth = depth + 1
+    }
+    push_indent(mut body, depth)
+    body.push("if view.${ap.map}.lookup(\"$key\") is .Some(id) {\n")
+    for stmt in ap.stmt.split("\n") {
+        push_indent(mut body, depth + 1)
+        body.push(stmt.trim())
+        body.push("\n")
+    }
+    for k in 0..depth {
+        push_indent(mut body, depth - k)
+        body.push("}\n")
+    }
+    g.patches.push(body)
+}
+
+// ---------------------------------------------------------------------------
+// Tree
+// ---------------------------------------------------------------------------
+
+/// Emits the statements that build `node` and returns the variable holding it, or `""` for control
+/// flow, which appends to `parent` itself.
+priv fn Gen.node(mut g: Gen, node: PlanNode, parent: Option<str>, cx: GenCx, depth: u64) -> str {
+    match node {
+        .Element { id, plan, children } => {
+            let var_name = "el_$id"
+            g.element(plan, var_name, children, cx, depth)
+            if parent is .Some(pv) { g.line(depth, "ui.append_child($pv, $var_name)") }
+            var_name
+        }
+        .Call { id, name } => {
+            let var_name = "el_$id"
+            g.line(depth, "let $var_name = build_comp_${name}(mut ui, mut handlers, mut slots)")
+            if parent is .Some(pv) { g.line(depth, "ui.append_child($pv, $var_name)") }
+            var_name
+        }
+        .If { cond, then_nodes, else_nodes } => {
+            g.rebuild_on_branch(cond, cx)
+            g.line(depth, "if ${gen_flag(cond, cx)} {")
+            for n in then_nodes { let _ = g.node(n, parent, cx, depth + 1) }
+            if !else_nodes.is_empty() {
+                g.line(depth, "} else {")
+                for n in else_nodes { let _ = g.node(n, parent, cx, depth + 1) }
+            }
+            g.line(depth, "}")
+            ""
+        }
+        .ForRange { var_name, start, end, body, span: _ } => {
+            g.rebuild_on_bound(start, cx)
+            g.rebuild_on_bound(end, cx)
+            let inner = cx.clone()
+            inner.vars.push(loop_var(var_name, .Int))
+            let frame: LoopFrame = .Range { name: var_name.clone(), start: start.clone(), end: end.clone() }
+            open_loop(frame, cx, [], depth, mut g.out)
+            g.line(depth + 1, "let _ = $var_name")
+            inner.loops.push(move frame)
+            for n in body { let _ = g.node(n, parent, inner, depth + 1) }
+            g.line(depth, "}")
+            ""
+        }
+        .ForEach { index_name, var_name, collection, body, span: _, first_id } => {
+            g.rebuild_on_change(collection, cx)
+            let item_ty: Ty = match cx.type_of(collection) {
+                .List { item } => item.clone(),
+                _ => .Text,
+            }
+            let inner = cx.clone()
+            if index_name is .Some(ix) { inner.vars.push(loop_var(ix, .Int)) }
+            inner.vars.push(loop_var(var_name, item_ty))
+            let at = "${var_name}_at"
+            let used: Vec<str> = []
+            plan_names(body, cx_names(inner), mut used)
+            let frame: LoopFrame = .Each {
+                at: at.clone(),
+                list: "${var_name}_list_${first_id}",
+                item: var_name.clone(),
+                item_ty: move item_ty,
+                index: index_name.clone(),
+                collection: collection.clone(),
+            }
+            open_loop(frame, cx, used, depth, mut g.out)
+            g.line(depth + 1, "let _ = $at")
+            inner.loops.push(move frame)
+            for n in body { let _ = g.node(n, parent, inner, depth + 1) }
+            g.line(depth, "}")
+            ""
+        }
+    }
+}
+
+priv fn loop_var(name: str, ty: Ty) -> GenVar {
+    GenVar { name: name.clone(), ty: ty.clone(), access: name.clone(), dep: "", bases: [] }
+}
+
+priv fn Gen.element(mut g: Gen, plan: ElementPlan, var_name: str, children: Vec<PlanNode>, cx: GenCx, depth: u64) {
+    if plan.widget == .Element {
+        g.line(depth, "let $var_name = ui.add_element(")
+        g.line(depth + 1, "${gen_style(plan.style, cx)},")
+        g.line(depth + 1, "${gen_visual(plan.visual, cx)},")
+        g.line(depth + 1, "${gen_interaction(plan)},")
+        g.line(depth, ")")
+    } else {
+        g.line(depth, "let $var_name = ${gen_mount(plan, cx)}")
+    }
+    for step in plan.steps {
+        // A step may take two statements.
+        for stmt in gen_step(step, plan, var_name, cx).split("\n") { g.line(depth, stmt.trim()) }
+    }
+    if plan.widget is .Image { src } {
+        g.line(depth, "image_sources.push(ImageSource { key: image_key(${gen_str(src, cx)}), src: ${gen_text(src, cx)} })")
+    }
+    for h in plan.handlers {
+        let args = [gen_text(a, cx) for a in h.args]
+        let tail = if args.is_empty() { "" } else { ", args: [${std.text.join(args, ", ")}]" }
+        g.line(depth, "handlers.push(HandlerBinding { id: $var_name, event: \"${escape_blood_str(h.event)}\", handler: \"${escape_blood_str(h.handler)}\"$tail })")
+    }
+    g.patch_element(plan, var_name, cx, depth)
+    g.children(children, var_name, cx, depth)
+    // Opening moves the focus into the modal, so its content has to be there.
+    if plan.widget is .Modal { open, .. } && open != .Bool(false) {
+        g.line(depth, "ui.modal_set_open($var_name, ${gen_flag(open, cx)})")
+    }
+}
+
+/// Emits children: `set_children` for static ones, `append_child` when there is control flow.
+priv fn Gen.children(mut g: Gen, children: Vec<PlanNode>, parent: str, cx: GenCx, depth: u64) {
+    if children.is_empty() { return }
+    let fixed = for c in children { if !is_single(c) { break false } } else { true }
+    if !fixed {
+        for c in children { let _ = g.node(c, .Some(parent.clone()), cx, depth) }
+        return
+    }
+    let names: Vec<str> = []
+    for c in children { names.push(g.node(c, .None, cx, depth)) }
+    g.line(depth, "ui.set_children($parent, [${std.text.join(names, ", ")}])")
+}
+
+/// Whether `node` builds exactly one element.
+priv fn is_single(node: PlanNode) -> bool {
+    node is .Element { .. } || node is .Call { .. }
+}
+
+/// Appends every name in `known` that `nodes` read.
+priv fn plan_names(nodes: Vec<PlanNode>, known: Vec<str>, mut out: Vec<str>) {
+    for n in nodes {
+        match n {
+            .Element { id: _, plan, children } => {
+                for v in element_values(plan) { expr_names(v, known, mut out) }
+                plan_names(children, known, mut out)
+            }
+            .Call { .. } => {}
+            .If { cond, then_nodes, else_nodes } => {
+                expr_names(cond, known, mut out)
+                plan_names(then_nodes, known, mut out)
+                plan_names(else_nodes, known, mut out)
+            }
+            .ForRange { start, end, body, .. } => {
+                expr_names(start, known, mut out)
+                expr_names(end, known, mut out)
+                plan_names(body, known, mut out)
+            }
+            .ForEach { collection, body, .. } => {
+                expr_names(collection, known, mut out)
+                plan_names(body, known, mut out)
+            }
+        }
+    }
+}
+
+priv fn element_values(plan: ElementPlan) -> Vec<Expr> {
+    let out = style_values(plan.style)
+    for v in fill_values(plan.visual.fill) { out.push(v.clone()) }
+    for v in paint_values(plan.visual) { out.push(v.clone()) }
+    for v in fixed_values(plan.widget) { out.push(v.clone()) }
+    if live_value(plan.widget) is .Some(v) { out.push(v) }
+    for step in plan.steps {
+        for v in step_values(step) { out.push(v.clone()) }
+    }
+    for h in plan.handlers {
+        for v in h.args { out.push(v.clone()) }
+    }
+    out
+}
+
+/// Whether `nodes` hold an image.
+priv fn has_images(nodes: Vec<PlanNode>) -> bool {
+    for n in nodes {
+        let found = match n {
+            .Element { id: _, plan, children } => plan.kind == .Image || has_images(children),
+            .Call { .. } => false,
+            .If { cond: _, then_nodes, else_nodes } => has_images(then_nodes) || has_images(else_nodes),
+            .ForRange { body, .. } => has_images(body),
+            .ForEach { body, .. } => has_images(body),
+        }
+        if found { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Document
+// ---------------------------------------------------------------------------
+
+const PATCH_MAPS: [str; 3] = ["text_bindings", "fill_bindings", "prop_bindings"]
+
+const HANDLER_BINDING: str = """
+/// Handler that an element names for one of its events. `args` are in their displayed form.
+pub struct HandlerBinding {
+    pub id: mosaic_widgets.ElementId
+    pub event: str
+    pub handler: str
+    pub args: Vec<str> = []
+}
+
+"""
+
+const HANDLER_LOOKUP: str = """
+/// Handler that `id` names for `event`, the first when there are several.
+pub fn ViewBindings.handler(view: ViewBindings, id: mosaic_widgets.ElementId, event: str) -> Option<str> {
+    for h in view.handlers {
+        if h.id == id && h.event == event { return .Some(h.handler.clone()) }
+    }
+    .None
+}
+
+"""
+
+const IMAGE_SOURCE: str = """
+/// Image the view shows. The app uploads `src` as the texture `key`.
+pub struct ImageSource {
+    pub key: u64
+    pub src: str
+}
+
+/// Texture key of the image `src`.
+pub fn image_key(src: str) -> u64 {
+    std.hash.xxh64(std.bytes.of_str(src).view_of(), 0)
+}
+
+"""
+
+priv fn push_schemes(view: ViewPlan, mut out: str) {
+    let constants = empty_cx("state")
+    for sc in view.schemes {
+        if sc.entries.len() <= 4 { out.push("@derive(Copy)\n") }
+        out.push("pub struct ${sc.name}Scheme {\n")
+        for e in sc.entries { out.push("    pub ${e.name}: mosaic_core.Color\n") }
+        out.push("}\n\n")
+        out.push("pub fn ${sc.name}Scheme.default() -> ${sc.name}Scheme {\n")
+        out.push("    ${sc.name}Scheme {\n")
+        for e in sc.entries { out.push("        ${e.name}: ${gen_color(e.value, constants)},\n") }
+        out.push("    }\n}\n\n")
+    }
+}
+
+/// Size of a value in a struct, or `.None` when it cannot be copied.
+priv fn copy_bytes(ty: Ty) -> Option<u64> {
+    match ty {
+        .Color => .Some(16),
+        .Int | .Unknown => .Some(8),
+        .Float => .Some(4),
+        .Bool => .Some(1),
+        .Text | .List { .. } => .None,
+    }
+}
+
+priv fn push_view_state(view: ViewPlan, mut out: str) {
+    let constants = empty_cx("state")
+    let bytes: Option<u64> = .Some(0)
+    for st in view.states {
+        bytes = if bytes is .Some(sum) && copy_bytes(type_of(st.initial, [])) is .Some(own) { .Some(sum + own) } else { .None }
+    }
+    let small = bytes is .Some(sum) && sum <= 56
+    out.push(if small { "@derive(Copy, Eq)\n" } else { "@derive(Eq)\n" })
+    out.push("pub struct ViewState {\n")
+    if view.states.is_empty() { out.push("    pub _empty: u8 = 0\n") }
+    for st in view.states {
+        let ty = type_of(st.initial, [])
+        out.push("    pub ${st.name}: ${blood_type(ty)} = ${gen_typed(st.initial, ty, constants)}\n")
+    }
+    out.push("}\n\n")
+    out.push("pub fn ViewState.new() -> ViewState { ViewState {} }\n\n")
+    let cx = gen_cx(view, "s")
+    for dv in view.derived {
+        let ty = cx.type_of(dv.expr)
+        out.push("pub fn ViewState.${dv.name}(s: ViewState) -> ${blood_type(ty)} {\n")
+        out.push("    ${gen_typed(dv.expr, ty, cx)}\n}\n\n")
+    }
+}
+
+/// Emits the elements of `roots` and the `root` variable holding them.
+priv fn Gen.roots(mut g: Gen, roots: Vec<PlanNode>, cx: GenCx) {
+    if roots.len() == 1 && is_single(roots[0]) {
+        let var_name = g.node(roots[0], .None, cx, 1)
+        g.line(1, "let root = $var_name")
+        return
+    }
+    g.line(1, "let root = ui.container(mosaic_layout.Style.col())")
+    for r in roots { let _ = g.node(r, .Some("root"), cx, 1) }
+}
+
+/// Compiles a parsed `.mosaic` `Document` into complete, reactive Blood `v0.0.25` source code:
+/// `@scheme` structs, `$state` / `$derived` `ViewState`, `@component` helpers, a builder that
+/// returns `ViewBindings`, and `patch_view`, which updates what depends on state without rebuilding
+/// the tree. `validate_document` tells first whether the document can be built as written.
+pub fn codegen_blood(doc: Document, target_ns: str) -> str {
+    let view = plan_document(doc)
+    let cx = gen_cx(view, "state")
+    cx.patchable = true
+    // What forces a rebuild anywhere decides what is patched everywhere, so the first run finds out.
+    let probe = Gen {}
+    probe.roots(view.roots, cx)
+    let g = Gen { settled: probe.forced.clone() }
+    g.roots(view.roots, cx)
+    let images = has_images(view.roots)
+
+    let out = "/// Generated from `.mosaic` DSL by `mosaic_syntax.codegen_blood`.\n"
+    out.push("namespace $target_ns\n\n")
+    push_schemes(view, mut out)
+    push_view_state(view, mut out)
+    out.push(HANDLER_BINDING)
+    if images { out.push(IMAGE_SOURCE) }
+
+    out.push("pub struct ViewBindings {\n")
+    out.push("    pub root: mosaic_widgets.ElementId\n")
+    out.push("    /// In source order.\n")
+    out.push("    pub handlers: Vec<HandlerBinding>\n")
+    out.push("    pub slots: Map<str, mosaic_widgets.ElementId>\n")
+    if images { out.push("    pub image_sources: Vec<ImageSource>\n") }
+    for map in PATCH_MAPS { out.push("    pub $map: Map<str, mosaic_widgets.ElementId>\n") }
+    out.push("}\n\n")
+    out.push(HANDLER_LOOKUP)
+
+    for comp in view.components {
+        let c = Gen {}
+        let root = c.node(comp.root, .None, empty_cx("state"), 1)
+        out.push("pub fn build_comp_${comp.name}(\n")
+        out.push("    mut ui: mosaic_widgets.UiTree,\n")
+        out.push("    mut handlers: Vec<HandlerBinding>,\n")
+        out.push("    mut slots: Map<str, mosaic_widgets.ElementId>,\n")
+        out.push(") -> mosaic_widgets.ElementId {\n")
+        out.push("    let _ = handlers.len()\n")
+        out.push("    let _ = slots.len()\n")
+        out.push(c.out)
+        out.push("    $root\n}\n\n")
+    }
+
+    out.push("pub fn build_view_with_state(mut ui: mosaic_widgets.UiTree, state: ViewState) -> ViewBindings {\n")
+    out.push("    let _ = state\n")
+    out.push("    let handlers: Vec<HandlerBinding> = []\n")
+    out.push("    let slots: Map<str, mosaic_widgets.ElementId> = Map.new()\n")
+    if images { out.push("    let image_sources: Vec<ImageSource> = []\n") }
+    for map in PATCH_MAPS { out.push("    let $map: Map<str, mosaic_widgets.ElementId> = Map.new()\n") }
+    out.push(g.out)
+    out.push("    ViewBindings {\n")
+    out.push("        root,\n")
+    out.push("        handlers: move handlers,\n")
+    out.push("        slots: move slots,\n")
+    if images { out.push("        image_sources: move image_sources,\n") }
+    for map in PATCH_MAPS { out.push("        $map: move $map,\n") }
+    out.push("    }\n}\n\n")
+
+    out.push("/// Applies the change from `prev` to `next` to a built view. Returns `false`, touching nothing,\n")
+    out.push("/// when the change needs a rebuild.\n")
+    out.push("pub fn patch_view(mut ui: mosaic_widgets.UiTree, view: ViewBindings, prev: ViewState, next: ViewState) -> bool {\n")
+    if g.patches.is_empty() {
+        out.push("    let _ = ui.is_dirty()\n")
+        out.push("    let _ = view\n")
+        if g.rebuild.is_empty() {
+            out.push("    let _ = prev\n")
+            out.push("    let _ = next\n")
+        }
+    }
+    for cond in g.rebuild { out.push("    if $cond { return false }\n") }
+    out.push(g.patches)
+    out.push("    true\n")
+    out.push("}\n\n")
+
+    out.push("pub fn build_view(mut ui: mosaic_widgets.UiTree) -> mosaic_widgets.ElementId {\n")
+    out.push("    build_view_with_state(mut ui, ViewState.new()).root\n")
+    out.push("}\n")
+    out
+}

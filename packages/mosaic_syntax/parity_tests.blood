@@ -1,0 +1,102 @@
+/// Parity corpus (R-DSL-05): what the evaluator builds from each view in `corpus/` equals what the
+/// checked-in generated code builds.
+namespace mosaic_syntax
+
+priv const CORPUS_DIR: str = "packages/mosaic_syntax/corpus"
+
+test "R-DSL-05 the evaluator builds what generated code builds" {
+    provide { std.sys.SystemFs } {
+        let out: Vec<str> = []
+        for name in CORPUS {
+            let doc = parse(std.sys.Fs.read_text("$CORPUS_DIR/$name.mosaic")?)?
+            let left = mosaic_widgets.UiTree.new()
+            let evaluated = eval_view(mut left, doc, EvalEnv.new())
+            for d in evaluated.diagnostics { out.push("$name:${d.line}:${d.col}: ${d.message}") }
+            let right = mosaic_widgets.UiTree.new()
+            let generated = build_generated(name, mut right)
+            let difference = first_difference(dump_view(mut left, built_by_eval(evaluated)), dump_view(mut right, generated))
+            if !difference.is_empty() { out.push("$name: evaluated $difference") }
+        }
+        assert std.text.join(out, "\n") == ""
+    }
+}
+
+test "the generated corpus is up to date" {
+    provide { std.sys.SystemFs } {
+        let stale: Vec<str> = []
+        for name in CORPUS {
+            let doc = parse(std.sys.Fs.read_text("$CORPUS_DIR/$name.mosaic")?)?
+            let checked_in = std.sys.Fs.read_text("$CORPUS_DIR/${name}_gen.blood")?
+            if codegen_blood(doc, "mosaic_syntax.corpus_$name") != checked_in { stale.push(name.clone()) }
+        }
+        // Run `packages/mosaic_syntax/corpus/regenerate.sh` when this fails.
+        assert std.text.join(stale, ", ") == ""
+    }
+}
+
+test "every view in the corpus folder is compared" {
+    provide { std.sys.SystemFs } {
+        let found: Vec<str> = []
+        for entry in std.sys.Fs.list(CORPUS_DIR)? {
+            if entry.name.ends_with(".mosaic") { found.push(entry.name.replace(".mosaic", "")) }
+        }
+        found.sort()
+        assert found == [name.clone() for name in CORPUS]
+    }
+}
+
+/// Describes a view after its transitions have come to rest.
+priv fn dump_at_rest(mut ui: mosaic_widgets.UiTree, view: BuiltView) -> ViewDump {
+    lay_out(mut ui, view.root)
+    advance(mut ui, 5.0)
+    dump_view(mut ui, view)
+}
+
+test "R-DSL-07 a patched view equals a view built from the same state" {
+    provide { std.sys.SystemFs } {
+        let doc = parse(std.sys.Fs.read_text("$CORPUS_DIR/group_live.mosaic")?)?
+        let logo = "<svg><path d='M0 0 L4 4 L0 4 Z'/></svg>"
+        for open in [false, true] {
+            let before = mosaic_syntax.corpus_group_live.ViewState.new()
+            let after = mosaic_syntax.corpus_group_live.ViewState {
+                amount: 7,
+                steps: 5,
+                on: true,
+                pick: 1,
+                name: "Grace",
+                code: "fn f() {}",
+                wide: 120,
+                tint: mosaic_core.Color.from_hex(0x00ff00),
+                blur: 6,
+                open,
+                logo: logo.clone(),
+            }
+            let patched = mosaic_widgets.UiTree.new()
+            let view = mosaic_syntax.corpus_group_live.build_view_with_state(mut patched, before)
+            assert mosaic_syntax.corpus_group_live.patch_view(mut patched, view, before, after)
+
+            let fresh = mosaic_widgets.UiTree.new()
+            let built = mosaic_syntax.corpus_group_live.build_view_with_state(mut fresh, after)
+
+            let env = EvalEnv.new()
+            env.set_i64("amount", 7)
+            env.set_i64("steps", 5)
+            env.set_bool("on", true)
+            env.set_str("name", "Grace")
+            env.set_str("code", "fn f() {}")
+            env.set_i64("wide", 120)
+            env.set("tint", .Color(mosaic_core.Color.from_hex(0x00ff00)))
+            env.set_i64("blur", 6)
+            env.set_bool("open", open)
+            env.set_str("logo", logo)
+            let live = mosaic_widgets.UiTree.new()
+            let evaluated = eval_view(mut live, doc, env)
+            assert evaluated.diagnostics.is_empty()
+
+            let expected = dump_at_rest(mut fresh, BuiltView { root: built.root, handlers: [], slots: Map.new(), images: [] })
+            let got = dump_at_rest(mut patched, BuiltView { root: view.root, handlers: [], slots: Map.new(), images: [] })
+            assert first_difference(got, expected) == ""
+            assert first_difference(dump_at_rest(mut live, built_by_eval(evaluated)), expected) == ""
+        }
+    }
+}

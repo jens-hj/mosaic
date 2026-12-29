@@ -1,6 +1,9 @@
-/// Live AST evaluator (`eval_into_ui`): interprets parsed `.mosaic` documents
-/// directly into a retained `mosaic_widgets.UiTree` (no recompilation needed).
+/// Live evaluator: runs the plan of a parsed `.mosaic` document straight into a retained
+/// `mosaic_widgets.UiTree`, mounting what generated code would mount.
 namespace mosaic_syntax
+
+/// Loop iterations one evaluated view may run. A view that needs more fails with a diagnostic.
+pub const MAX_LOOP_ITEMS: u64 = 100_000
 
 /// Value of a `$state`, `$derived`, or loop variable during live evaluation.
 pub enum EvalValue {
@@ -12,7 +15,7 @@ pub enum EvalValue {
     List(Vec<EvalValue>)
 }
 
-/// Runtime variable environment passed into `eval_into_ui` (overrides or reads `$state` values).
+/// Values for `$state` names that `eval_view` uses in place of the ones in the document.
 pub struct EvalEnv {
     priv vars: Map<str, EvalValue>
 }
@@ -38,58 +41,158 @@ pub fn EvalEnv.set_str(mut env: EvalEnv, name: str, val: str) {
     env.set(name, .Text(val.clone()))
 }
 
-/// Value of `name`; an unbound name is empty text.
-priv fn env_value(env: EvalEnv, name: str) -> EvalValue {
-    match env.vars.lookup(name) {
-        .Some(v) => v.clone(),
-        .None => .Text(""),
+/// Current value of `name`, if it is bound.
+pub fn EvalEnv.value(env: EvalEnv, name: str) -> Option<EvalValue> {
+    env.vars.lookup(name).clone()
+}
+
+/// Handler that an element names for one of its events. `args` are in their displayed form.
+@derive(Eq)
+pub struct HandlerBinding {
+    pub id: mosaic_widgets.ElementId
+    pub event: str
+    pub handler: str
+    pub args: Vec<str> = []
+}
+
+/// Control that shows exactly the `$state` called `state`, so changing it changes the state.
+@derive(Eq)
+pub struct BoundControl {
+    pub id: mosaic_widgets.ElementId
+    pub state: str
+}
+
+/// Image the view shows. The host uploads `src` as the texture `key`.
+@derive(Eq)
+pub struct ImageSource {
+    pub key: u64
+    pub src: str
+}
+
+/// Evaluated view: the counterpart of the `ViewBindings` that generated code returns.
+pub struct EvalView {
+    pub root: mosaic_widgets.ElementId
+    /// In source order.
+    pub handlers: Vec<HandlerBinding>
+    pub slots: Map<str, mosaic_widgets.ElementId>
+    pub bound: Vec<BoundControl>
+    pub image_sources: Vec<ImageSource>
+    /// Problems with the document. What they concern is left out, and a view that cannot be built at
+    /// all is an empty container.
+    pub diagnostics: Vec<LintDiagnostic>
+}
+
+/// Handler that `id` names for `event`, the first when there are several.
+pub fn EvalView.handler(view: EvalView, id: mosaic_widgets.ElementId, event: str) -> Option<str> {
+    for h in view.handlers {
+        if h.id == id && h.event == event { return .Some(h.handler.clone()) }
+    }
+    .None
+}
+
+/// `$state` that the control `id` shows and changes.
+priv fn EvalView.bound_state(view: EvalView, id: mosaic_widgets.ElementId) -> Option<str> {
+    for b in view.bound {
+        if b.id == id { return .Some(b.state.clone()) }
+    }
+    .None
+}
+
+/// Stores what the user did to a bound control in `env`, and returns whether `event` was such a
+/// change. The view shows the rest of its effect after the next `eval_view`.
+pub fn EvalView.apply_event(view: EvalView, event: mosaic_widgets.UiEvent, mut env: EvalEnv) -> bool {
+    let (id, value): (mosaic_widgets.ElementId, EvalValue) = match event {
+        .ChangedF32 { id: at, value: v } => (at, .Float(v)),
+        .ChangedBool { id: at, value: v } => (at, .Bool(v)),
+        .ChangedIndex { id: at, index } => (at, .Int(index.to_i64())),
+        .ChangedText { id: at, text } => (at, .Text(text.clone())),
+        .Dismissed(at) => (at, .Bool(false)),
+        _ => return false,
+    }
+    let .Some(name) = view.bound_state(id) else { return false }
+    // A whole-number state stays one when the control reports a whole number.
+    let stored: EvalValue = match value {
+        .Float(v) if is_whole(v) && env.vars.lookup(name) is .Some(.Int(_)) => .Int(v.to_i64()),
+        other => other,
+    }
+    env.set(name, move stored)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Scope
+// ---------------------------------------------------------------------------
+
+/// Loop variable with its current value.
+priv struct Local {
+    name: str
+    value: EvalValue
+}
+
+/// State of one evaluation.
+priv struct EvalCx {
+    env: EvalEnv
+    /// `$state` names, which controls can be bound to.
+    states: Vec<str>
+    /// Loop variables, innermost last.
+    locals: Vec<Local>
+    /// Counter of every enclosing loop, outermost first.
+    counters: Vec<i64>
+    components: Vec<PlannedComponent>
+    /// Loop iterations run so far.
+    steps: u64
+    failed: bool
+    handlers: Vec<HandlerBinding>
+    slots: Map<str, mosaic_widgets.ElementId>
+    bound: Vec<BoundControl>
+    image_sources: Vec<ImageSource>
+    diagnostics: Vec<LintDiagnostic>
+}
+
+/// Context that only resolves names in `env`.
+priv fn scope_of(env: EvalEnv) -> EvalCx {
+    EvalCx {
+        env: env.clone(),
+        states: [],
+        locals: [],
+        counters: [],
+        components: [],
+        steps: 0,
+        failed: false,
+        handlers: [],
+        slots: Map.new(),
+        bound: [],
+        image_sources: [],
+        diagnostics: [],
     }
 }
 
+priv fn EvalCx.lookup(cx: EvalCx, name: str) -> Option<EvalValue> {
+    let n = cx.locals.len()
+    for k in 0..n {
+        if cx.locals[n - 1 - k].name == name { return .Some(cx.locals[n - 1 - k].value.clone()) }
+    }
+    cx.env.vars.lookup(name).clone()
+}
+
 /// Names whose values can be interpolated into text.
-priv fn env_text_names(env: EvalEnv) -> Vec<str> {
+priv fn EvalCx.shown_names(cx: EvalCx) -> Vec<str> {
     let out: Vec<str> = []
-    for name in env.vars.keys_view() {
-        let shown = match env_value(env, name) {
-            .Color(_) | .List(_) => false,
-            _ => true,
-        }
-        if shown { out.push(name.clone()) }
+    for l in cx.locals {
+        if value_is_shown(l.value) { out.push(l.name.clone()) }
+    }
+    for name in cx.env.vars.keys_view() {
+        if cx.env.vars.lookup(name) is .Some(v) && value_is_shown(v) { out.push(name.clone()) }
     }
     out
 }
 
-priv fn eval_value(e: Expr, env: EvalEnv) -> EvalValue {
-    match e {
-        .Bool(b) => .Bool(b),
-        .Num { value, unit: _ } => {
-            let whole = std.f32.round(value)
-            if std.f32.abs(value - whole) < 1e-4 { .Int(whole.to_i64()) } else { .Float(value) }
-        }
-        .Str(_) | .Template { .. } => .Text(eval_text(e, env)),
-        .Color(rgb, a) => .Color(mosaic_core.Color.from_hex(rgb).with_alpha(a.to_f32() / 255.0)),
-        .StateRef(name) => env_value(env, name),
-        .Ident(name) => match env.vars.lookup(name) {
-            .Some(v) => v.clone(),
-            .None => .Text(name.clone()),
-        },
-        .List { items } => {
-            let values: Vec<EvalValue> = []
-            for it in items { values.push(eval_value(it, env)) }
-            .List(move values)
-        }
-        .Not { .. } => .Bool(eval_bool(e, env)),
-        .Binary { op, left, right } => {
-            if is_comparison(op) || op == "&&" || op == "||" { return .Bool(eval_bool(e, env)) }
-            if eval_value(left, env) is .Int(l) {
-                if eval_value(right, env) is .Int(r) {
-                    return .Int(if op == "-" { l - r } else { l + r })
-                }
-            }
-            .Float(eval_f32(e, env))
-        }
-        .Record { .. } => .Text(""),
-    }
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+priv fn value_is_shown(v: EvalValue) -> bool {
+    !(v is .Color(_) || v is .List(_))
 }
 
 /// Displayed form of a value. Colors and lists have none.
@@ -97,37 +200,14 @@ priv fn value_text(v: EvalValue) -> str {
     match v {
         .Int(i) => "$i",
         .Float(f) => "$f",
-        .Bool(b) => if b { "true" } else { "false" },
+        .Bool(b) => "$b",
         .Text(s) => s.clone(),
         .Color(_) | .List(_) => "",
     }
 }
 
-/// Text displayed for `e`, with `$name` references filled in from `env`.
-priv fn eval_text(e: Expr, env: EvalEnv) -> str {
-    match e {
-        .Str(s) => {
-            let out = ""
-            for part in split_interp(s, env_text_names(env)) {
-                match part {
-                    .Lit(t) => out.push(t),
-                    .Var(name) => out.push(value_text(env_value(env, name))),
-                }
-            }
-            out
-        }
-        .Template { parts } => {
-            let out = ""
-            for p in parts { out.push(eval_text(p, env)) }
-            out
-        }
-        .Num { value, unit: _ } => format_num(value),
-        _ => value_text(eval_value(e, env)),
-    }
-}
-
 /// Nonzero numbers and nonempty text or lists are true.
-priv fn value_truthy(v: EvalValue) -> bool {
+priv fn value_truth(v: EvalValue) -> bool {
     match v {
         .Int(i) => i != 0,
         .Float(f) => f != 0.0,
@@ -138,64 +218,170 @@ priv fn value_truthy(v: EvalValue) -> bool {
     }
 }
 
-priv fn eval_bool(e: Expr, env: EvalEnv) -> bool {
+priv fn value_num(v: EvalValue) -> f32 {
+    match v {
+        .Int(i) => i.to_f32(),
+        .Float(f) => f,
+        .Bool(_) | .Text(_) | .Color(_) | .List(_) => 0.0,
+    }
+}
+
+priv fn EvalCx.value(cx: EvalCx, e: Expr) -> EvalValue {
     match e {
-        .Bool(b) => b,
-        .Num { value, unit: _ } => value != 0.0,
-        .StateRef(name) | .Ident(name) => value_truthy(env_value(env, name)),
-        .Str(s) => !s.is_empty(),
-        .Not { inner } => !eval_bool(inner, env),
+        .Bool(b) => .Bool(b),
+        .Num { value, unit: _ } => if is_whole(value) { .Int(value.to_i64()) } else { .Float(value) },
+        .Str(_) | .Template { .. } => .Text(cx.text(e)),
+        .Color(rgb, a) => .Color(mosaic_core.Color.from_hex(rgb).with_alpha(a.to_f32() / 255.0)),
+        .StateRef(name) => cx.lookup(name) ?? .Text(""),
+        .Ident(name) => cx.lookup(name) ?? .Text(name.clone()),
+        .List { items } => .List([cx.value(it) for it in items]),
+        .Not { inner } => .Bool(!cx.flag(inner)),
         .Binary { op, left, right } => {
-            if op == "&&" { return eval_bool(left, env) && eval_bool(right, env) }
-            if op == "||" { return eval_bool(left, env) || eval_bool(right, env) }
-            if eval_value(left, env) is .Text(lt) {
-                if eval_value(right, env) is .Text(rt) {
-                    return text_matches(op, lt, rt)
+            if op == "&&" { return .Bool(cx.flag(left) && cx.flag(right)) }
+            if op == "||" { return .Bool(cx.flag(left) || cx.flag(right)) }
+            let l = cx.value(left)
+            let r = cx.value(right)
+            if is_comparison(op) { return .Bool(compare_values(op, l, r)) }
+            if l is .Int(a) && r is .Int(b) { return .Int(if op == "-" { a - b } else { a + b }) }
+            .Float(if op == "-" { value_num(l) - value_num(r) } else { value_num(l) + value_num(r) })
+        }
+        .Record { .. } => .Text(""),
+    }
+}
+
+/// Compares numbers by value and other things of one type for equality.
+priv fn compare_values(op: str, l: EvalValue, r: EvalValue) -> bool {
+    let order: (bool, bool) = match (l, r) {
+        (.Int(a), .Int(b)) => (a == b, a < b),
+        (.Text(a), .Text(b)) => (a == b, false),
+        (.Bool(a), .Bool(b)) => (a == b, false),
+        (.Color(a), .Color(b)) => (a == b, false),
+        _ => (value_num(l) == value_num(r), value_num(l) < value_num(r)),
+    }
+    let (same, less) = order
+    match op {
+        "==" => same,
+        "!=" => !same,
+        "<" => less,
+        "<=" => less || same,
+        ">" => !less && !same,
+        _ => !less,
+    }
+}
+
+/// Text displayed for `e`, with `$name` references filled in.
+priv fn EvalCx.text(cx: EvalCx, e: Expr) -> str {
+    match e {
+        .Str(s) => {
+            if !s.contains("$$") { return s.clone() }
+            let out = ""
+            for part in split_interp(s, cx.shown_names()) {
+                match part {
+                    .Lit(t) => out.push(t),
+                    .Var(name) => if cx.lookup(name) is .Some(v) { out.push(value_text(v)) },
                 }
             }
-            let l = eval_f32(left, env)
-            let r = eval_f32(right, env)
-            let same = std.f32.abs(l - r) < 1e-4
-            if op == "==" { same }
-            else if op == "!=" { !same }
-            else if op == "<" { l < r && !same }
-            else if op == "<=" { l < r || same }
-            else if op == ">" { l > r && !same }
-            else if op == ">=" { l > r || same }
-            else { false }
+            out
         }
-        _ => false,
+        .Template { parts } => {
+            let out = ""
+            for p in parts { out.push(cx.text(p)) }
+            out
+        }
+        .Num { value, unit: _ } => format_num(value),
+        _ => value_text(cx.value(e)),
     }
 }
 
-/// Compares two strings; text has no order in the DSL.
-priv fn text_matches(op: str, left: str, right: str) -> bool {
-    if op == "==" { left == right } else if op == "!=" { left != right } else { false }
+priv fn EvalCx.flag(cx: EvalCx, e: Expr) -> bool {
+    match e {
+        // A bare word names nothing here.
+        .Ident(name) => match cx.lookup(name) {
+            .Some(v) => value_truth(v),
+            .None => false,
+        },
+        _ => value_truth(cx.value(e)),
+    }
 }
 
-priv fn eval_f32(e: Expr, env: EvalEnv) -> f32 {
+priv fn EvalCx.num(cx: EvalCx, e: Expr) -> f32 {
     match e {
         .Num { value, unit: _ } => value,
-        .Binary { op, left, right } => {
-            let l = eval_f32(left, env)
-            let r = eval_f32(right, env)
-            if op == "+" { l + r }
-            else if op == "-" { l - r }
-            else { l }
-        }
-        _ => match eval_value(e, env) {
-            .Int(i) => i.to_f32(),
-            .Float(f) => f,
-            .Bool(b) => if b { 1.0 } else { 0.0 },
-            _ => 0.0,
-        },
+        _ => value_num(cx.value(e)),
     }
 }
 
-priv fn eval_color(e: Expr, env: EvalEnv) -> mosaic_core.Color {
-    match eval_value(e, env) {
+priv fn EvalCx.int(cx: EvalCx, e: Expr) -> i64 {
+    match cx.value(e) {
+        .Int(i) => i,
+        v => value_num(v).to_i64(),
+    }
+}
+
+/// Whole number from 0.
+priv fn EvalCx.count(cx: EvalCx, e: Expr) -> u64 {
+    let n = cx.int(e)
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+priv fn EvalCx.color(cx: EvalCx, e: Expr) -> mosaic_core.Color {
+    match cx.value(e) {
         .Color(c) => c,
         _ => mosaic_core.COLOR_WHITE,
+    }
+}
+
+priv fn EvalCx.texts(cx: EvalCx, e: Expr) -> Vec<str> {
+    match cx.value(e) {
+        .List(items) => [value_text(it) for it in items],
+        _ => [],
+    }
+}
+
+priv fn EvalCx.dim(cx: EvalCx, e: Expr) -> mosaic_layout.Dimension {
+    match e {
+        .Num { value, unit } => match unit {
+            .Px | .None => .Px(value),
+            .Pct => .Pct(value),
+            .Fr => .Fr(value),
+        },
+        .Ident(name) if cx.lookup(name) is .None => eval_word(LENGTH_WORDS, e),
+        _ => .Px(cx.num(e)),
+    }
+}
+
+priv fn eval_tracks(e: Expr) -> Vec<mosaic_layout.TrackSize> {
+    let .List { items } = e else { return [] }
+    let out: Vec<mosaic_layout.TrackSize> = []
+    for it in items {
+        out.push(match it {
+            .Num { value, unit } => match unit {
+                .Fr => .Fr(value),
+                .Px | .None => .Px(value),
+                .Pct => .Fr(value / 100.0),
+            },
+            _ => eval_word(TRACK_WORDS, it),
+        })
+    }
+    out
+}
+
+/// Value that a word in `table` stands for, or the first one.
+priv fn eval_word<T: std.Clone>(table: [Word<T>], e: Expr) -> T {
+    let found: Option<T> = match e {
+        .Ident(name) => find_word(table, name),
+        _ => .None,
+    }
+    match found {
+        .Some(v) => v,
+        .None => table[0].value.clone(),
+    }
+}
+
+priv fn EvalCx.maybe_num(cx: EvalCx, e: Option<Expr>) -> Option<f32> {
+    match e {
+        .Some(v) => .Some(cx.num(v)),
+        .None => .None,
     }
 }
 
@@ -232,358 +418,449 @@ priv fn eval_fx(spec: FxSpec) -> mosaic_widgets.EnterExitFx {
     if spec.fade { base.with_fade() } else { base }
 }
 
-priv fn eval_dim(e: Expr, env: EvalEnv) -> mosaic_layout.Dimension {
+// ---------------------------------------------------------------------------
+// Structs
+// ---------------------------------------------------------------------------
+
+priv fn EvalCx.inset(cx: EvalCx, inset: Inset) -> mosaic_core.Edges {
+    mosaic_core.Edges.xy(cx.num(inset.x), cx.num(inset.y))
+}
+
+priv fn EvalCx.style(cx: EvalCx, s: StylePlan) -> mosaic_layout.Style {
+    let StylePlan {
+        direction, width, height, share, min_width, min_height, max_width, max_height, margin, padding, gap,
+        row_gap, col_gap, align, align_self, justify, place, wrap, z_index, shrink, aspect_ratio, translate,
+        inset_x, inset_y, inset_right, inset_bottom, grid_cols, grid_rows,
+    } = s.clone()
+    let out = mosaic_layout.Style {}
+    if direction is .Some(d) { out.direction = d }
+    if width is .Some(e) { out.width = cx.dim(e) }
+    if height is .Some(e) { out.height = cx.dim(e) }
+    if share is .Some(sh) {
+        let ratio = std.f32.clamp(cx.num(sh.ratio), 0.15, 0.85)
+        let own: mosaic_layout.Dimension = .Fr(if sh.rest { 1.0 - ratio } else { ratio })
+        if sh.horizontal { out.width = own } else { out.height = own }
+    }
+    if min_width is .Some(e) { out.min_width = cx.num(e) }
+    if min_height is .Some(e) { out.min_height = cx.num(e) }
+    if max_width is .Some(e) { out.max_width = cx.num(e) }
+    if max_height is .Some(e) { out.max_height = cx.num(e) }
+    if shrink is .Some(e) { out.shrink = cx.num(e) }
+    if margin is .Some(e) { out.margin = mosaic_core.Edges.all(cx.num(e)) }
+    if padding is .Some(inset) { out.padding = cx.inset(inset) }
+    if gap is .Some(e) { out.gap = cx.num(e) }
+    out.row_gap = cx.maybe_num(row_gap)
+    out.col_gap = cx.maybe_num(col_gap)
+    if wrap is .Some(e) { out.wrap = cx.flag(e) }
+    if align is .Some(e) { out.align = eval_word(ALIGN_WORDS, e) }
+    if align_self is .Some(e) { out.align_self = .Some(eval_word(ALIGN_WORDS, e)) }
+    if justify is .Some(e) { out.justify = eval_word(JUSTIFY_WORDS, e) }
+    if place is .Some(e) { out.place = .Some(eval_word(PLACE_WORDS, e)) }
+    if z_index is .Some(e) { out.z_index = cx.int(e).to_i32() }
+    out.aspect_ratio = cx.maybe_num(aspect_ratio)
+    if translate is .Some(t) { out.translate = mosaic_core.Vec2.new(cx.num(t.x), cx.num(t.y)) }
+    out.inset_x = cx.maybe_num(inset_x)
+    out.inset_y = cx.maybe_num(inset_y)
+    out.inset_right = cx.maybe_num(inset_right)
+    out.inset_bottom = cx.maybe_num(inset_bottom)
+    if grid_cols is .Some(e) { out.grid_cols = eval_tracks(e) }
+    if grid_rows is .Some(e) { out.grid_rows = eval_tracks(e) }
+    out
+}
+
+priv fn EvalCx.paint(cx: EvalCx, e: Option<Expr>) -> Option<mosaic_render.Paint> {
     match e {
-        .Num { value, unit } => match unit {
-            .Px | .None => .Px(value),
-            .Pct => .Pct(value),
-            .Fr => .Fr(value),
+        .Some(color) => .Some(.Solid(cx.color(color))),
+        .None => .None,
+    }
+}
+
+priv fn EvalCx.fill(cx: EvalCx, fill: Option<FillPlan>) -> Option<mosaic_render.Paint> {
+    match fill {
+        .Some(.Solid(color)) => .Some(.Solid(cx.color(color))),
+        .Some(.Gradient { from, to, angle }) => .Some(.LinearGradientAngle {
+            angle_deg: cx.num(angle),
+            stops: [
+                mosaic_render.ColorStop.new(0.0, cx.color(from)),
+                mosaic_render.ColorStop.new(1.0, cx.color(to)),
+            ],
+        }),
+        .None => .None,
+    }
+}
+
+priv fn EvalCx.stroke(cx: EvalCx, s: StrokePlan) -> mosaic_render.Stroke {
+    let out = mosaic_render.Stroke.inset(cx.color(s.color), cx.num(s.width))
+    out.edge_mask = s.edges
+    out
+}
+
+priv fn EvalCx.radii(cx: EvalCx, radius: Option<Expr>) -> mosaic_render.CornerRadii {
+    match radius {
+        .Some(e) => mosaic_render.CornerRadii.all(cx.num(e)),
+        .None => mosaic_render.CORNER_RADII_ZERO,
+    }
+}
+
+priv fn EvalCx.glass(cx: EvalCx, g: GlassPlan, radius: Option<Expr>) -> mosaic_render.BackdropFilter {
+    let GlassPlan { blur, gloss, scale, sample, refraction, displacement, light, tint, border } = g.clone()
+    let out = mosaic_render.BackdropFilter {
+        rect: mosaic_core.RECT_ZERO,
+        radii: cx.radii(radius),
+        blur_sigma: cx.num(blur),
+        gloss: cx.num(gloss),
+        lights: [mosaic_render.Light {
+            kind: .Directional { angle: cx.num(light.angle), elevation: cx.num(light.elevation) },
+            color: cx.color(light.color),
+            intensity: cx.num(light.intensity),
+            wrap: cx.num(light.wrap),
+        }],
+    }
+    if scale is .Some(e) { out.scale = cx.num(e) }
+    if sample is .Some(e) { out.sample = eval_word(SAMPLE_WORDS, e) }
+    if refraction is .Some(r) {
+        out.refraction = .Some(mosaic_render.Refraction {
+            profile: eval_word(PROFILE_WORDS, r.profile),
+            bezel: cx.num(r.bezel),
+            thickness: cx.num(r.thickness),
+            index: cx.num(r.index),
+            dispersion: cx.num(r.dispersion),
+        })
+    }
+    if displacement is .Some(d) {
+        out.displacement = .Some(mosaic_render.Displacement {
+            kind: eval_word(PUSH_WORDS, d.push),
+            amplitude: cx.num(d.amplitude),
+            width: cx.num(d.width),
+            power: cx.num(d.power),
+        })
+    }
+    if tint is .Some(e) { out.tint = .Some(cx.color(e)) }
+    if border is .Some(b) { out.border = .Some(cx.stroke(b)) }
+    out
+}
+
+priv fn EvalCx.visual(cx: EvalCx, v: VisualPlan) -> mosaic_widgets.Visual {
+    let VisualPlan {
+        fill, hover, press, focus, radius, rotation, opacity, clip, strokes, shadow, glass, text_pad, icon,
+    } = v.clone()
+    let out = mosaic_widgets.Visual {
+        fill: cx.fill(fill),
+        hover_fill: cx.paint(hover),
+        press_fill: cx.paint(press),
+        radii: cx.radii(radius),
+        strokes: [cx.stroke(s) for s in strokes],
+    }
+    if focus is .Some(e) { out.focus_stroke = .Some(mosaic_render.Stroke.inset(cx.color(e), 2.0)) }
+    if rotation is .Some(e) { out.rotation = cx.num(e) }
+    if opacity is .Some(e) { out.opacity = cx.num(e) }
+    if clip is .Some(e) { out.clip_children = cx.flag(e) }
+    if shadow is .Some(s) {
+        let shown = match s.when {
+            .Some(cond) => cx.flag(cond),
+            .None => true,
+        }
+        if shown {
+            out.shadows.push(mosaic_render.Shadow {
+                color: cx.color(s.color),
+                offset: mosaic_core.Vec2.new(cx.num(s.x), cx.num(s.y)),
+                blur: cx.num(s.blur),
+                spread: cx.num(s.spread),
+            })
+        }
+    }
+    match text_pad {
+        .None => {}
+        .Inset(inset) => { out.text_padding = cx.inset(inset) }
+        .Edges { top, right, bottom, left } => { out.text_padding = mosaic_core.Edges.new(top, right, bottom, left) }
+    }
+    if icon is .Some(i) {
+        out.icon = .Some(mosaic_render.SvgIcon.parse(cx.text(i.svg)))
+        out.icon_color = .Some(cx.color(i.ink))
+    }
+    if glass is .Some(g) { out.backdrop = .Some(cx.glass(g, radius)) }
+    out
+}
+
+priv fn EvalCx.font(cx: EvalCx, font: FontPlan) -> mosaic_widgets.InheritedTextStyle {
+    let FontPlan { family, size, weight, italic, color } = font.clone()
+    let out = mosaic_widgets.InheritedTextStyle { font_size: cx.maybe_num(size) }
+    if family is .Some(e) { out.font_family = .Some(cx.text(e)) }
+    if weight is .Some(e) { out.font_weight = .Some(cx.count(e).to_u16()) }
+    if italic is .Some(e) { out.font_italic = .Some(cx.flag(e)) }
+    if color is .Some(e) { out.font_color = .Some(cx.color(e)) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Elements
+// ---------------------------------------------------------------------------
+
+priv fn EvalCx.mount(cx: EvalCx, plan: ElementPlan, mut ui: mosaic_widgets.UiTree) -> mosaic_widgets.ElementId {
+    let style = cx.style(plan.style)
+    match plan.widget {
+        .Element => {
+            let interaction = if plan.interactive { mosaic_widgets.INTERACTION_BUTTON } else { mosaic_widgets.INTERACTION_NONE }
+            ui.add_element(move style, cx.visual(plan.visual), interaction)
+        }
+        .Input { text, placeholder, multiline, bg, border, accent, ink, muted } => ui.mount_text_input(
+            cx.text(text), cx.text(placeholder), multiline, cx.color(bg), cx.color(border), cx.color(accent),
+            cx.color(ink), cx.color(muted), move style,
+        ),
+        .Slider { min, max, step, value, accent, track, thumb } => ui.mount_slider_styled(
+            cx.num(min), cx.num(max), cx.num(step), cx.num(value), cx.color(accent), cx.color(track),
+            cx.color(thumb), 6.0, 8.5, move style,
+        ),
+        .Toggle { on, accent, track_off, knob, border } => ui.mount_toggle_styled(
+            cx.flag(on), cx.color(accent), cx.color(track_off), cx.color(knob), cx.color(border), move style,
+        ),
+        .Checkbox { on, accent, border } => {
+            ui.mount_checkbox(cx.flag(on), cx.color(accent), cx.color(border), move style)
+        }
+        .Radio { group, index, on, accent, border } => ui.mount_radio(
+            cx.count(group).to_u32(), cx.count(index), cx.flag(on), cx.color(accent), cx.color(border), move style,
+        ),
+        .Stepper { min, max, step, value, bg, border, accent, ink } => ui.mount_stepper(
+            cx.num(min), cx.num(max), cx.num(step), cx.num(value), cx.color(bg), cx.color(border),
+            cx.color(accent), cx.color(ink), move style,
+        ),
+        .CodeEditor { text } => {
+            ui.mount_code_editor(cx.text(text), 0u8, mosaic_widgets.CodeEditorTheme.dark(), move style)
+        }
+        .Progress { value, track, accent } => {
+            ui.mount_progress(cx.num(value), cx.color(track), cx.color(accent), move style)
+        }
+        .Select { options, selected, bg, border, accent, ink } => ui.mount_select(
+            cx.texts(options), cx.count(selected), cx.color(bg), cx.color(border), cx.color(accent), cx.color(ink),
+            move style,
+        ),
+        .Tabs { options, selected, accent, bg, ink, muted } => ui.mount_tabs(
+            cx.texts(options), cx.count(selected), cx.color(accent), cx.color(bg), cx.color(ink), cx.color(muted),
+            move style,
+        ),
+        .Scroll { horizontal, thumb } => if horizontal {
+            ui.mount_hscroll_view(cx.color(thumb), move style)
+        } else {
+            ui.mount_scroll_view(cx.color(thumb), move style)
         },
-        .Ident(s) => {
-            if s == "fill" { .Fill }
-            else if s == "auto" { .Auto }
-            else if s == "min" { .MinContent }
-            else { .Px(eval_f32(e, env)) }
+        .Split { horizontal, ratio, thumb } => {
+            ui.mount_split_pane(!horizontal, cx.num(ratio), cx.color(thumb), move style)
         }
-        other => .Px(eval_f32(other, env)),
-    }
-}
-
-priv fn eval_profile(name: str) -> mosaic_render.SurfaceProfile {
-    if name == "cove" { .Cove }
-    else if name == "convex" { .Convex }
-    else if name == "concave" { .Concave }
-    else if name == "lip" { .Lip }
-    else { .Dome }
-}
-
-priv fn eval_role(name: str) -> mosaic_widgets.AccessibilityRole {
-    if name == "button" { .Button }
-    else if name == "text" { .Text }
-    else if name == "input" { .TextInput }
-    else if name == "dialog" { .Dialog }
-    else if name == "tab" { .Tab }
-    else if name == "list" { .List }
-    else { .Group }
-}
-
-priv fn eval_node_list(
-    nodes: Vec<Node>,
-    env: EvalEnv,
-    mut ui: mosaic_widgets.UiTree,
-    mut out_ids: Vec<mosaic_widgets.ElementId>,
-) {
-    for n in nodes {
-        eval_node(n, env, mut ui, mut out_ids)
-    }
-}
-
-priv fn eval_node(
-    node: Node,
-    env: EvalEnv,
-    mut ui: mosaic_widgets.UiTree,
-    mut out_ids: Vec<mosaic_widgets.ElementId>,
-) {
-    match node {
-        .If { cond, then_nodes, else_nodes } => {
-            if eval_bool(cond, env) {
-                eval_node_list(then_nodes, env, mut ui, mut out_ids)
-            } else {
-                eval_node_list(else_nodes, env, mut ui, mut out_ids)
-            }
-        }
-        .ForRange { var_name, start, end, body } => {
-            let s = eval_f32(start, env).to_i64()
-            let e = eval_f32(end, env).to_i64()
-            if e > s && (e - s) <= 4096 {
-                let count = (e - s).to_u64()
-                for k in 0..count {
-                    let iter_env = env.clone()
-                    iter_env.set_i64(var_name, s + k.to_i64())
-                    eval_node_list(body, iter_env, mut ui, mut out_ids)
-                }
-            }
-        }
-        .ForEach { index_name, var_name, collection, body } => {
-            if eval_value(collection, env) is .List(items) {
-                for k in 0..items.len() {
-                    if k >= 4096 { break }
-                    let iter_env = env.clone()
-                    iter_env.set(var_name, items[k].clone())
-                    if index_name is .Some(ix) { iter_env.set_i64(ix, k.to_i64()) }
-                    eval_node_list(body, iter_env, mut ui, mut out_ids)
-                }
-            }
-        }
-        // Lowering replaced every slot with the caller's children.
-        .ChildrenSlot => {}
-        .Element { tag, text_arg, attrs, state_blocks, children, .. } => {
-            let style = mosaic_layout.Style {
-                direction: match tag {
-                    "row" => .Row,
-                    "stack" => .Stack,
-                    "grid" => .Grid,
-                    _ => .Col,
-                },
-            }
-            let vis = mosaic_widgets.Visual.none()
-            let interaction = if tag == "button" || tag == "input" || tag == "toggle" || tag == "slider" || tag == "checkbox" || tag == "select" {
-                mosaic_widgets.INTERACTION_BUTTON
-            } else {
-                mosaic_widgets.INTERACTION_NONE
-            }
-            let a11y_role: Option<mosaic_widgets.AccessibilityRole> = .None
-            let a11y_label = ""
-            let text_opt: Option<str> = match text_arg {
-                .Some(ta) => .Some(eval_text(ta, env)),
-                .None => .None,
-            }
-            let tooltip_opt: Option<str> = .None
-            let motion_opt: Option<mosaic_core.Transition> = .None
-            let cascade = false
-            let fx_opt: Option<mosaic_widgets.EnterExitFx> = .None
-            let drag_mode = mosaic_widgets.DragMode.Disabled
-            let overlay = false
-            let resizable = false
-            let text_style = mosaic_widgets.InheritedTextStyle {}
-            let has_text_style = false
-            let blur_sigma: Option<f32> = .None
-            let refraction: Option<mosaic_render.Refraction> = .None
-            let bd_scale = 1.0
-
-            // Text sizes to its content, as in generated code.
-            if tag == "text" {
-                style.width = .Auto
-                style.height = .Auto
-            }
-
-            for a in attrs {
-                if a.name == "w" || a.name == "width" {
-                    style.width = eval_dim(a.value, env)
-                } else if a.name == "h" || a.name == "height" {
-                    style.height = eval_dim(a.value, env)
-                } else if a.name == "gap" {
-                    style.gap = eval_f32(a.value, env)
-                } else if a.name == "pad" || a.name == "padding" {
-                    style.padding = mosaic_core.Edges.all(eval_f32(a.value, env))
-                } else if a.name == "margin" {
-                    style.margin = mosaic_core.Edges.all(eval_f32(a.value, env))
-                } else if a.name == "z" || a.name == "z_index" {
-                    style.z_index = eval_f32(a.value, env).to_i32()
-                } else if a.name == "aspect_ratio" {
-                    style.aspect_ratio = .Some(eval_f32(a.value, env))
-                } else if a.name == "place" {
-                    if a.value is .Ident(pv) {
-                        if pv == "center" { style.place = .Some(.Center) }
-                        else if pv == "top_left" { style.place = .Some(.TopLeft) }
-                        else if pv == "top_center" { style.place = .Some(.TopCenter) }
-                        else if pv == "top_right" { style.place = .Some(.TopRight) }
-                        else if pv == "bottom_left" { style.place = .Some(.BottomLeft) }
-                        else if pv == "bottom_center" { style.place = .Some(.BottomCenter) }
-                        else if pv == "bottom_right" { style.place = .Some(.BottomRight) }
-                    }
-                } else if a.name == "wrap" {
-                    style.wrap = eval_bool(a.value, env)
-                } else if a.name == "align" {
-                    if a.value is .Ident(v) {
-                        if v == "center" { style.align = .Center }
-                        else if v == "end" { style.align = .End }
-                        else if v == "start" { style.align = .Start }
-                        else { style.align = .Stretch }
-                    }
-                } else if a.name == "justify" {
-                    if a.value is .Ident(v) {
-                        if v == "center" { style.justify = .Center }
-                        else if v == "end" { style.justify = .End }
-                        else if v == "between" { style.justify = .SpaceBetween }
-                        else if v == "around" { style.justify = .SpaceAround }
-                        else if v == "evenly" { style.justify = .SpaceEvenly }
-                        else { style.justify = .Start }
-                    }
-                } else if a.name == "bg" || a.name == "fill" {
-                    vis.fill = .Some(.Solid(eval_color(a.value, env)))
-                } else if a.name == "radius" {
-                    vis.radii = mosaic_render.CornerRadii.all(eval_f32(a.value, env))
-                } else if a.name == "opacity" {
-                    vis.opacity = std.f32.clamp(eval_f32(a.value, env), 0.0, 1.0)
-                } else if a.name == "clip" {
-                    vis.clip_children = eval_bool(a.value, env)
-                } else if a.name == "blur" {
-                    blur_sigma = .Some(eval_f32(a.value, env))
-                } else if a.name == "scale" {
-                    bd_scale = eval_f32(a.value, env)
-                } else if a.name == "tooltip" {
-                    tooltip_opt = .Some(eval_text(a.value, env))
-                } else if a.name == "transition" {
-                    if parse_transition(a.value) is .Some(spec) {
-                        motion_opt = .Some(eval_motion(spec))
-                        if spec.cascade { cascade = true }
-                    }
-                } else if a.name == "cascade" {
-                    cascade = eval_bool(a.value, env)
-                } else if a.name == "fx" {
-                    if parse_fx(a.value) is .Some(spec) { fx_opt = .Some(eval_fx(spec)) }
-                } else if a.name == "overlay" {
-                    overlay = eval_bool(a.value, env)
-                } else if a.name == "draggable" {
-                    let floats = match a.value {
-                        .Ident(mode) => mode == "overlay",
-                        _ => false,
-                    }
-                    drag_mode = if floats {
-                        .Overlay
-                    } else if eval_bool(a.value, env) {
-                        .InPlace
-                    } else {
-                        .Disabled
-                    }
-                } else if a.name == "resizable" {
-                    resizable = eval_bool(a.value, env)
-                } else if a.name == "font_size" {
-                    text_style.font_size = .Some(eval_f32(a.value, env))
-                    has_text_style = true
-                } else if a.name == "font_weight" {
-                    text_style.font_weight = .Some(eval_f32(a.value, env).to_u16())
-                    has_text_style = true
-                } else if a.name == "color" {
-                    text_style.font_color = .Some(eval_color(a.value, env))
-                    has_text_style = true
-                } else if a.name == "svg" {
-                    vis.icon = .Some(mosaic_render.SvgIcon.parse(eval_text(a.value, env)))
-                } else if a.name == "refract" {
-                    if a.value is .Record { fields } {
-                        let prof = mosaic_render.SurfaceProfile.Dome
-                        let bezel = 24.0
-                        let thickness = 36.0
-                        let ior = 1.5
-                        let disp = 0.35
-                        for rf in fields {
-                            if rf.name == "profile" {
-                                if rf.value is .Ident(ps) { prof = eval_profile(ps) }
-                            } else if rf.name == "bezel" { bezel = eval_f32(rf.value, env) }
-                            else if rf.name == "thickness" { thickness = eval_f32(rf.value, env) }
-                            else if rf.name == "ior" { ior = eval_f32(rf.value, env) }
-                            else if rf.name == "dispersion" { disp = eval_f32(rf.value, env) }
-                        }
-                        refraction = .Some(mosaic_render.Refraction {
-                            profile: prof,
-                            bezel,
-                            thickness,
-                            index: ior,
-                            dispersion: disp,
-                        })
-                    }
-                } else if a.name == "stroke" {
-                    if a.value is .Record { fields } {
-                        let col = mosaic_core.COLOR_WHITE.with_alpha(0.25)
-                        let sw = 1.0
-                        for rf in fields {
-                            if rf.name == "color" { col = eval_color(rf.value, env) }
-                            else if rf.name == "width" { sw = eval_f32(rf.value, env) }
-                        }
-                        vis.strokes.push(mosaic_render.Stroke.inset(col, sw))
-                    } else {
-                        vis.strokes.push(mosaic_render.Stroke.inset(eval_color(a.value, env), 1.0))
-                    }
-                } else if a.name == "role" {
-                    if a.value is .Ident(rs) { a11y_role = .Some(eval_role(rs)) }
-                } else if a.name == "label" || a.name == "text" {
-                    let shown = eval_text(a.value, env)
-                    if a.name == "label" { a11y_label = shown.clone() }
-                    text_opt = .Some(move shown)
-                }
-            }
-
-            if blur_sigma is .Some(_) || refraction is .Some(_) {
-                vis.backdrop = .Some(mosaic_render.BackdropFilter {
-                    rect: mosaic_core.RECT_ZERO,
-                    scale: bd_scale,
-                    blur_sigma: blur_sigma ?? 2.0,
-                    refraction,
-                })
-            }
-
-            for sb in state_blocks {
-                for a in sb.attrs {
-                    if a.name == "bg" || a.name == "fill" {
-                        if sb.state_name == "hover" {
-                            vis.hover_fill = .Some(.Solid(eval_color(a.value, env)))
-                        } else if sb.state_name == "pressed" {
-                            vis.press_fill = .Some(.Solid(eval_color(a.value, env)))
-                        }
-                    }
-                }
-            }
-
-            let elem = ui.add_element(move style, move vis, interaction)
-            if tooltip_opt is .Some(tt) {
-                ui.set_tooltip(elem, .Some(move tt))
-            }
-            if text_opt is .Some(shown) {
-                if !is_native_tag(tag) || tag == "input" || tag == "code_editor" {
-                    ui.set_text(elem, shown)
-                }
-            }
-            if motion_opt is .Some(motion) {
-                ui.set_transition(elem, mosaic_widgets.ElementTransition.all(motion))
-                if cascade {
-                    ui.set_inherited_transition(elem, mosaic_widgets.ElementTransition.all(motion))
-                }
-            }
-            if fx_opt is .Some(fx) { ui.set_fx(elem, fx) }
-            if overlay { ui.set_overlay(elem, true) }
-            if drag_mode != .Disabled { ui.set_draggable(elem, drag_mode) }
-            if resizable { ui.set_resizable(elem, mosaic_widgets.RESIZE_EDGE_ALL, 6.0) }
-            if has_text_style {
-                ui.set_text_style(elem, move text_style)
-            }
-            if a11y_role is .Some(r) {
-                ui.set_accessibility(elem, r, a11y_label)
-            } else if !a11y_label.is_empty() {
-                ui.set_accessibility(elem, if interaction.focusable { .Button } else { .Group }, a11y_label)
-            }
-
-            let child_ids: Vec<mosaic_widgets.ElementId> = []
-            eval_node_list(children, env, mut ui, mut child_ids)
-            if !child_ids.is_empty() {
-                ui.set_children(elem, move child_ids)
-            }
-            out_ids.push(elem)
+        .Modal { scrim, open: _ } => ui.mount_modal(cx.color(scrim), move style),
+        .Icon { size: _ } => ui.add_element(move style, cx.visual(plan.visual), mosaic_widgets.INTERACTION_NONE),
+        .Image { src } => {
+            let key = image_key(cx.text(src))
+            ui.mount_image(key, mosaic_core.SIZE_ZERO, .Fill, cx.radii(plan.visual.radius), move style)
         }
     }
 }
 
-/// Evaluates a parsed `.mosaic` `Document` into `ui`, initializing `$state` defaults into `env`
-/// and evaluating `$derived` values where not already overridden, and returns the root `ElementId`.
-pub fn eval_into_ui(
-    doc: Document,
-    env: EvalEnv,
+/// Texture key of the image `src`, as in generated code.
+pub fn image_key(src: str) -> u64 {
+    std.hash.xxh64(std.bytes.of_str(src).view_of(), 0)
+}
+
+priv fn EvalCx.step(mut cx: EvalCx, step: Step, plan: ElementPlan, id: mosaic_widgets.ElementId, mut ui: mosaic_widgets.UiTree) {
+    match step {
+        .Visual => ui.set_visual(id, cx.visual(plan.visual)),
+        .Font(font) => {
+            ui.set_text_style(id, cx.font(font))
+            // The text color of an input follows whether it shows its placeholder.
+            if plan.kind == .Input { ui.sync_text_input_display(id) }
+        }
+        .TextOptions { wrap, ellipsis } => {
+            let opts = mosaic_widgets.TextOptions {}
+            if wrap is .Some(e) { opts.wrap = cx.flag(e) }
+            if ellipsis is .Some(e) { opts.ellipsis = cx.flag(e) }
+            ui.set_text_options(id, opts)
+        }
+        .Content(e) => ui.set_text(id, cx.text(e)),
+        .Key(e) => ui.set_key(id, cx.text(e)),
+        .AutoKey(key) => {
+            let own = key.clone()
+            for c in cx.counters { own.push(":$c") }
+            ui.set_key(id, own)
+        }
+        .Slot(e) => {
+            let name = cx.text(e)
+            cx.slots.insert(move name, id)
+        }
+        .Disabled(e) => ui.set_disabled(id, cx.flag(e)),
+        .Tooltip(e) => ui.set_tooltip(id, .Some(cx.text(e))),
+        .Cursor(e) => ui.set_cursor(id, eval_word(CURSOR_WORDS, e)),
+        .Accessibility(a) => ui.set_accessibility(id, eval_word(ROLE_WORDS, a.role), cx.text(a.name)),
+        .Transition(spec) => {
+            let motion = mosaic_widgets.ElementTransition.all(eval_motion(spec))
+            if spec.cascade { ui.set_inherited_transition(id, motion.clone()) }
+            ui.set_transition(id, move motion)
+        }
+        .Effect(spec) => ui.set_fx(id, eval_fx(spec)),
+        .Overlay(e) => ui.set_overlay(id, cx.flag(e)),
+        .Draggable(e) => ui.set_draggable(id, cx.drag_mode(e)),
+        .Resizable(e) => {
+            ui.set_resizable(id, if cx.flag(e) { mosaic_widgets.RESIZE_EDGE_ALL } else { 0u8 }, 6.0)
+        }
+        .HitTestable => ui.set_hit_testable(id, true),
+    }
+}
+
+priv fn EvalCx.drag_mode(cx: EvalCx, e: Expr) -> mosaic_widgets.DragMode {
+    if e is .Ident("overlay") && cx.lookup("overlay") is .None { return .Overlay }
+    if cx.flag(e) { .InPlace } else { .Disabled }
+}
+
+priv fn EvalCx.element(
+    mut cx: EvalCx,
+    plan: ElementPlan,
+    children: Vec<PlanNode>,
     mut ui: mosaic_widgets.UiTree,
 ) -> mosaic_widgets.ElementId {
-    let eff_env = env.clone()
-    for st in doc.states {
-        if eff_env.vars.lookup(st.name) is .None {
-            eff_env.set(st.name, eval_value(st.initial, EvalEnv.new()))
+    let id = cx.mount(plan, mut ui)
+    for step in plan.steps { cx.step(step, plan, id, mut ui) }
+    if plan.widget is .Image { src } {
+        let source = cx.text(src)
+        cx.image_sources.push(ImageSource { key: image_key(source), src: move source })
+    }
+    for h in plan.handlers {
+        let args = [cx.text(a) for a in h.args]
+        cx.handlers.push(HandlerBinding { id, event: h.event.clone(), handler: h.handler.clone(), args: move args })
+    }
+    if live_value(plan.widget) is .Some(.StateRef(name)) && name_in(name, cx.states) {
+        cx.bound.push(BoundControl { id, state: name.clone() })
+    }
+    let kids: Vec<mosaic_widgets.ElementId> = []
+    cx.nodes(children, mut ui, mut kids)
+    if !kids.is_empty() { ui.set_children(id, move kids) }
+    // Opening moves the focus into the modal, so its content has to be there.
+    if plan.widget is .Modal { open, .. } && cx.flag(open) { ui.modal_set_open(id, true) }
+    id
+}
+
+/// Counts `items` more iterations, or fails the view when that is too many.
+priv fn EvalCx.enter_loop(mut cx: EvalCx, items: u64, span: SrcSpan) -> bool {
+    if items <= MAX_LOOP_ITEMS && cx.steps + items <= MAX_LOOP_ITEMS {
+        cx.steps = cx.steps + items
+        return true
+    }
+    cx.failed = true
+    cx.diagnostics.push(LintDiagnostic {
+        message: "`for` runs $items times; a live view can run its loops $MAX_LOOP_ITEMS times in all",
+        line: span.line,
+        col: span.col,
+    })
+    false
+}
+
+priv fn EvalCx.nodes(
+    mut cx: EvalCx,
+    nodes: Vec<PlanNode>,
+    mut ui: mosaic_widgets.UiTree,
+    mut out: Vec<mosaic_widgets.ElementId>,
+) {
+    for n in nodes {
+        if cx.failed { return }
+        match n {
+            .Element { id: _, plan, children } => out.push(cx.element(plan, children, mut ui)),
+            .Call { id: _, name } => {
+                let root: Option<PlanNode> = for c in cx.components {
+                    if c.name == name { break .Some(c.root.clone()) }
+                } else {
+                    .None
+                }
+                if root is .Some(node) { cx.nodes([node.clone()], mut ui, mut out) }
+            }
+            .If { cond, then_nodes, else_nodes } => {
+                if cx.flag(cond) {
+                    cx.nodes(then_nodes, mut ui, mut out)
+                } else {
+                    cx.nodes(else_nodes, mut ui, mut out)
+                }
+            }
+            .ForRange { var_name, start, end, body, span } => {
+                let first = cx.int(start)
+                let last = cx.int(end)
+                if last <= first { continue }
+                let items = (last - first).to_u64()
+                if !cx.enter_loop(items, span) { return }
+                for k in 0..items {
+                    let i = first + k.to_i64()
+                    cx.counters.push(i)
+                    cx.locals.push(Local { name: var_name.clone(), value: .Int(i) })
+                    cx.nodes(body, mut ui, mut out)
+                    cx.leave_iteration(1)
+                }
+            }
+            .ForEach { index_name, var_name, collection, body, span, first_id: _ } => {
+                let .List(items) = cx.value(collection) else { continue }
+                if !cx.enter_loop(items.len(), span) { return }
+                for k in 0..items.len() {
+                    cx.counters.push(k.to_i64())
+                    if index_name is .Some(ix) { cx.locals.push(Local { name: ix.clone(), value: .Int(k.to_i64()) }) }
+                    cx.locals.push(Local { name: var_name.clone(), value: items[k].clone() })
+                    cx.nodes(body, mut ui, mut out)
+                    cx.leave_iteration(if index_name is .Some(_) { 2 } else { 1 })
+                }
+            }
         }
     }
-    for dv in doc.derived {
-        if eff_env.vars.lookup(dv.name) is .None {
-            let value = eval_value(dv.expr, eff_env)
-            eff_env.set(dv.name, move value)
+}
+
+/// Drops the counter and the last `locals` loop variables.
+priv fn EvalCx.leave_iteration(mut cx: EvalCx, locals: u64) {
+    let _ = (try cx.counters.pop()).ok()
+    for _ in 0..locals { let _ = (try cx.locals.pop()).ok() }
+}
+
+/// Mounts `doc` into `ui` as generated code would, with the `$state` values in `env` taking the
+/// place of those in the document. The new tree is not attached to anything yet.
+pub fn eval_view(mut ui: mosaic_widgets.UiTree, doc: Document, env: EvalEnv) -> EvalView {
+    let plan = plan_document(doc)
+    let full = env.clone()
+    let constants = scope_of(EvalEnv.new())
+    for st in plan.states {
+        if full.vars.lookup(st.name) is .None { full.set(st.name, constants.value(st.initial)) }
+    }
+    for dv in plan.derived {
+        if full.vars.lookup(dv.name) is .None {
+            let value = scope_of(full).value(dv.expr)
+            full.set(dv.name, move value)
         }
     }
 
-    // Every component is expanded in place.
-    let low = lower_document(doc, [])
+    let cx = scope_of(full)
+    cx.states = [st.name.clone() for st in plan.states]
+    cx.components = plan.components.clone()
+    cx.diagnostics = validate_document(doc)
     let roots: Vec<mosaic_widgets.ElementId> = []
-    eval_node_list(low.roots, eff_env, mut ui, mut roots)
-    if roots.is_empty() {
-        ui.container(mosaic_layout.Style.col())
-    } else if roots.len() == 1 {
+    cx.nodes(plan.roots, mut ui, mut roots)
+    if cx.failed {
+        for r in roots { ui.remove_element(r) }
+        roots.clear()
+        cx.handlers.clear()
+        cx.bound.clear()
+        cx.image_sources.clear()
+        cx.slots = Map.new()
+    }
+    let single = plan.roots.len() == 1 && is_single(plan.roots[0]) && roots.len() == 1
+    let root = if single {
         roots[0]
     } else {
         let wrapper = ui.container(mosaic_layout.Style.col())
         ui.set_children(wrapper, move roots)
         wrapper
     }
+    let EvalCx { handlers, slots, bound, image_sources, diagnostics, .. } = cx
+    EvalView {
+        root,
+        handlers: move handlers,
+        slots: move slots,
+        bound: move bound,
+        image_sources: move image_sources,
+        diagnostics: move diagnostics,
+    }
+}
+
+/// `eval_view` for callers that only show the result.
+pub fn eval_into_ui(doc: Document, env: EvalEnv, mut ui: mosaic_widgets.UiTree) -> mosaic_widgets.ElementId {
+    eval_view(mut ui, doc, env).root
 }
