@@ -49,237 +49,176 @@ pub fn JsonVal.field(v: JsonVal, key: str) -> Option<JsonVal> {
     }
 }
 
+/// Integers from here on are not exact in an `f64`.
+priv const EXACT_INT_LIMIT: f64 = 9007199254740992.0
+
+/// Plain decimal text of `n`: no exponent, and no fraction on an integral value.
+priv fn display_num(n: f64) -> str {
+    if std.f64.abs(n) < EXACT_INT_LIMIT && std.f64.round(n) == n {
+        return "${n.to_i64()}"
+    }
+    expand_exponent("$n")
+}
+
+/// Rewrites shortest round-trip float text such as `-1.5e-7` without its exponent.
+priv fn expand_exponent(text: str) -> str {
+    let halves = text.replace("+", "").split("e")
+    let mantissa = halves[0].clone()
+    let exp: i64 = if halves.len() > 1 { std.num.parse_i64(halves[1]) ?? 0 } else { 0 }
+    let sign = if mantissa.starts_with("-") { "-" } else { "" }
+    let parts = mantissa.replace("-", "").split(".")
+    let digits = parts[0].clone()
+    let point = digits.len().to_i64() + exp
+    if parts.len() > 1 && parts[1] != "0" { digits.push(parts[1]) }
+    while point <= 0 {
+        digits = "0$digits"
+        point += 1
+    }
+    while digits.len().to_i64() < point { digits.push("0") }
+    let split = point.to_u64()
+    if split == digits.len() { return "$sign$digits" }
+    "$sign${digits[..split]}.${digits[split..]}"
+}
+
 pub fn JsonVal.to_display_str(v: JsonVal) -> str {
     match v {
         .Null => "",
         .Bool(b) => if b { "true" } else { "false" },
-        .Num(n) => {
-            let rounded = std.f64.round(n)
-            if std.f64.abs(n - rounded) < 1e-6 {
-                "${rounded.to_i64()}"
-            } else {
-                let tenths = std.f64.round(n * 10.0).to_i64()
-                let rem = tenths % 10
-                let abs_rem = if rem < 0 { -rem } else { rem }
-                "${tenths / 10}.${abs_rem}"
-            }
-        }
+        .Num(n) => display_num(n),
         .Str(s) => s.clone(),
         .Array(xs) => "[${xs.len()} items]",
         .Object(ps) => "{${ps.len()} fields}",
     }
 }
 
-priv fn skip_ws(s: str, start: u64) -> u64 {
-    let p = start
-    let n = s.len()
-    loop () {
-        if p >= n { break }
-        let b = s.byte(p)
-        if b == 32 || b == 9 || b == 10 || b == 13 {
-            p = p + 1
-            continue()
+/// Converts a parsed document. The last of several equal keys wins, and a number that does not fit
+/// an `f64` rejects the document.
+priv fn from_std_json(v: std.json.Value) -> Option<JsonVal> {
+    match v {
+        .Null => .Some(.Null),
+        .Bool(b) => .Some(.Bool(b)),
+        .Number(_) => .Some(.Num(v.as_f64()?)),
+        .Str(s) => .Some(.Str(s.clone())),
+        .List(items) => {
+            let out: Vec<JsonVal> = []
+            for i in 0..items.len() { out.push(from_std_json(items[i])?) }
+            .Some(.Array(move out))
         }
-        break
-    }
-    p
-}
-
-priv fn parse_json_str(s: str, start: u64) -> Option<(str, u64)> {
-    let n = s.len()
-    if start >= n || s.byte(start) != 34 { return .None }
-    let p = start + 1
-    let out = ""
-    loop () {
-        if p >= n { return .None }
-        let b = s.byte(p)
-        if b == 34 {
-            return .Some((move out, p + 1))
-        }
-        if b == 92 && p + 1 < n {
-            let esc = s.byte(p + 1)
-            match esc {
-                110 => out.push("\n"),
-                116 => out.push("\t"),
-                114 => out.push("\r"),
-                34 => out.push("\""),
-                92 => out.push("\\"),
-                47 => out.push("/"),
-                _ => out.push(s[(p + 1)..(p + 2)]),
+        .Object { keys, values } => {
+            let pairs: Vec<(str, JsonVal)> = []
+            let slots: Map<str, u64> = Map.new()
+            for i in 0..keys.len() {
+                let val = from_std_json(values[i])?
+                if slots.lookup(keys[i]) is .Some(slot) {
+                    pairs[slot] = (keys[i].clone(), move val)
+                } else {
+                    slots.insert(keys[i].clone(), pairs.len())
+                    pairs.push((keys[i].clone(), move val))
+                }
             }
-            p = p + 2
-            continue()
+            .Some(.Object(move pairs))
         }
-        let d = std.text.decode_char_bounded(s, p, n)
-        let step = if d.len == 0 { 1u64 } else { d.len }
-        out.push(s[p..(p + step)])
-        p = p + step
-        continue()
     }
 }
 
-priv fn parse_json_val(s: str, start: u64) -> Option<(JsonVal, u64)> {
-    let p = skip_ws(s, start)
-    let n = s.len()
-    if p >= n { return .None }
-    let b = s.byte(p)
-
-    if b == 34 {
-        let .Some((str_v, next_p)) = parse_json_str(s, p) else { return .None }
-        return .Some((.Str(move str_v), next_p))
-    }
-    if b == 123 {
-        // Object `{ ... }`
-        let cur = skip_ws(s, p + 1)
-        let pairs: Vec<(str, JsonVal)> = []
-        if cur < n && s.byte(cur) == 125 {
-            return .Some((.Object(move pairs), cur + 1))
-        }
-        loop () {
-            cur = skip_ws(s, cur)
-            let .Some((k, after_k)) = parse_json_str(s, cur) else { return .None }
-            cur = skip_ws(s, after_k)
-            if cur >= n || s.byte(cur) != 58 { return .None }
-            let .Some((val, after_v)) = parse_json_val(s, cur + 1) else { return .None }
-            pairs.push((move k, move val))
-            cur = skip_ws(s, after_v)
-            if cur < n && s.byte(cur) == 44 {
-                cur = cur + 1
-                continue()
-            }
-            if cur < n && s.byte(cur) == 125 {
-                return .Some((.Object(move pairs), cur + 1))
-            }
-            return .None
-        }
-    }
-    if b == 91 {
-        // Array `[ ... ]`
-        let cur = skip_ws(s, p + 1)
-        let items: Vec<JsonVal> = []
-        if cur < n && s.byte(cur) == 93 {
-            return .Some((.Array(move items), cur + 1))
-        }
-        loop () {
-            let .Some((val, after_v)) = parse_json_val(s, cur) else { return .None }
-            items.push(move val)
-            cur = skip_ws(s, after_v)
-            if cur < n && s.byte(cur) == 44 {
-                cur = cur + 1
-                continue()
-            }
-            if cur < n && s.byte(cur) == 93 {
-                return .Some((.Array(move items), cur + 1))
-            }
-            return .None
-        }
-    }
-    if p + 4 <= n && s[p..(p + 4)] == "true" {
-        return .Some((.Bool(true), p + 4))
-    }
-    if p + 5 <= n && s[p..(p + 5)] == "false" {
-        return .Some((.Bool(false), p + 5))
-    }
-    if p + 4 <= n && s[p..(p + 4)] == "null" {
-        return .Some((.Null, p + 4))
-    }
-    // Number
-    let num_start = p
-    if b == 45 { p = p + 1 }
-    loop () {
-        if p >= n { break }
-        let c = s.byte(p)
-        if (c >= 48 && c <= 57) || c == 46 || c == 101 || c == 69 || c == 43 || c == 45 {
-            p = p + 1
-            continue()
-        }
-        break
-    }
-    if p == num_start { return .None }
-    let parsed = (try std.num.parse_f64(s[num_start..p].clone())).ok()
-    match parsed {
-        .Some(v) => .Some((.Num(v), p)),
-        .None => .None,
-    }
-}
-
-/// Parses a UTF-8 JSON document into a `JsonVal`.
+/// Parses one complete RFC 8259 document. Trailing text and malformed escapes are rejected.
 pub fn parse_json(src: str) -> Option<JsonVal> {
-    match parse_json_val(src, 0) {
-        .Some((v, _)) => .Some(move v),
-        .None => .None,
+    let .Some(doc) = (try std.json.Value.parse(src)).ok() else { return .None }
+    from_std_json(doc)
+}
+
+/// Unescaped RFC 6901 reference tokens. The empty pointer is the root and `/` names the key `""`.
+/// A path without its leading `/` is read relative to the root.
+priv fn pointer_tokens(pointer: str) -> Option<Vec<str>> {
+    let tokens: Vec<str> = []
+    if pointer.is_empty() { return .Some(move tokens) }
+    let rest = if pointer.starts_with("/") { pointer[1..].clone() } else { pointer.clone() }
+    for seg in rest.split("/") {
+        // Whatever `~` is left without its valid escapes is malformed.
+        if seg.replace("~0", "").replace("~1", "").contains("~") { return .None }
+        tokens.push(seg.replace("~1", "/").replace("~0", "~"))
     }
+    .Some(move tokens)
+}
+
+/// Array index in canonical form: decimal digits without a sign or leading zeros.
+priv fn array_index(token: str) -> Option<u64> {
+    if token.is_empty() || (token.len() > 1 && token.starts_with("0")) { return .None }
+    for i in 0..token.len() {
+        if token.byte(i) < '0' || token.byte(i) > '9' { return .None }
+    }
+    (try std.num.parse_u64(token)).ok()
 }
 
 /// Resolves an RFC 6901 JSON Pointer (`/user/name` or `/items/0`) against `root`.
 pub fn json_pointer_get(root: JsonVal, pointer: str) -> Option<JsonVal> {
-    if pointer.is_empty() || pointer == "/" {
-        return .Some(root.clone())
+    pointer_read(root, pointer_tokens(pointer)?, 0)
+}
+
+priv fn pointer_read(node: JsonVal, tokens: Vec<str>, depth: u64) -> Option<JsonVal> {
+    if depth >= tokens.len() { return .Some(node.clone()) }
+    match node {
+        .Object(pairs) => {
+            for pair in pairs {
+                if pair.0 == tokens[depth] { return pointer_read(pair.1, tokens, depth + 1) }
+            }
+            .None
+        }
+        .Array(items) => {
+            let idx = array_index(tokens[depth])?
+            if idx >= items.len() { return .None }
+            pointer_read(items[idx], tokens, depth + 1)
+        }
+        _ => .None,
     }
-    let clean = if pointer.starts_with("/") { pointer[1..pointer.len()].clone() } else { pointer.clone() }
-    let parts = clean.split("/")
-    let cur = root.clone()
-    for seg in parts {
-        let unescaped = seg.replace("~1", "/").replace("~0", "~")
-        match cur {
-            .Object(pairs) => {
-                let found: Option<JsonVal> = .None
-                for pair in pairs {
-                    let (k, v) = pair
-                    if k == unescaped {
-                        found = .Some(v.clone())
-                        break
-                    }
+}
+
+/// Copy of `node` with `value` written at `tokens[depth..]`, or `.None` when an array index on the
+/// way is malformed or past the end. Missing members and scalars on the way become objects.
+priv fn pointer_write(node: JsonVal, tokens: Vec<str>, depth: u64, value: JsonVal) -> Option<JsonVal> {
+    if depth >= tokens.len() { return .Some(value.clone()) }
+    let key = tokens[depth].clone()
+    match node {
+        .Array(items) => {
+            let appends = key == "-" && depth + 1 == tokens.len()
+            let idx = if appends { items.len() } else { array_index(key)? }
+            if idx > items.len() { return .None }
+            let next = items.clone()
+            if idx == items.len() {
+                next.push(pointer_write(.Null, tokens, depth + 1, value)?)
+            } else {
+                next[idx] = pointer_write(items[idx], tokens, depth + 1, value)?
+            }
+            .Some(.Array(move next))
+        }
+        .Object(pairs) => {
+            let next = pairs.clone()
+            for i in 0..pairs.len() {
+                if pairs[i].0 == key {
+                    next[i] = (move key, pointer_write(pairs[i].1, tokens, depth + 1, value)?)
+                    return .Some(.Object(move next))
                 }
-                let .Some(nv) = found else { return .None }
-                cur = move nv
             }
-            .Array(items) => {
-                let idx_opt = (try std.num.parse_u64(unescaped)).ok()
-                let .Some(idx) = idx_opt else { return .None }
-                if idx >= items.len() { return .None }
-                cur = items[idx].clone()
-            }
-            _ => return .None,
+            next.push((move key, pointer_write(.Null, tokens, depth + 1, value)?))
+            .Some(.Object(move next))
+        }
+        _ => {
+            let child = pointer_write(.Null, tokens, depth + 1, value)?
+            .Some(.Object([(move key, move child)]))
         }
     }
-    .Some(move cur)
 }
 
-priv fn object_set_rec(root: JsonVal, parts: Vec<str>, depth: u64, value: JsonVal) -> JsonVal {
-    if depth >= parts.len() {
-        return value.clone()
-    }
-    let key = parts[depth].replace("~1", "/").replace("~0", "~")
-    let pairs: Vec<(str, JsonVal)> = match root {
-        .Object(existing) => existing.clone(),
-        _ => [],
-    }
-    let updated = for i in 0..pairs.len() {
-        let (k, old_v) = pairs[i].clone()
-        if k == key {
-            let next_v = object_set_rec(old_v, parts, depth + 1, value)
-            pairs[i] = (k, move next_v)
-            break true
-        }
-    } else {
-        false
-    }
-    if !updated {
-        let next_v = object_set_rec(.Object([]), parts, depth + 1, value)
-        pairs.push((move key, move next_v))
-    }
-    .Object(move pairs)
+/// Copy of `root` with `value` written at `pointer`, or `.None` when the write is rejected.
+priv fn try_pointer_set(root: JsonVal, pointer: str, value: JsonVal) -> Option<JsonVal> {
+    pointer_write(root, pointer_tokens(pointer)?, 0, value)
 }
 
-/// Sets a value at an RFC 6901 JSON Pointer path, creating intermediate objects as needed.
+/// Sets a value at an RFC 6901 JSON Pointer path, creating missing objects on the way. In an array,
+/// an index equal to the length or a final `-` appends. A malformed pointer or an index past the
+/// end returns `root` unchanged.
 pub fn json_pointer_set(root: JsonVal, pointer: str, value: JsonVal) -> JsonVal {
-    if pointer.is_empty() || pointer == "/" {
-        return value.clone()
-    }
-    let clean = if pointer.starts_with("/") { pointer[1..pointer.len()].clone() } else { pointer.clone() }
-    let parts = clean.split("/")
-    object_set_rec(root, parts, 0, value)
+    try_pointer_set(root, pointer, value) ?? root.clone()
 }
 
 /// Built-in A2UI component catalog kinds (matching Rust Mosaic `mosaic_a2ui::catalog`).
@@ -495,16 +434,31 @@ pub fn A2uiHost.ingest_line(mut host: A2uiHost, line: str) -> bool {
 
     if msg.field("dataModelUpdate") is .Some(dm) {
         let .Some(.Str(sid)) = dm.field("surfaceId") else { return false }
-        let path = match dm.field("path") { .Some(.Str(p)) => p, _ => "/" }
+        // The protocol addresses the whole model with `/` as well as with the empty pointer.
+        let path = match dm.field("path") {
+            .Some(.Str(p)) => if p == "/" { "" } else { p },
+            .Some(_) => return false,
+            .None => "",
+        }
+        let update: Option<JsonVal> = match dm.field("contents") {
+            .Some(contents) => .Some(contents),
+            .None => dm.field("value"),
+        }
+        // Resolved before the surface is touched, so a rejected write changes nothing.
+        let next: Option<JsonVal> = .None
+        if update is .Some(val) {
+            let written = match host.surfaces.get_view(sid) {
+                .Some(s) => try_pointer_set(s.data_model, path, val),
+                .None => try_pointer_set(.Object([]), path, val),
+            }
+            if written is .None { return false }
+            next = move written
+        }
         let surf = match host.surfaces.remove(sid) {
             .Some(s) => move s,
             .None => A2uiSurface.new(sid),
         }
-        if dm.field("contents") is .Some(contents) {
-            surf.data_model = json_pointer_set(surf.data_model, path, contents)
-        } else if dm.field("value") is .Some(val) {
-            surf.data_model = json_pointer_set(surf.data_model, path, val)
-        }
+        if next is .Some(model) { surf.data_model = move model }
         host.surfaces.insert(sid, move surf)
         return true
     }
