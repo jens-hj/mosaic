@@ -247,6 +247,9 @@
               export CPATH="${pkgs.lib.concatStringsSep ":" includePaths}''${CPATH:+:$CPATH}"
               export LIBRARY_PATH="${pkgs.lib.makeLibraryPath nativeLibs}''${LIBRARY_PATH:+:$LIBRARY_PATH}"
               ${pkgs.lib.optionalString isLinux ''
+                # Blood checks COMPILER_PATH before versioned ld.lld-* on PATH.
+                # A host linker may lack the glibc required by ASan's Mesa preload.
+                export COMPILER_PATH="${pkgs.lld}/bin"
                 export MOSAIC_LVP_ICD="${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.parsed.cpu.name}.json"
                 export MOSAIC_VVL_DIR="${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d"
                 export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath nativeLibs}"
