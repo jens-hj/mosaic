@@ -53,6 +53,33 @@ pub fn Router.can_forward(r: Router) -> bool {
     r.cursor + 1 < r.entries.len()
 }
 
+/// Index of the current entry, for storing in the host's own history state.
+pub fn Router.position(r: Router) -> u64 {
+    r.cursor
+}
+
+/// Follows a navigation that already happened outside, such as the browser's Back button.
+///
+/// `index` is the entry the host recorded with `Router.position`, if it has one, and moves the
+/// cursor there when that entry is still `path`. Otherwise the current entry, the previous entry
+/// and the next entry are tried in that order. A path that is none of them is a new navigation.
+pub fn Router.sync_external(mut r: Router, path: str, index: Option<u64>) {
+    if index is .Some(i) {
+        if i < r.entries.len() && r.entries[i] == path {
+            r.cursor = i
+            return
+        }
+    }
+    if r.entries[r.cursor] == path { return }
+    if r.can_back() && r.entries[r.cursor - 1] == path {
+        r.cursor = r.cursor - 1
+    } else if r.can_forward() && r.entries[r.cursor + 1] == path {
+        r.cursor = r.cursor + 1
+    } else {
+        r.navigate(path)
+    }
+}
+
 /// Total entries, including forward history.
 pub fn Router.history_len(r: Router) -> u64 {
     r.entries.len()

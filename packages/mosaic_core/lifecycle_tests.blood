@@ -486,3 +486,50 @@ test "dropping a layer hands its children to the nearest live ancestor" {
     assert ds.epoch_of(.Palette) == palette + 1
     assert ds.epoch_of(.Metrics) == metrics
 }
+
+// ---------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------
+
+test "external navigation follows the browser cursor" {
+    let r = Router.new("/a")
+    r.navigate("/b")
+    r.navigate("/c")
+    assert r.position() == 2
+    r.sync_external("/b", .None)
+    assert r.position() == 1
+    assert r.history_len() == 3
+    assert r.can_forward()
+    r.sync_external("/b", .None)
+    assert r.position() == 1
+    r.sync_external("/c", .None)
+    assert r.position() == 2
+    assert !r.can_forward()
+
+    // An index jumps several entries at once.
+    r.sync_external("/a", .Some(0))
+    assert r.position() == 0
+    assert r.history_len() == 3
+    r.sync_external("/c", .Some(2))
+    assert r.position() == 2
+
+    // An index that names another path, or no entry, falls back to the neighbours.
+    r.sync_external("/b", .Some(0))
+    assert r.position() == 1
+    assert r.history_len() == 3
+    r.sync_external("/new", .Some(9))
+    assert r.current() == "/new"
+    assert r.position() == 2
+    assert r.history_len() == 3
+    assert !r.can_forward()
+}
+
+test "an external echo of a replaced entry does not move the cursor" {
+    let r = Router.new("/a")
+    r.navigate("/b")
+    r.replace("/a")
+    r.sync_external("/a", .None)
+    assert r.position() == 1
+    r.sync_external("/a", .Some(0))
+    assert r.position() == 0
+}
