@@ -475,6 +475,61 @@ test "R-LAY-05 a second parent takes the child from the first" {
     assert t.nodes[b.index.to_u64()].children.is_empty()
 }
 
+test "R-LAY-06 explicit grid columns and rows stay where they were put" {
+    let t = LayoutTree.new()
+    let grid = t.add_node(Style.grid([.Px(50.0), .Px(50.0)], [.Px(20.0), .Px(20.0)]))
+    let far = t.add_node(Style { width: .Px(30.0), grid_col: .Some(3), grid_row: .Some(0) })
+    let wide = t.add_node(Style { grid_col: .Some(1), grid_row: .Some(1), grid_col_span: 2 })
+    let extra = t.add_node(Style { width: .Px(25.0), grid_col: .Some(2), grid_row: .Some(0) })
+    t.set_children(grid, [far, wide, extra])
+    let viewport = mosaic_core.Size.new(300.0, 100.0)
+    t.compute_layout(grid, viewport)
+    // Columns 2 and 3 are implicit Auto tracks.
+    assert approx(t.layout_rect(extra).x, 100.0, 0.001)
+    assert approx(t.layout_rect(far).x, 125.0, 0.001)
+    assert approx(t.layout_rect(far).y, 0.0, 0.001)
+    assert approx(t.layout_rect(wide).x, 50.0, 0.001)
+    assert approx(t.layout_rect(wide).width, 75.0, 0.001)
+
+    let single = t.add_node(Style.grid([.Px(50.0)], [.Px(20.0), .Px(20.0)]))
+    let placed = t.add_node(Style { grid_col: .Some(0), grid_row: .Some(0) })
+    let locked = t.add_node(Style { width: .Px(15.0), grid_row: .Some(0) })
+    let auto = t.add_node(Style {})
+    t.set_children(single, [placed, locked, auto])
+    t.compute_layout(single, viewport)
+    assert approx(t.layout_rect(locked).x, 50.0, 0.001)
+    assert approx(t.layout_rect(locked).y, 0.0, 0.001)
+    assert approx(t.layout_rect(auto).x, 0.0, 0.001)
+    assert approx(t.layout_rect(auto).y, 20.0, 0.001)
+}
+
+test "implicit grid columns count towards intrinsic size and tracks are capped" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style.stack())
+    let grid = t.add_node(Style {
+        direction: .Grid, width: .MaxContent, height: .MaxContent,
+        grid_cols: [.Px(50.0)], grid_rows: [.Px(20.0)], gap: 5.0,
+    })
+    let item = t.add_node(Style { width: .Px(30.0), grid_col: .Some(2), grid_row: .Some(0) })
+    t.append_child(grid, item)
+    t.append_child(root, grid)
+    let viewport = mosaic_core.Size.new(300.0, 100.0)
+    t.compute_layout(root, viewport)
+    assert approx(t.layout_rect(grid).width, 90.0, 0.001)
+    assert approx(t.layout_rect(item).x, 60.0, 0.001)
+
+    // Hostile coordinates end on the last permitted track instead of allocating billions.
+    let last = std.u32.MAX
+    let huge = t.add_node(Style { direction: .Grid, grid_cols: [.Px(1.0)], gap: 1.0 })
+    let corner = t.add_node(Style {
+        grid_col: .Some(last), grid_row: .Some(last), grid_col_span: last, grid_row_span: last,
+    })
+    t.append_child(huge, corner)
+    t.compute_layout(huge, viewport)
+    assert approx(t.layout_rect(corner).x, 4096.0, 0.001)
+    assert approx(t.layout_rect(corner).y, 4095.0, 0.001)
+}
+
 test "random edge operations keep a forest" (seed: u64, mut tape: std.Tape) {
     let t = LayoutTree.new()
     let ids: Vec<LayoutNodeId> = []

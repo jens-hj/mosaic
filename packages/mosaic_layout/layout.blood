@@ -267,7 +267,8 @@ pub struct Style {
     /// A positive minimum replaces the column template with equal auto-fit tracks.
     pub grid_auto_fit_min: f32 = 0.0
     pub grid_dense: bool = false
-    /// Optional explicit 0-based grid column placement on a grid child.
+    /// Optional explicit 0-based grid column placement on a grid child. Columns past the
+    /// template become `Auto` tracks.
     pub grid_col: Option<u32> = .None
     /// Optional explicit 0-based grid row placement on a grid child.
     pub grid_row: Option<u32> = .None
@@ -797,6 +798,10 @@ priv fn LayoutTree.resolve_axis(
     }
 }
 
+/// Upper bound on implicit grid tracks per axis, as in the Rust engine. Coordinates and spans
+/// beyond it are clamped, so one bad index cannot allocate billions of tracks.
+priv const MAX_GRID_TRACKS: u64 = 4096
+
 @derive(Copy)
 priv struct GridCell {
     col: u64 = 0
@@ -805,28 +810,35 @@ priv struct GridCell {
     rows: u64 = 1
 }
 
-priv fn grid_vacant(occupied: Set<u64>, ncols: u64, cell: GridCell) -> bool {
-    for dy in 0..cell.rows {
-        let start = (cell.row + dy) * ncols + cell.col
-        for dx in 0..cell.cols {
-            if occupied.contains(start + dx) { return false }
+priv fn grid_key(row: u64, col: u64) -> u64 {
+    (row << 32) | col
+}
+
+priv fn grid_vacant(occupied: Set<u64>, cell: GridCell) -> bool {
+    for row in cell.row..cell.row + cell.rows {
+        for col in cell.col..cell.col + cell.cols {
+            if occupied.contains(grid_key(row, col)) { return false }
         }
     }
     true
 }
 
+/// Places every child and returns the cells with the column and row counts they need.
+/// `template_cols` grows for explicit columns past the template and for full locked rows.
 priv fn LayoutTree.grid_cells(
     t: LayoutTree,
     children: Vec<LayoutNodeId>,
-    ncols: u64,
+    template_cols: u64,
     dense: bool,
-) -> (Vec<GridCell>, u64) {
+) -> (Vec<GridCell>, u64, u64) {
     let cells = Vec.filled(children.len(), GridCell {})
     let occupied: Set<u64> = Set.new()
     let cursors: Map<u64, u64> = Map.new()
     let cursor: u64 = 0
+    let ncols = template_cols
     let nrows: u64 = 1
     // Reserve explicitly positioned rectangles first, then partially and fully automatic items.
+    // The column count is final before the last pass, whose cursors depend on it.
     for pass_idx in 0..3 {
         for i in 0..children.len() {
             let cid = children[i]
@@ -836,28 +848,42 @@ priv fn LayoutTree.grid_cells(
             let fixed_row = st.grid_row is .Some(_)
             let category: u64 = if fixed_col && fixed_row { 0 } else if fixed_col || fixed_row { 1 } else { 2 }
             if category != pass_idx { continue }
-            let col = (st.grid_col ?? 0).to_u64() % ncols
-            let cols = std.num.clamp(st.grid_col_span.to_u64(), 1, ncols - col)
-            let rows = std.num.max(st.grid_row_span.to_u64(), 1)
-            let cell = GridCell { col, row: (st.grid_row ?? 0).to_u64(), cols, rows }
-            // Occupancy only grows, so earlier failed positions for this span stay unavailable.
-            let span_key = (rows << 32) | cols
-            if category == 2 {
-                let start = if dense { cursors.lookup(span_key) ?? 0 } else { cursor }
-                cell.row = start / ncols
-                cell.col = start % ncols
-            }
-            if category != 0 {
-                while cell.col + cols > ncols || !grid_vacant(occupied, ncols, cell) {
-                    if fixed_col || cell.col + cols >= ncols {
+            let col = std.num.min((st.grid_col ?? 0).to_u64(), MAX_GRID_TRACKS - 1)
+            let row = std.num.min((st.grid_row ?? 0).to_u64(), MAX_GRID_TRACKS - 1)
+            // Only automatic items have to fit the existing columns.
+            let col_limit = if category == 2 { ncols } else { MAX_GRID_TRACKS - col }
+            let cols = std.num.clamp(st.grid_col_span.to_u64(), 1, col_limit)
+            let rows = std.num.clamp(st.grid_row_span.to_u64(), 1, MAX_GRID_TRACKS - row)
+            let cell = GridCell { col, row, cols, rows }
+            if category == 1 {
+                // The locked coordinate stays; the other one takes the first free track.
+                while !grid_vacant(occupied, cell) {
+                    if fixed_col {
+                        if cell.row + rows >= MAX_GRID_TRACKS { break }
                         cell.row += 1
-                        if !fixed_col { cell.col = 0 }
                     } else {
+                        if cell.col + cols >= MAX_GRID_TRACKS { break }
                         cell.col += 1
                     }
                 }
-            }
-            if category == 2 {
+            } else if category == 2 {
+                // Occupancy only grows, so earlier failed positions for this span stay unavailable.
+                let span_key = grid_key(rows, cols)
+                let start = if dense { cursors.lookup(span_key) ?? 0 } else { cursor }
+                cell.row = start / ncols
+                cell.col = start % ncols
+                loop {
+                    if cell.col + cols > ncols {
+                        cell.row += 1
+                        cell.col = 0
+                    }
+                    if cell.row + rows > MAX_GRID_TRACKS {
+                        cell.row = MAX_GRID_TRACKS - rows
+                        break
+                    }
+                    if grid_vacant(occupied, cell) { break }
+                    cell.col += 1
+                }
                 let next_cell = cell.row * ncols + cell.col + cols
                 if dense {
                     cursors.insert(span_key, next_cell)
@@ -865,17 +891,17 @@ priv fn LayoutTree.grid_cells(
                     cursor = next_cell
                 }
             }
-            for dy in 0..rows {
-                let start = (cell.row + dy) * ncols + cell.col
-                for dx in 0..cols {
-                    let _ = occupied.insert(start + dx)
+            for r in cell.row..cell.row + rows {
+                for c in cell.col..cell.col + cols {
+                    let _ = occupied.insert(grid_key(r, c))
                 }
             }
             cells[i] = cell
+            ncols = std.num.max(ncols, cell.col + cols)
             nrows = std.num.max(nrows, cell.row + rows)
         }
     }
-    (move cells, nrows)
+    (move cells, ncols, nrows)
 }
 
 /// Resolve either axis. Freeze tracks at their minimum when their fractional
@@ -964,12 +990,12 @@ priv fn LayoutTree.grid_sizes(
     sizes
 }
 
-priv fn grid_row_tracks(explicit: Vec<TrackSize>, needed: u64, implicit: TrackSize) -> Vec<TrackSize> {
+priv fn grid_tracks(explicit: Vec<TrackSize>, needed: u64, implicit: TrackSize) -> Vec<TrackSize> {
     let count = std.num.max(explicit.len(), needed)
-    let rows: Vec<TrackSize> = Vec.with_capacity(count)
-    for row in explicit { rows.push(row) }
-    for _ in explicit.len()..count { rows.push(implicit) }
-    rows
+    let tracks: Vec<TrackSize> = Vec.with_capacity(count)
+    for track in explicit { tracks.push(track) }
+    for _ in explicit.len()..count { tracks.push(implicit) }
+    tracks
 }
 
 /// Intrinsic grid probes have no definite free space for fractions. Size
@@ -988,8 +1014,9 @@ priv fn LayoutTree.grid_content(
     } else if cols.is_empty() {
         cols.push(intrinsic)
     }
-    let (cells, needed_rows) = t.grid_cells(children, cols.len(), st.grid_dense)
-    let rows = grid_row_tracks(st.grid_rows, needed_rows, intrinsic)
+    let (cells, needed_cols, needed_rows) = t.grid_cells(children, cols.len(), st.grid_dense)
+    cols = grid_tracks(cols, needed_cols, intrinsic)
+    let rows = grid_tracks(st.grid_rows, needed_rows, intrinsic)
     for j in 0..cols.len() {
         if cols[j] is .Fr(_) || cols[j] is .Auto { cols[j] = intrinsic }
     }
@@ -1020,13 +1047,13 @@ priv fn LayoutTree.arrange_grid(
     let cols = st.grid_cols.clone()
     if st.grid_auto_fit_min > 0.0 && st.grid_auto_fit_min + col_gap > 0.0 {
         let fit = std.f32.floor((inner.width + col_gap) / (st.grid_auto_fit_min + col_gap))
-        cols = Vec.filled(std.f32.max(fit, 1.0).to_u64(), TrackSize.Fr(1.0))
+        cols = Vec.filled(std.f32.clamp(fit, 1.0, MAX_GRID_TRACKS.to_f32()).to_u64(), TrackSize.Fr(1.0))
     } else if cols.is_empty() {
         cols.push(.Fr(1.0))
     }
-    let ncols = cols.len()
-    let (cells, needed_rows) = t.grid_cells(children, ncols, st.grid_dense)
-    let rows = grid_row_tracks(st.grid_rows, needed_rows, .Auto)
+    let (cells, ncols, needed_rows) = t.grid_cells(children, cols.len(), st.grid_dense)
+    cols = grid_tracks(cols, ncols, .Auto)
+    let rows = grid_tracks(st.grid_rows, needed_rows, .Auto)
     let nrows = rows.len()
     let col_sizes = t.grid_sizes(children, cells, cols, inner.width, col_gap, true)
     let row_sizes = t.grid_sizes(children, cells, rows, inner.height, row_gap, false)
