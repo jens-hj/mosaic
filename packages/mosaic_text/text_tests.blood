@@ -238,3 +238,309 @@ test "glyphs stay vertically centered in their line, even when it is shorter tha
         TextEngine.close(move eng)
     }
 }
+
+// Original 1024-unit TrueType fixture. Only H has an outline (768 units high).
+priv fn fixture_font() -> Vec<u8> fails { std.Malformed } {
+    let hex = "00010000000a0080000300204f532f32454044cc0000012800000060636d6170000c009b0000019000000034676c7966"
+    hex.push("84b5407e000001cc0000002e686561643089879e000000ac000000366868656106020242000000e400000024686d7478")
+    hex.push("0300000000000188000000066c6f636100170000000001c4000000066d6178700004000e00000108000000206e616d65")
+    hex.push("f67a7a81000001fc00000075706f7374002f000000000274000000260001000000010000b0f587c85f0f3cf500030400")
+    hex.push("00000000e759a1d300000000e759a1d30040000002800300000000030002000000000000000100000340ff40000002c0")
+    hex.push("004000400280000100000000000000000000000000000001000100000002000c00010000000000020000000000000000")
+    hex.push("0000000000000000000302c0019000050004000000000000000000000000000000000000000000000000000000000000")
+    hex.push("0000000000010000000000000000000000003f3f3f3f0000004800480340ff400000034000c000000000000000000000")
+    hex.push("000000000020000002c00000004000000000000200000003000000140003000100000014000400200000000400040001")
+    hex.push("00000048ffff00000048ffffffb9000100000000000000000017000000010040000002800300000b0000331133112111")
+    hex.push("331123112111408001408080fec00300fec00140fd000140fec000000000000400360001000000000001000e00000001")
+    hex.push("0000000000020007000e0003000104090001001c00150003000104090002000e00314d6f736169632046697874757265")
+    hex.push("526567756c6172004d006f0073006100690063002000460069007800740075007200650052006500670075006c006100")
+    hex.push("72000000000200000000000000000000000000000000000000000000000000000000000000020000002b0000")
+    std.text.from_hex(hex)?
+}
+
+test "WordOrGlyph wraps CJK and long words equally in plain and rich text" {
+    provide { TextSys } {
+        let eng = TextEngine.new()?
+        let spec = FontSpec.sans(16.0, 400)
+        let word = ""
+        for _ in 0..200 { word.push("W") }
+        for text in ["日本語日本語日本語日本語日本語日本語", word] {
+            let plain = eng.shape(text, spec, 1.0, 40.0)
+            assert plain.line_count > 1
+            assert plain.size.width <= 40.0
+            assert plain.size == eng.measure(text, spec, 1.0, 40.0)
+            let rich = eng.shape_rich_paragraph([
+                InlineSpan { text: text.clone(), spec: spec.clone(), color: mosaic_core.COLOR_BLACK },
+            ], 1.0, 40.0, .Left)
+            assert rich.size == plain.size
+            assert rich.line_count == plain.line_count.to_u64()
+            let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            assert plain.size == eng.draw_rich_text_wrapped(mut scene, [
+                RichSpan { text: text.clone(), spec: spec.clone(), paint: .Solid(mosaic_core.COLOR_BLACK) },
+            ], mosaic_core.POINT_ZERO, 1.0, 40.0, .Left)
+        }
+        TextEngine.close(move eng)
+    }
+}
+
+test "visual glyph order follows bidi levels for English Hebrew and digits" {
+    provide { TextSys } {
+        let eng = TextEngine.new()?
+        let spec = FontSpec.sans(24.0, 400)
+        let mixed = eng.shape("A אב 12", spec, 1.0, 0.0)
+        assert mixed.glyphs.len() == 5
+        let visual = ["A", "1", "2", "ב", "א"]
+        for i in 0..visual.len() {
+            let single = eng.shape(visual[i], spec, 1.0, 0.0)
+            assert (mixed.glyphs[i].key & 0xffffffff) == (single.glyphs[0].key & 0xffffffff)
+        }
+        TextEngine.close(move eng)
+    }
+}
+
+test "RTL caret and hit test use shaped cluster edges" {
+    provide { TextSys } {
+        let eng = TextEngine.new()?
+        let spec = FontSpec.sans(18.0, 400)
+        let text = "שלום"
+        assert eng.caret_x(text, spec, 1.0, 0) == eng.measure(text, spec, 1.0, 0.0).width
+        for i in 0..5 {
+            let x = eng.caret_x(text, spec, 1.0, i)
+            assert eng.hit_test_x(text, spec, 1.0, x) == i
+        }
+        TextEngine.close(move eng)
+    }
+}
+
+test "400 distinct weight requests never alias the unrelated first face" {
+    provide { TextSys } {
+        let bytes = fixture_font()?
+        let eng = TextEngine.new()?
+        assert eng.load_font_bytes("Fixture", 400, false, bytes.view_of())
+        for weight in 100..500 {
+            let s = eng.shape("H", FontSpec.sans(16.0, weight.to_u16()), 1.0, 0.0)
+            assert s.glyphs.len() == 1
+            assert s.glyphs[0].key >> 54 != 1
+        }
+        TextEngine.close(move eng)
+    }
+}
+
+test "an embedded primary falls back as a whole grapheme" {
+    provide { TextSys } {
+        let bytes = fixture_font()?
+        let eng = TextEngine.new()?
+        assert eng.load_font_bytes("Fixture", 400, false, bytes.view_of())
+        let spec = FontSpec { family: "Fixture" }
+        let primary = eng.shape("H", spec, 1.0, 0.0)
+        assert primary.glyphs[0].key >> 54 == 1
+        let fallback = eng.shape("H́", spec, 1.0, 0.0)
+        assert !fallback.glyphs.is_empty()
+        for g in fallback.glyphs {
+            assert g.key >> 54 != 1
+            assert g.key >> 54 == fallback.glyphs[0].key >> 54
+        }
+        TextEngine.close(move eng)
+    }
+}
+
+test "zoom keeps logical glyph proportions and shares effective raster keys" {
+    provide { TextSys } {
+        let bytes = fixture_font()?
+        let eng = TextEngine.new()?
+        assert eng.load_font_bytes("Fixture", 400, false, bytes.view_of())
+        let spec = FontSpec { family: "Fixture", size: 160.0, line_height: 1.5 }
+        let normal = eng.shape("H", spec, 1.0, 0.0)
+        let zoom = eng.shape("H", spec, 2.0, 0.0)
+        let larger = eng.shape("H", spec, 2.5, 0.0)
+        assert normal.glyphs[0].rect.height / normal.line_step == zoom.glyphs[0].rect.height / zoom.line_step
+        assert zoom.glyphs[0].key == larger.glyphs[0].key
+        assert ((zoom.glyphs[0].key >> 32) & 0xfffff) == 256 * 64
+        TextEngine.close(move eng)
+    }
+}
+
+test "renderer can request evicted keys after one-time uploads are drained" {
+    provide { TextSys } {
+        let eng = TextEngine.new()?
+        let first = eng.shape("Abc", FontSpec.sans(17.5, 400), 1.0, 0.0)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        eng.flush_uploads(mut scene)
+        let keys: Vec<u64> = []
+        for g in first.glyphs { keys.push(g.key) }
+        let _ = eng.shape("Abc", FontSpec.sans(44.0, 400), 2.0, 0.0)
+        let next = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        eng.flush_uploads(mut next)
+        let recovered = eng.rasterize_keys(keys)
+        assert recovered.len() == scene.glyph_uploads.len()
+        for i in 0..recovered.len() {
+            assert recovered[i].key == keys[i]
+            assert recovered[i].pixels == scene.glyph_uploads[i].pixels
+        }
+        TextEngine.close(move eng)
+    }
+}
+
+priv extern service BitmapFixture {
+    fn unpack(
+        mode: u32, w: u32, h: u32, pitch: i32,
+        @ptr src: [u8], len: u64, @ptr mut dst: [u8], cap: u32,
+    ) -> u32 = "mosaic_text_unpack_bitmap"
+}
+
+test "negative pitch mono bitmap expands MSB first and rejects short rows" {
+    provide { BitmapFixture } {
+        let src: Vec<u8> = [0x40, 0x80, 0xa0, 0x00]
+        let dst = Vec.filled(18, 0u8)
+        assert BitmapFixture.unpack(1, 9, 2, -2, src.view_of(), src.len(), mut dst.items.slice_mut(0, 18), 18) == 1
+        assert dst == [255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255]
+        assert BitmapFixture.unpack(1, 9, 2, -1, src.view_of(), src.len(), mut dst.items.slice_mut(0, 18), 18) == 0
+        assert BitmapFixture.unpack(1, 9, 2, -2, src.view_of(), 3, mut dst.items.slice_mut(0, 18), 18) == 0
+        assert BitmapFixture.unpack(1, 9, 2, -2, src.view_of(), 4, mut dst.items.slice_mut(0, 17), 17) == 0
+        assert BitmapFixture.unpack(7, 1, 1, 4, src.view_of(), 4, mut dst.items.slice_mut(0, 1), 1) == 1
+        assert dst[0] == src[3]
+        assert BitmapFixture.unpack(2, 2, 2, -2, src.view_of(), 4, mut dst.items.slice_mut(0, 4), 4) == 1
+        assert dst[0] == src[2] && dst[3] == src[1]
+        assert BitmapFixture.unpack(5, 1, 1, 4, src.view_of(), 4, mut dst.items.slice_mut(0, 1), 1) == 0
+    }
+}
+
+test "mixed script tape partitions scalars and round trips every cluster boundary" {
+    provide { TextSys } {
+        let eng = TextEngine.new()?
+        let spec = FontSpec.sans(16.0, 400)
+        let samples = ["A", "V", "ש", "ב", "界", "é", "5", "س", "م", "f", "i"]
+        let seed: u64 = 9157
+        for _ in 0..24 {
+            let text = ""
+            for _ in 0..16 {
+                seed = (seed * 48271) % 2147483647
+                text.push(samples[seed % samples.len()])
+            }
+            let tape = editing_layout(mut eng, text, spec, 1.0, 0.0)
+            let n: u64 = 0
+            for _ in text.chars() { n += 1 }
+            assert tape.cells.len() == n + 1
+            assert (tape.cells[0].flags & 1) == 1
+            for i in 0..=n {
+                if i < n && (tape.cells[i].flags & 1) == 0 {
+                    assert tape.cells[i].start_x == tape.cells[i - 1].end_x
+                    continue
+                }
+                let x = eng.caret_x(text, spec, 1.0, i)
+                assert eng.hit_test_x(text, spec, 1.0, x) == i
+            }
+            let wrapped = editing_layout(mut eng, text, spec, 1.0, 35.0)
+            let row = 0u32
+            let count = 0u32
+            let right: f32 = 0.0
+            for cell in wrapped.cells {
+                if cell.line != row {
+                    assert cell.line == row + 1
+                    assert count == 1 || right <= 35.0
+                    row = cell.line
+                    count = 0
+                    right = 0.0
+                }
+                if (cell.flags & 1) != 0 { count += 1 }
+                right = std.f32.max(right, std.f32.max(cell.start_x, cell.end_x))
+            }
+            assert count == 1 || right <= 35.0
+        }
+        TextEngine.close(move eng)
+    }
+}
+
+test "bidi selection leaves unselected visual gaps clear" {
+    provide { TextSys } {
+        let eng = TextEngine.new()?
+        let spec = FontSpec.sans(16.0, 400)
+        let rects = eng.selection_rects("AאבB", spec, 1.0, 0.0, 0, 2)
+        assert rects.len() == 2
+        assert rects[0].max_x() < rects[1].x
+        TextEngine.close(move eng)
+    }
+}
+
+test "unbounded alignment uses the widest line for plain and rich text" {
+    provide { TextSys } {
+        let eng = TextEngine.new()?
+        let spec = FontSpec { align: .Right }
+        let text = "MMMM\r\nH"
+        let shape = eng.shape(text, spec, 1.0, 0.0)
+        assert shape.line_count == 2
+        let rich = eng.shape_rich_paragraph([
+            InlineSpan { text: text.clone(), spec: spec.clone(), color: mosaic_core.COLOR_WHITE },
+        ], 1.0, 0.0, .Right)
+        let dx = shape.size.width - eng.measure("H", spec, 1.0, 0.0).width
+        assert dx > 0.0
+        assert rich.runs[1].origin.x == dx
+        assert eng.caret_rect_multiline(text, spec, 1.0, 0.0, 6).x == dx
+        assert shape.glyphs[4].rect.x >= dx - 1.0
+        TextEngine.close(move eng)
+    }
+}
+
+test "face table grows beyond 256 and fails explicitly when key space is full" {
+    provide { TextSys } {
+        let bytes = fixture_font()?
+        let eng = TextEngine.new()?
+        for id in 1..=1023 {
+            assert eng.load_font_bytes("fixture-$id", 400, false, bytes.view_of())
+        }
+        assert !eng.load_font_bytes("overflow", 400, false, bytes.view_of())
+        let last = eng.shape("H", FontSpec { family: "fixture-1023" }, 1.0, 0.0)
+        let first = eng.shape("H", FontSpec { family: "fixture-1" }, 1.0, 0.0)
+        assert last.glyphs[0].key >> 54 == 1023
+        assert first.glyphs[0].key >> 54 == 1
+        TextEngine.close(move eng)
+    }
+}
+
+test "embedded monochrome strike rasterizes at native size for a larger layout" {
+    provide { TextSys } {
+        let font = """
+STARTFONT 2.1
+FONT -mosaic-fixture-medium-r-normal--8-80-72-72-c-80-iso10646-1
+SIZE 8 72 72
+FONTBOUNDINGBOX 8 8 0 0
+STARTPROPERTIES 5
+FONT_ASCENT 8
+FONT_DESCENT 0
+PIXEL_SIZE 8
+CHARSET_REGISTRY "ISO10646"
+CHARSET_ENCODING "1"
+ENDPROPERTIES
+CHARS 1
+STARTCHAR H
+ENCODING 72
+SWIDTH 1000 0
+DWIDTH 8 0
+BBX 8 8 0 0
+BITMAP
+81
+81
+81
+FF
+81
+81
+81
+81
+ENDCHAR
+ENDFONT
+"""
+        let bytes = std.bytes.of_str(font.trim())
+        bytes.push(10)
+        let eng = TextEngine.new()?
+        assert eng.load_font_bytes("MonoStrike", 400, false, bytes.view_of())
+        let shape = eng.shape("H", FontSpec { family: "MonoStrike", size: 16.0 }, 1.0, 0.0)
+        assert shape.glyphs.len() == 1
+        assert shape.glyphs[0].rect.height == 16.0
+        let uploads = eng.rasterize_keys([shape.glyphs[0].key])
+        assert uploads.len() == 1
+        assert uploads[0].height == 8
+        assert uploads[0].pixels[0] == 255 && uploads[0].pixels[1] == 0
+        assert uploads[0].pixels[25] == 255
+        TextEngine.close(move eng)
+    }
+}

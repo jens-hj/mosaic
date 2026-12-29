@@ -27,7 +27,7 @@ typedef struct MosaicTextMetrics {
     float line_step;
     uint32_t glyph_count;
     uint32_t line_count;
-    uint32_t _pad;
+    union { uint32_t fragment_count; uint32_t _pad; };
 } MosaicTextMetrics;
 
 typedef struct MosaicGlyphBitmapInfo {
@@ -100,6 +100,41 @@ typedef struct MosaicTextCell {
     uint32_t line;
     uint32_t flags;
 } MosaicTextCell;
+
+/* Spans are contiguous UTF-8 byte ranges with exclusive ends. A grapheme
+ * crossing a style boundary inherits the style of its first scalar. */
+typedef struct MosaicTextSpan {
+    uint32_t end, font_id;
+    float size, line_height, spacing, pad_x, pad_y;
+} MosaicTextSpan;
+
+typedef struct MosaicParagraphOpts {
+    float scale, max_width;
+    uint32_t align, overflow, max_lines, emit_glyphs;
+} MosaicParagraphOpts;
+
+/* One contiguous visual piece of a style span on a line. Positions and
+ * glyph rects are paragraph-local logical pixels, excluding chip padding. */
+typedef struct MosaicLineFragment {
+    uint32_t line, span, first_glyph, glyph_count;
+    float x, y, width, height, ascent;
+} MosaicLineFragment;
+
+typedef MosaicTextMetrics MosaicParagraphMetrics;
+
+/* Counts are independent of capacities. For editing supply len + 1 cells.
+ * Clear emit_glyphs for measurement and editing to skip FreeType rendering. */
+void mosaic_text_shape_paragraph(
+    uint64_t handle, const char *text, uint32_t len,
+    const MosaicTextSpan *spans, uint32_t n, const MosaicParagraphOpts *opts,
+    MosaicShapedGlyph *glyphs, uint32_t glyph_cap,
+    MosaicTextCell *cells, uint32_t cell_cap,
+    MosaicLineFragment *fragments, uint32_t fragment_cap,
+    MosaicParagraphMetrics *out
+);
+
+void mosaic_text_rasterize_key(uint64_t handle, uint64_t key, uint8_t *buf,
+                               uint32_t cap, MosaicGlyphBitmapInfo *out);
 
 /* Uses the same line breaking, HarfBuzz advances and alignment as shape_ex.
  * Supply text_len + 1 cells. No bitmap rasterization is performed. */
