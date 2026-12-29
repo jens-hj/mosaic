@@ -1,13 +1,12 @@
 /// Vesper Music Player runner connecting `app.mosaic` (`view_gen.blood`) with live playback,
 /// 16-track angle-gradient artwork shelf, SVG transport & window chrome, like toggles,
-/// smooth drag-to-reorder Up Next queue, and zero-teardown 60fps updates.
+/// Up Next rows that lift into Liquid Glass while siblings spring aside, and zero-teardown 60fps updates.
 namespace music_app
 
 priv struct DynamicBindings {
     play_btns: Map<u32, u64>
     like_btns: Map<u32, u64>
     queue_rows: Vec<(mosaic_widgets.ElementId, u64)>
-    wc_group: Option<mosaic_widgets.ElementId>
     wc_close_btn: Option<mosaic_widgets.ElementId>
     wc_min_btn: Option<mosaic_widgets.ElementId>
     wc_zoom_btn: Option<mosaic_widgets.ElementId>
@@ -20,14 +19,17 @@ priv struct DynamicBindings {
     volume_slider: Option<mosaic_widgets.ElementId>
 }
 
-@derive(Copy)
-priv struct QueueDrag {
-    active: bool = false
-    dragging: bool = false
-    from_slot: u64 = 0
-    hover_slot: u64 = 0
-    row_id: mosaic_widgets.ElementId = mosaic_widgets.ElementId { index: 0, gen: 0 }
-    start_y: f32 = 0.0
+/// Height of one queue row, which is also the reorder stride (rows have no gap).
+priv const QUEUE_ROW_H: f32 = 64.0
+
+/// Hover, press, and theme color easing across the whole shell.
+priv fn hover_ease() -> mosaic_core.Transition {
+    mosaic_core.Transition.timed(0.18, .EaseInOut)
+}
+
+/// Glass, shadow, and stroke easing of a surface being picked up or put down.
+priv fn lift_ease() -> mosaic_core.Transition {
+    mosaic_core.Transition.timed(0.15, .EaseOut)
 }
 
 priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
@@ -84,18 +86,101 @@ priv fn sync_track_state(mut st: ViewState, tracks: Vec<Track>, current: u64) {
     st.duration_text = format_time(tr.duration)
 }
 
-priv fn queue_row_style(translate_y: f32, z_index: i32) -> mosaic_layout.Style {
+priv fn queue_row_style() -> mosaic_layout.Style {
     mosaic_layout.Style {
         direction: .Row,
         width: .Fill,
-        height: .Px(64.0),
+        height: .Px(QUEUE_ROW_H),
         shrink: 0.0,
         padding: mosaic_core.Edges.xy(12.0, 0.0),
         gap: 12.0,
         align: .Center,
-        translate: mosaic_core.Vec2.new(0.0, translate_y),
-        z_index,
     }
+}
+
+priv fn queue_row_transition() -> mosaic_widgets.ElementTransition {
+    let lift = lift_ease()
+    mosaic_widgets.ElementTransition {
+        fill: .Some(lift),
+        strokes: .Some(lift),
+        shadows: .Some(lift),
+        filters: .Some(lift),
+        translate: .Some(mosaic_core.Transition.spring(mosaic_core.Spring.snappy())),
+    }
+}
+
+/// Flat row in the list. `current` marks the playing track.
+priv fn queue_row_visual(st: ViewState, current: bool) -> mosaic_widgets.Visual {
+    mosaic_widgets.Visual {
+        fill: .Some(.Solid(if current { st.col_accent_soft } else { mosaic_core.COLOR_TRANSPARENT })),
+        hover_fill: .Some(.Solid(if current { st.col_accent_soft } else { st.col_entry_hover })),
+        press_fill: .Some(.Solid(st.col_entry_press)),
+        radii: mosaic_render.CornerRadii.all(32.0),
+    }
+}
+
+/// Refracting Liquid Glass pill worn by the row under the pointer while it is dragged.
+priv fn lifted_row_visual(st: ViewState) -> mosaic_widgets.Visual {
+    mosaic_widgets.Visual {
+        radii: mosaic_render.CornerRadii.all(32.0),
+        shadows: [mosaic_render.Shadow {
+            color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.34),
+            offset: mosaic_core.Vec2.new(0.0, 8.0),
+            blur: 20.0,
+        }],
+        backdrop: .Some(mosaic_render.BackdropFilter {
+            rect: mosaic_core.RECT_ZERO,
+            radii: mosaic_render.CornerRadii.all(32.0),
+            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            blur_sigma: 3.0,
+            refraction: .Some(mosaic_render.Refraction {
+                profile: .Dome,
+                bezel: 12.0,
+                thickness: 36.0,
+                index: 1.48,
+                dispersion: 0.20,
+            }),
+            gloss: 0.32,
+            lights: [mosaic_render.Light {
+                kind: .Directional { angle: 1.5707964, elevation: 0.08 },
+                color: mosaic_core.COLOR_WHITE,
+                intensity: 0.34,
+                wrap: 0.45,
+            }],
+            tint: .Some(st.bg_glass),
+            border: .Some(mosaic_render.Stroke.inset(st.col_accent, 1.5)),
+        }),
+    }
+}
+
+/// Lets hover fills, traffic lights, labels, and glass ease across the shell.
+priv fn apply_shell_transition(mut ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId) {
+    let hover = hover_ease()
+    let lift = lift_ease()
+    ui.set_inherited_transition(root, mosaic_widgets.ElementTransition {
+        opacity: .Some(hover),
+        fill: .Some(hover),
+        strokes: .Some(hover),
+        font_color: .Some(hover),
+        filters: .Some(lift),
+        shadows: .Some(lift),
+        cascade: true,
+    })
+}
+
+/// Window control mark, faded in while the pointer is near the traffic lights.
+priv fn traffic_mark_visual(svg: str, shown: bool) -> mosaic_widgets.Visual {
+    mosaic_widgets.Visual {
+        icon: .Some(mosaic_render.SvgIcon.parse(svg)),
+        icon_color: .Some(mosaic_core.COLOR_BLACK.with_alpha(0.82)),
+        opacity: if shown { 0.65 } else { 0.0 },
+    }
+}
+
+priv fn show_traffic_mark(mut ui: mosaic_widgets.UiTree, mark: mosaic_widgets.ElementId, svg: str, shown: bool) {
+    // Stays visible while fading out; a mark that was never shown is not painted at all.
+    if shown { ui.set_visible(mark, true) }
+    ui.set_visual(mark, traffic_mark_visual(svg, shown))
 }
 
 priv fn apply_wc_hover(
@@ -110,9 +195,10 @@ priv fn apply_wc_hover(
     if dyn.wc_close_btn is .Some(b) { ui.set_fill(b, .Some(.Solid(close_col))) }
     if dyn.wc_min_btn is .Some(b) { ui.set_fill(b, .Some(.Solid(min_col))) }
     if dyn.wc_zoom_btn is .Some(b) { ui.set_fill(b, .Some(.Solid(zoom_col))) }
-    if dyn.wc_close_ico is .Some(ic) { ui.set_visible(ic, hovered) }
-    if dyn.wc_min_ico is .Some(ic) { ui.set_visible(ic, hovered) }
-    if dyn.wc_zoom_ico is .Some(ic) { ui.set_visible(ic, hovered) }
+    let zoom_svg = if st.maximized { SVG_WINDOW_RESTORE } else { SVG_WINDOW_ZOOM }
+    if dyn.wc_close_ico is .Some(ic) { show_traffic_mark(mut ui, ic, SVG_WINDOW_CLOSE, hovered) }
+    if dyn.wc_min_ico is .Some(ic) { show_traffic_mark(mut ui, ic, SVG_WINDOW_MINIMIZE, hovered) }
+    if dyn.wc_zoom_ico is .Some(ic) { show_traffic_mark(mut ui, ic, zoom_svg, hovered) }
 }
 
 priv fn populate_library_slots(
@@ -181,6 +267,9 @@ priv fn populate_library_slots(
                 },
             )
             ui.set_text_options(art_lbl, mosaic_widgets.TextOptions { ellipsis: true })
+            ui.set_key(card, "album_$tid")
+            ui.set_key(alb_lbl, "album_title_$tid")
+            ui.set_key(art_lbl, "album_artist_$tid")
             ui.set_children(card, [cover, alb_lbl, art_lbl])
             ui.append_child(shelf, card)
             next_play.insert(card.index, tid)
@@ -271,6 +360,11 @@ priv fn populate_library_slots(
                         font_color: .Some(if lk { st.col_hot } else { st.fg_dim }),
                     },
                 )
+                ui.set_key(row, "track_$tid")
+                ui.set_key(t_lbl, "track_title_$tid")
+                ui.set_key(s_lbl, "track_meta_$tid")
+                ui.set_key(dur_lbl, "track_time_$tid")
+                ui.set_key(like_btn, "track_like_$tid")
                 ui.set_children(row, [dot, meta, dur_lbl, like_btn])
                 ui.append_child(tlist, row)
                 next_play.insert(row.index, tid)
@@ -292,31 +386,23 @@ priv fn populate_queue_slot(
     current: u64,
     mut dyn: DynamicBindings,
 ) {
-    // Remove previous queue row play bindings before repopulating.
-    for old_qr in dyn.queue_rows {
-        let _ = dyn.play_btns.remove(old_qr.0.index)
-    }
     let rows: Vec<(mosaic_widgets.ElementId, u64)> = []
 
     if view.slots.lookup("queue_scroll") is .Some(qscroll) {
         ui.clear_children(qscroll)
-        for tid in queue {
+        ui.set_reorder_container(qscroll, QUEUE_ROW_H, false)
+        for slot in 0..queue.len() {
+            let tid = queue[slot]
             let tr = tracks[tid]
-            let active = tid == current
             let row = ui.add_element(
-                queue_row_style(0.0, 0),
-                mosaic_widgets.Visual {
-                    fill: .Some(.Solid(if active { st.col_accent_soft } else { mosaic_core.COLOR_TRANSPARENT })),
-                    hover_fill: .Some(.Solid(if active { st.col_accent_soft } else { st.col_entry_hover })),
-                    press_fill: .Some(.Solid(st.col_entry_press)),
-                    radii: mosaic_render.CornerRadii.all(32.0),
-                },
+                queue_row_style(),
+                queue_row_visual(st, tid == current),
                 mosaic_widgets.INTERACTION_BUTTON,
             )
+            ui.set_key(row, "queue_$tid")
             ui.set_cursor(row, .Grab)
-            ui.set_transition(row, mosaic_widgets.ElementTransition {
-                translate: .Some(mosaic_core.Transition.spring(mosaic_core.Spring.snappy())),
-            })
+            ui.set_transition(row, queue_row_transition())
+            ui.set_reorder_item(row, slot)
 
             let cover = build_cover(mut ui, tr, tid, 36.0, 18.0, true)
             let meta = ui.add_element(
@@ -378,6 +464,10 @@ priv fn populate_queue_slot(
             )
             ui.set_children(grip, [bar_a, bar_b])
 
+            ui.set_key(t_lbl, "queue_title_$tid")
+            ui.set_key(a_lbl, "queue_artist_$tid")
+            ui.set_key(bar_a, "queue_grip_a_$tid")
+            ui.set_key(bar_b, "queue_grip_b_$tid")
             ui.set_children(row, [cover, meta, grip])
             ui.append_child(qscroll, row)
             rows.push((row, tid))
@@ -414,8 +504,13 @@ priv fn build_traffic_dot(
         },
         mosaic_widgets.INTERACTION_BUTTON,
     )
+    ui.set_key(btn, "traffic_$label")
     ui.set_accessibility(btn, .Button, label)
-    let ico = ui.icon(10.0, mosaic_render.SvgIcon.parse(svg), mosaic_core.COLOR_BLACK.with_alpha(0.82))
+    let ico = ui.add_element(
+        mosaic_layout.Style.fixed(10.0, 10.0),
+        traffic_mark_visual(svg, hovered),
+        mosaic_widgets.INTERACTION_NONE,
+    )
     ui.set_visible(ico, hovered)
     ui.set_children(btn, [ico])
     (btn, ico)
@@ -435,7 +530,6 @@ priv fn populate_all_slots(
         play_btns: Map.new(),
         like_btns: Map.new(),
         queue_rows: [],
-        wc_group: .None,
         wc_close_btn: .None,
         wc_min_btn: .None,
         wc_zoom_btn: .None,
@@ -448,9 +542,10 @@ priv fn populate_all_slots(
         volume_slider: .None,
     }
 
+    apply_shell_transition(mut ui, view.root)
+
     // 1. Vertical WindowControls (Close / Minimize / Zoom-Restore SVG traffic lights)
     if view.slots.lookup("window_controls") is .Some(wc) {
-        dyn.wc_group = .Some(wc)
         let close_col = if wc_hovered { mosaic_core.Color.from_hex(0xff5f57) } else { st.col_traffic_idle }
         let min_col = if wc_hovered { mosaic_core.Color.from_hex(0xfebc2e) } else { st.col_traffic_idle }
         let zoom_col = if wc_hovered { mosaic_core.Color.from_hex(0x28c840) } else { st.col_traffic_idle }
@@ -571,23 +666,43 @@ priv fn find_queue_slot(rows: Vec<(mosaic_widgets.ElementId, u64)>, id: mosaic_w
     .None
 }
 
-priv fn update_queue_sibling_offsets(
+priv fn slot_contains(ui: mosaic_widgets.UiTree, view: ViewBindings, slot: str, pos: mosaic_core.Point) -> bool {
+    let .Some(id) = view.slots.lookup(slot) else { return false }
+    ui.layout_rect(id).contains(pos)
+}
+
+/// Whether `pos` is on the part of the floating header that moves the window. Call it after the
+/// pointer move has been dispatched.
+priv fn over_titlebar(ui: mosaic_widgets.UiTree, view: ViewBindings, pos: mosaic_core.Point) -> bool {
+    if ui.captured_element() is .Some(_) { return false }
+    let .Some(header) = view.slots.lookup("library_header") else { return false }
+    ui.hovered_element() == .Some(header)
+        && !slot_contains(ui, view, "window_controls", pos)
+        && !slot_contains(ui, view, "header_search", pos)
+}
+
+/// Morphs the queue row being reordered into glass, and back to a flat row once it is let go.
+/// Only visuals change, so every lane keeps running on the same elements.
+priv fn sync_lifted_row(
     mut ui: mosaic_widgets.UiTree,
     rows: Vec<(mosaic_widgets.ElementId, u64)>,
-    from_slot: u64,
-    target_slot: u64,
+    st: ViewState,
+    current: u64,
+    mut lifted: Option<mosaic_widgets.ElementId>,
 ) {
-    let stride = 64.0
-    for j in 0..rows.len() {
-        if j == from_slot { continue }
-        let offset_y = if from_slot < target_slot && j > from_slot && j <= target_slot {
-            -stride
-        } else if from_slot > target_slot && j >= target_slot && j < from_slot {
-            stride
-        } else {
-            0.0
+    let held = ui.captured_element()
+    if lifted is .Some(row) && held != .Some(row) {
+        if find_queue_slot(rows, row) is .Some(slot) {
+            ui.set_visual(row, queue_row_visual(st, rows[slot].1 == current))
         }
-        ui.set_style(rows[j].0, queue_row_style(offset_y, 0))
+        lifted = .None
+    }
+    if lifted is .None && held is .Some(row) {
+        // The reorder gesture promotes a row to an overlay once it passes the drag threshold.
+        if ui.is_overlay(row) && find_queue_slot(rows, row) is .Some(_) {
+            ui.set_visual(row, lifted_row_visual(st))
+            lifted = .Some(row)
+        }
     }
 }
 
@@ -598,7 +713,13 @@ priv fn run_vesper() -> u8 needs {
     mosaic_text.TextSys,
 } {
     let max_frames = parse_max_frames()
-    let rt = match try mosaic_runtime.AppConfig.new("Vesper").size(1180, 760).transparent(true).borderless(true).open() {
+    let rt = match try mosaic_runtime.AppConfig.new("Vesper")
+        .size(1180, 760)
+        .min_size(720, 560)
+        .transparent(true)
+        .borderless(true)
+        .open()
+    {
         .Ok(r) => move r,
         .Err(_) => return 1,
     }
@@ -610,13 +731,14 @@ priv fn run_vesper() -> u8 needs {
     let current: u64 = 0
     let last_nonzero_vol: f32 = 0.72
     let wc_hovered = false
-    let qdrag = QueueDrag {}
+    let lifted_row: Option<mosaic_widgets.ElementId> = .None
     let last_system_dark = rt.dark_mode
 
     let state = ViewState.new()
     apply_mode_colors(mut state, rt.dark_mode)
-    state.wide = rt.metrics.logical_width >= 820.0
-    state.full_transport = rt.metrics.logical_width >= 700.0
+    let vp0 = rt.viewport_size()
+    state.wide = vp0.width >= 820.0
+    state.full_transport = vp0.width >= 700.0
     sync_track_state(mut state, tracks, current)
 
     let view = build_view_with_state(mut rt.ui, state)
@@ -628,10 +750,9 @@ priv fn run_vesper() -> u8 needs {
         if !rt.running { break }
         if max_frames > 0 && rt.clock.frame_count >= max_frames { break }
 
-        let ev_opt = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(active || state.playing || qdrag.dragging) }
+        let ev_opt = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(active || state.playing) }
         loop () {
             let .Some(ev) = ev_opt else { break }
-            let suppress_queue_click = false
 
             if ev is .KeyDown { keycode, scancode: _, mods: _, repeat: _ } {
                 if keycode == 27 { rt.running = false }
@@ -655,108 +776,23 @@ priv fn run_vesper() -> u8 needs {
 
             if ev is .PointerMove { pos } {
                 // WindowControls group hover reveal (red/amber/green + crisp SVG marks)
-                let next_wc = match dyn.wc_group {
-                    .Some(wcid) => rt.ui.layout_rect(wcid).contains(pos),
-                    .None => false,
-                }
+                let next_wc = slot_contains(rt.ui, view, "window_controls", rt.ui_point(pos))
                 if next_wc != wc_hovered {
                     wc_hovered = next_wc
                     apply_wc_hover(mut rt.ui, dyn, state, wc_hovered)
-                }
-
-                // Live drag-to-reorder lift & spring sibling displacement for Up Next queue rows
-                if qdrag.active {
-                    let dy = pos.y - qdrag.start_y
-                    if !qdrag.dragging && std.f32.abs(dy) >= 6.0 {
-                        qdrag.dragging = true
-                        rt.ui.set_transition(qdrag.row_id, mosaic_widgets.ElementTransition {})
-                        rt.ui.set_cursor(qdrag.row_id, .Grabbing)
-                        rt.ui.set_visual(qdrag.row_id, mosaic_widgets.Visual {
-                            radii: mosaic_render.CornerRadii.all(32.0),
-                            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
-                            strokes: [mosaic_render.Stroke.inset(state.col_accent, 1.5)],
-                            shadows: [mosaic_render.Shadow {
-                                color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.34),
-                                offset: mosaic_core.Vec2.new(0.0, 8.0),
-                                blur: 20.0,
-                            }],
-                            backdrop: .Some(mosaic_render.BackdropFilter {
-                                rect: mosaic_core.RECT_ZERO,
-                                radii: mosaic_render.CornerRadii.all(32.0),
-                                exps: mosaic_render.CORNER_EXPS_CIRCULAR,
-                                blur_sigma: 3.0,
-                                refraction: .Some(mosaic_render.Refraction {
-                                    profile: .Dome,
-                                    bezel: 12.0,
-                                    thickness: 36.0,
-                                    index: 1.48,
-                                    dispersion: 0.20,
-                                }),
-                                gloss: 0.32,
-                                lights: [mosaic_render.Light {
-                                    kind: .Directional { angle: 1.5707964, elevation: 0.08 },
-                                    color: mosaic_core.COLOR_WHITE,
-                                    intensity: 0.34,
-                                    wrap: 0.45,
-                                }],
-                                tint: .Some(state.bg_glass),
-                                border: .Some(mosaic_render.Stroke.inset(state.col_accent, 1.5)),
-                            }),
-                        })
-                    }
-                    if qdrag.dragging {
-                        rt.ui.set_style(qdrag.row_id, queue_row_style(dy, 10))
-                        let delta_slots = std.f32.round(dy / 64.0).to_i64()
-                        let raw_t = qdrag.from_slot.to_i64() + delta_slots
-                        let max_s = if queue.len() > 0 { (queue.len() - 1).to_i64() } else { 0i64 }
-                        let target = if raw_t < 0 { 0u64 } else if raw_t > max_s { max_s.to_u64() } else { raw_t.to_u64() }
-                        if target != qdrag.hover_slot {
-                            qdrag.hover_slot = target
-                            update_queue_sibling_offsets(mut rt.ui, dyn.queue_rows, qdrag.from_slot, target)
-                        }
-                        rt.needs_redraw = true
-                    }
-                }
-            }
-
-            if ev is .PointerUp { pos: _, button } && button == 1 && qdrag.active {
-                let was_dragging = qdrag.dragging
-                let from_s = qdrag.from_slot
-                let to_s = qdrag.hover_slot
-                qdrag.active = false
-                qdrag.dragging = false
-                if was_dragging {
-                    suppress_queue_click = true
-                    if from_s != to_s {
-                        move_queue_item(mut queue, from_s, to_s)
-                    }
-                    populate_queue_slot(mut rt.ui, view, state, tracks, queue, current, mut dyn)
                 }
             }
 
             let ui_events = rt.dispatch_ui_event(view.root, ev)
 
-            if ev is .PointerDown { pos, button } && button == 1 {
-                if rt.ui.captured_element() is .Some(cap_id) {
-                    if find_queue_slot(dyn.queue_rows, cap_id) is .Some(slot_idx) {
-                        qdrag = QueueDrag {
-                            active: true,
-                            dragging: false,
-                            from_slot: slot_idx,
-                            hover_slot: slot_idx,
-                            row_id: cap_id,
-                            start_y: pos.y,
-                        }
-                    }
-                }
+            if ev is .PointerMove { pos } {
+                let draggable = over_titlebar(rt.ui, view, rt.ui_point(pos))
+                rt.window.set_cursor_draggable(draggable)
             }
 
             for uev in ui_events {
                 match uev {
                     .Click(cid) => {
-                        if suppress_queue_click && cid == qdrag.row_id {
-                            continue
-                        }
                         if dyn.wc_close_btn == .Some(cid) {
                             rt.running = false
                         } else if dyn.wc_min_btn == .Some(cid) {
@@ -840,9 +876,23 @@ priv fn run_vesper() -> u8 needs {
                             populate_library_slots(mut rt.ui, view, state, tracks, liked, mut dyn)
                         }
                     }
+                    .Reordered { id, order } => {
+                        // The tree already moved the row; mirror its new order in the model.
+                        if view.slots.lookup("queue_scroll") == .Some(id) && order.len() == queue.len() {
+                            let next_queue: Vec<u64> = Vec.with_capacity(order.len())
+                            let next_rows: Vec<(mosaic_widgets.ElementId, u64)> = Vec.with_capacity(order.len())
+                            for from in order {
+                                next_queue.push(queue[from])
+                                next_rows.push((dyn.queue_rows[from].0, dyn.queue_rows[from].1))
+                            }
+                            queue = move next_queue
+                            dyn.queue_rows = move next_rows
+                        }
+                    }
                     _ => {}
                 }
             }
+            sync_lifted_row(mut rt.ui, dyn.queue_rows, state, current, mut lifted_row)
             ev_opt = rt.poll_event()
             continue()
         }
@@ -855,8 +905,9 @@ priv fn run_vesper() -> u8 needs {
         }
 
         let (dt, rt_anim) = rt.tick_frame()
-        let next_wide = rt.metrics.logical_width >= 820.0
-        let next_full = rt.metrics.logical_width >= 700.0
+        let vp = rt.viewport_size()
+        let next_wide = vp.width >= 820.0
+        let next_full = vp.width >= 700.0
         if next_wide != state.wide || next_full != state.full_transport {
             state.wide = next_wide
             state.full_transport = next_full
@@ -887,16 +938,17 @@ priv fn run_vesper() -> u8 needs {
         }
         active = rt_anim || state.playing
 
-        if structural_dirty {
+        // A rebuild would drop the row in hand, so it waits until the row is let go.
+        if structural_dirty && lifted_row is .None {
             structural_dirty = false
-            qdrag.active = false
-            qdrag.dragging = false
             sync_track_state(mut state, tracks, current)
             let snap = rt.ui.capture_state(view.root)
             rt.ui.remove_element(view.root)
             view = build_view_with_state(mut rt.ui, state)
             dyn = populate_all_slots(mut rt.ui, view, state, tracks, queue, liked, current, wc_hovered)
             rt.ui.restore_state(view.root, snap)
+            // Restored and retargeted lanes start moving on the next frame.
+            active = true
         }
 
         let scene = mosaic_render.Scene.new(mosaic_core.COLOR_TRANSPARENT)

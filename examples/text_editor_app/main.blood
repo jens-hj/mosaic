@@ -16,8 +16,7 @@ priv struct IdeBindings {
     close_tab_btns: Map<u32, u64>
     tab_rows: Map<u64, mosaic_widgets.ElementId>
     tab_dots: Map<u64, mosaic_widgets.ElementId>
-    tab_closes: Map<u64, mosaic_widgets.ElementId>
-    tab_dirty: Map<u64, bool>
+    tab_closes: Map<u64, (mosaic_widgets.ElementId, mosaic_widgets.ElementId)>
     outline_btns: Map<u32, (u64, u64)>
     drawer_actions: Map<u32, str>
     drawer_explorer_tree: Option<mosaic_widgets.ElementId>
@@ -93,6 +92,16 @@ priv fn compute_outline_sig(project: ProjectModel) -> str {
         sig.push("${sym.name}:${sym.line};")
     }
     sig
+}
+
+priv fn over_slot(
+    ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    slot: str,
+    point: mosaic_core.Point,
+) -> bool {
+    let .Some(id) = view.slots.lookup(slot) else { return false }
+    ui.layout_rect(id).contains(point)
 }
 
 priv fn hit_explorer_edge(
@@ -196,6 +205,17 @@ priv fn attach_chrome_icons(
     explorer_width: f32,
     outline_width: f32,
 ) {
+    let t = mosaic_core.Transition.timed(0.18, .EaseInOut)
+    let motion = mosaic_widgets.ElementTransition {
+        opacity: .Some(t),
+        fill: .Some(t),
+        strokes: .Some(t),
+        font_color: .Some(t),
+        cascade: true,
+    }
+    ui.set_transition(view.root, motion.clone())
+    ui.set_inherited_transition(view.root, move motion)
+
     mount_slot_icon(mut ui, view, "btn_minimize", ICON_MINIMIZE, 13.0, st.fg_ink)
     mount_slot_icon(mut ui, view, "btn_maximize", ICON_MAXIMIZE, 13.0, st.fg_ink)
     mount_slot_icon(mut ui, view, "btn_close", ICON_CLOSE, 13.0, st.fg_ink)
@@ -249,8 +269,13 @@ priv fn attach_chrome_icons(
         ui.sync_text_input_display(ri)
     }
 
+    let discard = mosaic_core.Transition.timed(0.16, .EaseOut)
+    if view.slots.lookup("discard_scrim") is .Some(scrim) {
+        ui.set_fx(scrim, mosaic_widgets.EnterExitFx.fade(discard))
+    }
     if view.slots.lookup("discard_card") is .Some(card) {
         ui.set_cursor(card, .Default)
+        ui.set_fx(card, mosaic_widgets.EnterExitFx.fly(0.0, 10.0, discard).with_fade())
     }
 
     if view.slots.lookup("explorer_panel") is .Some(ep) {
@@ -302,7 +327,12 @@ priv fn populate_drawer_slots(
     dyn.drawer_explorer_root_row = .None
     dyn.drawer_outline_list = .None
 
+    let slide = mosaic_core.Transition.timed(0.20, .EaseOut)
+    if view.slots.lookup("drawer_scrim") is .Some(scrim) {
+        ui.set_fx(scrim, mosaic_widgets.EnterExitFx.fade(slide))
+    }
     if view.slots.lookup("drawer_explorer_slot") is .Some(dslot) {
+        ui.set_fx(dslot, mosaic_widgets.EnterExitFx.slide_x(slide).with_fade())
         ui.clear_children(dslot)
         ui.set_hit_testable(dslot, true)
         ui.set_cursor(dslot, .Default)
@@ -422,6 +452,7 @@ priv fn populate_drawer_slots(
     }
 
     if view.slots.lookup("drawer_outline_slot") is .Some(oslot) {
+        ui.set_fx(oslot, mosaic_widgets.EnterExitFx.slide_x(slide).with_fade())
         ui.clear_children(oslot)
         ui.set_hit_testable(oslot, true)
         ui.set_cursor(oslot, .Default)
@@ -465,6 +496,41 @@ priv fn populate_drawer_slots(
 
         ui.set_children(oslot, [hdr, sv])
     }
+}
+
+// Keep outgoing layers alive across root disposal. The scrim owns the subtree
+// until its effect finishes, and begin_exit immediately releases its input.
+priv fn detach_discard(
+    mut ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    st: ViewState,
+) -> Option<mosaic_widgets.ElementId> {
+    if st.show_discard_modal { return .None }
+    let .Some(scrim) = view.slots.lookup("discard_scrim") else { return .None }
+    let .Some(body) = view.slots.lookup("ide_body") else { return .None }
+    ui.set_children(view.root, [body])
+    if view.slots.lookup("discard_card") is .Some(card) { ui.begin_exit(card) }
+    ui.begin_exit(scrim)
+    .Some(scrim)
+}
+
+priv fn detach_drawer(
+    mut ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    st: ViewState,
+) -> Option<mosaic_widgets.ElementId> {
+    let .Some(scrim) = view.slots.lookup("drawer_scrim") else { return .None }
+    let .Some(workspace) = view.slots.lookup("workspace") else { return .None }
+    let .Some(row) = view.slots.lookup("workspace_row") else { return .None }
+    let explorer = view.slots.lookup("drawer_explorer_slot")
+    let outline = view.slots.lookup("drawer_outline_slot")
+    if st.drawer_mode == 1 && explorer is .Some(_) { return .None }
+    if st.drawer_mode == 2 && outline is .Some(_) { return .None }
+    ui.set_children(workspace, [row])
+    if explorer is .Some(panel) { ui.begin_exit(panel) }
+    if outline is .Some(panel) { ui.begin_exit(panel) }
+    ui.begin_exit(scrim)
+    .Some(scrim)
 }
 
 priv fn refresh_explorer_tree(
@@ -535,6 +601,8 @@ priv fn refresh_explorer_tree(
                     },
                 )
                 ui.set_text_options(lbl, mosaic_widgets.TextOptions { wrap: false, ellipsis: true })
+                ui.set_key(row, "folder_$id")
+                ui.set_key(lbl, "folder_name_$id")
                 ui.set_children(row, [chev, ic, lbl])
                 ui.append_child(tree, row)
                 dyn.folder_rows.insert(row.index, id)
@@ -569,6 +637,8 @@ priv fn refresh_explorer_tree(
                     },
                 )
                 ui.set_text_options(lbl, mosaic_widgets.TextOptions { wrap: false, ellipsis: true })
+                ui.set_key(row, "file_$id")
+                ui.set_key(lbl, "file_name_$id")
                 ui.append_child(row, ic)
                 ui.append_child(row, lbl)
                 if dirty {
@@ -589,18 +659,19 @@ priv fn refresh_explorer_tree(
 priv fn sync_tab_indicator(
     mut ui: mosaic_widgets.UiTree,
     dyn: IdeBindings,
+    st: ViewState,
     hovered_tab: Option<u64>,
     tid: u64,
 ) {
-    let is_dirty = dyn.tab_dirty.lookup(tid) ?? false
     let is_hovered = hovered_tab == .Some(tid)
-    let show_dot = is_dirty && !is_hovered
-    let show_close = is_hovered
+    // The label and untinted SVG both follow font color, avoiding an opacity layer per tab.
     if dyn.tab_dots.lookup(tid) is .Some(dot_id) {
-        ui.set_visible(dot_id, show_dot)
+        ui.set_text_color(dot_id, if is_hovered { st.col_accent.with_alpha(0.0) } else { st.col_accent })
     }
-    if dyn.tab_closes.lookup(tid) is .Some(close_id) {
-        ui.set_visible(close_id, show_close)
+    if dyn.tab_closes.lookup(tid) is .Some((button, icon)) {
+        // Remove the hit target from pointer and keyboard navigation immediately.
+        ui.set_visible(button, is_hovered)
+        ui.set_text_color(icon, if is_hovered { st.fg_dim } else { st.fg_dim.with_alpha(0.0) })
     }
 }
 
@@ -637,7 +708,6 @@ priv fn refresh_tab_bar(
     dyn.tab_rows = Map.new()
     dyn.tab_dots = Map.new()
     dyn.tab_closes = Map.new()
-    dyn.tab_dirty = Map.new()
     let .Some(tbar) = view.slots.lookup("tab_bar") else { return }
     ui.clear_children(tbar)
 
@@ -673,6 +743,8 @@ priv fn refresh_tab_bar(
                 font_color: .Some(st.fg_ink),
             },
         )
+        ui.set_key(tab, "tab_$tid")
+        ui.set_key(tlbl, "tab_label_$tid")
         ui.set_text_options(tlbl, mosaic_widgets.TextOptions { wrap: false, ellipsis: true })
         let indicator_slot = ui.container(mosaic_layout.Style {
             direction: .Stack,
@@ -696,18 +768,32 @@ priv fn refresh_tab_bar(
             },
         )
         ui.set_children(dot_wrap, [dot_lbl])
-        let xbtn = make_compact_icon_btn(mut ui, ICON_CLOSE, 11.0, 20.0, st.fg_dim, st.bg_hover, "Close tab")
-        ui.set_children(indicator_slot, [dot_wrap, xbtn])
+        ui.set_key(dot_lbl, "tab_dot_$tid")
+        ui.set_visible(dot_wrap, is_dirty)
+        let xbtn = ui.button(
+            mosaic_layout.Style.fixed(20.0, 20.0),
+            mosaic_widgets.Visual {
+                hover_fill: .Some(.Solid(st.bg_hover)),
+                radii: mosaic_render.CornerRadii.all(3.0),
+            },
+        )
+        ui.set_tooltip(xbtn, .Some("Close tab"))
+        let close_icon = ui.add_element(
+            mosaic_layout.Style.fixed(20.0, 20.0),
+            mosaic_widgets.Visual { icon: .Some(mosaic_render.SvgIcon.parse(ICON_CLOSE)), icon_padding: 4.5 },
+            mosaic_widgets.INTERACTION_NONE,
+        )
+        ui.set_key(close_icon, "tab_close_$tid")
+        ui.set_children(indicator_slot, [xbtn, dot_wrap, close_icon])
         ui.set_children(tab, [ic, tlbl, indicator_slot])
         ui.append_child(tbar, tab)
 
         dyn.tab_btns.insert(tab.index, tid)
         dyn.close_tab_btns.insert(xbtn.index, tid)
         dyn.tab_rows.insert(tid, tab)
-        dyn.tab_dots.insert(tid, dot_wrap)
-        dyn.tab_closes.insert(tid, xbtn)
-        dyn.tab_dirty.insert(tid, is_dirty)
-        sync_tab_indicator(mut ui, dyn, hovered_tab, tid)
+        dyn.tab_dots.insert(tid, dot_lbl)
+        dyn.tab_closes.insert(tid, (xbtn, close_icon))
+        sync_tab_indicator(mut ui, dyn, st, hovered_tab, tid)
     }
 }
 
@@ -785,6 +871,8 @@ priv fn refresh_outline(
                 font_color: .Some(st.fg_dim),
             },
         )
+        ui.set_key(srow, "symbol_${aid}_${sym.offset}")
+        ui.set_key(nm, "symbol_name_${aid}_${sym.offset}")
         ui.set_children(srow, [ic, nm, kd])
         ui.append_child(olist, srow)
         dyn.outline_btns.insert(srow.index, (sym.line, sym.offset))
@@ -860,7 +948,6 @@ priv fn populate_ide(
         tab_rows: Map.new(),
         tab_dots: Map.new(),
         tab_closes: Map.new(),
-        tab_dirty: Map.new(),
         outline_btns: Map.new(),
         drawer_actions: Map.new(),
         drawer_explorer_tree: .None,
@@ -945,7 +1032,7 @@ priv fn run_nocturne() -> u8 needs {
 
     let state = ViewState.new()
     apply_nocturne_mode(mut state, rt.dark_mode)
-    let _ = sync_responsive_state(mut state, rt.metrics.logical_width)
+    let _ = sync_responsive_state(mut state, rt.viewport_size().width)
     sync_ide_state(mut state, project, pending_discard)
 
     let view = build_view_with_state(mut rt.ui, state)
@@ -980,29 +1067,29 @@ priv fn run_nocturne() -> u8 needs {
                         dirty = true
                     }
                 }
-                .Resized { logical, physical_width: _, physical_height: _, scale: _ } => {
-                    if sync_responsive_state(mut state, logical.width) {
-                        dirty = true
-                    }
-                }
                 .PointerDown { pos, button } if button == 1 => {
-                    if hit_explorer_edge(rt.ui, view, state, pos) {
+                    let point = rt.ui_point(pos)
+                    if hit_explorer_edge(rt.ui, view, state, point) {
                         dragging_explorer = true
-                        drag_start_x = pos.x
+                        drag_start_x = point.x
                         drag_start_w = explorer_width
                         rt.set_cursor(.ResizeEW)
                         handled_resize = true
-                    } else if hit_outline_edge(rt.ui, view, state, pos) {
+                    } else if hit_outline_edge(rt.ui, view, state, point) {
                         dragging_outline = true
-                        drag_start_x = pos.x
+                        drag_start_x = point.x
                         drag_start_w = outline_width
                         rt.set_cursor(.ResizeEW)
                         handled_resize = true
                     }
                 }
                 .PointerMove { pos } => {
+                    let point = rt.ui_point(pos)
+                    let over_titlebar = !state.show_discard_modal && over_slot(rt.ui, view, "titlebar", point)
+                    let over_titlebar_buttons = over_slot(rt.ui, view, "titlebar_buttons", point)
+                    rt.window.set_cursor_draggable(over_titlebar && !over_titlebar_buttons)
                     if dragging_explorer {
-                        explorer_width = std.f32.clamp(drag_start_w + (pos.x - drag_start_x), 180.0, 420.0)
+                        explorer_width = std.f32.clamp(drag_start_w + (point.x - drag_start_x), 180.0, 420.0)
                         if view.slots.lookup("explorer_panel") is .Some(ep) {
                             apply_panel_width(mut rt.ui, ep, explorer_width)
                         }
@@ -1010,7 +1097,7 @@ priv fn run_nocturne() -> u8 needs {
                         rt.needs_redraw = true
                         handled_resize = true
                     } else if dragging_outline {
-                        outline_width = std.f32.clamp(drag_start_w - (pos.x - drag_start_x), 180.0, 360.0)
+                        outline_width = std.f32.clamp(drag_start_w - (point.x - drag_start_x), 180.0, 360.0)
                         if view.slots.lookup("outline_panel") is .Some(op) {
                             apply_panel_width(mut rt.ui, op, outline_width)
                         }
@@ -1018,15 +1105,15 @@ priv fn run_nocturne() -> u8 needs {
                         rt.needs_redraw = true
                         handled_resize = true
                     } else {
-                        let next_tab = hit_tab_id(rt.ui, project, dyn, state, pos)
+                        let next_tab = hit_tab_id(rt.ui, project, dyn, state, point)
                         if next_tab != hovered_tab {
                             let prev_tab = hovered_tab
                             hovered_tab = next_tab
                             if prev_tab is .Some(pt) {
-                                sync_tab_indicator(mut rt.ui, dyn, hovered_tab, pt)
+                                sync_tab_indicator(mut rt.ui, dyn, state, hovered_tab, pt)
                             }
                             if next_tab is .Some(nt) {
-                                sync_tab_indicator(mut rt.ui, dyn, hovered_tab, nt)
+                                sync_tab_indicator(mut rt.ui, dyn, state, hovered_tab, nt)
                             }
                             rt.needs_redraw = true
                         }
@@ -1155,7 +1242,7 @@ priv fn run_nocturne() -> u8 needs {
                                 } else if act == "win_close" {
                                     rt.running = false
                                 } else if act == "toggle_explorer" {
-                                    let w = rt.metrics.logical_width
+                                    let w = rt.viewport_size().width
                                     if w < PHONE_WIDTH {
                                         state.drawer_mode = if state.drawer_mode == 1 { 0 } else { 1 }
                                     } else {
@@ -1164,7 +1251,7 @@ priv fn run_nocturne() -> u8 needs {
                                     }
                                     dirty = true
                                 } else if act == "toggle_outline" {
-                                    let w = rt.metrics.logical_width
+                                    let w = rt.viewport_size().width
                                     if w < OUTLINE_AT {
                                         state.drawer_mode = if state.drawer_mode == 2 { 0 } else { 2 }
                                     } else {
@@ -1334,7 +1421,8 @@ priv fn run_nocturne() -> u8 needs {
             }
             // Show horizontal resize cursor when hovering within ±4px of Explorer/Outline edges.
             if ev is .PointerMove { pos } {
-                if hit_explorer_edge(rt.ui, view, state, pos) || hit_outline_edge(rt.ui, view, state, pos) {
+                let point = rt.ui_point(pos)
+                if hit_explorer_edge(rt.ui, view, state, point) || hit_outline_edge(rt.ui, view, state, point) {
                     rt.set_cursor(.ResizeEW)
                 }
             }
@@ -1346,17 +1434,29 @@ priv fn run_nocturne() -> u8 needs {
         let (_, rt_anim) = rt.tick_frame()
         active = rt_anim
 
+        // Zoom shortcuts change the viewport during dispatch without a native resize.
+        if sync_responsive_state(mut state, rt.viewport_size().width) {
+            dirty = true
+        }
         if dirty {
             dirty = false
-            let snap = rt.ui.capture_state(view.root)
-            let _ = sync_responsive_state(mut state, rt.metrics.logical_width)
+            active = true
             sync_ide_state(mut state, project, pending_discard)
+            let closing_dialog = detach_discard(mut rt.ui, view, state)
+            let closing_drawer = detach_drawer(mut rt.ui, view, state)
+            let snap = rt.ui.capture_state(view.root)
             rt.ui.remove_element(view.root)
             view = build_view_with_state(mut rt.ui, state)
             attach_chrome_icons(mut rt.ui, view, state, project, explorer_width, outline_width)
             dyn = populate_ide(mut rt.ui, view, state, project, hovered_tab)
             last_outline_sig = compute_outline_sig(project)
             rt.ui.restore_state(view.root, snap)
+            if closing_dialog is .Some(scrim) { rt.ui.append_child(view.root, scrim) }
+            if closing_drawer is .Some(scrim) {
+                if view.slots.lookup("workspace") is .Some(workspace) {
+                    rt.ui.append_child(workspace, scrim)
+                }
+            }
             if dyn.code_editor is .Some(ed) {
                 if state.find_open && !state.find_query.is_empty() {
                     rt.ui.code_editor_set_find(ed, state.find_query, state.match_case)

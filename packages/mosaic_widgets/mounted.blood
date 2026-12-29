@@ -81,15 +81,31 @@ pub enum UiEvent {
     Scrolled { id: ElementId, offset_y: f32 }
     Dismissed(ElementId)
     CursorMoved { id: ElementId, line: u64, col: u64 }
+    /// A draggable element was pressed at `pos` and then moved past the drag threshold.
+    DragStart { id: ElementId, pos: mosaic_core.Point }
+    /// `delta` is the total offset from the press position.
+    DragMove { id: ElementId, pos: mosaic_core.Point, delta: mosaic_core.Vec2 }
+    DragEnd { id: ElementId, pos: mosaic_core.Point, delta: mosaic_core.Vec2 }
+    /// `edge_mask` combines `RESIZE_EDGE_*`; `delta` is the total offset from the press position.
+    ResizeStart { id: ElementId, edge_mask: u8, delta: mosaic_core.Vec2 }
+    ResizeMove { id: ElementId, edge_mask: u8, delta: mosaic_core.Vec2 }
+    ResizeEnd { id: ElementId, edge_mask: u8, delta: mosaic_core.Vec2 }
+    /// Secondary (right) button pressed over `id`.
+    SecondaryClick { id: ElementId, pos: mosaic_core.Point }
 }
 
-/// Snapshot of live focus, edit buffers, scroll offsets, and toggle springs for state preservation across view rebuilds.
+/// Snapshot of live focus, edit buffers, scroll offsets, animations, and drags for state preservation across view rebuilds.
 pub struct UiTreeSnapshot {
     pub focused_key: Option<str>
     pub text_inputs: Map<str, EditBuffer>
     pub scrolls: Map<str, (f32, f32, f32, f32)>
     pub toggles: Map<str, f32>
     pub code_editors: Map<str, (EditBuffer, f32, f32)>
+    /// Displayed values and in-flight transitions of keyed elements.
+    pub anims: Map<str, ElementAnimState>
+    pub hovered_key: Option<str>
+    /// Drag or resize in progress on a keyed element.
+    priv gesture: Option<(str, Gesture)>
 }
 
 /// Platform-agnostic input event routed into `UiTree.dispatch_input`.
@@ -1007,11 +1023,20 @@ pub fn UiTree.sync_code_editor_char_width(mut ui: UiTree, root: ElementId, char_
 priv fn UiTree.capture_node_state(ui: UiTree, id: ElementId, mut snap: UiTreeSnapshot) {
     if !ui.alive(id) { return }
     let idx = id.index.to_u64()
+    if ui.elements[idx].exiting { return }
     let k = ui.elements[idx].key.clone()
     if !k.is_empty() {
         if ui.is_focused(id) {
             snap.focused_key = .Some(k.clone())
         }
+        if ui.is_hovered(id) {
+            snap.hovered_key = .Some(k.clone())
+        }
+        // A reorder is tied to its sibling list, which the rebuild replaces.
+        if ui.gesture is .Some(g) && g.id == id && g.kind != .Reorder {
+            snap.gesture = .Some((k.clone(), g))
+        }
+        snap.anims.insert(k.clone(), ui.elements[idx].anim.clone())
         match ui.elements[idx].widget {
             .TextInput { buffer, .. } => {
                 snap.text_inputs.insert(k.clone(), buffer.clone())
@@ -1033,7 +1058,8 @@ priv fn UiTree.capture_node_state(ui: UiTree, id: ElementId, mut snap: UiTreeSna
     }
 }
 
-/// Captures focus, text input buffers, scroll offsets, toggle animations, and code editor buffers for keyed elements.
+/// Captures focus, hover, text input buffers, scroll offsets, toggle animations, code editor buffers,
+/// property transitions, and any drag in progress for keyed elements.
 pub fn UiTree.capture_state(ui: UiTree, root: ElementId) -> UiTreeSnapshot {
     let snap = UiTreeSnapshot {
         focused_key: .None,
@@ -1041,6 +1067,9 @@ pub fn UiTree.capture_state(ui: UiTree, root: ElementId) -> UiTreeSnapshot {
         scrolls: Map.new(),
         toggles: Map.new(),
         code_editors: Map.new(),
+        anims: Map.new(),
+        hovered_key: .None,
+        gesture: .None,
     }
     ui.capture_node_state(root, mut snap)
     snap
@@ -1053,6 +1082,22 @@ priv fn UiTree.restore_node_state(mut ui: UiTree, id: ElementId, snap: UiTreeSna
     if !k.is_empty() {
         if snap.focused_key is .Some(fk) && fk == k && !ui.elements[idx].disabled {
             ui.focused = .Some(id)
+        }
+        if snap.hovered_key is .Some(hk) && hk == k && !ui.elements[idx].disabled {
+            change_hovered(mut ui, .Some(id))
+        }
+        if snap.gesture is .Some((gk, old)) && gk == k {
+            let resumed = old
+            resumed.id = id
+            resumed.container = id
+            ui.gesture = .Some(resumed)
+            if resumed.active {
+                change_captured(mut ui, .Some(id))
+                ui.elements[idx].lifted = resumed.kind == .Drag && ui.elements[idx].interactions.drag_mode == .Overlay
+            }
+        }
+        if snap.anims.get_view(k) is .Some(anim) {
+            restore_anim_state(mut ui, id, anim)
         }
         match ui.elements[idx].widget {
             .TextInput {
@@ -1159,9 +1204,12 @@ pub fn UiTree.modal_set_open(mut ui: UiTree, id: ElementId, open: bool) {
         let next = state
         next.set_open(open)
         let vis = next.open || next.opacity.value > 0.01
+        let changed = state.open != open
         ui.elements[idx].widget = .Modal { state: next, scrim }
         ui.set_visible(id, vis)
         ui.set_hit_testable(id, open)
+        if changed && open { enter_modal(mut ui, id) }
+        if changed && !open { leave_modal(mut ui, id) }
         ui.dirty = true
     }
 }
@@ -1374,6 +1422,65 @@ pub fn UiTree.focused_is_text_input(ui: UiTree) -> bool {
     }
 }
 
+// Keep the IME anchor and the painted caret on the same line, including scroll offsets.
+priv fn input_line_area(
+    rect: mosaic_core.Rect,
+    pad: mosaic_core.Edges,
+    multiline: bool,
+    line_height: f32,
+) -> mosaic_core.Rect {
+    let lh = std.f32.max(line_height, 12.0)
+    let top = if multiline { pad.top } else { std.f32.max((rect.height - lh) * 0.5, 2.0) }
+    mosaic_core.Rect.new(rect.x + pad.left, rect.y + top, std.f32.max(rect.width - pad.horizontal(), 1.0), lh)
+}
+
+priv fn input_caret_area(
+    first: mosaic_core.Rect,
+    buffer: EditBuffer,
+    multiline: bool,
+    caret_x: f32,
+    scroll_x: f32,
+) -> (mosaic_core.Rect, f32) {
+    let area = first
+    if multiline {
+        let (line, _) = buffer.line_col(buffer.cursor)
+        area.y += line.to_f32() * area.height
+    }
+    (area, caret_x - scroll_x)
+}
+
+priv fn editor_caret_area(
+    rect: mosaic_core.Rect,
+    state: CodeEditorState,
+    line: u64,
+    col: u64,
+) -> (mosaic_core.Rect, f32) {
+    let gw = std.f32.min(state.gutter_width, rect.width)
+    let lh = std.f32.max(state.line_height, 1.0)
+    let top = rect.y + state.pad_y - state.scroll.offset_y + line.to_f32() * lh + 2.0
+    let area = mosaic_core.Rect.new(rect.x + gw, top, rect.width - gw, std.f32.max(lh - 4.0, 4.0))
+    (area, state.pad_x - state.scroll.offset_x + col.to_f32() * std.f32.max(state.char_width, 1.0))
+}
+
+/// Active line and cursor offset from its left edge, in layout coordinates after text measurement.
+pub fn UiTree.focused_text_input_area(ui: UiTree) -> Option<(mosaic_core.Rect, f32)> {
+    let .Some(id) = ui.focused else { return .None }
+    if !ui.alive(id) { return .None }
+    let idx = id.index.to_u64()
+    let rect = ui.layout_rect(id)
+    match ui.elements[idx].widget {
+        .TextInput { buffer, multiline, caret_x, scroll_x, line_height, .. } => {
+            let first = input_line_area(rect, ui.elements[idx].visual.text_padding, multiline, line_height)
+            .Some(input_caret_area(first, buffer, multiline, caret_x, scroll_x))
+        }
+        .CodeEditor { state, .. } => {
+            let (line, col) = state.buffer.line_col(state.buffer.cursor)
+            .Some(editor_caret_area(rect, state, line, col))
+        }
+        _ => .None,
+    }
+}
+
 /// Returns the text to copy on `Ctrl+C` from the focused `TextInput` or `CodeEditor`
 /// (active selection if non-empty, otherwise full buffer text).
 pub fn UiTree.focused_copy_text(ui: UiTree) -> str {
@@ -1509,7 +1616,10 @@ pub fn UiTree.tick_widgets(mut ui: UiTree, dt: f32) -> bool {
                 let vis = next.open || next.opacity.value > 0.01
                 ui.elements[i].visible = vis
                 ui.elements[i].hit_testable = next.open
-                ui.elements[i].visual.opacity = std.f32.clamp(next.opacity.value, 0.0, 1.0)
+                // The modal's own spring drives its opacity, so the transition lane just follows.
+                let shown = std.f32.clamp(next.opacity.value, 0.0, 1.0)
+                ui.elements[i].visual.opacity = shown
+                ui.elements[i].anim.anim_opacity = mosaic_core.AnimatedF32.at(shown)
                 ui.elements[i].widget = .Modal { state: next, scrim }
             }
             .Popover { state, content_size } => {
@@ -1588,6 +1698,10 @@ pub fn UiTree.dispatch_input(
     let events: Vec<UiEvent> = []
     match input {
         .PointerMove(pos) => {
+            // 0. A drag, resize, or reorder past its threshold owns the pointer.
+            if move_gesture(mut ui, pos, mut events) {
+                return (true, move events)
+            }
             // 1. Active captured widget drags take priority.
             if ui.captured is .Some(cid) && ui.alive(cid) {
                 let idx = cid.index.to_u64()
@@ -1718,6 +1832,8 @@ pub fn UiTree.dispatch_input(
             let prev_focused = ui.focused
             // 1. Intercept clicks on an open Select dropdown overlay before base hit-test.
             if button == 1 {
+                // A lost release must not leave the previous drag armed.
+                ui.gesture = .None
                 if ui.find_open_select() is .Some(sid) {
                     let sidx = sid.index.to_u64()
                     let anchor = ui.layout_rect(sid)
@@ -1837,17 +1953,28 @@ pub fn UiTree.dispatch_input(
                                 next.set_open(false)
                                 ui.elements[idx].widget = .Modal { state: next, scrim }
                                 ui.set_hit_testable(cid, false)
+                                leave_modal(mut ui, cid)
                                 events.push(.Dismissed(cid))
                                 ui.dirty = true
                             }
                         }
                         _ => {}
                     }
+                    begin_gesture(mut ui, cid, pos, mut events)
+                }
+            } else if button == 3 {
+                if ui.hovered is .Some(hid) {
+                    events.push(.SecondaryClick { id: hid, pos })
                 }
             }
             (out.consumed, move events)
         }
         .PointerUp { pos, button } => {
+            if button == 1 && end_gesture(mut ui, pos, mut events) {
+                let landed = ui.hit_test(root, pos)
+                change_hovered(mut ui, landed)
+                return (true, move events)
+            }
             let was_cap = ui.captured
             let out = ui.dispatch_pointer_up(root, pos, button)
             if button == 1 {
@@ -2146,18 +2273,10 @@ pub fn UiTree.dispatch_input(
                         return (true, move events)
                     }
                 }
-                for i in 0..ui.elements.len() {
-                    if !ui.elements[i].alive { continue }
-                    let eid = ElementId { index: i.to_u32(), gen: ui.elements[i].gen }
-                    if ui.elements[i].widget is .Modal { state, scrim } && state.open {
-                        let next = state
-                        next.set_open(false)
-                        ui.elements[i].widget = .Modal { state: next, scrim }
-                        ui.set_hit_testable(eid, false)
-                        ui.dirty = true
-                        events.push(.Dismissed(eid))
-                        return (true, move events)
-                    }
+                if ui.active_modal(root) is .Some(mid) {
+                    ui.modal_set_open(mid, false)
+                    events.push(.Dismissed(mid))
+                    return (true, move events)
                 }
                 return (false, move events)
             }
@@ -2519,7 +2638,7 @@ pub fn UiTree.paint_widget(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mu
             rg.paint_item(index, rect, accent, border, mut scene)
         }
         .Stepper { value: _, min: _, max: _, step: _, bg, border, accent, text_color: _ } => {
-            let focused = ui.is_focused(id)
+            let focused = ui.focus_visible(id)
             scene.push_shape(mosaic_render.Shape {
                 rect,
                 radii: mosaic_render.CornerRadii.all(8.0),
@@ -2563,8 +2682,9 @@ pub fn UiTree.paint_widget(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mu
             }
         }
         .Select { state, bg, border, accent, text_color } => {
-            let bcol = if state.open || ui.is_focused(id) { accent } else { border }
-            let chev = if state.open || ui.is_focused(id) { accent } else { text_color.with_alpha(0.75) }
+            let lit = state.open || ui.focus_visible(id)
+            let bcol = if lit { accent } else { border }
+            let chev = if lit { accent } else { text_color.with_alpha(0.75) }
             state.paint_trigger(rect, bg, bcol, chev, mut scene)
         }
         .TextInput { accent, border, bg, .. } => {
@@ -2670,10 +2790,9 @@ pub fn UiTree.paint_widget(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mu
 
             // Focused 2px caret.
             if ui.is_focused(id) && cur_line >= first_line && cur_line <= last_line {
-                let cx = text_origin_x + cur_col.to_f32() * cw
-                let cy = text_origin_y + cur_line.to_f32() * lh + 2.0
+                let (area, cursor) = editor_caret_area(rect, state, cur_line, cur_col)
                 scene.push_shape(mosaic_render.Shape {
-                    rect: mosaic_core.Rect.new(cx, cy, 2.0, std.f32.max(lh - 4.0, 4.0)),
+                    rect: mosaic_core.Rect.new(area.x + cursor, area.y, 2.0, area.height),
                     radii: mosaic_render.CornerRadii.all(1.0),
                     fill: .Some(.Solid(theme.caret)),
                 })
@@ -2723,6 +2842,25 @@ pub fn UiTree.paint_widget(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mu
         .Modal { .. } => {}
         .Popover { .. } => {}
     }
+    if ui.focus_visible(id) && widget_focus_accent(ui.elements[idx].widget) is .Some(accent) {
+        scene.push_shape(mosaic_render.Shape {
+            rect: rect.expand(2.0),
+            radii: mosaic_render.CornerRadii.all(std.f32.min(8.0, rect.height * 0.5)),
+            strokes: [mosaic_render.Stroke.solid(accent, 1.8)],
+        })
+    }
+}
+
+/// Focus ring color for widgets that do not draw their own focused border.
+priv fn widget_focus_accent(widget: WidgetKind) -> Option<mosaic_core.Color> {
+    match widget {
+        .Slider { accent, .. } => .Some(accent),
+        .Toggle { accent, .. } => .Some(accent),
+        .Checkbox { accent, .. } => .Some(accent),
+        .Radio { accent, .. } => .Some(accent),
+        .Tabs { accent, .. } => .Some(accent),
+        _ => .None,
+    }
 }
 
 pub fn UiTree.paint_widget_after_children(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mut scene: mosaic_render.Scene) {
@@ -2744,8 +2882,16 @@ pub fn UiTree.paint_widget_after_children(ui: UiTree, id: ElementId, rect: mosai
     }
 }
 
-/// Paints open floating widget overlays (`Select` menus, etc.) above all regular elements.
+/// Paints everything that floats above the regular tree and its clips: promoted overlay elements
+/// in `z_index` order, then open widget menus (`Select`).
 pub fn UiTree.paint_overlays(ui: UiTree, root: ElementId, viewport: mosaic_core.Size, mut scene: mosaic_render.Scene) {
+    for id in promoted_in_paint_order(ui, root, false) {
+        ui.paint(id, mut scene)
+    }
+    paint_open_menus(ui, root, viewport, mut scene)
+}
+
+priv fn paint_open_menus(ui: UiTree, root: ElementId, viewport: mosaic_core.Size, mut scene: mosaic_render.Scene) {
     if !ui.alive(root) { return }
     let idx = root.index.to_u64()
     if !ui.elements[idx].visible { return }
@@ -2785,7 +2931,7 @@ pub fn UiTree.paint_overlays(ui: UiTree, root: ElementId, viewport: mosaic_core.
         }
     }
     for c in ui.elements[idx].children {
-        ui.paint_overlays(c, viewport, mut scene)
+        paint_open_menus(ui, c, viewport, mut scene)
     }
 }
 

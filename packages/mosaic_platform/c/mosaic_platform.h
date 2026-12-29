@@ -1,6 +1,7 @@
 #ifndef MOSAIC_PLATFORM_H
 #define MOSAIC_PLATFORM_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -31,8 +32,21 @@ typedef enum MosaicCursorKind {
     MOSAIC_CURSOR_RESIZE_EW = 5,
     MOSAIC_CURSOR_RESIZE_NS = 6,
     MOSAIC_CURSOR_CROSSHAIR = 7,
-    MOSAIC_CURSOR_NOT_ALLOWED = 8
+    MOSAIC_CURSOR_NOT_ALLOWED = 8,
+    MOSAIC_CURSOR_RESIZE_NWSE = 9,
+    MOSAIC_CURSOR_RESIZE_NESW = 10
 } MosaicCursorKind;
+
+typedef enum MosaicResizeEdge {
+    MOSAIC_RESIZE_NORTH = 1,
+    MOSAIC_RESIZE_SOUTH = 2,
+    MOSAIC_RESIZE_WEST = 3,
+    MOSAIC_RESIZE_EAST = 4,
+    MOSAIC_RESIZE_NORTH_WEST = 5,
+    MOSAIC_RESIZE_NORTH_EAST = 6,
+    MOSAIC_RESIZE_SOUTH_WEST = 7,
+    MOSAIC_RESIZE_SOUTH_EAST = 8
+} MosaicResizeEdge;
 
 typedef enum MosaicEventKind {
     MOSAIC_EVENT_NONE = 0,
@@ -99,6 +113,9 @@ void mosaic_window_set_title(uint64_t win, const char *title);
 void mosaic_window_set_text_input(uint64_t win, int32_t enabled);
 void mosaic_window_set_text_input_area(uint64_t win, int32_t x, int32_t y, int32_t w, int32_t h, int32_t cursor);
 void mosaic_window_set_cursor(uint64_t win, uint32_t cursor_kind);
+void mosaic_window_set_csd_resize_border(uint64_t win, int32_t border_px);
+void mosaic_window_set_cursor_draggable(uint64_t win, uint32_t draggable);
+void mosaic_window_set_min_size(uint64_t win, int32_t min_w, int32_t min_h);
 void mosaic_window_minimize(uint64_t win);
 void mosaic_window_toggle_maximize(uint64_t win);
 int32_t mosaic_window_surface(uint64_t win, MosaicSurfaceHandle *out);
@@ -107,6 +124,12 @@ void mosaic_window_metrics(uint64_t win, MosaicWindowMetrics *out);
 void mosaic_clipboard_set(const char *utf8);
 uint32_t mosaic_clipboard_get(uint8_t *buf, uint32_t cap);
 uint32_t mosaic_platform_last_preedit(uint8_t *buf, uint32_t cap);
+/* UTF-8 bytes from the latest TEXT_CHAR event, excluding the terminator.
+ * Read before polling another commit. The copy function returns bytes written. */
+size_t mosaic_text_input_len(void);
+size_t mosaic_text_input_copy(uint8_t *buf, size_t cap);
+/* Blood FFI adapter: zero capacity queries the length. */
+uint64_t mosaic_platform_last_text_input(uint8_t *buf, uint64_t cap);
 
 int32_t mosaic_platform_poll_event(MosaicEvent *out);
 int32_t mosaic_platform_wait_event(int32_t timeout_ms, MosaicEvent *out);

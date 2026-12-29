@@ -228,6 +228,8 @@ priv fn render_message_window(
             mosaic_widgets.INTERACTION_BUTTON,
         )
 
+        ui.set_key(row, "message_$id")
+
         // Left unread indicator dot column
         let dot_col = ui.container(mosaic_layout.Style {
             direction: .Col,
@@ -274,6 +276,8 @@ priv fn render_message_window(
                 font_color: .Some(st.fg_on_accent),
             },
         )
+        ui.set_key(av, "avatar_$id")
+        ui.set_key(av_lbl, "initials_$id")
         ui.set_children(av, [av_lbl])
 
         // Message summary column (sender + subject + 2-line wrapped preview snippet)
@@ -368,6 +372,11 @@ priv fn render_message_window(
         )
         ui.set_text_options(snp_lbl, mosaic_widgets.TextOptions { wrap: true, ellipsis: true, max_lines: 2 })
 
+        ui.set_key(s_lbl, "sender_$id")
+        ui.set_key(a_lbl, "age_$id")
+        ui.set_key(star_btn, "star_$id")
+        ui.set_key(sub_lbl, "subject_$id")
+        ui.set_key(snp_lbl, "snippet_$id")
         ui.set_children(body, [top, sub_lbl, snp_lbl])
         ui.set_children(row, [dot_col, av, body])
         ui.append_child(sv, row)
@@ -383,6 +392,21 @@ priv fn render_message_window(
             shrink: 0.0,
         })
         ui.append_child(sv, bot_spacer)
+    }
+}
+
+priv fn move_menu_style(show_back_bar: bool, top: f32) -> mosaic_layout.Style {
+    let anchor_y: f32 = if show_back_bar { 98.0 } else { 56.0 }
+    mosaic_layout.Style {
+        direction: .Col,
+        width: .Px(200.0),
+        height: .Auto,
+        shrink: 0.0,
+        padding: mosaic_core.Edges.all(4.0),
+        gap: 2.0,
+        inset_right: .Some(28.0),
+        inset_y: .Some(top + anchor_y),
+        z_index: 40,
     }
 }
 
@@ -406,6 +430,23 @@ priv fn populate_mail(
         new_folder_create: .None,
         virt_start: 0,
         virt_window: 0,
+    }
+
+    let t = mosaic_core.Transition.timed(0.20, .EaseInOut)
+    let motion = mosaic_widgets.ElementTransition {
+        opacity: .Some(t),
+        fill: .Some(t),
+        strokes: .Some(t),
+        font_color: .Some(t),
+        cascade: true,
+    }
+    ui.set_transition(view.root, motion.clone())
+    ui.set_inherited_transition(view.root, move motion)
+    if view.slots.lookup("composer_scrim") is .Some(scrim) {
+        ui.set_fx(scrim, mosaic_widgets.EnterExitFx.fade(mosaic_core.Transition.timed(0.16, .EaseOut)))
+    }
+    if view.slots.lookup("composer_card") is .Some(card) {
+        ui.set_fx(card, mosaic_widgets.EnterExitFx.fly(0.0, 12.0, mosaic_core.Transition.timed(0.18, .EaseOut)).with_fade())
     }
 
     // 0. Responsive list pane width (`fill` when panes == 1, `372px` when panes >= 2)
@@ -461,6 +502,8 @@ priv fn populate_mail(
                     font_color: .Some(if active { st.fg_ink } else { st.fg_dim }),
                 },
             )
+            ui.set_key(row, "folder_$fid")
+            ui.set_key(nm, "folder_name_$fid")
             ui.set_text_options(nm, mosaic_widgets.TextOptions { ellipsis: true, max_lines: 1 })
             ui.append_child(row, ic)
             ui.append_child(row, nm)
@@ -481,6 +524,7 @@ priv fn populate_mail(
                         font_color: .Some(st.fg_ink),
                     },
                 )
+                ui.set_key(blbl, "folder_count_$fid")
                 ui.append_child(row, blbl)
             }
 
@@ -664,9 +708,10 @@ priv fn populate_mail(
                 shrink: 0.0,
                 gap: 14.0,
             })
-            for para in message_paragraphs(store, sel_id) {
+            let paragraphs = message_paragraphs(store, sel_id)
+            for i in 0..paragraphs.len() {
                 let p = ui.mount_label(
-                    para,
+                    paragraphs[i],
                     mosaic_layout.Style { width: .Fill, height: .Auto, shrink: 0.0 },
                     mosaic_widgets.InheritedTextStyle {
                         font_size: .Some(14.0),
@@ -674,6 +719,7 @@ priv fn populate_mail(
                         font_color: .Some(st.fg_ink),
                     },
                 )
+                ui.set_key(p, "prose_${sel_id}_$i")
                 ui.set_text_options(p, mosaic_widgets.TextOptions { wrap: true })
                 ui.append_child(col, p)
             }
@@ -696,6 +742,8 @@ priv fn populate_mail(
                     font_color: .Some(st.fg_dim),
                 },
             )
+            ui.set_key(rule, "signature_rule")
+            ui.set_key(sig, "signature")
             ui.append_child(col, rule)
             ui.append_child(col, sig)
             ui.set_children(outer, [col])
@@ -706,18 +754,9 @@ priv fn populate_mail(
     // 4. Move-to-mailbox Popover Overlay (`200px`, `z_index: 40`)
     if view.slots.lookup("move_menu") is .Some(menu) {
         if store.selected is .Some(sel_id) {
-            let anchor_y = if st.show_back_bar { 98.0 } else { 56.0 }
-            ui.set_style(menu, mosaic_layout.Style {
-                direction: .Col,
-                width: .Px(200.0),
-                height: .Auto,
-                shrink: 0.0,
-                padding: mosaic_core.Edges.all(4.0),
-                gap: 2.0,
-                inset_right: .Some(28.0),
-                inset_y: .Some(anchor_y),
-                z_index: 40,
-            })
+            ui.set_style(menu, move_menu_style(st.show_back_bar, 0.0))
+            ui.set_overlay(menu, true)
+            ui.set_fx(menu, mosaic_widgets.EnterExitFx.fly(0.0, -6.0, mosaic_core.Transition.timed(0.14, .EaseOut)).with_fade())
             let cur_folder = folder_of(store, sel_id)
             let sel_wash = st.col_accent.with_alpha(if st.lamp { 0.22 } else { 0.15 })
             let hov_wash = st.fg_ink.with_alpha(0.06)
@@ -795,10 +834,11 @@ priv fn run_postbox() -> u8 needs {
     let last_system_dark = rt.dark_mode
     apply_mail_mode(mut state, rt.dark_mode)
     sync_mail_caches(mut store, state.query, state.unread_only)
-    sync_view_state(mut state, store, panes_for_width(rt.metrics.logical_width))
+    let viewport = rt.viewport_size()
+    sync_view_state(mut state, store, panes_for_width(viewport.width))
 
     let view = build_view_with_state(mut rt.ui, state)
-    let dyn = populate_mail(mut rt.ui, view, state, store, 0.0, rt.metrics.logical_height)
+    let dyn = populate_mail(mut rt.ui, view, state, store, 0.0, viewport.height)
     let dirty = false
     let reset_list_scroll = false
     let reset_prose_scroll = false
@@ -839,12 +879,13 @@ priv fn run_postbox() -> u8 needs {
                 }
             }
             if ev is .PointerDown { pos, button } && button == 1 && store.move_popover_open {
+                let point = rt.ui_point(pos)
                 let in_menu = match view.slots.lookup("move_menu") {
-                    .Some(mid) => rt.ui.layout_rect(mid).contains(pos),
+                    .Some(mid) => rt.ui.layout_rect(mid).contains(point),
                     .None => false,
                 }
                 let in_btn = match view.slots.lookup("move_btn") {
-                    .Some(bid) => rt.ui.layout_rect(bid).contains(pos),
+                    .Some(bid) => rt.ui.layout_rect(bid).contains(point),
                     .None => false,
                 }
                 if !in_menu && !in_btn {
@@ -987,7 +1028,7 @@ priv fn run_postbox() -> u8 needs {
                                 }
                                 if dyn.msg_scroll is .Some(sv_id) {
                                     rt.ui.set_scroll_offset(sv_id, 0.0, 0.0)
-                                    let vh = list_viewport_height(rt.ui, .Some(sv_id), rt.metrics.logical_height)
+                                    let vh = list_viewport_height(rt.ui, .Some(sv_id), rt.viewport_size().height)
                                     render_message_window(mut rt.ui, sv_id, state, store, 0.0, vh, mut dyn)
                                 }
                             } else if act == "set_draft_to" {
@@ -1018,7 +1059,7 @@ priv fn run_postbox() -> u8 needs {
                     .Scrolled { id, offset_y: _ } => {
                         if !dirty && dyn.msg_scroll == .Some(id) {
                             let cur_y = rt.ui.scroll_offset_y(id)
-                            let vh = list_viewport_height(rt.ui, .Some(id), rt.metrics.logical_height)
+                            let vh = list_viewport_height(rt.ui, .Some(id), rt.viewport_size().height)
                             let target_start = compute_virt_start(cur_y, store.cached_vis.len())
                             let target_win = compute_virt_window(vh)
                             if target_start != dyn.virt_start || (store.cached_vis.len() > 0 && target_win != dyn.virt_window) {
@@ -1042,19 +1083,6 @@ priv fn run_postbox() -> u8 needs {
 
         let (_, rt_anim) = rt.tick_frame()
 
-        // Keep virtualized message slice synced smoothly while scroll springs animate or window resizes.
-        if !dirty {
-            if dyn.msg_scroll is .Some(sv_id) {
-                let cur_y = rt.ui.scroll_offset_y(sv_id)
-                let vh = list_viewport_height(rt.ui, .Some(sv_id), rt.metrics.logical_height)
-                let want_start = compute_virt_start(cur_y, store.cached_vis.len())
-                let want_win = compute_virt_window(vh)
-                if want_start != dyn.virt_start || (store.cached_vis.len() > 0 && want_win != dyn.virt_window) {
-                    render_message_window(mut rt.ui, sv_id, state, store, cur_y, vh, mut dyn)
-                }
-            }
-        }
-
         // 6-second incoming mail arrival using monotonic clock (works while idle!).
         let now_s = rt.monotonic_secs()
         if now_s >= next_arrival_s {
@@ -1064,16 +1092,56 @@ priv fn run_postbox() -> u8 needs {
             dirty = true
         }
 
-        let next_panes = panes_for_width(rt.metrics.logical_width)
+        let last_height = viewport.height
+        viewport = rt.viewport_size()
+        let next_panes = panes_for_width(viewport.width)
         if next_panes != state.panes {
             dirty = true
         }
-        active = rt_anim
+        // Until layout catches up with zoom or resize, cover the new viewport.
+        let resized = last_height != viewport.height
+        let list_h = if resized { viewport.height } else { list_viewport_height(rt.ui, dyn.msg_scroll, viewport.height) }
+        active = rt_anim || resized
+        if !dirty && dyn.msg_scroll is .Some(sv_id) {
+            let cur_y = rt.ui.scroll_offset_y(sv_id)
+            let want_start = compute_virt_start(cur_y, store.cached_vis.len())
+            let want_win = compute_virt_window(list_h)
+            if want_start != dyn.virt_start || (!store.cached_vis.is_empty() && want_win != dyn.virt_window) {
+                render_message_window(mut rt.ui, sv_id, state, store, cur_y, list_h, mut dyn)
+            }
+        }
 
         if dirty {
             dirty = false
+            active = true
+            let had_back_bar = state.show_back_bar
+            sync_mail_caches(mut store, state.query, state.unread_only)
+            sync_view_state(mut state, store, next_panes)
+
+            // Detach outgoing layers before replacing the shell. They retain their
+            // displayed positions and draft text, and ignore input during exit.
+            let closing_composer: Option<mosaic_widgets.ElementId> = .None
+            if !state.show_composer && view.slots.lookup("composer_scrim") is .Some(scrim) {
+                if view.slots.lookup("mail_body") is .Some(body) {
+                    rt.ui.set_children(view.root, [body])
+                    if view.slots.lookup("composer_card") is .Some(card) { rt.ui.begin_exit(card) }
+                    rt.ui.begin_exit(scrim)
+                    closing_composer = .Some(scrim)
+                }
+            }
+            let closing_menu: Option<mosaic_widgets.ElementId> = .None
+            if !state.move_popover_open && view.slots.lookup("move_menu") is .Some(menu) {
+                if view.slots.lookup("reader_pane") is .Some(reader) && view.slots.lookup("reader_body") is .Some(body) {
+                    // The reader can disappear in single-pane mode. Keep the
+                    // menu at its old inset relative to the window during exit.
+                    let top = rt.ui.layout_rect(reader).y - rt.ui.layout_rect(view.root).y
+                    rt.ui.set_children(reader, [body])
+                    rt.ui.set_style(menu, move_menu_style(had_back_bar, top))
+                    rt.ui.begin_exit(menu)
+                    closing_menu = .Some(menu)
+                }
+            }
             let snap = rt.ui.capture_state(view.root)
-            let prev_vh = list_viewport_height(rt.ui, dyn.msg_scroll, rt.metrics.logical_height)
             let saved_list_y = if reset_list_scroll {
                 0.0
             } else {
@@ -1082,13 +1150,12 @@ priv fn run_postbox() -> u8 needs {
                     .None => 0.0,
                 }
             }
-            sync_mail_caches(mut store, state.query, state.unread_only)
-            sync_view_state(mut state, store, next_panes)
-
             rt.ui.remove_element(view.root)
             view = build_view_with_state(mut rt.ui, state)
-            dyn = populate_mail(mut rt.ui, view, state, store, saved_list_y, prev_vh)
+            dyn = populate_mail(mut rt.ui, view, state, store, saved_list_y, list_h)
             rt.ui.restore_state(view.root, snap)
+            if closing_composer is .Some(scrim) { rt.ui.append_child(view.root, scrim) }
+            if closing_menu is .Some(menu) { rt.ui.append_child(view.root, menu) }
 
             if reset_list_scroll {
                 reset_list_scroll = false

@@ -1,0 +1,94 @@
+namespace mosaic_runtime
+
+test "launch configuration and zoom preserve native window metrics" {
+    let cfg = AppConfig.new("Zoom").size(1000, 800).min_size(450, 320).ui_scale(4.0).zoom_shortcuts(false)
+    assert cfg.window.width == 1000 && cfg.window.height == 800
+    assert cfg.window.min_width == 450 && cfg.window.min_height == 320
+    assert cfg.ui_scale == 3.0 && !cfg.zoom_shortcuts
+    assert AppConfig.new("Small").ui_scale(0.0).ui_scale == 0.5
+    let metrics = mosaic_platform.WindowMetrics {
+        physical_width: 2000, physical_height: 1600,
+        logical_width: 1000.0, logical_height: 800.0, scale: 2.0,
+        safe_left: 10.0, safe_top: 20.0,
+    }
+    assert scaled_viewport(metrics, 1.0) == metrics.logical_size()
+    assert scaled_viewport(metrics, 1.25) == mosaic_core.Size.new(800.0, 640.0)
+    assert scaled_safe_area(metrics.safe_area(), 1.25) == mosaic_core.Edges.new(16.0, 0.0, 0.0, 8.0)
+}
+
+test "SDL control and command zoom shortcuts do not confuse right shift with control" {
+    assert zoom_shortcut(1.0, 61, widget_modifiers(0x0040)) == .Some(1.1)
+    assert zoom_shortcut(1.0, 43, widget_modifiers(0x0401)) == .Some(1.1)
+    assert zoom_shortcut(1.0, 45, widget_modifiers(0x0080)) == .Some(0.9)
+    assert zoom_shortcut(1.6, 48, widget_modifiers(0x0800)) == .Some(1.0)
+    assert zoom_shortcut(1.0, 61, widget_modifiers(0x0002)) is .None
+    assert zoom_shortcut(1.0, 65, widget_modifiers(0x0040)) is .None
+}
+
+test "resize corner masks select both native diagonals" {
+    let left = mosaic_widgets.RESIZE_EDGE_LEFT
+    let right = mosaic_widgets.RESIZE_EDGE_RIGHT
+    let top = mosaic_widgets.RESIZE_EDGE_TOP
+    let bottom = mosaic_widgets.RESIZE_EDGE_BOTTOM
+    assert native_cursor(.ResizeH, left | top) == .ResizeNWSE
+    assert native_cursor(.ResizeH, right | bottom) == .ResizeNWSE
+    assert native_cursor(.ResizeH, right | top) == .ResizeNESW
+    assert native_cursor(.ResizeH, left | bottom) == .ResizeNESW
+    assert native_cursor(.ResizeV, bottom) == .ResizeNS
+    assert native_cursor(.ResizeH, right) == .ResizeEW
+    assert native_cursor(.Text, 0) == .Text
+}
+
+test "a UTF-8 commit edits once and anchors IME at the measured scrolled caret" {
+    let ui = mosaic_widgets.UiTree.new()
+    let ink = mosaic_core.COLOR_WHITE
+    let id = ui.mount_text_input("", "", false, ink, ink, ink, ink, ink, mosaic_layout.Style.fixed(200.0, 32.0))
+    let vp = mosaic_core.Size.new(200.0, 32.0)
+    ui.compute_layout(id, vp)
+    assert ui.focused_text_input_area() is .None
+    ui.set_focused(.Some(id))
+    let (_, events) = ui.dispatch_input(id, committed_input("é東京🙂", 233), vp)
+    assert events.len() == 1 && ui.text_input_str(id) == "é東京🙂"
+    ui.set_text_input_metrics(id, 64.0, 0.0, 0.0, 14.0, 16.0)
+    assert ui.focused_text_input_area() == .Some((mosaic_core.Rect.new(10.0, 8.0, 180.0, 16.0), 50.0))
+    let (area, offset) = window_input_area(mosaic_core.Rect.new(10.0, 8.0, 180.0, 16.0), 50.0, 1.5)
+    assert area == mosaic_core.Rect.new(15.0, 12.0, 270.0, 24.0) && offset == 75.0
+    let _ = ui.dispatch_input(id, .KeyDown { keycode: 122, mods: 2, repeat: false }, vp)
+    assert ui.text_input_str(id).is_empty()
+    assert committed_input("", 128578) == .TextInput("🙂")
+}
+
+test "editor and multiline IME anchors follow the active line" {
+    let ui = mosaic_widgets.UiTree.new()
+    let vp = mosaic_core.Size.new(320.0, 120.0)
+    let ink = mosaic_core.COLOR_WHITE
+    let input = ui.mount_text_input("a\nb", "", true, ink, ink, ink, ink, ink, mosaic_layout.Style.fixed(320.0, 120.0))
+    ui.compute_layout(input, vp)
+    ui.set_focused(.Some(input))
+    ui.set_text_input_metrics(input, 9.0, 0.0, 0.0, 0.0, 18.0)
+    assert ui.focused_text_input_area() == .Some((mosaic_core.Rect.new(10.0, 26.0, 300.0, 18.0), 9.0))
+
+    let ed = ui.mount_code_editor("", mosaic_widgets.CODE_LANG_BLOOD, mosaic_widgets.CodeEditorTheme.dark(), mosaic_layout.Style.fixed(320.0, 120.0))
+    ui.compute_layout(ed, vp)
+    ui.set_focused(.Some(ed))
+    ui.sync_code_editor_char_width(ed, 8.0)
+    let _ = ui.dispatch_input(ed, committed_input("a\n東京", 97), vp)
+    assert ui.focused_text_input_area() == .Some((mosaic_core.Rect.new(52.0, 32.0, 268.0, 16.0), 28.0))
+}
+
+test "primary touch maps normalized coordinates and ignores secondary fingers" {
+    let active: Option<PrimaryTouch> = .None
+    let vp = mosaic_core.Size.new(320.0, 200.0)
+    let down: mosaic_platform.Event = .TouchDown { finger_id: 0, nx: 0.25, ny: 0.5, pressure: 1.0 }
+    let second: mosaic_platform.Event = .TouchDown { finger_id: 1, nx: 0.25, ny: 0.5, pressure: 1.0 }
+    let other_up: mosaic_platform.Event = .TouchUp { finger_id: 1, nx: 0.25, ny: 0.5, pressure: 0.0 }
+    let motion: mosaic_platform.Event = .TouchMove { finger_id: 0, nx: 0.5, ny: 0.25, pressure: 1.0 }
+    let up: mosaic_platform.Event = .TouchUp { finger_id: 0, nx: 0.5, ny: 0.25, pressure: 0.0 }
+    assert touch_input(mut active, down, vp) == .Some(.PointerDown { pos: mosaic_core.Point.new(80.0, 100.0), button: 1 })
+    assert touch_input(mut active, second, vp) is .None
+    assert touch_input(mut active, other_up, vp) is .None
+    assert touch_input(mut active, motion, vp) == .Some(.PointerMove(mosaic_core.Point.new(160.0, 50.0)))
+    assert touch_input(mut active, up, vp) == .Some(.PointerUp { pos: mosaic_core.Point.new(160.0, 50.0), button: 1 })
+    assert active is .None
+    assert touch_input(mut active, motion, vp) is .None
+}

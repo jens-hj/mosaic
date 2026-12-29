@@ -1,0 +1,217 @@
+namespace mosaic_widgets
+
+priv fn glass_filter() -> mosaic_render.BackdropFilter {
+    mosaic_render.BackdropFilter {
+        rect: mosaic_core.RECT_ZERO,
+        blur_sigma: 12.0,
+        refraction: .Some(mosaic_render.Refraction { bezel: 20.0, thickness: 30.0, index: 1.5, dispersion: 0.4 }),
+        gloss: 0.8,
+        tint: .Some(mosaic_core.COLOR_WHITE.with_alpha(0.5)),
+        border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE, 2.0)),
+    }
+}
+
+priv fn count_backdrops(scene: mosaic_render.Scene) -> u64 {
+    let n: u64 = 0
+    for cmd in scene.commands {
+        if cmd is .Backdrop(_) { n = n + 1 }
+    }
+    n
+}
+
+priv fn near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.01
+}
+
+priv fn half_second() -> mosaic_core.Transition {
+    mosaic_core.Transition.timed(0.5, .Linear)
+}
+
+test "backdrop fades in from a neutral filter and is dropped after fading out" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.fixed(400.0, 300.0))
+    let card = ui.button(mosaic_layout.Style.fixed(100.0, 60.0), Visual.card(.Solid(mosaic_core.COLOR_BLACK), 8.0))
+    ui.set_transition(card, ElementTransition { filters: .Some(half_second()), fill: .Some(half_second()) })
+    ui.set_children(root, [card])
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+
+    ui.set_visual(card, Visual { backdrop: .Some(glass_filter()) })
+    assert ui.tick(0.25)
+    let idx = card.index.to_u64()
+    let mid = ui.elements[idx].anim.anim_backdrop.current.clone() ?? glass_filter()
+    assert near(mid.blur_sigma, 6.0)
+    assert near(mid.gloss, 0.4)
+    let (bezel, thickness): (f32, f32) = if mid.refraction is .Some(r) { (r.bezel, r.thickness) } else { (0.0, 0.0) }
+    assert near(bezel, 10.0) && near(thickness, 15.0)
+    let border_width: f32 = if mid.border is .Some(b) { b.width } else { 0.0 }
+    assert near(border_width, 1.0)
+    // The opaque surface is still crossfading out over the glass.
+    assert near(ui.elements[idx].anim.anim_fill.current.a, 0.5)
+
+    let _ = ui.tick(0.3)
+    assert ui.elements[idx].anim.anim_backdrop.current == .Some(glass_filter())
+    assert !ui.tick(0.02)
+
+    ui.set_visual(card, Visual.card(.Solid(mosaic_core.COLOR_BLACK), 8.0))
+    let _ = ui.tick(0.25)
+    let fading = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    ui.paint(root, mut fading)
+    assert count_backdrops(fading) == 1
+    let _ = ui.tick(0.3)
+    let settled = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    ui.paint(root, mut settled)
+    assert count_backdrops(settled) == 0
+}
+
+test "layout, stroke, and shadow lanes interpolate and fresh elements snap" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style { direction: .Row, align: .Start, width: .Px(400.0), height: .Px(300.0) })
+    let box = ui.container(mosaic_layout.Style.fixed(100.0, 40.0))
+    ui.set_transition(box, ElementTransition.all(half_second()))
+    // Not laid out yet, so this is still the initial value.
+    ui.set_style(box, mosaic_layout.Style.fixed(50.0, 40.0))
+    ui.set_children(root, [box])
+    let vp = mosaic_core.Size.new(400.0, 300.0)
+    ui.compute_layout(root, vp)
+    assert near(ui.layout_rect(box).width, 50.0)
+
+    ui.set_style(box, mosaic_layout.Style.fixed(150.0, 40.0))
+    ui.set_visual(box, Visual {
+        strokes: [mosaic_render.Stroke.solid(mosaic_core.COLOR_WHITE, 4.0)],
+        shadows: [mosaic_render.Shadow { color: mosaic_core.COLOR_BLACK, offset: mosaic_core.Vec2.new(0.0, 8.0), blur: 20.0 }],
+    })
+    let _ = ui.tick(0.25)
+    ui.compute_layout(root, vp)
+    assert near(ui.layout_rect(box).width, 100.0)
+    let idx = box.index.to_u64()
+    assert near(ui.elements[idx].anim.anim_strokes.current[0].width, 2.0)
+    assert near(ui.elements[idx].anim.anim_shadow.current[0].blur, 10.0)
+    assert near(ui.elements[idx].anim.anim_shadow.current[0].offset.y, 4.0)
+
+    let _ = ui.tick(0.3)
+    ui.compute_layout(root, vp)
+    assert near(ui.layout_rect(box).width, 150.0)
+    assert !ui.tick(0.02)
+}
+
+test "inherited transitions animate visuals but not position, and descendants can opt out" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.fixed(400.0, 300.0))
+    let a = ui.container(mosaic_layout.Style.fixed(40.0, 40.0))
+    let b = ui.container(mosaic_layout.Style.fixed(40.0, 40.0))
+    ui.set_inherited_transition(root, ElementTransition.all(half_second()))
+    ui.set_transition(b, ElementTransition { opacity: .Some(.Instant) })
+    ui.set_children(root, [a, b])
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+
+    ui.set_visual(a, Visual { opacity: 0.0 })
+    ui.set_visual(b, Visual { opacity: 0.0 })
+    let moved = mosaic_layout.Style.fixed(40.0, 40.0)
+    moved.translate = mosaic_core.Vec2.new(30.0, 0.0)
+    ui.set_style(a, move moved)
+    let _ = ui.tick(0.25)
+    assert near(ui.elements[a.index.to_u64()].anim.anim_opacity.current, 0.5)
+    assert near(ui.elements[b.index.to_u64()].anim.anim_opacity.current, 0.0)
+    assert near(ui.elements[a.index.to_u64()].anim.anim_tx.current, 30.0)
+
+    // `cascade` on an element's own transition reaches its descendants the same way.
+    let own = ElementTransition.all(half_second())
+    own.cascade = true
+    let c = ui.container(mosaic_layout.Style.fixed(10.0, 10.0))
+    ui.set_transition(b, move own)
+    ui.append_child(b, c)
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+    ui.set_visual(c, Visual { rotation: 2.0 })
+    let _ = ui.tick(0.25)
+    assert near(ui.elements[c.index.to_u64()].anim.anim_rot.current, 1.0)
+}
+
+test "hover fill transitions follow the fill setting" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.fixed(200.0, 100.0))
+    let btn = ui.button(mosaic_layout.Style.fixed(80.0, 40.0), Visual { hover_fill: .Some(.Solid(mosaic_core.COLOR_WHITE)) })
+    ui.set_transition(btn, ElementTransition { fill: .Some(half_second()) })
+    ui.set_children(root, [btn])
+    ui.compute_layout(root, mosaic_core.Size.new(200.0, 100.0))
+    let center = ui.layout_rect(btn).center()
+    let _ = ui.dispatch_pointer_move(root, center)
+    let _ = ui.tick(0.25)
+    assert near(ui.elements[btn.index.to_u64()].anim.anim_fill.current.a, 0.5)
+}
+
+test "keyed elements resume in-flight transitions after a rebuild" {
+    let ui = UiTree.new()
+    let vp = mosaic_core.Size.new(400.0, 300.0)
+    let root = ui.container(mosaic_layout.Style.fixed(400.0, 300.0))
+    let old = ui.container(mosaic_layout.Style.fixed(40.0, 40.0))
+    ui.set_key(old, "card")
+    ui.set_transition(old, ElementTransition.all(half_second()))
+    ui.set_children(root, [old])
+    ui.compute_layout(root, vp)
+    ui.set_visual(old, Visual { opacity: 0.0 })
+    let _ = ui.tick(0.25)
+
+    let snap = ui.capture_state(root)
+    ui.clear_children(root)
+    let next = ui.container(mosaic_layout.Style.fixed(40.0, 40.0))
+    ui.set_key(next, "card")
+    ui.set_transition(next, ElementTransition.all(half_second()))
+    ui.set_visual(next, Visual { opacity: 0.0 })
+    ui.set_children(root, [next])
+    ui.restore_state(root, snap)
+    let idx = next.index.to_u64()
+    assert near(ui.elements[idx].anim.anim_opacity.current, 0.5)
+    assert ui.tick(0.125)
+    assert near(ui.elements[idx].anim.anim_opacity.current, 0.25)
+}
+
+test "enter and exit effects play, revive, and dispose" {
+    let ui = UiTree.new()
+    let vp = mosaic_core.Size.new(400.0, 300.0)
+    let root = ui.container(mosaic_layout.Style { direction: .Col, width: .Px(400.0), height: .Px(300.0) })
+    let row = ui.button(mosaic_layout.Style.fixed(100.0, 40.0), Visual.none())
+    ui.set_fx(row, EnterExitFx.slide(half_second()).with_fade())
+    ui.set_children(root, [row])
+    ui.compute_layout(root, vp)
+    assert near(ui.layout_rect(row).height, 0.0)
+    let _ = ui.tick(0.25)
+    ui.compute_layout(root, vp)
+    assert near(ui.layout_rect(row).height, 20.0)
+    let _ = ui.tick(0.3)
+    ui.compute_layout(root, vp)
+    assert near(ui.layout_rect(row).height, 40.0)
+
+    ui.begin_exit(row)
+    assert ui.is_exiting(row)
+    assert ui.hit_test(root, mosaic_core.Point.new(5.0, 5.0)) is .None
+    let _ = ui.tick(0.1)
+    ui.cancel_exit(row)
+    let _ = ui.tick(0.6)
+    ui.compute_layout(root, vp)
+    assert ui.alive(row) && near(ui.layout_rect(row).height, 40.0)
+
+    // A rebuild that leaves the exiting child out keeps it until the effect finishes.
+    ui.begin_exit(row)
+    ui.replace_children(root, [])
+    assert ui.alive(row)
+    let _ = ui.tick(0.6)
+    assert !ui.alive(row)
+
+    let toast = ui.container(mosaic_layout.Style.fixed(100.0, 40.0))
+    ui.set_fx(toast, EnterExitFx.fly(20.0, 0.0, half_second()))
+    ui.set_children(root, [toast])
+    ui.compute_layout(root, vp)
+    assert near(ui.layout_rect(toast).x, 20.0)
+
+    let panel = ui.container(mosaic_layout.Style.fixed(100.0, 40.0))
+    ui.set_fx(panel, EnterExitFx.slide_x(half_second()))
+    ui.append_child(root, panel)
+    ui.compute_layout(root, vp)
+    assert near(ui.layout_rect(panel).width, 0.0)
+
+    let plain = ui.container(mosaic_layout.Style.fixed(10.0, 10.0))
+    ui.set_fx(plain, EnterExitFx.fade(.Instant))
+    ui.append_child(root, plain)
+    ui.begin_exit(plain)
+    assert !ui.alive(plain)
+}

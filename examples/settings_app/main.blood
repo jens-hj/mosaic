@@ -45,22 +45,20 @@ priv fn active_flavor(prefs: Prefs, system_dark: bool) -> u64 {
     else { prefs.light_flavor }
 }
 
-priv fn attach_surface_transition(
-    mut ui: mosaic_widgets.UiTree,
-    id: mosaic_widgets.ElementId,
-    animate: bool,
-    prev_col: mosaic_core.Color,
-    next_col: mosaic_core.Color,
-) {
-    let dur: f32 = if animate { 0.22 } else { 0.0 }
-    let tr = mosaic_widgets.ElementTransition.all(mosaic_core.Transition.timed(dur, .EaseInOut))
-    if animate && prev_col != next_col {
-        ui.set_transition(id, mosaic_widgets.ElementTransition {})
-        ui.set_fill(id, .Some(.Solid(prev_col)))
-        ui.set_transition(id, tr)
-        ui.set_fill(id, .Some(.Solid(next_col)))
-    } else {
-        ui.set_transition(id, tr)
+priv fn shell_motion(animate: bool) -> mosaic_widgets.ElementTransition {
+    if !animate { return mosaic_widgets.ElementTransition { cascade: true } }
+    let t = mosaic_core.Transition.timed(0.22, .EaseInOut)
+    mosaic_widgets.ElementTransition {
+        opacity: .Some(t),
+        fill: .Some(t),
+        strokes: .Some(t),
+        font_color: .Some(t),
+        width: .Some(t),
+        height: .Some(t),
+        padding: .Some(t),
+        gap: .Some(t),
+        radii: .Some(t),
+        cascade: true,
     }
 }
 
@@ -70,10 +68,11 @@ priv fn apply_chrome_metrics_and_motion(
     st: ViewState,
     prefs: Prefs,
     m: DensityMetrics,
-    prev_base: mosaic_core.Color,
-    prev_sidebar: mosaic_core.Color,
 ) {
-    attach_surface_transition(mut ui, view.root, prefs.animate, prev_base, st.bg_base)
+    // Inheritance covers descendants only. The root also paints the base color.
+    let motion = shell_motion(prefs.animate)
+    ui.set_transition(view.root, motion.clone())
+    ui.set_inherited_transition(view.root, move motion)
 
     if view.slots.lookup("sidebar_root") is .Some(sb) {
         ui.set_style(
@@ -87,7 +86,6 @@ priv fn apply_chrome_metrics_and_motion(
                 gap: m.gap_md,
             },
         )
-        attach_surface_transition(mut ui, sb, prefs.animate, prev_sidebar, st.bg_sidebar)
     }
 
     if view.slots.lookup("search_input") is .Some(sinp) {
@@ -155,11 +153,17 @@ priv fn apply_chrome_metrics_and_motion(
 
     if view.slots.lookup("reset_scrim") is .Some(scrim) {
         ui.set_cursor(scrim, .Default)
+        if prefs.animate {
+            ui.set_fx(scrim, mosaic_widgets.EnterExitFx.fade(mosaic_core.Transition.timed(0.16, .EaseOut)))
+        }
     }
 
     if view.slots.lookup("reset_card") is .Some(card) {
         ui.set_hit_testable(card, true)
         ui.set_cursor(card, .Default)
+        if prefs.animate {
+            ui.set_fx(card, mosaic_widgets.EnterExitFx.fly(0.0, 10.0, mosaic_core.Transition.timed(0.18, .EaseOut)).with_fade())
+        }
     }
 
     sync_changed_pill(mut ui, view, st, m)
@@ -198,6 +202,8 @@ priv fn sync_changed_pill(
                 font_color: .Some(st.fg_ink),
             },
         )
+        ui.set_key(pill, "changed_pill")
+        ui.set_key(lbl, "changed_label")
         ui.set_children(pill, [lbl])
         ui.append_child(slot, pill)
     }
@@ -247,6 +253,7 @@ priv fn mount_segmented(
             },
         )
         ui.append_child(row, b)
+        ui.set_key(b, "segment_${field_id}_$i")
         seg_btns.insert(b.index, (field_id, i))
     }
     row
@@ -351,6 +358,7 @@ priv fn populate_category_rail(
 ) {
     cat_btns = Map.new()
     let .Some(rail) = view.slots.lookup("category_rail") else { return }
+    let snap = ui.capture_state(rail)
     ui.clear_children(rail)
     let searching = !st.query.trim().is_empty()
     let icon_sz = std.f32.max(17.0 * m.scale, 13.0)
@@ -376,6 +384,7 @@ priv fn populate_category_rail(
             },
             mosaic_widgets.INTERACTION_BUTTON,
         )
+        ui.set_key(row, "category_$ci")
         ui.set_accessibility(row, .Button, category_name(ci))
 
         let ic = ui.icon(icon_sz, mosaic_render.SvgIcon.parse(category_icon_svg(ci)), fg)
@@ -388,6 +397,7 @@ priv fn populate_category_rail(
                 font_color: .Some(fg),
             },
         )
+        ui.set_key(lbl, "category_label_$ci")
         if searching {
             let hits = category_hits_in(fields, ci, st.query)
             let badge = ui.mount_label(
@@ -406,6 +416,7 @@ priv fn populate_category_rail(
         ui.append_child(rail, row)
         cat_btns.insert(row.index, ci)
     }
+    ui.restore_state(rail, snap)
 }
 
 priv fn group_sections(shown: Vec<FieldMeta>) -> Vec<SectionGroup> {
@@ -478,6 +489,10 @@ priv fn mount_about_info_row(
             font_color: .Some(st.fg_dim),
         },
     )
+    ui.set_key(row, "about_$title")
+    ui.set_key(l1, "about_label_$title")
+    ui.set_key(l2, "about_hint_$title")
+    ui.set_key(val, "about_value_$title")
     ui.set_children(row, [meta, val])
     row
 }
@@ -489,7 +504,6 @@ priv fn populate_settings_panel(
     prefs: Prefs,
     m: DensityMetrics,
     fields: Vec<FieldMeta>,
-    prev_panel: mosaic_core.Color,
     mut dyn: SettingsBindings,
 ) {
     dyn.field_controls = Map.new()
@@ -582,7 +596,9 @@ priv fn populate_settings_panel(
                 },
                 mosaic_widgets.INTERACTION_NONE,
             )
-            attach_surface_transition(mut ui, card, prefs.animate, prev_panel, st.bg_panel)
+            ui.set_key(sec_col, "section_${grp.title}")
+            ui.set_key(sec_lbl, "section_label_${grp.title}")
+            ui.set_key(card, "card_${grp.title}")
 
             let row_count = grp.fields.len()
             for ri in 0..row_count {
@@ -635,6 +651,10 @@ priv fn populate_settings_panel(
                         font_color: .Some(st.fg_dim),
                     },
                 )
+                ui.set_key(row, "field_${f.id}")
+                ui.set_key(meta, "meta_${f.id}")
+                ui.set_key(l1, "label_${f.id}")
+                ui.set_key(l2, "hint_${f.id}")
                 ui.set_children(meta, [l1, l2])
 
                 let ctrl = match f.id {
@@ -882,6 +902,9 @@ priv fn populate_settings_panel(
                     }
                 }
 
+                if ui.key_of(ctrl).is_empty() {
+                    ui.set_key(ctrl, "control_${f.id}")
+                }
                 ui.set_children(row, [meta, ctrl])
                 ui.append_child(card, row)
             }
@@ -922,7 +945,9 @@ priv fn populate_settings_panel(
                 },
                 mosaic_widgets.INTERACTION_NONE,
             )
-            attach_surface_transition(mut ui, info_card, prefs.animate, prev_panel, st.bg_panel)
+            ui.set_key(info_sec, "about_section")
+            ui.set_key(info_lbl, "about_title")
+            ui.set_key(info_card, "about_card")
             let r_runtime = mount_about_info_row(
                 mut ui,
                 "Runtime",
@@ -966,7 +991,6 @@ priv fn populate_all(
     prefs: Prefs,
     m: DensityMetrics,
     fields: Vec<FieldMeta>,
-    prev_panel: mosaic_core.Color,
 ) -> SettingsBindings {
     let dyn = SettingsBindings {
         cat_btns: Map.new(),
@@ -977,7 +1001,7 @@ priv fn populate_all(
         value_labels: Map.new(),
     }
     populate_category_rail(mut ui, view, st, m, fields, mut dyn.cat_btns)
-    populate_settings_panel(mut ui, view, st, prefs, m, fields, prev_panel, mut dyn)
+    populate_settings_panel(mut ui, view, st, prefs, m, fields, mut dyn)
     dyn
 }
 
@@ -1003,8 +1027,8 @@ priv fn run_settings() -> u8 needs {
 
     let metrics = DensityMetrics.for_prefs(prefs.density, prefs.zoom)
     let view = build_view_with_state(mut rt.ui, state)
-    apply_chrome_metrics_and_motion(mut rt.ui, view, state, prefs, metrics, state.bg_base, state.bg_sidebar)
-    let dyn = populate_all(mut rt.ui, view, state, prefs, metrics, fields, state.bg_panel)
+    apply_chrome_metrics_and_motion(mut rt.ui, view, state, prefs, metrics)
+    let dyn = populate_all(mut rt.ui, view, state, prefs, metrics, fields)
 
     let needs_full_rebuild = false
     let needs_panel_refresh = false
@@ -1035,7 +1059,7 @@ priv fn run_settings() -> u8 needs {
                                 rt.ui.set_text(tt, state.cat_title)
                             }
                             populate_category_rail(mut rt.ui, view, state, metrics, fields, mut dyn.cat_btns)
-                            populate_settings_panel(mut rt.ui, view, state, prefs, metrics, fields, state.bg_panel, mut dyn)
+                            populate_settings_panel(mut rt.ui, view, state, prefs, metrics, fields, mut dyn)
                         } else if dyn.seg_btns.lookup(cid.index) is .Some((fid, opt)) {
                             if fid == 4 {
                                 prefs.theme_mode = opt
@@ -1071,15 +1095,7 @@ priv fn run_settings() -> u8 needs {
                                 prefs.restore_tabs = value
                             } else if fid == 8 {
                                 prefs.animate = value
-                                apply_chrome_metrics_and_motion(
-                                    mut rt.ui,
-                                    view,
-                                    state,
-                                    prefs,
-                                    metrics,
-                                    state.bg_base,
-                                    state.bg_sidebar,
-                                )
+                                needs_full_rebuild = true
                             } else if fid == 9 {
                                 prefs.notify_enabled = value
                                 needs_panel_refresh = true
@@ -1194,10 +1210,19 @@ priv fn run_settings() -> u8 needs {
             needs_full_rebuild = false
             needs_panel_refresh = false
             needs_search_refresh = false
-            let prev_base = state.bg_base
-            let prev_sidebar = state.bg_sidebar
-            let prev_panel = state.bg_panel
+            // Detach before disposal so the closing dialog can finish on the new stack.
+            let closing: Option<mosaic_widgets.ElementId> = .None
+            if !state.show_reset_confirm && view.slots.lookup("reset_scrim") is .Some(scrim) {
+                if view.slots.lookup("settings_body") is .Some(body) {
+                    rt.ui.set_children(view.root, [body])
+                    if view.slots.lookup("reset_card") is .Some(card) { rt.ui.begin_exit(card) }
+                    rt.ui.begin_exit(scrim)
+                    closing = .Some(scrim)
+                }
+            }
             let snap = rt.ui.capture_state(view.root)
+            // Dropping previous lanes also stops unchanged targets still in flight.
+            if !prefs.animate { snap.anims = Map.new() }
 
             apply_flavor(mut state, active_flavor(prefs, rt.dark_mode))
             state.changed_count = changed_count(prefs).to_i64()
@@ -1205,9 +1230,10 @@ priv fn run_settings() -> u8 needs {
 
             rt.ui.remove_element(view.root)
             view = build_view_with_state(mut rt.ui, state)
-            apply_chrome_metrics_and_motion(mut rt.ui, view, state, prefs, metrics, prev_base, prev_sidebar)
-            dyn = populate_all(mut rt.ui, view, state, prefs, metrics, fields, prev_panel)
+            apply_chrome_metrics_and_motion(mut rt.ui, view, state, prefs, metrics)
+            dyn = populate_all(mut rt.ui, view, state, prefs, metrics, fields)
             rt.ui.restore_state(view.root, snap)
+            if closing is .Some(scrim) { rt.ui.append_child(view.root, scrim) }
             active = true
         } else if needs_search_refresh {
             needs_search_refresh = false
@@ -1216,11 +1242,11 @@ priv fn run_settings() -> u8 needs {
                 rt.ui.set_text(tt, state.cat_title)
             }
             populate_category_rail(mut rt.ui, view, state, metrics, fields, mut dyn.cat_btns)
-            populate_settings_panel(mut rt.ui, view, state, prefs, metrics, fields, state.bg_panel, mut dyn)
+            populate_settings_panel(mut rt.ui, view, state, prefs, metrics, fields, mut dyn)
         } else if needs_panel_refresh {
             needs_panel_refresh = false
             let snap = rt.ui.capture_state(view.root)
-            populate_settings_panel(mut rt.ui, view, state, prefs, metrics, fields, state.bg_panel, mut dyn)
+            populate_settings_panel(mut rt.ui, view, state, prefs, metrics, fields, mut dyn)
             rt.ui.restore_state(view.root, snap)
             active = true
         }

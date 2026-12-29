@@ -26,6 +26,8 @@ pub struct AppConfig {
     pub clear_color: Option<mosaic_core.Color> = .None
     pub follow_system_theme: bool = true
     pub demand_driven: bool = true
+    pub ui_scale: f32 = 1.0
+    pub zoom_shortcuts: bool = true
 }
 
 pub fn AppConfig.new(title: str) -> AppConfig {
@@ -37,6 +39,25 @@ pub fn AppConfig.size(move cfg: AppConfig, width: i32, height: i32) -> AppConfig
     w.width = width
     w.height = height
     AppConfig { window: w, ..cfg }
+}
+
+pub fn AppConfig.min_size(move cfg: AppConfig, width: i32, height: i32) -> AppConfig {
+    let w = cfg.window
+    w.min_width = width
+    w.min_height = height
+    AppConfig { window: w, ..cfg }
+}
+
+priv fn clamp_zoom(scale: f32) -> f32 {
+    if std.f32.is_finite(scale) { std.f32.clamp(scale, 0.5, 3.0) } else { 1.0 }
+}
+
+pub fn AppConfig.ui_scale(move cfg: AppConfig, scale: f32) -> AppConfig {
+    AppConfig { ui_scale: clamp_zoom(scale), ..cfg }
+}
+
+pub fn AppConfig.zoom_shortcuts(move cfg: AppConfig, enabled: bool) -> AppConfig {
+    AppConfig { zoom_shortcuts: enabled, ..cfg }
 }
 
 pub fn AppConfig.resizable(move cfg: AppConfig, resizable: bool) -> AppConfig {
@@ -70,8 +91,17 @@ pub fn AppConfig.open(cfg: AppConfig) -> Runtime needs {
         let title_c = try { std.ffi.CStr.from_str(cfg.title)? } catch {
             std.Malformed { .. } => c"Mosaic"
         }
-        Runtime.open(title_c, cfg.window)?
+        let r = Runtime.open(title_c, cfg.window)?
+        r.set_ui_scale(cfg.ui_scale)
+        r.zoom_shortcuts = cfg.zoom_shortcuts
+        move r
     }
+}
+
+@derive(Copy, Eq)
+priv struct PrimaryTouch {
+    id: u32
+    start: mosaic_core.Point
 }
 
 /// Complete live Mosaic application host. Must be shut down with `Runtime.close(move r)`.
@@ -84,6 +114,9 @@ pub linear struct Runtime {
     pub themes: mosaic_widgets.ThemeRegistry
     pub tooltip: mosaic_widgets.TooltipState
     pub metrics: mosaic_platform.WindowMetrics
+    /// Additional zoom on top of the native pixel density. Change via set_ui_scale.
+    pub ui_scale: f32 = 1.0
+    pub zoom_shortcuts: bool = true
     pub clock: FrameClock
     pub running: bool
     pub dark_mode: bool
@@ -91,6 +124,8 @@ pub linear struct Runtime {
     pub needs_redraw: bool
     priv current_cursor: mosaic_platform.CursorKind
     priv text_input_active: bool
+    priv text_input_area: Option<(mosaic_core.Rect, f32)>
+    priv primary_touch: Option<PrimaryTouch>
     priv start_ns: u64
     priv prev_ns: u64
 }
@@ -161,6 +196,8 @@ pub fn Runtime.open(
         needs_redraw: true,
         current_cursor: .Default,
         text_input_active: false,
+        text_input_area: .None,
+        primary_touch: .None,
         start_ns: now,
         prev_ns: now,
     }
@@ -181,6 +218,8 @@ pub fn Runtime.close(move r: Runtime) needs {
         themes: _,
         tooltip: _,
         metrics: _,
+        ui_scale: _,
+        zoom_shortcuts: _,
         clock: _,
         running: _,
         dark_mode: _,
@@ -188,12 +227,49 @@ pub fn Runtime.close(move r: Runtime) needs {
         needs_redraw: _,
         current_cursor: _,
         text_input_active: _,
+        text_input_area: _,
+        primary_touch: _,
         start_ns: _,
         prev_ns: _,
     } = r
     mosaic_text.TextEngine.close(move text)
     mosaic_render_wgpu.WgpuRenderer.close(move renderer)
     mosaic_platform.Window.close(move window)
+}
+
+/// Set application zoom independently of the OS window metrics.
+pub fn Runtime.set_ui_scale(mut r: Runtime, scale: f32) {
+    let next = clamp_zoom(scale)
+    if next == r.ui_scale { return }
+    r.ui_scale = next
+    r.needs_redraw = true
+}
+
+/// Physical pixels per UI layout unit, including application zoom.
+pub fn Runtime.effective_scale(r: Runtime) -> f32 {
+    r.metrics.scale * r.ui_scale
+}
+
+priv fn scaled_viewport(metrics: mosaic_platform.WindowMetrics, zoom: f32) -> mosaic_core.Size {
+    if zoom == 1.0 { return metrics.logical_size() }
+    let scale = metrics.scale * zoom
+    mosaic_core.Size.new(metrics.physical_width.to_f32() / scale, metrics.physical_height.to_f32() / scale)
+}
+
+/// Viewport in layout units, for responsive breakpoints and custom painting.
+pub fn Runtime.viewport_size(r: Runtime) -> mosaic_core.Size {
+    scaled_viewport(r.metrics, r.ui_scale)
+}
+
+priv fn scaled_safe_area(safe: mosaic_core.Edges, zoom: f32) -> mosaic_core.Edges {
+    if zoom == 1.0 { return safe }
+    mosaic_core.Edges.new(safe.top / zoom, safe.right / zoom, safe.bottom / zoom, safe.left / zoom)
+}
+
+/// Convert native logical pointer coordinates to UI layout coordinates.
+pub fn Runtime.ui_point(r: Runtime, pos: mosaic_core.Point) -> mosaic_core.Point {
+    if r.ui_scale == 1.0 { return pos }
+    mosaic_core.Point.new(pos.x / r.ui_scale, pos.y / r.ui_scale)
 }
 
 /// Returns the active smoothly cross-faded Catppuccin `Theme` (Mocha dark <-> Latte light).
@@ -221,9 +297,14 @@ pub fn Runtime.toggle_theme(mut r: Runtime) {
     r.set_dark_mode(!r.dark_mode)
 }
 
-/// Maps `UiTree.active_cursor()` onto the native OS cursor automatically.
-pub fn Runtime.sync_cursor_from_ui(mut r: Runtime) needs { mosaic_platform.PlatformSys } {
-    let mapped: mosaic_platform.CursorKind = match r.ui.active_cursor() {
+priv fn native_cursor(cursor: mosaic_widgets.ElementCursor, edges: u8) -> mosaic_platform.CursorKind {
+    let nw = mosaic_widgets.RESIZE_EDGE_LEFT | mosaic_widgets.RESIZE_EDGE_TOP
+    let se = mosaic_widgets.RESIZE_EDGE_RIGHT | mosaic_widgets.RESIZE_EDGE_BOTTOM
+    let ne = mosaic_widgets.RESIZE_EDGE_RIGHT | mosaic_widgets.RESIZE_EDGE_TOP
+    let sw = mosaic_widgets.RESIZE_EDGE_LEFT | mosaic_widgets.RESIZE_EDGE_BOTTOM
+    if (edges & nw) == nw || (edges & se) == se { return .ResizeNWSE }
+    if (edges & ne) == ne || (edges & sw) == sw { return .ResizeNESW }
+    match cursor {
         .Default => .Default,
         .Pointer => .Pointer,
         .Text => .Text,
@@ -233,7 +314,12 @@ pub fn Runtime.sync_cursor_from_ui(mut r: Runtime) needs { mosaic_platform.Platf
         .ResizeV => .ResizeNS,
         .NotAllowed => .NotAllowed,
     }
-    r.set_cursor(mapped)
+}
+
+/// Maps the UI cursor and resize edge mask onto the native OS cursor.
+pub fn Runtime.sync_cursor_from_ui(mut r: Runtime) needs { mosaic_platform.PlatformSys } {
+    let edges = r.ui.active_resize_edges()
+    r.set_cursor(native_cursor(r.ui.active_cursor(), edges))
 }
 
 /// Automatically enables/disables OS SDL text-input events whenever a `TextInput` or `CodeEditor` gains or loses focus.
@@ -241,8 +327,31 @@ priv fn Runtime.sync_text_input_mode(mut r: Runtime) needs { mosaic_platform.Pla
     let want = r.ui.focused_is_text_input()
     if want != r.text_input_active {
         r.text_input_active = want
+        r.text_input_area = .None
         r.window.set_text_input(want)
     }
+}
+
+// SDL takes integer window coordinates. Cache at that precision so fractional
+// animation steps within the same pixel do not cause redundant platform calls.
+priv fn window_input_area(rect: mosaic_core.Rect, cursor: f32, zoom: f32) -> (mosaic_core.Rect, f32) {
+    let x = std.f32.round(rect.x * zoom)
+    let area = mosaic_core.Rect.new(
+        x,
+        std.f32.round(rect.y * zoom),
+        std.f32.max(1.0, std.f32.round(rect.width * zoom)),
+        std.f32.max(1.0, std.f32.round(rect.height * zoom)),
+    )
+    (area, std.f32.round((rect.x + cursor) * zoom) - x)
+}
+
+priv fn Runtime.sync_text_input_area(mut r: Runtime) needs { mosaic_platform.PlatformSys } {
+    if !r.text_input_active { return }
+    let .Some((rect, cursor)) = r.ui.focused_text_input_area() else { return }
+    let area = window_input_area(rect, cursor, r.ui_scale)
+    if r.text_input_area == .Some(area) { return }
+    r.window.set_text_input_area(area.0, area.1)
+    r.text_input_area = .Some(area)
 }
 
 priv fn font_spec_from_req(req: mosaic_widgets.TextShapeReq) -> mosaic_text.FontSpec {
@@ -291,7 +400,7 @@ priv fn Runtime.sync_text_input_metrics(
     mut r: Runtime,
     root: mosaic_widgets.ElementId,
 ) needs { mosaic_text.TextSys } {
-    let scale = r.metrics.scale
+    let scale = r.effective_scale()
     let reqs: Vec<mosaic_widgets.TextInputMetricReq> = []
     r.ui.collect_text_input_metric_reqs(root, mut reqs)
     for req in reqs {
@@ -348,7 +457,7 @@ priv fn Runtime.sync_text_input_metrics(
 priv fn Runtime.apply_text_reqs(mut r: Runtime, reqs: Vec<mosaic_widgets.TextShapeReq>) needs {
     mosaic_text.TextSys,
 } {
-    let scale = r.metrics.scale
+    let scale = r.effective_scale()
     for req in reqs {
         let spec = font_spec_from_req(req)
         let shaped = r.text.shape(req.text, spec, scale, req.max_width)
@@ -378,9 +487,9 @@ pub fn Runtime.layout_and_paint(
     mut scene: mosaic_render.Scene,
 ) needs { mosaic_text.TextSys, mosaic_platform.PlatformSys } {
     r.sync_text_input_mode()
-    let vp = r.metrics.logical_size()
-    let safe = r.metrics.safe_area()
-    let scale = r.metrics.scale
+    let vp = r.viewport_size()
+    let safe = scaled_safe_area(r.metrics.safe_area(), r.ui_scale)
+    let scale = r.effective_scale()
 
     // Sync exact measured monospace glyph width onto any mounted `CodeEditor`s.
     let mono_cw = r.text.measure("MMMMMMMMMM", mosaic_text.FontSpec.mono(13.0, 400), scale, 0.0).width / 10.0
@@ -436,6 +545,7 @@ pub fn Runtime.layout_and_paint(
         })
     }
     r.sync_text_input_metrics(root)
+    r.sync_text_input_area()
     r.text.flush_uploads(mut scene)
 
     // 5. Paint retained UiTree + mounted widgets + painter-order composite widget text.
@@ -504,6 +614,58 @@ pub fn Runtime.layout_and_paint(
     }
 }
 
+// Platform events carry SDL_Keymod. UiInput uses shift = 1 and control/command = 2.
+priv fn widget_modifiers(mods: u32) -> u32 {
+    let shift: u32 = if (mods & 0x0003) != 0 { 1 } else { 0 }
+    let shortcut: u32 = if (mods & (0x00c0 | 0x0c00)) != 0 { 2 } else { 0 }
+    shift | shortcut
+}
+
+priv fn zoom_shortcut(scale: f32, keycode: u32, mods: u32) -> Option<f32> {
+    if (mods & 2) == 0 { return .None }
+    match keycode {
+        61 | 43 => .Some(scale + 0.1),
+        45 => .Some(scale - 0.1),
+        48 => .Some(1.0),
+        _ => .None,
+    }
+}
+
+priv fn committed_input(move committed: str, codepoint: u32) -> mosaic_widgets.UiInput {
+    if committed.is_empty() {
+        std.text.push_scalar(mut committed, codepoint)
+    }
+    .TextInput(move committed)
+}
+
+// A finger id of zero is valid. Only the first contact owns the pointer until it lifts.
+priv fn touch_input(
+    mut active: Option<PrimaryTouch>,
+    ev: mosaic_platform.Event,
+    vp: mosaic_core.Size,
+) -> Option<mosaic_widgets.UiInput> {
+    match ev {
+        .TouchDown { finger_id, nx, ny, .. } => {
+            if active is .Some(_) { return .None }
+            let pos = mosaic_core.Point.new(nx * vp.width, ny * vp.height)
+            active = .Some(PrimaryTouch { id: finger_id, start: pos })
+            .Some(.PointerDown { pos, button: 1 })
+        }
+        .TouchMove { finger_id, nx, ny, .. } => {
+            let .Some(finger) = active else { return .None }
+            if finger.id != finger_id { return .None }
+            .Some(.PointerMove(mosaic_core.Point.new(nx * vp.width, ny * vp.height)))
+        }
+        .TouchUp { finger_id, nx, ny, .. } => {
+            let .Some(finger) = active else { return .None }
+            if finger.id != finger_id { return .None }
+            active = .None
+            .Some(.PointerUp { pos: mosaic_core.Point.new(nx * vp.width, ny * vp.height), button: 1 })
+        }
+        _ => .None,
+    }
+}
+
 /// Routes a native platform event through `rt.ui.dispatch_input`, automatically syncing
 /// OS mouse cursor, single-line `TextInput` click-to-caret hit-testing, and native clipboard (`Ctrl+C` / `Ctrl+V`).
 pub fn Runtime.dispatch_ui_event(
@@ -511,19 +673,24 @@ pub fn Runtime.dispatch_ui_event(
     root: mosaic_widgets.ElementId,
     ev: mosaic_platform.Event,
 ) -> Vec<mosaic_widgets.UiEvent> needs { mosaic_platform.PlatformSys, mosaic_text.TextSys } {
-    let vp = r.metrics.logical_size()
+    let vp = r.viewport_size()
     let input_opt: Option<mosaic_widgets.UiInput> = match ev {
-        .PointerMove { pos } => .Some(.PointerMove(pos)),
-        .PointerDown { pos, button } => .Some(.PointerDown { pos, button }),
-        .PointerUp { pos, button } => .Some(.PointerUp { pos, button }),
+        .PointerMove { pos } => .Some(.PointerMove(r.ui_point(pos))),
+        .PointerDown { pos, button } => .Some(.PointerDown { pos: r.ui_point(pos), button }),
+        .PointerUp { pos, button } => .Some(.PointerUp { pos: r.ui_point(pos), button }),
+        .TouchDown { .. } | .TouchMove { .. } | .TouchUp { .. } => touch_input(mut r.primary_touch, ev, vp),
         .Scroll { dx, dy, discrete_x: _, discrete_y: _, is_discrete: _ } => .Some(.MouseWheel {
             pos: r.ui.pointer_pos(),
             delta_x: dx,
             delta_y: dy,
         }),
         .KeyDown { keycode, scancode: _, mods, repeat } => {
-            let ctrl = (mods & 2) != 0
-            if ctrl && r.ui.focused_is_text_input() {
+            let flags = widget_modifiers(mods)
+            if r.zoom_shortcuts && zoom_shortcut(r.ui_scale, keycode, flags) is .Some(scale) {
+                r.set_ui_scale(scale)
+                return []
+            }
+            if (flags & 2) != 0 && r.ui.focused_is_text_input() {
                 if keycode == 99 || keycode == 67 {
                     let s = r.ui.focused_copy_text()
                     mosaic_platform.set_clipboard(s)
@@ -540,12 +707,11 @@ pub fn Runtime.dispatch_ui_event(
                     return []
                 }
             }
-            .Some(.KeyDown { keycode, mods, repeat })
+            .Some(.KeyDown { keycode, mods: flags, repeat })
         }
         .TextChar { codepoint } => {
-            let s = ""
-            std.text.push_scalar(mut s, codepoint)
-            .Some(.TextInput(move s))
+            let committed = mosaic_platform.last_text_input()
+            .Some(committed_input(move committed, codepoint))
         }
         .TextEditing { cursor: _, length: _ } => {
             let pre = mosaic_platform.last_preedit() ?? ""
@@ -555,22 +721,34 @@ pub fn Runtime.dispatch_ui_event(
     }
     let events: Vec<mosaic_widgets.UiEvent> = match input_opt {
         .Some(inp) => {
+            match inp {
+                .PointerDown { .. } | .PointerMove(_) | .PointerUp { .. } | .MouseWheel { .. } => {
+                    let now = r.monotonic_secs()
+                    r.ui.set_input_time(now)
+                }
+                _ => {}
+            }
+            if ev is .TouchMove { .. } && inp is .PointerMove(pos) && r.primary_touch is .Some(finger) {
+                if r.ui.drag_scroll_touch(finger.start, pos) is .Some(scrolled) {
+                    r.needs_redraw = true
+                    r.sync_cursor_from_ui()
+                    return [scrolled]
+                }
+            }
             let (consumed, evs) = r.ui.dispatch_input(root, inp, vp)
             if consumed { r.needs_redraw = true }
+            if inp is .PointerDown { pos, button } && button == 1 {
+                if r.ui.focused_single_line_text_input_hit_info() is .Some(info) && info.rect.contains(pos) {
+                    let spec = font_spec_from_resolved(info.style)
+                    let local_x = pos.x - (info.rect.x + info.padding.left) + info.scroll_x
+                    let cidx = r.text.hit_test_x(info.text, spec, r.effective_scale(), local_x)
+                    r.ui.set_text_input_cursor_from_click(info.id, cidx)
+                    r.needs_redraw = true
+                }
+            }
             evs
         }
         .None => [],
-    }
-    if ev is .PointerDown { pos, button } && button == 1 {
-        if r.ui.focused_single_line_text_input_hit_info() is .Some(info) {
-            if info.rect.contains(pos) {
-                let spec = font_spec_from_resolved(info.style)
-                let local_x = pos.x - (info.rect.x + info.padding.left) + info.scroll_x
-                let cidx = r.text.hit_test_x(info.text, spec, r.metrics.scale, local_x)
-                r.ui.set_text_input_cursor_from_click(info.id, cidx)
-                r.needs_redraw = true
-            }
-        }
     }
     r.sync_cursor_from_ui()
     r.sync_text_input_mode()
@@ -711,7 +889,7 @@ pub fn Runtime.present(mut r: Runtime, mut scene: mosaic_render.Scene) needs {
     mosaic_render_wgpu.WgpuSys,
 } {
     r.text.flush_uploads(mut scene)
-    let _ = r.renderer.render_surface(scene, r.metrics.logical_size(), r.metrics.scale)
+    let _ = r.renderer.render_surface(scene, r.viewport_size(), r.effective_scale())
     r.clock.frame_count = r.clock.frame_count + 1
     r.needs_redraw = false
     let _ = r.ui.take_dirty()

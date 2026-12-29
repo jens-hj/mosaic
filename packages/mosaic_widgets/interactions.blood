@@ -1,0 +1,712 @@
+/// Composable pointer interactions (`draggable`, `resizable`, `reorderable`), clip-escaping overlay
+/// promotion, modal focus trapping, focus-visible styling, multi-click counting, and event bubbling.
+namespace mosaic_widgets
+
+pub const RESIZE_EDGE_LEFT: u8 = 1
+pub const RESIZE_EDGE_RIGHT: u8 = 2
+pub const RESIZE_EDGE_TOP: u8 = 4
+pub const RESIZE_EDGE_BOTTOM: u8 = 8
+pub const RESIZE_EDGE_ALL: u8 = 15
+
+/// Pointer travel in logical pixels before a press becomes a drag.
+priv const DRAG_THRESHOLD: f32 = 4.0
+/// Longest gap in seconds between presses of one multi-click.
+priv const MULTI_CLICK_SECONDS: f64 = 0.4
+/// Furthest pointer travel in logical pixels between presses of one multi-click.
+priv const MULTI_CLICK_DISTANCE: f32 = 6.0
+
+/// When an element shows its focus indicator.
+@derive(Copy, Eq)
+pub enum FocusStyle {
+    /// Whenever the element has focus.
+    Always
+    /// Only while focus was last moved with the keyboard (`:focus-visible`).
+    Keyboard
+}
+
+/// Presentation while dragging a retained element.
+@derive(Copy, Eq)
+pub enum DragMode {
+    Disabled
+    InPlace
+    Overlay
+}
+
+/// Interaction roles attached to one element.
+@derive(Copy, Eq)
+priv struct NodeInteractions {
+    drag_mode: DragMode = .Disabled
+    resize_mask: u8 = 0
+    resize_px: f32 = 0.0
+    reorder_container: bool = false
+    reorder_horizontal: bool = false
+    reorder_stride: f32 = 0.0
+    reorder_slot: Option<u64> = .None
+    reorder_handle: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum GestureKind {
+    Drag
+    Resize
+    Reorder
+}
+
+/// The one pointer gesture in progress, from press to release.
+@derive(Copy, Eq)
+priv struct Gesture {
+    kind: GestureKind
+    id: ElementId
+    container: ElementId
+    start: mosaic_core.Point
+    /// Past the threshold, so it owns the pointer and suppresses the click.
+    active: bool = false
+    edges: u8 = 0
+    from: u32 = 0
+    to: u32 = 0
+}
+
+priv fn gesture_owns(ui: UiTree, id: ElementId) -> bool {
+    match ui.gesture {
+        .Some(g) => g.id == id,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Overlay promotion
+// ---------------------------------------------------------------------------
+
+/// Promotes an element above the whole tree and outside every ancestor clip. It keeps its place
+/// in the parent's layout. `UiTree.paint` skips it and `UiTree.paint_overlays` draws it.
+pub fn UiTree.set_overlay(mut ui: UiTree, id: ElementId, active: bool) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].overlay == active { return }
+    ui.elements[idx].overlay = active
+    ui.dirty = true
+}
+
+pub fn UiTree.is_overlay(ui: UiTree, id: ElementId) -> bool {
+    ui.alive(id) && is_promoted(ui, id.index.to_u64())
+}
+
+priv fn is_promoted(ui: UiTree, idx: u64) -> bool {
+    ui.elements[idx].overlay || ui.elements[idx].lifted
+}
+
+/// Collects promoted descendants of `id` in tree order. With `for_hit`, skips subtrees that
+/// ignore the pointer.
+priv fn collect_promoted(ui: UiTree, id: ElementId, for_hit: bool, mut out: Vec<ElementId>) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if !ui.elements[idx].visible { return }
+    if for_hit && (ui.elements[idx].disabled || ui.elements[idx].exiting) { return }
+    for c in ui.elements[idx].children {
+        if ui.alive(c) && is_promoted(ui, c.index.to_u64()) {
+            out.push(c)
+        }
+        collect_promoted(ui, c, for_hit, mut out)
+    }
+}
+
+/// Promoted descendants of `root` in paint order (stable by `z_index`).
+priv fn promoted_in_paint_order(ui: UiTree, root: ElementId, for_hit: bool) -> Vec<ElementId> {
+    let any = for i in 0..ui.elements.len() {
+        if ui.elements[i].alive && is_promoted(ui, i) { break true }
+    } else {
+        false
+    }
+    if !any { return [] }
+    let found: Vec<ElementId> = []
+    collect_promoted(ui, root, for_hit, mut found)
+    sort_by_z(ui, mut found)
+    found
+}
+
+/// Stable insertion sort by `z_index` ascending.
+priv fn sort_by_z(ui: UiTree, mut ids: Vec<ElementId>) {
+    let n = ids.len()
+    if n < 2 { return }
+    for i in 1..n {
+        let key = ids[i]
+        let kz = if ui.alive(key) { ui.elements[key.index.to_u64()].z_index } else { 0 }
+        let j = i
+        loop () {
+            if j == 0 { break }
+            let prev = ids[j - 1]
+            let pz = if ui.alive(prev) { ui.elements[prev.index.to_u64()].z_index } else { 0 }
+            if pz <= kz { break }
+            ids[j] = prev
+            j = j - 1
+            continue()
+        }
+        ids[j] = key
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modal focus trap
+// ---------------------------------------------------------------------------
+
+priv fn is_open_modal(ui: UiTree, idx: u64) -> bool {
+    if ui.elements[idx].widget is .Modal { state, scrim: _ } { state.open } else { false }
+}
+
+priv fn collect_open_modals(ui: UiTree, id: ElementId, mut out: Vec<ElementId>) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if !ui.elements[idx].visible || ui.elements[idx].exiting { return }
+    if is_open_modal(ui, idx) { out.push(id) }
+    let ordered = ui.elements[idx].children.clone()
+    sort_by_z(ui, mut ordered)
+    for c in ordered {
+        collect_open_modals(ui, c, mut out)
+    }
+}
+
+/// Topmost visible open modal under `root`. Input and Tab focus stay inside it.
+pub fn UiTree.active_modal(ui: UiTree, root: ElementId) -> Option<ElementId> {
+    let any = for i in 0..ui.elements.len() {
+        if ui.elements[i].alive && is_open_modal(ui, i) { break true }
+    } else {
+        false
+    }
+    if !any { return .None }
+    let open: Vec<ElementId> = []
+    collect_open_modals(ui, root, mut open)
+    let best: Option<ElementId> = .None
+    let best_overlay = false
+    let best_z: i32 = 0
+    for m in open {
+        let midx = m.index.to_u64()
+        let overlay = is_promoted(ui, midx)
+        let z = ui.elements[midx].z_index
+        // Later in paint order wins, except that nothing beats a higher promoted modal.
+        let above = if overlay && best_overlay { z >= best_z } else { overlay || !best_overlay }
+        if above {
+            best = .Some(m)
+            best_overlay = overlay
+            best_z = z
+        }
+    }
+    best
+}
+
+/// Remembers and releases focus behind a modal that is about to open.
+priv fn enter_modal(mut ui: UiTree, id: ElementId) {
+    let .Some(f) = ui.focused else { return }
+    if in_subtree(ui, f, id) { return }
+    ui.modal_return_focus = .Some(f)
+    ui.set_focused(.None)
+}
+
+/// Returns focus to where it was before modal `id` opened, unless it has already moved elsewhere.
+priv fn leave_modal(mut ui: UiTree, id: ElementId) {
+    let prev = ui.modal_return_focus
+    ui.modal_return_focus = .None
+    if ui.focused is .Some(f) && !in_subtree(ui, f, id) { return }
+    let back: Option<ElementId> = if prev is .Some(p) && ui.alive(p) { .Some(p) } else { .None }
+    ui.set_focused(back)
+}
+
+// ---------------------------------------------------------------------------
+// Focus visibility and multi-click
+// ---------------------------------------------------------------------------
+
+/// Chooses when `id` shows its focus indicator (default `FocusStyle.Keyboard`).
+/// Text inputs and code editors always show theirs.
+pub fn UiTree.set_focus_style(mut ui: UiTree, id: ElementId, style: FocusStyle) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].focus_style = style
+    ui.dirty = true
+}
+
+priv fn takes_text(ui: UiTree, id: ElementId) -> bool {
+    if !ui.alive(id) { return false }
+    match ui.elements[id.index.to_u64()].widget {
+        .TextInput { .. } => true,
+        .CodeEditor { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether `id` is focused and should show it.
+pub fn UiTree.focus_visible(ui: UiTree, id: ElementId) -> bool {
+    if !ui.alive(id) || !ui.is_focused(id) { return false }
+    ui.focus_via_keyboard
+        || ui.elements[id.index.to_u64()].focus_style == .Always
+        || takes_text(ui, id)
+}
+
+/// Number of consecutive primary presses ending with the latest one (`1`, `2`, or `3`; `0` before any).
+pub fn UiTree.last_press_count(ui: UiTree) -> u32 {
+    ui.press_count
+}
+
+/// Supplies a monotonic wall clock in seconds for multi-click timing. Call it before dispatching
+/// each pointer press. Without it, time advances only through `UiTree.tick`, which undercounts idle time.
+pub fn UiTree.set_input_time(mut ui: UiTree, now_seconds: f64) {
+    ui.input_clock = now_seconds
+    ui.input_clock_external = true
+}
+
+priv fn count_press(mut ui: UiTree, pos: mosaic_core.Point) {
+    let quick = ui.input_clock - ui.last_press_time <= MULTI_CLICK_SECONDS
+    let near = pos.distance_to(ui.last_press_pos) <= MULTI_CLICK_DISTANCE
+    let chained = ui.press_count > 0 && ui.press_count < 3 && quick && near
+    ui.press_count = if chained { ui.press_count + 1 } else { 1 }
+    ui.last_press_time = ui.input_clock
+    ui.last_press_pos = pos
+}
+
+// ---------------------------------------------------------------------------
+// Event bubbling
+// ---------------------------------------------------------------------------
+
+/// Builds the bubbling context for an event that hit `target`.
+pub fn UiTree.event_ctx(ui: UiTree, target: ElementId, pos: mosaic_core.Point, button: u32) -> EventCtx {
+    let rect = ui.layout_rect(target)
+    EventCtx {
+        target,
+        current: target,
+        position: pos,
+        local_position: mosaic_core.Point.new(pos.x - rect.x, pos.y - rect.y),
+        button,
+        press_count: ui.press_count,
+    }
+}
+
+/// Calls `visit` for the target and then each ancestor, with `current` and `local_position`
+/// updated, until a handler calls `EventCtx.stop_propagation`.
+pub fn UiTree.bubble_event(ui: UiTree, mut ctx: EventCtx, visit: (mut EventCtx) -> ()) {
+    for anc in ui.ancestors(ctx.target) {
+        let rect = ui.layout_rect(anc)
+        ctx.current = anc
+        ctx.local_position = mosaic_core.Point.new(ctx.position.x - rect.x, ctx.position.y - rect.y)
+        visit(mut ctx)
+        if ctx.propagation_stopped { break }
+    }
+}
+
+/// Applies what handlers requested while bubbling: a claimed pointer captures `ctx.current`, and
+/// a suppressed click drops the `Click` of the press in progress.
+pub fn UiTree.apply_event_ctx(mut ui: UiTree, ctx: EventCtx) {
+    if ctx.claimed_pointer && ui.alive(ctx.current) {
+        change_captured(mut ui, .Some(ctx.current))
+    }
+    if ctx.suppressed_click {
+        ui.suppress_click = true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interaction setup
+// ---------------------------------------------------------------------------
+
+/// Makes `id` emit `DragStart`, `DragMove`, and `DragEnd` once a primary press travels 4px.
+/// With `.Overlay`, it is promoted above the tree until the drag ends and its transitions
+/// settle. The application decides where the element goes.
+pub fn UiTree.set_draggable(mut ui: UiTree, id: ElementId, mode: DragMode) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    ui.elements[idx].interactions.drag_mode = mode
+    if mode != .Disabled { ui.elements[idx].hit_testable = true }
+}
+
+/// Makes the edges in `edge_mask` (`RESIZE_EDGE_*`) resizable within `edge_px` of the border.
+/// A zero mask turns resizing off.
+pub fn UiTree.set_resizable(mut ui: UiTree, id: ElementId, edge_mask: u8, edge_px: f32) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    ui.elements[idx].interactions.resize_mask = edge_mask & RESIZE_EDGE_ALL
+    ui.elements[idx].interactions.resize_px = std.f32.max(edge_px, 0.0)
+    if edge_mask != 0 { ui.elements[idx].hit_testable = true }
+}
+
+/// Lets items below `container_id` be reordered by dragging. `stride` is the item extent plus gap.
+pub fn UiTree.set_reorder_container(mut ui: UiTree, container_id: ElementId, stride: f32, horizontal: bool) {
+    if !ui.alive(container_id) { return }
+    let idx = container_id.index.to_u64()
+    ui.elements[idx].interactions.reorder_container = true
+    ui.elements[idx].interactions.reorder_stride = std.f32.max(stride, 1.0)
+    ui.elements[idx].interactions.reorder_horizontal = horizontal
+}
+
+/// Marks an element as the reorderable item occupying `slot_idx`.
+pub fn UiTree.set_reorder_item(mut ui: UiTree, item_id: ElementId, slot_idx: u64) {
+    if !ui.alive(item_id) { return }
+    let idx = item_id.index.to_u64()
+    ui.elements[idx].interactions.reorder_slot = .Some(slot_idx)
+    ui.elements[idx].hit_testable = true
+}
+
+/// Marks an element inside a reorder item as its handle. An item with a handle can only be
+/// picked up by the handle.
+pub fn UiTree.set_reorder_handle(mut ui: UiTree, id: ElementId, enabled: bool) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    ui.elements[idx].interactions.reorder_handle = enabled
+    if enabled { ui.elements[idx].hit_testable = true }
+}
+
+// ---------------------------------------------------------------------------
+// Resize edges
+// ---------------------------------------------------------------------------
+
+priv fn edges_at(rect: mosaic_core.Rect, mask: u8, band: f32, p: mosaic_core.Point) -> u8 {
+    if !rect.contains(p) { return 0 }
+    let edges: u8 = 0
+    let near_left = p.x - rect.x <= band
+    let near_right = rect.max_x() - p.x <= band
+    let near_top = p.y - rect.y <= band
+    let near_bottom = rect.max_y() - p.y <= band
+    if near_left && (mask & RESIZE_EDGE_LEFT) != 0 {
+        edges = edges | RESIZE_EDGE_LEFT
+    } else if near_right && (mask & RESIZE_EDGE_RIGHT) != 0 {
+        edges = edges | RESIZE_EDGE_RIGHT
+    }
+    if near_top && (mask & RESIZE_EDGE_TOP) != 0 {
+        edges = edges | RESIZE_EDGE_TOP
+    } else if near_bottom && (mask & RESIZE_EDGE_BOTTOM) != 0 {
+        edges = edges | RESIZE_EDGE_BOTTOM
+    }
+    edges
+}
+
+/// Innermost resizable ancestor of `hit` whose edge band contains `p`.
+priv fn resize_target(ui: UiTree, hit: ElementId, p: mosaic_core.Point) -> Option<(ElementId, u8)> {
+    for a in ui.ancestors(hit) {
+        let idx = a.index.to_u64()
+        let mask = ui.elements[idx].interactions.resize_mask
+        if mask == 0 || ui.elements[idx].disabled { continue }
+        let edges = edges_at(ui.layout_rect(a), mask, ui.elements[idx].interactions.resize_px, p)
+        if edges != 0 { return .Some((a, edges)) }
+    }
+    .None
+}
+
+/// Edges being resized, or those under the pointer (`0` when none). Combine with `RESIZE_EDGE_*`
+/// to choose a diagonal platform cursor.
+pub fn UiTree.active_resize_edges(ui: UiTree) -> u8 {
+    if ui.gesture is .Some(g) {
+        return if g.kind == .Resize { g.edges } else { 0 }
+    }
+    if ui.captured is .Some(_) { return 0 }
+    let .Some(h) = ui.hovered else { return 0 }
+    if resize_target(ui, h, ui.pointer) is .Some((_, edges)) {
+        return edges
+    }
+    0
+}
+
+/// Cursor demanded by the gesture in progress or the resize edge under the pointer.
+priv fn interaction_cursor(ui: UiTree) -> Option<ElementCursor> {
+    if ui.gesture is .Some(g) && g.active && g.kind != .Resize {
+        return .Some(.Grabbing)
+    }
+    let edges = ui.active_resize_edges()
+    if edges == 0 { return .None }
+    // Runtime resolves diagonal cursors using the full edge mask.
+    if (edges & (RESIZE_EDGE_LEFT | RESIZE_EDGE_RIGHT)) != 0 { .Some(.ResizeH) } else { .Some(.ResizeV) }
+}
+
+// ---------------------------------------------------------------------------
+// Gesture lifecycle
+// ---------------------------------------------------------------------------
+
+/// Whether the pressed widget runs its own drag, which outranks interactions on its ancestors.
+priv fn widget_owns_drag(ui: UiTree, id: ElementId) -> bool {
+    match ui.elements[id.index.to_u64()].widget {
+        .Slider { .. } => true,
+        .TextInput { .. } => true,
+        .CodeEditor { .. } => true,
+        .SplitPane { .. } => true,
+        .ReorderList { .. } => true,
+        // Pressing the scrim dismisses the modal.
+        .Modal { .. } => true,
+        .ScrollView { state, .. } => state.dragging_thumb,
+        _ => false,
+    }
+}
+
+/// Pan the pressed scroll view in layout pixels. Explicit drags and scrollbar thumbs
+/// retain priority. A pan captures the view so releasing over a child cannot click it.
+pub fn UiTree.drag_scroll_touch(mut ui: UiTree, start: mosaic_core.Point, pos: mosaic_core.Point) -> Option<UiEvent> {
+    let .Some(hit) = ui.captured else { return .None }
+    if !ui.alive(hit) || ui.gesture is .Some(_) || widget_owns_drag(ui, hit) { return .None }
+    let delta = if ui.suppress_click { pos.sub(ui.pointer) } else { pos.sub(start) }
+    if !ui.suppress_click && delta.length() < DRAG_THRESHOLD { return .None }
+    for id in ui.ancestors(hit) {
+        let idx = id.index.to_u64()
+        if ui.elements[idx].widget is .ScrollView { state, .. } {
+            let rect = ui.layout_rect(id)
+            let size = ui.layout.content_size(ui.elements[idx].layout_node)
+            let horizontal = state.horizontal
+            let extent = if horizontal { size.width - rect.width } else { size.height - rect.height }
+            let travel = if horizontal { delta.x } else { delta.y }
+            if extent <= 0.0 { continue }
+            if !ui.suppress_click && std.f32.abs(travel) < std.f32.abs(if horizontal { delta.y } else { delta.x }) {
+                continue
+            }
+            let offset = if horizontal { state.offset_x } else { state.offset_y }
+            let next = std.f32.clamp(offset - travel, 0.0, extent)
+            if horizontal {
+                ui.set_scroll_offset(id, next, state.offset_y)
+            } else {
+                ui.set_scroll_offset(id, state.offset_x, next)
+            }
+            change_captured(mut ui, .Some(id))
+            ui.suppress_click = true
+            ui.pointer = pos
+            return .Some(.Scrolled { id, offset_y: next })
+        }
+    }
+    .None
+}
+
+priv fn has_handle_below(ui: UiTree, id: ElementId) -> bool {
+    for c in ui.elements[id.index.to_u64()].children {
+        if !ui.alive(c) { continue }
+        if ui.elements[c.index.to_u64()].interactions.reorder_handle || has_handle_below(ui, c) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn reorder_container_of(ui: UiTree, item: ElementId) -> Option<ElementId> {
+    for a in ui.ancestors(item) {
+        if a != item && ui.elements[a.index.to_u64()].interactions.reorder_container { return .Some(a) }
+    }
+    .None
+}
+
+priv fn slot_of(ui: UiTree, id: ElementId) -> u64 {
+    ui.elements[id.index.to_u64()].interactions.reorder_slot ?? 0
+}
+
+/// Reorder items sharing `item`'s parent, sorted by slot.
+priv fn reorder_siblings(ui: UiTree, item: ElementId) -> Vec<ElementId> {
+    let out: Vec<ElementId> = []
+    let .Some(parent) = ui.elements[item.index.to_u64()].parent else { return [item] }
+    for c in ui.elements[parent.index.to_u64()].children {
+        if !ui.alive(c) || ui.elements[c.index.to_u64()].exiting { continue }
+        if ui.elements[c.index.to_u64()].interactions.reorder_slot is .Some(_) { out.push(c) }
+    }
+    for i in 0..out.len() {
+        let key = out[i]
+        let slot = slot_of(ui, key)
+        let j = i
+        loop () {
+            if j == 0 { break }
+            let prev = out[j - 1]
+            if slot_of(ui, prev) <= slot { break }
+            out[j] = prev
+            j = j - 1
+            continue()
+        }
+        out[j] = key
+    }
+    out
+}
+
+/// Arms the innermost interaction under a primary press on `hit`.
+priv fn begin_gesture(mut ui: UiTree, hit: ElementId, pos: mosaic_core.Point, mut events: Vec<UiEvent>) {
+    ui.gesture = .None
+    if widget_owns_drag(ui, hit) { return }
+    if resize_target(ui, hit, pos) is .Some((id, edges)) {
+        ui.gesture = .Some(Gesture { kind: .Resize, id, container: id, start: pos, active: true, edges })
+        change_captured(mut ui, .Some(id))
+        ui.dirty = true
+        events.push(.ResizeStart { id, edge_mask: edges, delta: mosaic_core.VEC2_ZERO })
+        return
+    }
+    let on_handle = false
+    for a in ui.ancestors(hit) {
+        let idx = a.index.to_u64()
+        if ui.elements[idx].disabled { return }
+        if ui.elements[idx].interactions.reorder_slot is .Some(_) && (on_handle || !has_handle_below(ui, a)) {
+            if reorder_container_of(ui, a) is .Some(container) {
+                let items = reorder_siblings(ui, a)
+                let rank: u32 = for i in 0..items.len() {
+                    if items[i] == a { break i.to_u32() }
+                } else {
+                    0
+                }
+                ui.gesture = .Some(Gesture { kind: .Reorder, id: a, container, start: pos, from: rank, to: rank })
+                return
+            }
+        }
+        if ui.elements[idx].interactions.drag_mode != .Disabled {
+            ui.gesture = .Some(Gesture { kind: .Drag, id: a, container: a, start: pos })
+            return
+        }
+        if ui.elements[idx].interactions.reorder_handle { on_handle = true }
+    }
+}
+
+/// Feeds a pointer move to the gesture. Returns `true` when the gesture owns the pointer.
+priv fn move_gesture(mut ui: UiTree, pos: mosaic_core.Point, mut events: Vec<UiEvent>) -> bool {
+    let .Some(armed) = ui.gesture else { return false }
+    let g = armed
+    if !ui.alive(g.id) {
+        ui.gesture = .None
+        return false
+    }
+    let delta = pos.sub(g.start)
+    if !g.active {
+        if delta.length() < DRAG_THRESHOLD { return false }
+        g.active = true
+        ui.gesture = .Some(g)
+        let idx = g.id.index.to_u64()
+        change_captured(mut ui, .Some(g.id))
+        if g.kind == .Reorder || ui.elements[idx].interactions.drag_mode == .Overlay {
+            ui.elements[idx].lifted = true
+            ui.elements[idx].animating = true
+        }
+        if g.kind == .Drag {
+            events.push(.DragStart { id: g.id, pos: g.start })
+        }
+    }
+    ui.pointer = pos
+    ui.dirty = true
+    match g.kind {
+        .Drag => events.push(.DragMove { id: g.id, pos, delta }),
+        .Resize => events.push(.ResizeMove { id: g.id, edge_mask: g.edges, delta }),
+        .Reorder => move_reorder(mut ui, g, delta),
+    }
+    true
+}
+
+priv fn drag_lane_set(mut ui: UiTree, id: ElementId, horizontal: bool, lane: mosaic_core.AnimatedF32) {
+    let idx = id.index.to_u64()
+    if horizontal {
+        ui.elements[idx].anim.anim_drag_x = lane
+    } else {
+        ui.elements[idx].anim.anim_drag_y = lane
+    }
+    apply_translate(mut ui, id)
+    refresh_animating(mut ui, id)
+}
+
+priv fn drag_lane_of(ui: UiTree, id: ElementId, horizontal: bool) -> mosaic_core.AnimatedF32 {
+    let idx = id.index.to_u64()
+    if horizontal { ui.elements[idx].anim.anim_drag_x } else { ui.elements[idx].anim.anim_drag_y }
+}
+
+/// Whole slots an item at `rank` moves while the item from `from` hovers over `to`.
+priv fn slot_shift(rank: u32, from: u32, to: u32) -> f32 {
+    if rank == from {
+        to.to_f32() - from.to_f32()
+    } else if rank > from && rank <= to {
+        -1.0
+    } else if rank < from && rank >= to {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+priv fn move_reorder(mut ui: UiTree, g: Gesture, delta: mosaic_core.Vec2) {
+    if !ui.alive(g.container) { return }
+    let cidx = g.container.index.to_u64()
+    let stride = ui.elements[cidx].interactions.reorder_stride
+    let horizontal = ui.elements[cidx].interactions.reorder_horizontal
+    let offset = if horizontal { delta.x } else { delta.y }
+    let items = reorder_siblings(ui, g.id)
+    let last = std.num.max(items.len(), 1).to_f32() - 1.0
+    let to = std.f32.clamp(std.f32.round(g.from.to_f32() + offset / stride), 0.0, last).to_u32()
+    drag_lane_set(mut ui, g.id, horizontal, mosaic_core.AnimatedF32.at(offset))
+    if to == g.to { return }
+    let next = g
+    next.to = to
+    ui.gesture = .Some(next)
+    for i in 0..items.len() {
+        if items[i] == g.id { continue }
+        let lane = drag_lane_of(ui, items[i], horizontal)
+        let target = slot_shift(i.to_u32(), g.from, to) * stride
+        retarget_f32(mut lane, target, .Some(.Spring(mosaic_core.Spring.snappy())))
+        drag_lane_set(mut ui, items[i], horizontal, lane)
+    }
+}
+
+/// Ends the gesture on release. Returns `true` when it owned the pointer, which suppresses the click.
+priv fn end_gesture(mut ui: UiTree, pos: mosaic_core.Point, mut events: Vec<UiEvent>) -> bool {
+    let .Some(g) = ui.gesture else { return false }
+    ui.gesture = .None
+    if !g.active || !ui.alive(g.id) { return false }
+    let delta = pos.sub(g.start)
+    ui.pointer = pos
+    change_captured(mut ui, .None)
+    // Keep a lifted element ticking until its settling animation has finished.
+    refresh_animating(mut ui, g.id)
+    ui.dirty = true
+    match g.kind {
+        .Drag => events.push(.DragEnd { id: g.id, pos, delta }),
+        .Resize => events.push(.ResizeEnd { id: g.id, edge_mask: g.edges, delta }),
+        .Reorder => drop_reorder(mut ui, g, mut events),
+    }
+    true
+}
+
+/// Commits a reorder: moves the item in the child list, renumbers slots, and turns each item's
+/// displacement into the residual offset from its new resting place, which then springs to zero.
+priv fn drop_reorder(mut ui: UiTree, g: Gesture, mut events: Vec<UiEvent>) {
+    let items = reorder_siblings(ui, g.id)
+    let n = items.len()
+    let from = g.from.to_u64()
+    let to = g.to.to_u64()
+    let stride: f32 = 0.0
+    let horizontal = false
+    if ui.alive(g.container) {
+        stride = ui.elements[g.container.index.to_u64()].interactions.reorder_stride
+        horizontal = ui.elements[g.container.index.to_u64()].interactions.reorder_horizontal
+    }
+    let moved = from != to && from < n && to < n
+    for i in 0..n {
+        let lane = drag_lane_of(ui, items[i], horizontal)
+        let shift = if moved { slot_shift(i.to_u32(), g.from, g.to) * stride } else { 0.0 }
+        let residual = mosaic_core.AnimatedF32.at(lane.current - shift)
+        residual.velocity = lane.velocity
+        retarget_f32(mut residual, 0.0, .Some(.Spring(mosaic_core.Spring.snappy())))
+        drag_lane_set(mut ui, items[i], horizontal, residual)
+    }
+    if !moved { return }
+
+    let slots: Vec<u64> = Vec.with_capacity(n)
+    for it in items {
+        slots.push(slot_of(ui, it))
+    }
+    let next: Vec<ElementId> = Vec.with_capacity(n)
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for k in 0..n {
+        let src = if k == to {
+            from
+        } else if k >= from && k < to {
+            k + 1
+        } else if k <= from && k > to {
+            k - 1
+        } else {
+            k
+        }
+        next.push(items[src])
+        order.push(slots[src])
+    }
+    for k in 0..n {
+        ui.elements[next[k].index.to_u64()].interactions.reorder_slot = .Some(slots[k])
+    }
+    // Items trade places among themselves; spacers and headers keep theirs.
+    if ui.elements[g.id.index.to_u64()].parent is .Some(parent) {
+        let kids = ui.elements[parent.index.to_u64()].children.clone()
+        let k: u64 = 0
+        for i in 0..kids.len() {
+            if k < n && items.contains(kids[i]) {
+                kids[i] = next[k]
+                k = k + 1
+            }
+        }
+        ui.set_children(parent, move kids)
+    }
+    events.push(.Reordered { id: g.container, order: move order })
+}

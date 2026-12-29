@@ -1,0 +1,242 @@
+namespace mosaic_widgets
+
+priv fn press(mut ui: UiTree, root: ElementId, x: f32, y: f32) -> Vec<UiEvent> {
+    let input: UiInput = .PointerDown { pos: mosaic_core.Point.new(x, y), button: 1 }
+    let (_, events) = ui.dispatch_input(root, input, mosaic_core.Size.new(400.0, 300.0))
+    events
+}
+
+priv fn drag_to(mut ui: UiTree, root: ElementId, x: f32, y: f32) -> Vec<UiEvent> {
+    let input: UiInput = .PointerMove(mosaic_core.Point.new(x, y))
+    let (_, events) = ui.dispatch_input(root, input, mosaic_core.Size.new(400.0, 300.0))
+    events
+}
+
+priv fn release(mut ui: UiTree, root: ElementId, x: f32, y: f32) -> Vec<UiEvent> {
+    let input: UiInput = .PointerUp { pos: mosaic_core.Point.new(x, y), button: 1 }
+    let (_, events) = ui.dispatch_input(root, input, mosaic_core.Size.new(400.0, 300.0))
+    events
+}
+
+test "overlays escape ancestor clips for painting and hit-testing" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let clip = ui.add_element(mosaic_layout.Style.fixed(50.0, 50.0), Visual { clip_children: true }, INTERACTION_NONE)
+    let style = mosaic_layout.Style.fixed(40.0, 40.0)
+    style.translate = mosaic_core.Vec2.new(100.0, 0.0)
+    let item = ui.button(move style, Visual.card(.Solid(mosaic_core.COLOR_WHITE), 0.0))
+    ui.set_children(clip, [item])
+    ui.set_children(root, [clip])
+    let vp = mosaic_core.Size.new(400.0, 300.0)
+    ui.compute_layout(root, vp)
+    let p = ui.layout_rect(item).center()
+    assert ui.hit_test(root, p) is .None
+
+    ui.set_overlay(item, true)
+    assert ui.is_overlay(item)
+    assert ui.hit_test(root, p) == .Some(item)
+    let base = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    ui.paint(root, mut base)
+    let before = base.commands.len()
+    ui.paint_overlays(root, vp, mut base)
+    assert base.commands.len() == before + 1
+}
+
+test "drag starts after the threshold, reports total offset, and suppresses the click" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let card = ui.button(mosaic_layout.Style.fixed(100.0, 60.0), Visual.none())
+    ui.set_draggable(card, .Overlay)
+    ui.set_children(root, [card])
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+    let c = ui.layout_rect(card).center()
+
+    let _ = press(mut ui, root, c.x, c.y)
+    assert drag_to(mut ui, root, c.x + 2.0, c.y).is_empty()
+    let moved = drag_to(mut ui, root, c.x + 10.0, c.y)
+    assert moved.len() == 2
+    assert moved[0] == .DragStart { id: card, pos: c }
+    assert moved[1] == .DragMove { id: card, pos: mosaic_core.Point.new(c.x + 10.0, c.y), delta: mosaic_core.Vec2.new(10.0, 0.0) }
+    assert ui.is_overlay(card) && ui.active_cursor() == .Grabbing
+    let ended = release(mut ui, root, c.x + 10.0, c.y)
+    assert ended.len() == 1 && ended[0] is .DragEnd { .. }
+    let _ = ui.tick(0.016)
+    assert !ui.is_overlay(card)
+
+    // A press without travel is still a click.
+    let _ = press(mut ui, root, c.x, c.y)
+    assert release(mut ui, root, c.x, c.y) == [.Click(card)]
+}
+
+test "resizable edges set the cursor and report the dragged corner" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let card = ui.button(mosaic_layout.Style.fixed(100.0, 60.0), Visual.none())
+    ui.set_resizable(card, RESIZE_EDGE_ALL, 6.0)
+    ui.set_children(root, [card])
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+    let r = ui.layout_rect(card)
+
+    let _ = drag_to(mut ui, root, r.center().x, r.max_y() - 2.0)
+    assert ui.active_cursor() == .ResizeV
+    let _ = drag_to(mut ui, root, r.max_x() - 2.0, r.max_y() - 2.0)
+    let corner = RESIZE_EDGE_RIGHT | RESIZE_EDGE_BOTTOM
+    assert ui.active_resize_edges() == corner && ui.active_cursor() == .ResizeH
+
+    let down = press(mut ui, root, r.max_x() - 2.0, r.max_y() - 2.0)
+    assert down[0] == .ResizeStart { id: card, edge_mask: corner, delta: mosaic_core.VEC2_ZERO }
+    let moved = drag_to(mut ui, root, r.max_x() + 18.0, r.max_y() + 8.0)
+    assert moved[0] == .ResizeMove { id: card, edge_mask: corner, delta: mosaic_core.Vec2.new(20.0, 10.0) }
+    let up = release(mut ui, root, r.max_x() + 18.0, r.max_y() + 8.0)
+    assert up.len() == 1 && up[0] is .ResizeEnd { .. }
+}
+
+test "reordering displaces siblings and settles without a jump" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style { direction: .Col, width: .Px(200.0), height: .Px(300.0), gap: 10.0 })
+    let items: Vec<ElementId> = []
+    for i in 0u64..3 {
+        let row = ui.button(mosaic_layout.Style.fixed(200.0, 40.0), Visual.none())
+        ui.set_reorder_item(row, i)
+        items.push(row)
+    }
+    ui.set_reorder_container(root, 50.0, false)
+    ui.set_children(root, items.clone())
+    let vp = mosaic_core.Size.new(400.0, 300.0)
+    ui.compute_layout(root, vp)
+
+    let _ = press(mut ui, root, 100.0, 20.0)
+    let _ = drag_to(mut ui, root, 100.0, 125.0)
+    assert ui.is_overlay(items[0])
+    for _ in 0..120 { let _ = ui.tick(0.016) }
+    assert std.f32.abs(ui.layout_rect(items[1]).y - 0.0) < 0.1
+    assert std.f32.abs(ui.layout_rect(items[0]).y - 105.0) < 0.1
+
+    let events = release(mut ui, root, 100.0, 125.0)
+    assert events == [.Reordered { id: root, order: [1, 2, 0] }]
+    ui.compute_layout(root, vp)
+    // Still under the pointer on the frame of the drop, then springs into its slot.
+    assert std.f32.abs(ui.layout_rect(items[0]).y - 105.0) < 0.1
+    for _ in 0..120 { let _ = ui.tick(0.016) }
+    assert std.f32.abs(ui.layout_rect(items[0]).y - 100.0) < 0.1
+    assert !ui.is_overlay(items[0])
+}
+
+test "a reorder handle is the only place to pick its item up" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style { direction: .Col, width: .Px(200.0), height: .Px(300.0) })
+    ui.set_reorder_container(root, 40.0, false)
+    let row = ui.button(mosaic_layout.Style { direction: .Row, width: .Px(200.0), height: .Px(40.0) }, Visual.none())
+    let grip = ui.container(mosaic_layout.Style.fixed(20.0, 40.0))
+    ui.set_reorder_item(row, 0)
+    ui.set_reorder_handle(grip, true)
+    ui.set_children(row, [grip])
+    ui.set_children(root, [row])
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+
+    let _ = press(mut ui, root, 150.0, 20.0)
+    let _ = drag_to(mut ui, root, 150.0, 35.0)
+    assert !ui.is_overlay(row)
+    let _ = release(mut ui, root, 150.0, 35.0)
+    let _ = press(mut ui, root, 10.0, 20.0)
+    let _ = drag_to(mut ui, root, 10.0, 35.0)
+    assert ui.is_overlay(row)
+}
+
+test "an open modal traps pointer and Tab focus, then returns focus" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let behind = ui.button(mosaic_layout.Style.fixed(100.0, 40.0), Visual.none())
+    let modal = ui.mount_modal(mosaic_core.COLOR_BLACK, mosaic_layout.Style.stack())
+    let ok = ui.button(mosaic_layout.Style.fixed(60.0, 30.0), Visual.none())
+    let cancel = ui.button(mosaic_layout.Style.fixed(60.0, 30.0), Visual.none())
+    ui.set_children(modal, [ok, cancel])
+    // The modal sits first in paint order, so only the trap keeps `behind` from being hit.
+    ui.set_children(root, [modal, behind])
+    let vp = mosaic_core.Size.new(400.0, 300.0)
+    ui.compute_layout(root, vp)
+    ui.set_focused(.Some(behind))
+
+    ui.modal_set_open(modal, true)
+    ui.compute_layout(root, vp)
+    assert ui.active_modal(root) == .Some(modal)
+    assert ui.focused_element() is .None
+    assert ui.hit_test(root, mosaic_core.Point.new(90.0, 35.0)) == .Some(modal)
+    for _ in 0..4 {
+        let _ = ui.dispatch_tab(root, false)
+        assert ui.focused_element() == .Some(ok) || ui.focused_element() == .Some(cancel)
+    }
+    ui.modal_set_open(modal, false)
+    assert ui.focused_element() == .Some(behind)
+    assert ui.active_modal(root) is .None
+}
+
+test "focus indicators follow the keyboard unless styled otherwise" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let btn = ui.button(mosaic_layout.Style.fixed(100.0, 40.0), Visual.none())
+    ui.set_children(root, [btn])
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+    let c = ui.layout_rect(btn).center()
+    let _ = press(mut ui, root, c.x, c.y)
+    assert ui.is_focused(btn) && !ui.focus_visible(btn)
+    ui.set_focus_style(btn, .Always)
+    assert ui.focus_visible(btn)
+    ui.set_focus_style(btn, .Keyboard)
+    let _ = ui.dispatch_tab(root, false)
+    assert ui.focus_via_keyboard && ui.focus_visible(btn)
+}
+
+test "multi-click counting, secondary click, and event bubbling" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let outer = ui.button(mosaic_layout.Style.fixed(100.0, 40.0), Visual.none())
+    let inner = ui.button(mosaic_layout.Style.fixed(100.0, 40.0), Visual.none())
+    ui.set_children(outer, [inner])
+    ui.set_children(root, [outer])
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+    let c = ui.layout_rect(inner).center()
+
+    for want in 1u64..4 {
+        ui.set_input_time(want.to_f64() * 0.2)
+        let _ = press(mut ui, root, c.x, c.y)
+        let _ = release(mut ui, root, c.x, c.y)
+        assert ui.last_press_count() == want.to_u32()
+    }
+    ui.set_input_time(5.0)
+    let _ = press(mut ui, root, c.x, c.y)
+    assert ui.last_press_count() == 1
+
+    let ctx = ui.event_ctx(inner, c, 1)
+    ui.bubble_event(mut ctx) { step =>
+        if step.current == outer {
+            step.suppress_click()
+            step.stop_propagation()
+        }
+    }
+    assert ctx.current == outer && ctx.press_count == 1
+    ui.apply_event_ctx(ctx)
+    assert release(mut ui, root, c.x, c.y).is_empty()
+
+    let input: UiInput = .PointerDown { pos: c, button: 3 }
+    let (_, events) = ui.dispatch_input(root, input, mosaic_core.Size.new(400.0, 300.0))
+    assert events == [.SecondaryClick { id: inner, pos: c }]
+}
+
+test "touch pan captures a scroll view, preserves taps, and suppresses clicks after dragging" {
+    let ui = UiTree.new()
+    let sv = ui.mount_scroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(200.0, 100.0))
+    let row = ui.button(mosaic_layout.Style.fixed(200.0, 400.0), Visual.none())
+    ui.set_children(sv, [row])
+    ui.compute_layout(sv, mosaic_core.Size.new(200.0, 100.0))
+    let start = mosaic_core.Point.new(50.0, 80.0)
+    let _ = press(mut ui, sv, start.x, start.y)
+    assert ui.drag_scroll_touch(start, mosaic_core.Point.new(50.0, 78.0)) is .None
+    assert release(mut ui, sv, 50.0, 78.0) == [.Click(row)]
+    let _ = press(mut ui, sv, start.x, start.y)
+    assert ui.drag_scroll_touch(start, mosaic_core.Point.new(50.0, 50.0)) == .Some(.Scrolled { id: sv, offset_y: 30.0 })
+    assert ui.drag_scroll_touch(start, mosaic_core.Point.new(50.0, 30.0)) == .Some(.Scrolled { id: sv, offset_y: 50.0 })
+    assert ui.scroll_offset_y(sv) == 50.0
+    assert release(mut ui, sv, 50.0, 30.0).is_empty()
+    assert ui.captured_element() is .None
+}

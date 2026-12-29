@@ -44,18 +44,6 @@ pub struct ResolvedTextStyle {
     pub letter_spacing: f32 = 0.0
 }
 
-/// Automatic property transition configuration for a retained element.
-@derive(Eq)
-pub struct ElementTransition {
-    pub opacity: Option<mosaic_core.Transition> = .None
-    pub translate: Option<mosaic_core.Transition> = .None
-    pub fill: Option<mosaic_core.Transition> = .None
-}
-
-pub fn ElementTransition.all(t: mosaic_core.Transition) -> ElementTransition {
-    ElementTransition { opacity: .Some(t), translate: .Some(t), fill: .Some(t) }
-}
-
 /// Event dispatch context supporting pointer claim, click suppression, and bubble stop.
 @derive(Copy, Eq)
 pub struct EventCtx {
@@ -67,6 +55,8 @@ pub struct EventCtx {
     pub claimed_pointer: bool = false
     pub suppressed_click: bool = false
     pub propagation_stopped: bool = false
+    /// Consecutive presses ending with this one (`1`, `2`, or `3`).
+    pub press_count: u32 = 0
 }
 
 pub fn EventCtx.claim_pointer(mut ctx: EventCtx) {
@@ -177,11 +167,19 @@ priv struct ElementNode {
     tooltip: Option<str>
     z_index: i32
     transition: ElementTransition
-    anim_opacity: mosaic_core.AnimatedF32
-    anim_tx: mosaic_core.AnimatedF32
-    anim_ty: mosaic_core.AnimatedF32
-    anim_fill: mosaic_core.AnimatedColor
-    has_anim_fill: bool
+    inherited_transition: Option<ElementTransition>
+    anim: ElementAnimState
+    /// Whether `UiTree.tick` must visit this element's lanes.
+    animating: bool
+    /// `UiTree.frame` at creation. Until the first layout, new values snap.
+    born_frame: u64
+    fx: Option<EnterExitFx>
+    exiting: bool
+    overlay: bool
+    /// Temporarily promoted by a drag, until it comes to rest.
+    lifted: bool
+    interactions: NodeInteractions
+    focus_style: FocusStyle
     prev_layout_rect: mosaic_core.Rect
     has_prev_layout_rect: bool
     a11y_role: AccessibilityRole
@@ -201,6 +199,18 @@ pub struct UiTree {
     priv pointer: mosaic_core.Point
     priv resized: Vec<(ElementId, mosaic_core.Rect)>
     priv dirty: bool
+    /// Number of layout passes so far.
+    priv frame: u64
+    priv gesture: Option<Gesture>
+    priv suppress_click: bool
+    /// Whether focus was last moved with the keyboard (`:focus-visible`).
+    pub focus_via_keyboard: bool
+    priv modal_return_focus: Option<ElementId>
+    priv input_clock: f64
+    priv input_clock_external: bool
+    priv press_count: u32
+    priv last_press_time: f64
+    priv last_press_pos: mosaic_core.Point
 }
 
 pub fn UiTree.new() -> UiTree {
@@ -215,6 +225,16 @@ pub fn UiTree.new() -> UiTree {
         pointer: mosaic_core.POINT_ZERO,
         resized: [],
         dirty: true,
+        frame: 0,
+        gesture: .None,
+        suppress_click: false,
+        focus_via_keyboard: false,
+        modal_return_focus: .None,
+        input_clock: 0.0,
+        input_clock_external: false,
+        press_count: 0,
+        last_press_time: 0.0,
+        last_press_pos: mosaic_core.POINT_ZERO,
     }
 }
 
@@ -279,109 +299,66 @@ pub fn UiTree.add_element(
 ) -> ElementId {
     let scope = ui.reactive.create_scope()
     let z = style.z_index
-    let init_tx = style.translate.x
-    let init_ty = style.translate.y
-    let init_op = visual.opacity
-    let (has_af, init_af) = match visual.fill {
-        .Some(.Solid(c)) => (true, mosaic_core.AnimatedColor.at(c)),
-        _ => (false, mosaic_core.AnimatedColor.at(mosaic_core.COLOR_TRANSPARENT)),
-    }
+    let anim = initial_anim_state(style, visual)
     let layout_node = ui.layout.add_node(move style)
     ui.dirty = true
-    let init_cursor: ElementCursor = if interaction.focusable { .Pointer } else { .Default }
-    if ui.free_list.len() > 0 {
-        let idx = ui.free_list.pop() ?? 0
-        let gen = ui.elements[idx.to_u64()].gen
-        ui.elements[idx.to_u64()] = ElementNode {
-            gen,
-            alive: true,
-            scope,
-            layout_node,
-            parent: .None,
-            children: [],
-            visual: move visual,
-            text_style: InheritedTextStyle {},
-            text_content: .None,
-            text_wrap: false,
-            text_align: 0,
-            text_max_lines: 0,
-            text_ellipsis: false,
-            text_decoration: 0,
-            text_dirty: false,
-            last_shape_width: -1.0,
-            last_shape_height: 0.0,
-            last_shape_scale: 0.0,
-            text_run: .None,
-            decoration_rects: [],
-            widget_text_runs: [],
-            widget: .None,
-            key: "",
-            disabled: false,
-            hit_testable: interaction.hit_testable,
-            focusable: interaction.focusable,
-            visible: true,
-            cursor: init_cursor,
-            tooltip: .None,
-            z_index: z,
-            transition: ElementTransition {},
-            anim_opacity: mosaic_core.AnimatedF32.at(init_op),
-            anim_tx: mosaic_core.AnimatedF32.at(init_tx),
-            anim_ty: mosaic_core.AnimatedF32.at(init_ty),
-            anim_fill: init_af,
-            has_anim_fill: has_af,
-            prev_layout_rect: mosaic_core.RECT_ZERO,
-            has_prev_layout_rect: false,
-            a11y_role: if interaction.focusable { .Button } else { .Group },
-            a11y_label: "",
-            a11y_state: AccessibilityState {},
-        }
+    let reused: Option<u32> = if ui.free_list.len() > 0 { .Some(ui.free_list.pop() ?? 0) } else { .None }
+    let gen: u32 = if reused is .Some(r) { ui.elements[r.to_u64()].gen } else { 1 }
+    let node = ElementNode {
+        gen,
+        alive: true,
+        scope,
+        layout_node,
+        parent: .None,
+        children: [],
+        visual: move visual,
+        text_style: InheritedTextStyle {},
+        text_content: .None,
+        text_wrap: false,
+        text_align: 0,
+        text_max_lines: 0,
+        text_ellipsis: false,
+        text_decoration: 0,
+        text_dirty: false,
+        last_shape_width: -1.0,
+        last_shape_height: 0.0,
+        last_shape_scale: 0.0,
+        text_run: .None,
+        decoration_rects: [],
+        widget_text_runs: [],
+        widget: .None,
+        key: "",
+        disabled: false,
+        hit_testable: interaction.hit_testable,
+        focusable: interaction.focusable,
+        visible: true,
+        cursor: if interaction.focusable { .Pointer } else { .Default },
+        tooltip: .None,
+        z_index: z,
+        transition: ElementTransition {},
+        inherited_transition: .None,
+        anim: move anim,
+        animating: false,
+        born_frame: ui.frame,
+        fx: .None,
+        exiting: false,
+        overlay: false,
+        lifted: false,
+        interactions: NodeInteractions {},
+        focus_style: .Keyboard,
+        prev_layout_rect: mosaic_core.RECT_ZERO,
+        has_prev_layout_rect: false,
+        a11y_role: if interaction.focusable { .Button } else { .Group },
+        a11y_label: "",
+        a11y_state: AccessibilityState {},
+    }
+    if reused is .Some(idx) {
+        ui.elements[idx.to_u64()] = move node
         ElementId { index: idx, gen }
     } else {
         let idx = ui.elements.len().to_u32()
-        ui.elements.push(ElementNode {
-            gen: 1,
-            alive: true,
-            scope,
-            layout_node,
-            parent: .None,
-            children: [],
-            visual: move visual,
-            text_style: InheritedTextStyle {},
-            text_content: .None,
-            text_wrap: false,
-            text_align: 0,
-            text_max_lines: 0,
-            text_ellipsis: false,
-            text_decoration: 0,
-            text_dirty: false,
-            last_shape_width: -1.0,
-            last_shape_height: 0.0,
-            last_shape_scale: 0.0,
-            text_run: .None,
-            decoration_rects: [],
-            widget_text_runs: [],
-            widget: .None,
-            key: "",
-            disabled: false,
-            hit_testable: interaction.hit_testable,
-            focusable: interaction.focusable,
-            visible: true,
-            cursor: init_cursor,
-            tooltip: .None,
-            z_index: z,
-            transition: ElementTransition {},
-            anim_opacity: mosaic_core.AnimatedF32.at(init_op),
-            anim_tx: mosaic_core.AnimatedF32.at(init_tx),
-            anim_ty: mosaic_core.AnimatedF32.at(init_ty),
-            anim_fill: init_af,
-            has_anim_fill: has_af,
-            prev_layout_rect: mosaic_core.RECT_ZERO,
-            has_prev_layout_rect: false,
-            a11y_role: if interaction.focusable { .Button } else { .Group },
-            a11y_label: "",
-            a11y_state: AccessibilityState {},
-        })
-        ElementId { index: idx, gen: 1 }
+        ui.elements.push(move node)
+        ElementId { index: idx, gen }
     }
 }
 
@@ -449,6 +426,8 @@ priv fn UiTree.dispose_subtree(mut ui: UiTree, id: ElementId) {
     if ui.hovered is .Some(h) && h == id { ui.hovered = .None }
     if ui.captured is .Some(c) && c == id { ui.captured = .None }
     if ui.focused is .Some(f) && f == id { ui.focused = .None }
+    if ui.modal_return_focus is .Some(r) && r == id { ui.modal_return_focus = .None }
+    if ui.gesture is .Some(g) && g.id == id { ui.gesture = .None }
     ui.reactive.dispose_scope(ui.elements[idx].scope)
     ui.layout.remove_node(ui.elements[idx].layout_node)
     ui.elements[idx].alive = false
@@ -461,6 +440,10 @@ priv fn UiTree.dispose_subtree(mut ui: UiTree, id: ElementId) {
     ui.elements[idx].widget = .None
     ui.elements[idx].key = ""
     ui.elements[idx].disabled = false
+    ui.elements[idx].animating = false
+    ui.elements[idx].exiting = false
+    ui.elements[idx].overlay = false
+    ui.elements[idx].lifted = false
     ui.free_list.push(id.index)
 }
 
@@ -471,24 +454,27 @@ pub fn UiTree.scope_of(ui: UiTree, id: ElementId) -> Option<mosaic_core.ScopeId>
     .Some(ui.elements[id.index.to_u64()].scope)
 }
 
+/// Replaces the child list. Children left out stay alive but detached, except those playing an
+/// exit effect, which stay in place until it finishes.
 pub fn UiTree.set_children(mut ui: UiTree, parent: ElementId, move children: Vec<ElementId>) {
     if !ui.alive(parent) {
         return
     }
     let pidx = parent.index.to_u64()
+    let merged = keep_exiting_children(ui, ui.elements[pidx].children, children)
     for old_c in ui.elements[pidx].children {
         if ui.alive(old_c) {
             ui.elements[old_c.index.to_u64()].parent = .None
         }
     }
-    let layout_children: Vec<mosaic_layout.LayoutNodeId> = Vec.with_capacity(children.len())
-    for c in children {
+    let layout_children: Vec<mosaic_layout.LayoutNodeId> = Vec.with_capacity(merged.len())
+    for c in merged {
         if ui.alive(c) {
             ui.elements[c.index.to_u64()].parent = .Some(parent)
             layout_children.push(ui.elements[c.index.to_u64()].layout_node)
         }
     }
-    ui.elements[pidx].children = move children
+    ui.elements[pidx].children = move merged
     ui.layout.set_children(ui.elements[pidx].layout_node, move layout_children)
     ui.dirty = true
 }
@@ -508,21 +494,22 @@ pub fn UiTree.clear_children(mut ui: UiTree, parent: ElementId) {
 }
 
 /// Replaces `parent`'s children with `children`, disposing any previous children not retained in `children`.
+/// Children playing an exit effect stay in place until it finishes.
 pub fn UiTree.replace_children(mut ui: UiTree, parent: ElementId, move children: Vec<ElementId>) {
     if !ui.alive(parent) {
         return
     }
     let pidx = parent.index.to_u64()
     let old_children = std.mem.take(mut ui.elements[pidx].children)
-    let layout_children: Vec<mosaic_layout.LayoutNodeId> = Vec.with_capacity(children.len())
-    for c in children {
+    let next_kids = keep_exiting_children(ui, old_children, children)
+    let layout_children: Vec<mosaic_layout.LayoutNodeId> = Vec.with_capacity(next_kids.len())
+    for c in next_kids {
         if ui.alive(c) {
             ui.elements[c.index.to_u64()].parent = .Some(parent)
             layout_children.push(ui.elements[c.index.to_u64()].layout_node)
         }
     }
-    let next_kids = children.clone()
-    ui.elements[pidx].children = move children
+    ui.elements[pidx].children = next_kids.clone()
     ui.layout.set_children(ui.elements[pidx].layout_node, move layout_children)
     for old_c in old_children {
         let kept = for nc in next_kids { if nc == old_c { break true } } else { false }
@@ -552,19 +539,7 @@ pub fn UiTree.set_style(mut ui: UiTree, id: ElementId, move style: mosaic_layout
     }
     let idx = id.index.to_u64()
     ui.elements[idx].z_index = style.z_index
-    if ui.elements[idx].transition.translate is .Some(tr) {
-        let target_x = style.translate.x
-        let target_y = style.translate.y
-        ui.elements[idx].anim_tx.set_target(target_x, tr)
-        ui.elements[idx].anim_ty.set_target(target_y, tr)
-        let staged = style
-        staged.translate = mosaic_core.Vec2.new(ui.elements[idx].anim_tx.current, ui.elements[idx].anim_ty.current)
-        ui.layout.set_style(ui.elements[idx].layout_node, move staged)
-    } else {
-        ui.elements[idx].anim_tx = mosaic_core.AnimatedF32.at(style.translate.x)
-        ui.elements[idx].anim_ty = mosaic_core.AnimatedF32.at(style.translate.y)
-        ui.layout.set_style(ui.elements[idx].layout_node, move style)
-    }
+    sync_layout_lanes(mut ui, id, move style)
     ui.dirty = true
 }
 
@@ -572,23 +547,8 @@ pub fn UiTree.set_visual(mut ui: UiTree, id: ElementId, move visual: Visual) {
     if !ui.alive(id) {
         return
     }
-    let idx = id.index.to_u64()
-    if ui.elements[idx].transition.opacity is .Some(tr) {
-        ui.elements[idx].anim_opacity.set_target(visual.opacity, tr)
-    } else {
-        ui.elements[idx].anim_opacity = mosaic_core.AnimatedF32.at(visual.opacity)
-    }
-    if visual.fill is .Some(.Solid(c)) {
-        if ui.elements[idx].transition.fill is .Some(tr) && ui.elements[idx].has_anim_fill {
-            ui.elements[idx].anim_fill.set_target(c, tr)
-        } else {
-            ui.elements[idx].anim_fill = mosaic_core.AnimatedColor.at(c)
-            ui.elements[idx].has_anim_fill = true
-        }
-    } else {
-        ui.elements[idx].has_anim_fill = false
-    }
-    ui.elements[idx].visual = move visual
+    ui.elements[id.index.to_u64()].visual = move visual
+    sync_visual_lanes(mut ui, id)
     ui.dirty = true
 }
 
@@ -597,18 +557,8 @@ pub fn UiTree.set_fill(mut ui: UiTree, id: ElementId, move fill: Option<mosaic_r
     if !ui.alive(id) {
         return
     }
-    let idx = id.index.to_u64()
-    if fill is .Some(.Solid(c)) {
-        if ui.elements[idx].transition.fill is .Some(tr) && ui.elements[idx].has_anim_fill {
-            ui.elements[idx].anim_fill.set_target(c, tr)
-        } else {
-            ui.elements[idx].anim_fill = mosaic_core.AnimatedColor.at(c)
-            ui.elements[idx].has_anim_fill = true
-        }
-    } else {
-        ui.elements[idx].has_anim_fill = false
-    }
-    ui.elements[idx].visual.fill = move fill
+    ui.elements[id.index.to_u64()].visual.fill = move fill
+    sync_fill_lane(mut ui, id)
     ui.dirty = true
 }
 
@@ -622,7 +572,8 @@ pub fn UiTree.set_text_color(mut ui: UiTree, id: ElementId, color: mosaic_core.C
         return
     }
     ui.elements[idx].text_style.font_color = .Some(color)
-    ui.mark_subtree_text_dirty(id)
+    sync_font_lanes(mut ui, id)
+    mark_text_dirty(mut ui, id)
     ui.dirty = true
 }
 
@@ -662,8 +613,8 @@ pub fn UiTree.set_disabled(mut ui: UiTree, id: ElementId, disabled: bool) {
     ui.elements[idx].a11y_state.disabled = disabled
     if disabled {
         if ui.focused == .Some(id) { ui.focused = .None }
-        if ui.hovered == .Some(id) { ui.hovered = .None }
-        if ui.captured == .Some(id) { ui.captured = .None }
+        if ui.hovered == .Some(id) { change_hovered(mut ui, .None) }
+        if ui.captured == .Some(id) { change_captured(mut ui, .None) }
     }
     ui.dirty = true
 }
@@ -693,6 +644,9 @@ pub fn UiTree.set_cursor(mut ui: UiTree, id: ElementId, cursor: ElementCursor) {
 }
 
 pub fn UiTree.active_cursor(ui: UiTree) -> ElementCursor {
+    if interaction_cursor(ui) is .Some(cursor) {
+        return cursor
+    }
     let target: Option<ElementId> = match ui.captured {
         .Some(c) => .Some(c),
         .None => ui.hovered,
@@ -718,11 +672,13 @@ pub fn UiTree.hovered_tooltip(ui: UiTree) -> Option<str> {
 pub fn UiTree.set_text_style(mut ui: UiTree, id: ElementId, move style: InheritedTextStyle) {
     if !ui.alive(id) { return }
     ui.elements[id.index.to_u64()].text_style = move style
-    ui.mark_subtree_text_dirty(id)
+    sync_font_lanes(mut ui, id)
+    mark_text_dirty(mut ui, id)
     ui.dirty = true
 }
 
-priv fn UiTree.mark_subtree_text_dirty(mut ui: UiTree, id: ElementId) {
+/// Marks text on `id` and all descendants for reshaping.
+priv fn mark_text_dirty(mut ui: UiTree, id: ElementId) {
     if !ui.alive(id) { return }
     let idx = id.index.to_u64()
     if ui.elements[idx].text_content is .Some(_) {
@@ -730,7 +686,7 @@ priv fn UiTree.mark_subtree_text_dirty(mut ui: UiTree, id: ElementId) {
     }
     let kids = ui.elements[idx].children.clone()
     for c in kids {
-        ui.mark_subtree_text_dirty(c)
+        mark_text_dirty(mut ui, c)
     }
 }
 
@@ -774,7 +730,8 @@ pub fn UiTree.set_text_options(mut ui: UiTree, id: ElementId, opts: TextOptions)
     ui.dirty = true
 }
 
-/// Resolves cascading text styling by walking from `id` up to the root.
+/// Resolves cascading text styling by walking from `id` up to the root, using the displayed
+/// size and color while they are transitioning.
 pub fn UiTree.resolved_text_style(ui: UiTree, id: ElementId) -> ResolvedTextStyle {
     let out = ResolvedTextStyle {}
     let has_fam = false
@@ -786,13 +743,14 @@ pub fn UiTree.resolved_text_style(ui: UiTree, id: ElementId) -> ResolvedTextStyl
     loop (cur: Option<ElementId> = .Some(id)) {
         let .Some(eid) = cur else { break }
         if !ui.alive(eid) { break }
-        let ts = ui.elements[eid.index.to_u64()].text_style.clone()
+        let eidx = eid.index.to_u64()
+        let ts = ui.elements[eidx].text_style.clone()
         if !has_fam && ts.font_family is .Some(f) {
             out.font_family = f
             has_fam = true
         }
-        if !has_size && ts.font_size is .Some(sz) {
-            out.font_size = sz
+        if !has_size && ts.font_size is .Some(_) {
+            out.font_size = ui.elements[eidx].anim.anim_font_size.current
             has_size = true
         }
         if !has_weight && ts.font_weight is .Some(w) {
@@ -803,8 +761,8 @@ pub fn UiTree.resolved_text_style(ui: UiTree, id: ElementId) -> ResolvedTextStyl
             out.font_italic = it
             has_italic = true
         }
-        if !has_color && ts.font_color is .Some(c) {
-            out.font_color = c
+        if !has_color && ts.font_color is .Some(_) {
+            out.font_color = ui.elements[eidx].anim.anim_font_color.current
             has_color = true
         }
         if !has_spacing && ts.letter_spacing is .Some(ls) {
@@ -814,7 +772,7 @@ pub fn UiTree.resolved_text_style(ui: UiTree, id: ElementId) -> ResolvedTextStyl
         if has_fam && has_size && has_weight && has_italic && has_color && has_spacing {
             break
         }
-        continue(ui.elements[eid.index.to_u64()].parent)
+        continue(ui.elements[eidx].parent)
     }
     out
 }
@@ -834,29 +792,10 @@ pub fn UiTree.ancestors(ui: UiTree, id: ElementId) -> Vec<ElementId> {
 /// Advances all active per-element property transitions by `dt` seconds.
 /// Returns `true` iff any transition is still in flight (drives demand-driven redraws).
 pub fn UiTree.tick(mut ui: UiTree, dt: f32) -> bool {
-    let active = false
-    for i in 0..ui.elements.len() {
-        if !ui.elements[i].alive { continue }
-        if ui.elements[i].anim_opacity.step(dt) {
-            active = true
-            ui.dirty = true
-        }
-        let tx_moved = ui.elements[i].anim_tx.step(dt)
-        let ty_moved = ui.elements[i].anim_ty.step(dt)
-        if tx_moved || ty_moved {
-            active = true
-            ui.dirty = true
-            let nid = ui.elements[i].layout_node
-            ui.layout.set_translate(
-                nid,
-                mosaic_core.Vec2.new(ui.elements[i].anim_tx.current, ui.elements[i].anim_ty.current),
-            )
-        }
-        if ui.elements[i].has_anim_fill && ui.elements[i].anim_fill.step(dt) {
-            active = true
-            ui.dirty = true
-        }
+    if !ui.input_clock_external {
+        ui.input_clock = ui.input_clock + dt.to_f64()
     }
+    let active = tick_lanes(mut ui, dt)
     if ui.tick_widgets(dt) {
         active = true
         ui.dirty = true
@@ -903,12 +842,12 @@ priv fn UiTree.collect_a11y(ui: UiTree, id: ElementId, mut out: Vec<Accessibilit
         return
     }
     let idx = id.index.to_u64()
-    if !ui.elements[idx].visible || ui.elements[idx].disabled {
+    if !ui.elements[idx].visible || ui.elements[idx].disabled || ui.elements[idx].exiting {
         return
     }
     let visible_children: Vec<ElementId> = []
     for c in ui.elements[idx].children {
-        if ui.alive(c) && ui.elements[c.index.to_u64()].visible {
+        if ui.alive(c) && ui.elements[c.index.to_u64()].visible && !ui.elements[c.index.to_u64()].exiting {
             visible_children.push(c)
         }
     }
@@ -1005,7 +944,12 @@ pub fn UiTree.compute_layout(mut ui: UiTree, root: ElementId, viewport: mosaic_c
     if !ui.alive(root) {
         return
     }
-    ui.layout.compute_layout(ui.elements[root.index.to_u64()].layout_node, viewport)
+    let node = ui.elements[root.index.to_u64()].layout_node
+    ui.layout.compute_layout(node, viewport)
+    if measure_slides(mut ui) {
+        ui.layout.compute_layout(node, viewport)
+    }
+    ui.frame = ui.frame + 1
     ui.record_resized(root)
 }
 
@@ -1018,11 +962,12 @@ pub fn UiTree.compute_layout_with_safe_area(
     if !ui.alive(root) {
         return
     }
-    ui.layout.compute_layout_with_safe_area(
-        ui.elements[root.index.to_u64()].layout_node,
-        viewport,
-        safe_area,
-    )
+    let node = ui.elements[root.index.to_u64()].layout_node
+    ui.layout.compute_layout_with_safe_area(node, viewport, safe_area)
+    if measure_slides(mut ui) {
+        ui.layout.compute_layout_with_safe_area(node, viewport, safe_area)
+    }
+    ui.frame = ui.frame + 1
     ui.record_resized(root)
 }
 
@@ -1051,53 +996,61 @@ pub fn UiTree.push_widget_text_run(mut ui: UiTree, id: ElementId, move ctr: Clip
 }
 
 /// Reverse painter-order hit test: topmost `hit_testable` visible element containing `p` wins.
+///
+/// Promoted overlays are tested before the tree and ignore ancestor clips. While a modal is open,
+/// nothing behind it can be hit: points outside its content resolve to the modal itself.
 pub fn UiTree.hit_test(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Option<ElementId> {
     if !ui.alive(root) {
         return .None
     }
+    if ui.active_modal(root) is .Some(modal) {
+        return .Some(hit_layers(ui, modal, p) ?? modal)
+    }
+    hit_layers(ui, root, p)
+}
+
+priv fn hit_layers(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Option<ElementId> {
+    let promoted = promoted_in_paint_order(ui, root, true)
+    loop (i: u64 = promoted.len()) {
+        if i == 0 {
+            break
+        }
+        if hit_subtree(ui, promoted[i - 1], p) is .Some(hit) {
+            return .Some(hit)
+        }
+        continue(i - 1)
+    }
+    hit_subtree(ui, root, p)
+}
+
+priv fn hit_subtree(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Option<ElementId> {
+    if !ui.alive(root) {
+        return .None
+    }
     let idx = root.index.to_u64()
-    if !ui.elements[idx].visible || ui.elements[idx].disabled {
+    if !ui.elements[idx].visible || ui.elements[idx].disabled || ui.elements[idx].exiting {
         return .None
     }
     let rect = ui.layout_rect(root)
-    if ui.elements[idx].visual.clip_children && !rect.contains(p) {
+    let clips = ui.elements[idx].visual.clip_children || slide_active(ui, idx)
+    if clips && !rect.contains(p) {
         return .None
     }
     if ui.hits_widget_scrollbar(root, rect, p) {
         return .Some(root)
     }
-    let has_z = for c in ui.elements[idx].children {
-        if ui.alive(c) && ui.elements[c.index.to_u64()].z_index != 0 {
-            break true
+    let ordered = ui.ordered_children(idx)
+    loop (i: u64 = ordered.len()) {
+        if i == 0 {
+            break
         }
-    } else {
-        false
-    }
-    if has_z {
-        let ordered = ui.ordered_children(idx)
-        let n = ordered.len()
-        loop (i: u64 = n) {
-            if i == 0 {
-                break
-            }
-            let cid = ordered[i - 1]
-            if ui.hit_test(cid, p) is .Some(hit) {
+        let cid = ordered[i - 1]
+        if ui.alive(cid) && !is_promoted(ui, cid.index.to_u64()) {
+            if hit_subtree(ui, cid, p) is .Some(hit) {
                 return .Some(hit)
             }
-            continue(i - 1)
         }
-    } else {
-        let n = ui.elements[idx].children.len()
-        loop (i: u64 = n) {
-            if i == 0 {
-                break
-            }
-            let cid = ui.elements[idx].children[i - 1]
-            if ui.hit_test(cid, p) is .Some(hit) {
-                return .Some(hit)
-            }
-            continue(i - 1)
-        }
+        continue(i - 1)
     }
     if ui.elements[idx].hit_testable && rect.contains(p) {
         .Some(root)
@@ -1110,7 +1063,7 @@ pub fn UiTree.dispatch_pointer_move(mut ui: UiTree, root: ElementId, pos: mosaic
     ui.pointer = pos
     let next_hover = ui.hit_test(root, pos)
     let changed = ui.hovered != next_hover
-    ui.hovered = next_hover
+    change_hovered(mut ui, next_hover)
     if changed {
         ui.dirty = true
     }
@@ -1121,17 +1074,20 @@ pub fn UiTree.dispatch_pointer_move(mut ui: UiTree, root: ElementId, pos: mosaic
 pub fn UiTree.dispatch_pointer_down(mut ui: UiTree, root: ElementId, pos: mosaic_core.Point, button: u32) -> InputOutcome {
     ui.pointer = pos
     let hit = ui.hit_test(root, pos)
-    ui.hovered = hit
+    change_hovered(mut ui, hit)
     if button != 1 {
         return InputOutcome { consumed: hit is .Some(_), clicked: .None, dirty: false }
     }
-    ui.captured = hit
+    count_press(mut ui, pos)
+    ui.suppress_click = false
+    change_captured(mut ui, hit)
     let next_focus: Option<ElementId> = match hit {
         .Some(id) => if ui.alive(id) && ui.elements[id.index.to_u64()].focusable { .Some(id) } else { .None },
         .None => .None,
     }
     let focus_changed = ui.focused != next_focus
     ui.focused = next_focus
+    ui.focus_via_keyboard = if next_focus is .Some(nf) { takes_text(ui, nf) } else { false }
     let changed = hit is .Some(_) || focus_changed
     if changed {
         ui.dirty = true
@@ -1142,14 +1098,16 @@ pub fn UiTree.dispatch_pointer_down(mut ui: UiTree, root: ElementId, pos: mosaic
 pub fn UiTree.dispatch_pointer_up(mut ui: UiTree, root: ElementId, pos: mosaic_core.Point, button: u32) -> InputOutcome {
     ui.pointer = pos
     let hit = ui.hit_test(root, pos)
-    ui.hovered = hit
+    change_hovered(mut ui, hit)
     if button != 1 {
         return InputOutcome { consumed: hit is .Some(_), clicked: .None, dirty: false }
     }
     let prev_cap = ui.captured
-    ui.captured = .None
+    change_captured(mut ui, .None)
+    let suppressed = ui.suppress_click
+    ui.suppress_click = false
     let clicked: Option<ElementId> = match (prev_cap, hit) {
-        (.Some(c), .Some(h)) if c == h => .Some(c),
+        (.Some(c), .Some(h)) if c == h && !suppressed => .Some(c),
         _ => .None,
     }
     let changed = prev_cap is .Some(_)
@@ -1164,7 +1122,7 @@ priv fn UiTree.collect_focusable(ui: UiTree, id: ElementId, mut out: Vec<Element
         return
     }
     let idx = id.index.to_u64()
-    if !ui.elements[idx].visible || ui.elements[idx].disabled {
+    if !ui.elements[idx].visible || ui.elements[idx].disabled || ui.elements[idx].exiting {
         return
     }
     if ui.elements[idx].focusable {
@@ -1176,9 +1134,12 @@ priv fn UiTree.collect_focusable(ui: UiTree, id: ElementId, mut out: Vec<Element
 }
 
 /// Cycles keyboard focus forward (`reverse == false`) or backward (`reverse == true`).
+/// While a modal is open, focus cycles only inside the topmost one.
 pub fn UiTree.dispatch_tab(mut ui: UiTree, root: ElementId, reverse: bool) -> InputOutcome {
+    ui.focus_via_keyboard = true
     let focusables: Vec<ElementId> = []
-    ui.collect_focusable(root, mut focusables)
+    let scope = ui.active_modal(root) ?? root
+    ui.collect_focusable(scope, mut focusables)
     let n = focusables.len()
     if n == 0 {
         return InputOutcome {}
@@ -1236,27 +1197,20 @@ priv fn UiTree.ordered_children(ui: UiTree, idx: u64) -> Vec<ElementId> {
     if !has_z || kids.len() <= 1 {
         return kids
     }
-    // Stable insertion sort by z_index ascending.
-    let n = kids.len()
-    for i in 1..n {
-        let key = kids[i]
-        let kz = if ui.alive(key) { ui.elements[key.index.to_u64()].z_index } else { 0 }
-        let j = i
-        loop () {
-            if j == 0 { break }
-            let prev = kids[j - 1]
-            let pz = if ui.alive(prev) { ui.elements[prev.index.to_u64()].z_index } else { 0 }
-            if pz <= kz { break }
-            kids[j] = prev
-            j = j - 1
-            continue()
-        }
-        kids[j] = key
-    }
+    sort_by_z(ui, mut kids)
     kids
 }
 
+/// Paint for a shaped run. Declarative text follows the animated font color without reshaping.
+priv fn displayed_text_paint(ui: UiTree, id: ElementId, run: mosaic_render.TextRun) -> mosaic_render.Paint {
+    if ui.elements[id.index.to_u64()].text_content is .Some(_) && run.paint is .Solid(_) {
+        return .Solid(displayed_font_color(ui, id))
+    }
+    run.paint.clone()
+}
+
 /// Emits shapes, Liquid Glass backdrops, SVG icons, shaped text runs, masks, and clips in exact painter order.
+/// Promoted overlay descendants are left to `UiTree.paint_overlays`.
 pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene) {
     if !ui.alive(root) {
         return
@@ -1267,10 +1221,19 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     }
     let rect = ui.layout_rect(root)
     let vis = ui.elements[idx].visual.clone()
-    let eff_opacity = if ui.elements[idx].transition.opacity is .Some(_) {
-        ui.elements[idx].anim_opacity.current
-    } else {
-        vis.opacity
+    // Everything animatable is painted from its lane, which holds the authored value when at rest.
+    vis.radii = quad_radii(ui.elements[idx].anim.anim_radii.current)
+    vis.exps = quad_exps(ui.elements[idx].anim.anim_exps.current)
+    vis.rotation = ui.elements[idx].anim.anim_rot.current
+    vis.strokes = ui.elements[idx].anim.anim_strokes.current.clone()
+    vis.shadows = ui.elements[idx].anim.anim_shadow.current.clone()
+    vis.backdrop = ui.elements[idx].anim.anim_backdrop.current.clone()
+    if slide_active(ui, idx) {
+        vis.clip_children = true
+    }
+    let eff_opacity = std.f32.clamp(ui.elements[idx].anim.anim_opacity.current, 0.0, 1.0)
+    if ui.elements[idx].fx is .Some(fx) && fx.fade {
+        eff_opacity = eff_opacity * std.f32.clamp(ui.elements[idx].anim.fx_progress.current, 0.0, 1.0)
     }
     if ui.elements[idx].disabled {
         eff_opacity = eff_opacity * 0.45
@@ -1313,39 +1276,46 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
             border: bd.border.clone(),
         }
         scene.push_backdrop(move positioned)
-    } else {
-        // 2. Standard SDF shape with hover/press fill, transitioned solid fill, and optional focus ring.
-        let active_fill: Option<mosaic_render.Paint> = if ui.is_pressed(root) && vis.press_fill is .Some(pf) {
+    }
+
+    // 2. SDF shape with animated fill, strokes, and focus ring. Over a backdrop, only a surface
+    // that is still crossfading into or out of glass (or a focus ring) leaves anything to draw.
+    let surface_shadows: Vec<mosaic_render.Shadow> = if vis.backdrop is .Some(_) { [] } else { vis.shadows.clone() }
+    let lane_fill = ui.elements[idx].anim.anim_fill.current
+    let active_fill: Option<mosaic_render.Paint> = if ui.elements[idx].anim.fill_mode == 2 {
+        if ui.is_pressed(root) && vis.press_fill is .Some(pf) {
             .Some(pf.clone())
         } else if ui.is_hovered(root) && vis.hover_fill is .Some(hf) {
             .Some(hf.clone())
-        } else if ui.elements[idx].transition.fill is .Some(_) && ui.elements[idx].has_anim_fill {
-            .Some(.Solid(ui.elements[idx].anim_fill.current))
         } else {
             vis.fill.clone()
         }
-        let resolved_fill: Option<mosaic_render.Paint> = match active_fill {
-            .Some(p) => .Some(p.resolve_in_rect(rect, true)),
-            .None => .None,
-        }
-        let strokes = vis.strokes.clone()
-        if ui.is_focused(root) && vis.focus_stroke is .Some(fs) {
-            strokes.push(fs.clone())
-        }
-        for si in 0..strokes.len() {
-            strokes[si].paint = strokes[si].paint.resolve_in_rect(rect, true)
-        }
-        if resolved_fill is .Some(_) || !strokes.is_empty() || !vis.shadows.is_empty() {
-            scene.push_shape(mosaic_render.Shape {
-                rect,
-                radii: vis.radii,
-                exps: vis.exps,
-                rotation: vis.rotation,
-                fill: move resolved_fill,
-                strokes: move strokes,
-                shadows: vis.shadows.clone(),
-            })
-        }
+    } else if ui.elements[idx].anim.fill_mode == 1 || lane_fill.a > 0.0005 {
+        .Some(.Solid(lane_fill))
+    } else {
+        .None
+    }
+    let resolved_fill: Option<mosaic_render.Paint> = match active_fill {
+        .Some(p) => .Some(p.resolve_in_rect(rect, true)),
+        .None => .None,
+    }
+    let strokes = vis.strokes.clone()
+    if ui.focus_visible(root) && vis.focus_stroke is .Some(fs) {
+        strokes.push(fs.clone())
+    }
+    for si in 0..strokes.len() {
+        strokes[si].paint = strokes[si].paint.resolve_in_rect(rect, true)
+    }
+    if resolved_fill is .Some(_) || !strokes.is_empty() || !surface_shadows.is_empty() {
+        scene.push_shape(mosaic_render.Shape {
+            rect,
+            radii: vis.radii,
+            exps: vis.exps,
+            rotation: vis.rotation,
+            fill: move resolved_fill,
+            strokes: move strokes,
+            shadows: move surface_shadows,
+        })
     }
 
     // 2b. Optional image texture anchored to the element's layout rect.
@@ -1361,7 +1331,7 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     // 2c. Optional vector SVG icon.
     if vis.icon is .Some(svg) {
         let icon_rect = rect.inset(mosaic_core.Edges.all(vis.icon_padding))
-        let col = vis.icon_color ?? ui.resolved_text_style(root).font_color
+        let col = vis.icon_color ?? displayed_font_color(ui, root)
         svg.paint_rotated(icon_rect, col, vis.rotation, mut scene)
     }
 
@@ -1409,15 +1379,11 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
         line_height,
         ..
     } {
-        let pad = vis.text_padding
-        let inner_x = rect.x + pad.left
-        let inner_w = std.f32.max(rect.width - pad.horizontal(), 1.0)
-        let lh = std.f32.max(line_height, 12.0)
-        let oy = if !multiline {
-            rect.y + std.f32.max((rect.height - lh) * 0.5, 2.0)
-        } else {
-            rect.y + pad.top
-        }
+        let first = input_line_area(rect, vis.text_padding, multiline, line_height)
+        let inner_x = first.x
+        let inner_w = first.width
+        let lh = first.height
+        let oy = first.y
         let focused = ui.is_focused(root)
         scene.push_clip(mosaic_render.ClipShape {
             rect: mosaic_core.Rect.new(
@@ -1440,38 +1406,34 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
             }
         }
         if ui.elements[idx].text_run is .Some(tr) {
+            let ink = displayed_text_paint(ui, root, tr)
             let text_ox = inner_x - scroll_x + tr.origin.x
             let text_oy = oy + tr.origin.y
             for dr in ui.elements[idx].decoration_rects {
                 scene.push_shape(mosaic_render.Shape {
                     rect: mosaic_core.Rect.new(text_ox + dr.x, text_oy + dr.y, dr.width, dr.height),
-                    fill: .Some(tr.paint.clone()),
+                    fill: .Some(ink.clone()),
                 })
             }
             let positioned_run = mosaic_render.TextRun {
                 origin: mosaic_core.Point.new(text_ox, text_oy),
-                paint: tr.paint.clone(),
+                paint: ink.clone(),
                 rotation: tr.rotation,
                 glyphs: tr.glyphs.clone(),
             }
             scene.push_text(move positioned_run)
         }
         if focused {
-            let cx = inner_x - scroll_x + caret_x
-            let caret_y = if multiline {
-                let (line0, _) = buffer.line_col(buffer.cursor)
-                oy + line0.to_f32() * lh
-            } else {
-                oy
-            }
+            let (area, cursor) = input_caret_area(first, buffer, multiline, caret_x, scroll_x)
             scene.push_shape(mosaic_render.Shape {
-                rect: mosaic_core.Rect.new(cx, caret_y, 1.5, std.f32.max(lh, 10.0)),
+                rect: mosaic_core.Rect.new(area.x + cursor, area.y, 1.5, area.height),
                 radii: mosaic_render.CornerRadii.all(0.75),
                 fill: .Some(.Solid(accent)),
             })
         }
         scene.pop_clip()
     } else if ui.elements[idx].text_run is .Some(tr) {
+        let ink = displayed_text_paint(ui, root, tr)
         let inner = rect.inset(vis.text_padding)
         let ox = inner.x + tr.origin.x
         let oy = if ui.elements[idx].widget is .Select { .. } {
@@ -1487,12 +1449,12 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
         for dr in ui.elements[idx].decoration_rects {
             scene.push_shape(mosaic_render.Shape {
                 rect: mosaic_core.Rect.new(ox + dr.x, oy + dr.y, dr.width, dr.height),
-                fill: .Some(tr.paint.clone()),
+                fill: .Some(ink.clone()),
             })
         }
         let positioned_run = mosaic_render.TextRun {
             origin: mosaic_core.Point.new(ox, oy),
-            paint: tr.paint.clone(),
+            paint: ink.clone(),
             rotation: tr.rotation,
             glyphs: tr.glyphs.clone(),
         }
@@ -1510,7 +1472,9 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     }
     let ordered = ui.ordered_children(idx)
     for c in ordered {
-        ui.paint(c, mut scene)
+        if ui.alive(c) && !is_promoted(ui, c.index.to_u64()) {
+            ui.paint(c, mut scene)
+        }
     }
     if vis.clip_children {
         scene.pop_clip()

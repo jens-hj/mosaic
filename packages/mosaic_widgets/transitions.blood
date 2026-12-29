@@ -1,0 +1,1461 @@
+/// Property transition engine: per-element animation lanes, Liquid Glass interpolation,
+/// cascading transition inheritance, and enter/exit effects for `UiTree`.
+namespace mosaic_widgets
+
+/// Automatic property transition configuration for a retained element.
+///
+/// `.None` leaves a property unspecified, so it may inherit from an ancestor. `.Some(.Instant)`
+/// is an explicit opt-out that always snaps.
+@derive(Eq)
+pub struct ElementTransition {
+    pub opacity: Option<mosaic_core.Transition> = .None
+    pub translate: Option<mosaic_core.Transition> = .None
+    pub fill: Option<mosaic_core.Transition> = .None
+    pub width: Option<mosaic_core.Transition> = .None
+    pub height: Option<mosaic_core.Transition> = .None
+    pub padding: Option<mosaic_core.Transition> = .None
+    pub margin: Option<mosaic_core.Transition> = .None
+    pub gap: Option<mosaic_core.Transition> = .None
+    pub rotation: Option<mosaic_core.Transition> = .None
+    pub radii: Option<mosaic_core.Transition> = .None
+    pub exponents: Option<mosaic_core.Transition> = .None
+    pub strokes: Option<mosaic_core.Transition> = .None
+    pub shadows: Option<mosaic_core.Transition> = .None
+    pub font_color: Option<mosaic_core.Transition> = .None
+    pub font_size: Option<mosaic_core.Transition> = .None
+    /// Interpolates every numeric and color parameter of `Visual.backdrop`.
+    pub filters: Option<mosaic_core.Transition> = .None
+    /// Lets descendants inherit these transitions, except `width`, `height`, and `translate`.
+    pub cascade: bool = false
+}
+
+/// Applies `t` to every animatable property (no cascade).
+pub fn ElementTransition.all(t: mosaic_core.Transition) -> ElementTransition {
+    ElementTransition {
+        opacity: .Some(t),
+        translate: .Some(t),
+        fill: .Some(t),
+        width: .Some(t),
+        height: .Some(t),
+        padding: .Some(t),
+        margin: .Some(t),
+        gap: .Some(t),
+        rotation: .Some(t),
+        radii: .Some(t),
+        exponents: .Some(t),
+        strokes: .Some(t),
+        shadows: .Some(t),
+        font_color: .Some(t),
+        font_size: .Some(t),
+        filters: .Some(t),
+    }
+}
+
+@derive(Copy, Eq)
+priv enum AnimProp {
+    Opacity
+    Translate
+    Fill
+    Width
+    Height
+    Padding
+    Margin
+    Gap
+    Rotation
+    Radii
+    Exponents
+    Strokes
+    Shadows
+    FontColor
+    FontSize
+    Filters
+}
+
+priv fn transition_of(tr: ElementTransition, prop: AnimProp) -> Option<mosaic_core.Transition> {
+    match prop {
+        .Opacity => tr.opacity,
+        .Translate => tr.translate,
+        .Fill => tr.fill,
+        .Width => tr.width,
+        .Height => tr.height,
+        .Padding => tr.padding,
+        .Margin => tr.margin,
+        .Gap => tr.gap,
+        .Rotation => tr.rotation,
+        .Radii => tr.radii,
+        .Exponents => tr.exponents,
+        .Strokes => tr.strokes,
+        .Shadows => tr.shadows,
+        .FontColor => tr.font_color,
+        .FontSize => tr.font_size,
+        .Filters => tr.filters,
+    }
+}
+
+priv fn moving_transition(t: mosaic_core.Transition) -> Option<mosaic_core.Transition> {
+    match t {
+        .Instant => .None,
+        _ => .Some(t),
+    }
+}
+
+/// Effective transition for `prop`: the element's own setting, else the nearest ancestor that hands one down.
+priv fn resolve_transition(ui: UiTree, id: ElementId, prop: AnimProp) -> Option<mosaic_core.Transition> {
+    let idx = id.index.to_u64()
+    if transition_of(ui.elements[idx].transition, prop) is .Some(own) {
+        return moving_transition(own)
+    }
+    // Moving or resizing a parent must not make every descendant lag behind it.
+    if prop == .Width || prop == .Height || prop == .Translate {
+        return .None
+    }
+    loop (cur: Option<ElementId> = ui.elements[idx].parent) {
+        let .Some(pid) = cur else { break }
+        if !ui.alive(pid) { break }
+        let pidx = pid.index.to_u64()
+        if ui.elements[pidx].inherited_transition is .Some(inh) {
+            if transition_of(inh, prop) is .Some(t) {
+                return moving_transition(t)
+            }
+        }
+        if ui.elements[pidx].transition.cascade {
+            if transition_of(ui.elements[pidx].transition, prop) is .Some(t) {
+                return moving_transition(t)
+            }
+        }
+        continue(ui.elements[pidx].parent)
+    }
+    .None
+}
+
+/// Like `resolve_transition`, but elements that have never been laid out snap to their first values.
+priv fn lane_transition(ui: UiTree, id: ElementId, prop: AnimProp) -> Option<mosaic_core.Transition> {
+    if ui.elements[id.index.to_u64()].born_frame == ui.frame {
+        return .None
+    }
+    resolve_transition(ui, id, prop)
+}
+
+// ---------------------------------------------------------------------------
+// Interpolation helpers
+// ---------------------------------------------------------------------------
+
+priv fn mix_nonneg(a: f32, b: f32, t: f32) -> f32 {
+    std.f32.max(std.f32.lerp(a, b, t), 0.0)
+}
+
+priv fn mix_color(a: mosaic_core.Color, b: mosaic_core.Color, t: f32) -> mosaic_core.Color {
+    mosaic_core.Color.mix_oklab(a, b, std.f32.clamp(t, 0.0, 1.0))
+}
+
+priv fn mix_vec2(a: mosaic_core.Vec2, b: mosaic_core.Vec2, t: f32) -> mosaic_core.Vec2 {
+    mosaic_core.Vec2.new(std.f32.lerp(a.x, b.x, t), std.f32.lerp(a.y, b.y, t))
+}
+
+/// Solid colors blend in Oklab; any other pairing switches at the midpoint.
+priv fn mix_paint(a: mosaic_render.Paint, b: mosaic_render.Paint, t: f32) -> mosaic_render.Paint {
+    if a is .Solid(ca) {
+        if b is .Solid(cb) {
+            return .Solid(mix_color(ca, cb, t))
+        }
+    }
+    if t < 0.5 { a.clone() } else { b.clone() }
+}
+
+priv fn ghost_stroke(s: mosaic_render.Stroke) -> mosaic_render.Stroke {
+    let paint: mosaic_render.Paint = if s.paint is .Solid(c) { .Solid(c.with_alpha(0.0)) } else { s.paint.clone() }
+    mosaic_render.Stroke { paint: move paint, width: 0.0, offset: 0.0, edge_mask: s.edge_mask }
+}
+
+priv fn mix_stroke(a: mosaic_render.Stroke, b: mosaic_render.Stroke, t: f32) -> mosaic_render.Stroke {
+    mosaic_render.Stroke {
+        paint: mix_paint(a.paint, b.paint, t),
+        width: mix_nonneg(a.width, b.width, t),
+        offset: std.f32.lerp(a.offset, b.offset, t),
+        edge_mask: if t < 0.5 { a.edge_mask } else { b.edge_mask },
+    }
+}
+
+priv fn mix_strokes(a: Vec<mosaic_render.Stroke>, b: Vec<mosaic_render.Stroke>, t: f32) -> Vec<mosaic_render.Stroke> {
+    let n = std.num.max(a.len(), b.len())
+    let out: Vec<mosaic_render.Stroke> = Vec.with_capacity(n)
+    for i in 0..n {
+        let from = if i < a.len() { a[i].clone() } else { ghost_stroke(b[i]) }
+        let to = if i < b.len() { b[i].clone() } else { ghost_stroke(a[i]) }
+        out.push(mix_stroke(from, to, t))
+    }
+    out
+}
+
+priv fn ghost_shadow(s: mosaic_render.Shadow) -> mosaic_render.Shadow {
+    mosaic_render.Shadow { color: s.color.with_alpha(0.0), offset: mosaic_core.VEC2_ZERO, blur: 0.0, spread: 0.0 }
+}
+
+priv fn mix_shadows(a: Vec<mosaic_render.Shadow>, b: Vec<mosaic_render.Shadow>, t: f32) -> Vec<mosaic_render.Shadow> {
+    let n = std.num.max(a.len(), b.len())
+    let out: Vec<mosaic_render.Shadow> = Vec.with_capacity(n)
+    for i in 0..n {
+        let from = if i < a.len() { a[i] } else { ghost_shadow(b[i]) }
+        let to = if i < b.len() { b[i] } else { ghost_shadow(a[i]) }
+        out.push(mosaic_render.Shadow {
+            color: mix_color(from.color, to.color, t),
+            offset: mix_vec2(from.offset, to.offset, t),
+            blur: mix_nonneg(from.blur, to.blur, t),
+            spread: std.f32.lerp(from.spread, to.spread, t),
+        })
+    }
+    out
+}
+
+priv fn neutral_refraction(r: mosaic_render.Refraction) -> mosaic_render.Refraction {
+    mosaic_render.Refraction { profile: r.profile.clone(), bezel: 0.0, thickness: 0.0, index: r.index, dispersion: 0.0 }
+}
+
+priv fn mix_refraction(
+    a: Option<mosaic_render.Refraction>,
+    b: Option<mosaic_render.Refraction>,
+    t: f32,
+) -> Option<mosaic_render.Refraction> {
+    let from = if a is .Some(ra) { ra.clone() } else if b is .Some(rb) { neutral_refraction(rb) } else { return .None }
+    let to = if b is .Some(rb) { rb.clone() } else { neutral_refraction(from) }
+    let bezel = mix_nonneg(from.bezel, to.bezel, t)
+    let thickness = mix_nonneg(from.thickness, to.thickness, t)
+    // A zero-width bezel has no slope to sample, so it is expressed as "no refraction".
+    if bezel < 0.01 || thickness < 0.01 {
+        return .None
+    }
+    .Some(mosaic_render.Refraction {
+        profile: if t < 0.5 { from.profile.clone() } else { to.profile.clone() },
+        bezel,
+        thickness,
+        index: std.f32.max(std.f32.lerp(from.index, to.index, t), 1.0),
+        dispersion: mix_nonneg(from.dispersion, to.dispersion, t),
+    })
+}
+
+priv fn neutral_displacement(d: mosaic_render.Displacement) -> mosaic_render.Displacement {
+    mosaic_render.Displacement {
+        kind: d.kind,
+        amplitude: 0.0,
+        width: d.width,
+        power: d.power,
+        custom_program: d.custom_program.clone(),
+    }
+}
+
+priv fn mix_displacement(
+    a: Option<mosaic_render.Displacement>,
+    b: Option<mosaic_render.Displacement>,
+    t: f32,
+) -> Option<mosaic_render.Displacement> {
+    let from = if a is .Some(da) { da.clone() } else if b is .Some(db) { neutral_displacement(db) } else { return .None }
+    let to = if b is .Some(db) { db.clone() } else { neutral_displacement(from) }
+    .Some(mosaic_render.Displacement {
+        kind: if t < 0.5 { from.kind } else { to.kind },
+        amplitude: std.f32.lerp(from.amplitude, to.amplitude, t),
+        width: mix_nonneg(from.width, to.width, t),
+        power: mix_nonneg(from.power, to.power, t),
+        custom_program: if t < 0.5 { from.custom_program.clone() } else { to.custom_program.clone() },
+    })
+}
+
+priv fn kernel_kind(k: mosaic_render.OpticalKernel) -> u8 {
+    match k {
+        .None => 0,
+        .TangentAberration(_) => 1,
+        .LiquidContour(_) => 2,
+        .LiquidAdjacent(_) => 3,
+        .Custom { .. } => 4,
+    }
+}
+
+priv fn kernel_strength(k: mosaic_render.OpticalKernel) -> f32 {
+    match k {
+        .None => 0.0,
+        .TangentAberration(s) => s,
+        .LiquidContour(s) => s,
+        .LiquidAdjacent(s) => s,
+        .Custom { kernel: _, strength } => strength,
+    }
+}
+
+priv fn kernel_with_strength(k: mosaic_render.OpticalKernel, s: f32) -> mosaic_render.OpticalKernel {
+    match k {
+        .None => .None,
+        .TangentAberration(_) => .TangentAberration(s),
+        .LiquidContour(_) => .LiquidContour(s),
+        .LiquidAdjacent(_) => .LiquidAdjacent(s),
+        .Custom { kernel, strength: _ } => .Custom { kernel: kernel.clone(), strength: s },
+    }
+}
+
+priv fn mix_kernel(a: mosaic_render.OpticalKernel, b: mosaic_render.OpticalKernel, t: f32) -> mosaic_render.OpticalKernel {
+    let ka = kernel_kind(a)
+    let kb = kernel_kind(b)
+    let strength = std.f32.lerp(kernel_strength(a), kernel_strength(b), t)
+    if ka == kb || ka == 0 {
+        return kernel_with_strength(b, strength)
+    }
+    if kb == 0 {
+        return kernel_with_strength(a, strength)
+    }
+    if t < 0.5 { a.clone() } else { b.clone() }
+}
+
+priv fn dark_light(l: mosaic_render.Light) -> mosaic_render.Light {
+    let out = l
+    out.intensity = 0.0
+    out
+}
+
+priv fn mix_lights(a: Vec<mosaic_render.Light>, b: Vec<mosaic_render.Light>, t: f32) -> Vec<mosaic_render.Light> {
+    let n = std.num.max(a.len(), b.len())
+    let out: Vec<mosaic_render.Light> = Vec.with_capacity(n)
+    for i in 0..n {
+        let from = if i < a.len() { a[i] } else { dark_light(b[i]) }
+        let to = if i < b.len() { b[i] } else { dark_light(a[i]) }
+        // A negative wrap selects physical azimuth, which has no in-between with a wrapped arc.
+        let wrap = if from.wrap >= 0.0 && to.wrap >= 0.0 {
+            mix_nonneg(from.wrap, to.wrap, t)
+        } else if t < 0.5 {
+            from.wrap
+        } else {
+            to.wrap
+        }
+        out.push(mosaic_render.Light {
+            kind: if t < 0.5 { from.kind } else { to.kind },
+            color: mix_color(from.color, to.color, t),
+            intensity: mix_nonneg(from.intensity, to.intensity, t),
+            reach: mix_nonneg(from.reach, to.reach, t),
+            wrap,
+            spread: mix_nonneg(from.spread, to.spread, t),
+            falloff: std.f32.clamp(std.f32.lerp(from.falloff, to.falloff, t), 0.0, 1.0),
+        })
+    }
+    out
+}
+
+/// Zero-effect counterpart of `bf`: samples the backdrop unchanged while keeping its topology.
+priv fn neutral_backdrop(bf: mosaic_render.BackdropFilter) -> mosaic_render.BackdropFilter {
+    let lights: Vec<mosaic_render.Light> = Vec.with_capacity(bf.lights.len())
+    for l in bf.lights {
+        lights.push(dark_light(l))
+    }
+    let displacement: Option<mosaic_render.Displacement> = if bf.displacement is .Some(d) {
+        .Some(neutral_displacement(d))
+    } else {
+        .None
+    }
+    let refraction: Option<mosaic_render.Refraction> = if bf.refraction is .Some(r) {
+        .Some(neutral_refraction(r))
+    } else {
+        .None
+    }
+    let border: Option<mosaic_render.Stroke> = if bf.border is .Some(s) { .Some(ghost_stroke(s)) } else { .None }
+    mosaic_render.BackdropFilter {
+        rect: bf.rect,
+        radii: bf.radii,
+        exps: bf.exps,
+        rotation: bf.rotation,
+        scale: 1.0,
+        translate: mosaic_core.VEC2_ZERO,
+        blur_sigma: 0.0,
+        displacement: move displacement,
+        refraction: move refraction,
+        spectral_aberration: 0.0,
+        optical_kernel: kernel_with_strength(bf.optical_kernel, 0.0),
+        gloss: 0.0,
+        lights: move lights,
+        tint: .Some((bf.tint ?? mosaic_core.COLOR_TRANSPARENT).with_alpha(0.0)),
+        border: move border,
+    }
+}
+
+priv fn mix_backdrop(
+    a: mosaic_render.BackdropFilter,
+    b: mosaic_render.BackdropFilter,
+    t: f32,
+) -> mosaic_render.BackdropFilter {
+    let border: Option<mosaic_render.Stroke> = if a.border is .Some(sa) {
+        if b.border is .Some(sb) {
+            .Some(mix_stroke(sa, sb, t))
+        } else {
+            .Some(mix_stroke(sa, ghost_stroke(sa), t))
+        }
+    } else if b.border is .Some(sb) {
+        .Some(mix_stroke(ghost_stroke(sb), sb, t))
+    } else {
+        .None
+    }
+    let tint: Option<mosaic_core.Color> = if a.tint is .None && b.tint is .None {
+        .None
+    } else {
+        .Some(mix_color(a.tint ?? mosaic_core.COLOR_TRANSPARENT, b.tint ?? mosaic_core.COLOR_TRANSPARENT, t))
+    }
+    mosaic_render.BackdropFilter {
+        rect: b.rect,
+        radii: b.radii,
+        exps: b.exps,
+        rotation: b.rotation,
+        scale: std.f32.max(std.f32.lerp(a.scale, b.scale, t), 0.01),
+        translate: mix_vec2(a.translate, b.translate, t),
+        blur_sigma: mix_nonneg(a.blur_sigma, b.blur_sigma, t),
+        displacement: mix_displacement(a.displacement, b.displacement, t),
+        refraction: mix_refraction(a.refraction, b.refraction, t),
+        spectral_aberration: std.f32.lerp(a.spectral_aberration, b.spectral_aberration, t),
+        optical_kernel: mix_kernel(a.optical_kernel, b.optical_kernel, t),
+        gloss: mix_nonneg(a.gloss, b.gloss, t),
+        lights: mix_lights(a.lights, b.lights, t),
+        tint,
+        border: move border,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Animation lanes
+// ---------------------------------------------------------------------------
+
+/// Retargets a scalar lane. An unchanged target keeps an in-flight animation running, and a
+/// changed one starts from the displayed value with the current spring velocity.
+priv fn retarget_f32(mut lane: mosaic_core.AnimatedF32, to: f32, tr: Option<mosaic_core.Transition>) {
+    if lane.target == to { return }
+    if tr is .Some(t) {
+        lane.set_target(to, t)
+    } else {
+        lane.set_target(to, .Instant)
+    }
+}
+
+/// Steps a scalar lane; `true` when its value may have changed, including the arriving frame.
+priv fn step_f32(mut lane: mosaic_core.AnimatedF32, dt: f32) -> bool {
+    if !lane.active { return false }
+    let _ = lane.step(dt)
+    true
+}
+
+/// Fresh `0 -> 1` progress for a composite lane. Reversing mid-flight carries the velocity over.
+priv fn restart_progress(
+    prev: mosaic_core.AnimatedF32,
+    reversing: bool,
+    tr: mosaic_core.Transition,
+) -> mosaic_core.AnimatedF32 {
+    let next = mosaic_core.AnimatedF32.at(0.0)
+    next.set_target(1.0, tr)
+    if prev.active && reversing && prev.current > 0.001 {
+        next.velocity = std.f32.clamp(-prev.velocity / prev.current, -20.0, 20.0)
+    }
+    next
+}
+
+/// Animated color (Oklab blend).
+@derive(Eq)
+pub struct ColorLane {
+    pub current: mosaic_core.Color
+    pub from: mosaic_core.Color
+    pub to: mosaic_core.Color
+    pub progress: mosaic_core.AnimatedF32
+}
+
+priv fn color_lane(c: mosaic_core.Color) -> ColorLane {
+    ColorLane { current: c, from: c, to: c, progress: mosaic_core.AnimatedF32.at(1.0) }
+}
+
+priv fn retarget_color(mut lane: ColorLane, to: mosaic_core.Color, tr: Option<mosaic_core.Transition>) {
+    if lane.to == to { return }
+    if tr is .Some(t) {
+        lane.progress = restart_progress(lane.progress, lane.from == to, t)
+        lane.from = lane.current
+        lane.to = to
+    } else {
+        lane.progress = mosaic_core.AnimatedF32.at(1.0)
+        lane.from = to
+        lane.to = to
+        lane.current = to
+    }
+}
+
+priv fn step_color(mut lane: ColorLane, dt: f32) -> bool {
+    if !step_f32(mut lane.progress, dt) { return false }
+    lane.current = if lane.progress.active { mix_color(lane.from, lane.to, lane.progress.current) } else { lane.to }
+    true
+}
+
+/// Animated group of four scalars (corner radii, corner exponents, or edge insets).
+@derive(Eq)
+pub struct QuadLane {
+    pub current: [f32; 4]
+    pub from: [f32; 4]
+    pub to: [f32; 4]
+    pub progress: mosaic_core.AnimatedF32
+}
+
+priv fn quad_lane(q: [f32; 4]) -> QuadLane {
+    QuadLane { current: q, from: q, to: q, progress: mosaic_core.AnimatedF32.at(1.0) }
+}
+
+priv fn retarget_quad(mut lane: QuadLane, to: [f32; 4], tr: Option<mosaic_core.Transition>) {
+    if lane.to == to { return }
+    if tr is .Some(t) {
+        lane.progress = restart_progress(lane.progress, lane.from == to, t)
+        lane.from = lane.current
+        lane.to = to
+    } else {
+        lane.progress = mosaic_core.AnimatedF32.at(1.0)
+        lane.from = to
+        lane.to = to
+        lane.current = to
+    }
+}
+
+priv fn step_quad(mut lane: QuadLane, dt: f32) -> bool {
+    if !step_f32(mut lane.progress, dt) { return false }
+    if lane.progress.active {
+        let t = lane.progress.current
+        lane.current = [
+            std.f32.lerp(lane.from[0], lane.to[0], t),
+            std.f32.lerp(lane.from[1], lane.to[1], t),
+            std.f32.lerp(lane.from[2], lane.to[2], t),
+            std.f32.lerp(lane.from[3], lane.to[3], t),
+        ]
+    } else {
+        lane.current = lane.to
+    }
+    true
+}
+
+priv fn radii_quad(r: mosaic_render.CornerRadii) -> [f32; 4] { [r.tl, r.tr, r.br, r.bl] }
+
+priv fn quad_radii(q: [f32; 4]) -> mosaic_render.CornerRadii {
+    mosaic_render.CornerRadii.new(
+        std.f32.max(q[0], 0.0),
+        std.f32.max(q[1], 0.0),
+        std.f32.max(q[2], 0.0),
+        std.f32.max(q[3], 0.0),
+    )
+}
+
+priv fn exps_quad(e: mosaic_render.CornerExponents) -> [f32; 4] { [e.tl, e.tr, e.br, e.bl] }
+
+priv fn quad_exps(q: [f32; 4]) -> mosaic_render.CornerExponents {
+    mosaic_render.CornerExponents {
+        tl: std.f32.max(q[0], 0.1),
+        tr: std.f32.max(q[1], 0.1),
+        br: std.f32.max(q[2], 0.1),
+        bl: std.f32.max(q[3], 0.1),
+    }
+}
+
+priv fn edges_quad(e: mosaic_core.Edges) -> [f32; 4] { [e.top, e.right, e.bottom, e.left] }
+
+priv fn quad_edges(q: [f32; 4]) -> mosaic_core.Edges { mosaic_core.Edges.new(q[0], q[1], q[2], q[3]) }
+
+/// Animated stroke list, paired by index.
+@derive(Eq)
+pub struct StrokesLane {
+    pub current: Vec<mosaic_render.Stroke>
+    pub from: Vec<mosaic_render.Stroke>
+    pub to: Vec<mosaic_render.Stroke>
+    pub progress: mosaic_core.AnimatedF32
+}
+
+priv fn strokes_lane(s: Vec<mosaic_render.Stroke>) -> StrokesLane {
+    StrokesLane { current: s.clone(), from: [], to: s.clone(), progress: mosaic_core.AnimatedF32.at(1.0) }
+}
+
+priv fn retarget_strokes(mut lane: StrokesLane, to: Vec<mosaic_render.Stroke>, tr: Option<mosaic_core.Transition>) {
+    if lane.to == to { return }
+    if tr is .Some(t) {
+        lane.progress = restart_progress(lane.progress, lane.from == to, t)
+        lane.from = lane.current.clone()
+    } else {
+        lane.progress = mosaic_core.AnimatedF32.at(1.0)
+        lane.from = []
+        lane.current = to.clone()
+    }
+    lane.to = to.clone()
+}
+
+priv fn step_strokes(mut lane: StrokesLane, dt: f32) -> bool {
+    if !step_f32(mut lane.progress, dt) { return false }
+    lane.current = if lane.progress.active {
+        mix_strokes(lane.from, lane.to, lane.progress.current)
+    } else {
+        lane.to.clone()
+    }
+    true
+}
+
+/// Animated drop shadow list, paired by index.
+@derive(Eq)
+pub struct ShadowsLane {
+    pub current: Vec<mosaic_render.Shadow>
+    pub from: Vec<mosaic_render.Shadow>
+    pub to: Vec<mosaic_render.Shadow>
+    pub progress: mosaic_core.AnimatedF32
+}
+
+priv fn shadows_lane(s: Vec<mosaic_render.Shadow>) -> ShadowsLane {
+    ShadowsLane { current: s.clone(), from: [], to: s.clone(), progress: mosaic_core.AnimatedF32.at(1.0) }
+}
+
+priv fn retarget_shadows(mut lane: ShadowsLane, to: Vec<mosaic_render.Shadow>, tr: Option<mosaic_core.Transition>) {
+    if lane.to == to { return }
+    if tr is .Some(t) {
+        lane.progress = restart_progress(lane.progress, lane.from == to, t)
+        lane.from = lane.current.clone()
+    } else {
+        lane.progress = mosaic_core.AnimatedF32.at(1.0)
+        lane.from = []
+        lane.current = to.clone()
+    }
+    lane.to = to.clone()
+}
+
+priv fn step_shadows(mut lane: ShadowsLane, dt: f32) -> bool {
+    if !step_f32(mut lane.progress, dt) { return false }
+    lane.current = if lane.progress.active {
+        mix_shadows(lane.from, lane.to, lane.progress.current)
+    } else {
+        lane.to.clone()
+    }
+    true
+}
+
+/// Animated Liquid Glass backdrop. A missing side is replaced by the other side's neutral filter.
+@derive(Eq)
+pub struct BackdropLane {
+    pub current: Option<mosaic_render.BackdropFilter>
+    pub from: Option<mosaic_render.BackdropFilter>
+    pub to: Option<mosaic_render.BackdropFilter>
+    pub progress: mosaic_core.AnimatedF32
+}
+
+priv fn backdrop_lane(bf: Option<mosaic_render.BackdropFilter>) -> BackdropLane {
+    BackdropLane { current: bf.clone(), from: .None, to: bf.clone(), progress: mosaic_core.AnimatedF32.at(1.0) }
+}
+
+priv fn retarget_backdrop(
+    mut lane: BackdropLane,
+    to: Option<mosaic_render.BackdropFilter>,
+    tr: Option<mosaic_core.Transition>,
+) {
+    if lane.to == to { return }
+    if tr is .Some(t) {
+        lane.progress = restart_progress(lane.progress, lane.from == to, t)
+        lane.from = lane.current.clone()
+        lane.to = to.clone()
+        lane.current = backdrop_between(lane.from, lane.to, 0.0)
+    } else {
+        lane.progress = mosaic_core.AnimatedF32.at(1.0)
+        lane.from = .None
+        lane.to = to.clone()
+        lane.current = to.clone()
+    }
+}
+
+priv fn backdrop_between(
+    a: Option<mosaic_render.BackdropFilter>,
+    b: Option<mosaic_render.BackdropFilter>,
+    t: f32,
+) -> Option<mosaic_render.BackdropFilter> {
+    if a is .Some(fa) {
+        if b is .Some(fb) {
+            return .Some(mix_backdrop(fa, fb, t))
+        }
+        let cleared = neutral_backdrop(fa)
+        return .Some(mix_backdrop(fa, cleared, t))
+    }
+    if b is .Some(fb) {
+        let start = neutral_backdrop(fb)
+        return .Some(mix_backdrop(start, fb, t))
+    }
+    .None
+}
+
+priv fn step_backdrop(mut lane: BackdropLane, dt: f32) -> bool {
+    if !step_f32(mut lane.progress, dt) { return false }
+    lane.current = if lane.progress.active {
+        backdrop_between(lane.from, lane.to, lane.progress.current)
+    } else {
+        lane.to.clone()
+    }
+    true
+}
+
+/// Displayed value and in-flight motion of every animatable property of one element.
+/// `UiTreeSnapshot.anims` carries it across view rebuilds.
+@derive(Eq)
+pub struct ElementAnimState {
+    pub anim_opacity: mosaic_core.AnimatedF32
+    pub anim_tx: mosaic_core.AnimatedF32
+    pub anim_ty: mosaic_core.AnimatedF32
+    pub anim_w: mosaic_core.AnimatedF32
+    pub anim_h: mosaic_core.AnimatedF32
+    pub anim_gap: mosaic_core.AnimatedF32
+    pub anim_padding: QuadLane
+    pub anim_margin: QuadLane
+    pub anim_rot: mosaic_core.AnimatedF32
+    pub anim_fill: ColorLane
+    pub anim_font_color: ColorLane
+    pub anim_font_size: mosaic_core.AnimatedF32
+    pub anim_radii: QuadLane
+    pub anim_exps: QuadLane
+    pub anim_strokes: StrokesLane
+    pub anim_shadow: ShadowsLane
+    pub anim_backdrop: BackdropLane
+    /// Transient drag displacement, added on top of the authored translate.
+    pub anim_drag_x: mosaic_core.AnimatedF32
+    pub anim_drag_y: mosaic_core.AnimatedF32
+    /// Enter/exit progress (`0.0` gone, `1.0` fully present).
+    pub fx_progress: mosaic_core.AnimatedF32
+    /// Natural main extent a slide effect grows to or collapses from (`< 0.0` until measured).
+    priv fx_extent: f32
+    /// `0` no fill, `1` solid color lane, `2` gradient painted directly.
+    priv fill_mode: u8
+    priv has_font_color: bool
+    priv has_font_size: bool
+    /// Authored values that the staged layout style temporarily replaces.
+    priv dim_w: mosaic_layout.Dimension
+    priv dim_h: mosaic_layout.Dimension
+    priv min_w: f32
+    priv min_h: f32
+}
+
+priv fn paint_mode(p: Option<mosaic_render.Paint>) -> (u8, mosaic_core.Color) {
+    match p {
+        .Some(.Solid(c)) => (1u8, c),
+        .Some(_) => (2u8, mosaic_core.COLOR_TRANSPARENT),
+        .None => (0u8, mosaic_core.COLOR_TRANSPARENT),
+    }
+}
+
+priv fn dim_kind(d: mosaic_layout.Dimension) -> u8 {
+    match d {
+        .Fill => 0,
+        .MinContent => 1,
+        .Auto => 2,
+        .Px(_) => 3,
+        .Pct(_) => 4,
+        .Fr(_) => 5,
+    }
+}
+
+priv fn dim_value(d: mosaic_layout.Dimension) -> f32 {
+    match d {
+        .Px(v) => v,
+        .Pct(v) => v,
+        .Fr(v) => v,
+        _ => 0.0,
+    }
+}
+
+priv fn dim_with(d: mosaic_layout.Dimension, v: f32) -> mosaic_layout.Dimension {
+    match d {
+        .Px(_) => .Px(std.f32.max(v, 0.0)),
+        .Pct(_) => .Pct(std.f32.max(v, 0.0)),
+        .Fr(_) => .Fr(std.f32.max(v, 0.0)),
+        _ => d,
+    }
+}
+
+priv fn initial_anim_state(style: mosaic_layout.Style, visual: Visual) -> ElementAnimState {
+    let glass = visual.backdrop is .Some(_)
+    let (mode, color) = if glass { (0u8, mosaic_core.COLOR_TRANSPARENT) } else { paint_mode(visual.fill) }
+    ElementAnimState {
+        anim_opacity: mosaic_core.AnimatedF32.at(visual.opacity),
+        anim_tx: mosaic_core.AnimatedF32.at(style.translate.x),
+        anim_ty: mosaic_core.AnimatedF32.at(style.translate.y),
+        anim_w: mosaic_core.AnimatedF32.at(dim_value(style.width)),
+        anim_h: mosaic_core.AnimatedF32.at(dim_value(style.height)),
+        anim_gap: mosaic_core.AnimatedF32.at(style.gap),
+        anim_padding: quad_lane(edges_quad(style.padding)),
+        anim_margin: quad_lane(edges_quad(style.margin)),
+        anim_rot: mosaic_core.AnimatedF32.at(visual.rotation),
+        anim_fill: color_lane(color),
+        anim_font_color: color_lane(mosaic_core.COLOR_WHITE),
+        anim_font_size: mosaic_core.AnimatedF32.at(15.0),
+        anim_radii: quad_lane(radii_quad(visual.radii)),
+        anim_exps: quad_lane(exps_quad(visual.exps)),
+        anim_strokes: if glass { strokes_lane([]) } else { strokes_lane(visual.strokes) },
+        anim_shadow: shadows_lane(visual.shadows),
+        anim_backdrop: backdrop_lane(visual.backdrop),
+        anim_drag_x: mosaic_core.AnimatedF32.at(0.0),
+        anim_drag_y: mosaic_core.AnimatedF32.at(0.0),
+        fx_progress: mosaic_core.AnimatedF32.at(1.0),
+        fx_extent: -1.0,
+        fill_mode: mode,
+        has_font_color: false,
+        has_font_size: false,
+        dim_w: style.width,
+        dim_h: style.height,
+        min_w: style.min_width,
+        min_h: style.min_height,
+    }
+}
+
+priv fn anim_any_active(a: ElementAnimState) -> bool {
+    a.anim_opacity.active
+        || a.anim_tx.active
+        || a.anim_ty.active
+        || a.anim_w.active
+        || a.anim_h.active
+        || a.anim_gap.active
+        || a.anim_padding.progress.active
+        || a.anim_margin.progress.active
+        || a.anim_rot.active
+        || a.anim_fill.progress.active
+        || a.anim_font_color.progress.active
+        || a.anim_font_size.active
+        || a.anim_radii.progress.active
+        || a.anim_exps.progress.active
+        || a.anim_strokes.progress.active
+        || a.anim_shadow.progress.active
+        || a.anim_backdrop.progress.active
+        || a.anim_drag_x.active
+        || a.anim_drag_y.active
+        || a.fx_progress.active
+}
+
+/// Which groups of lanes changed during one step.
+@derive(Copy, Eq)
+priv struct LaneStep {
+    any: bool = false
+    moved: bool = false
+    width: bool = false
+    height: bool = false
+    boxes: bool = false
+    fx: bool = false
+    text: bool = false
+}
+
+priv fn step_lanes(mut a: ElementAnimState, dt: f32) -> LaneStep {
+    let out = LaneStep {}
+    // Bind each result first: `||` would skip stepping the lanes after the first active one.
+    let tx = step_f32(mut a.anim_tx, dt)
+    let ty = step_f32(mut a.anim_ty, dt)
+    let drag_x = step_f32(mut a.anim_drag_x, dt)
+    let drag_y = step_f32(mut a.anim_drag_y, dt)
+    out.fx = step_f32(mut a.fx_progress, dt)
+    out.moved = tx || ty || drag_x || drag_y || out.fx
+    out.width = step_f32(mut a.anim_w, dt)
+    out.height = step_f32(mut a.anim_h, dt)
+    let gap = step_f32(mut a.anim_gap, dt)
+    let padding = step_quad(mut a.anim_padding, dt)
+    let margin = step_quad(mut a.anim_margin, dt)
+    out.boxes = gap || padding || margin
+    out.text = step_f32(mut a.anim_font_size, dt)
+    let opacity = step_f32(mut a.anim_opacity, dt)
+    let rot = step_f32(mut a.anim_rot, dt)
+    let fill = step_color(mut a.anim_fill, dt)
+    let font = step_color(mut a.anim_font_color, dt)
+    let radii = step_quad(mut a.anim_radii, dt)
+    let exps = step_quad(mut a.anim_exps, dt)
+    let strokes = step_strokes(mut a.anim_strokes, dt)
+    let shadow = step_shadows(mut a.anim_shadow, dt)
+    let glass = step_backdrop(mut a.anim_backdrop, dt)
+    let visual = opacity || rot || fill || font || radii || exps || strokes || shadow || glass
+    out.any = visual || out.moved || out.width || out.height || out.boxes || out.text
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Lane synchronization with authored style and visual
+// ---------------------------------------------------------------------------
+
+priv fn refresh_animating(mut ui: UiTree, id: ElementId) {
+    let idx = id.index.to_u64()
+    let live = anim_any_active(ui.elements[idx].anim) || ui.elements[idx].lifted
+    ui.elements[idx].animating = live
+}
+
+/// Authored translate plus enter/exit offset plus transient drag displacement.
+priv fn display_translate(ui: UiTree, idx: u64) -> mosaic_core.Vec2 {
+    let x = ui.elements[idx].anim.anim_tx.current + ui.elements[idx].anim.anim_drag_x.current
+    let y = ui.elements[idx].anim.anim_ty.current + ui.elements[idx].anim.anim_drag_y.current
+    if ui.elements[idx].fx is .Some(fx) {
+        let gone = 1.0 - ui.elements[idx].anim.fx_progress.current
+        x = x + fx.dx * gone
+        y = y + fx.dy * gone
+    }
+    mosaic_core.Vec2.new(x, y)
+}
+
+priv fn apply_translate(mut ui: UiTree, id: ElementId) {
+    let idx = id.index.to_u64()
+    let shift = display_translate(ui, idx)
+    let node = ui.elements[idx].layout_node
+    ui.layout.set_translate(node, shift)
+}
+
+/// Whether a slide effect currently overrides the element's extent and clips its content.
+priv fn slide_active(ui: UiTree, idx: u64) -> bool {
+    let .Some(fx) = ui.elements[idx].fx else { return false }
+    if fx.slide == .None { return false }
+    ui.elements[idx].exiting
+        || ui.elements[idx].anim.fx_progress.active
+        || ui.elements[idx].anim.fx_progress.current < 0.999
+}
+
+priv fn stage_slide(ui: UiTree, idx: u64, mut style: mosaic_layout.Style) {
+    if !slide_active(ui, idx) { return }
+    let extent = ui.elements[idx].anim.fx_extent
+    if extent < 0.0 { return }
+    let .Some(fx) = ui.elements[idx].fx else { return }
+    let shown = extent * std.f32.max(ui.elements[idx].anim.fx_progress.current, 0.0)
+    if fx.slide == .Horizontal {
+        style.width = .Px(shown)
+        style.min_width = 0.0
+    } else {
+        style.height = .Px(shown)
+        style.min_height = 0.0
+    }
+}
+
+/// Retargets layout lanes to `style` and pushes the displayed style into the layout tree.
+priv fn sync_layout_lanes(mut ui: UiTree, id: ElementId, move style: mosaic_layout.Style) {
+    let idx = id.index.to_u64()
+    let tx = style.translate.x
+    let ty = style.translate.y
+    if ui.elements[idx].anim.anim_tx.target != tx || ui.elements[idx].anim.anim_ty.target != ty {
+        let tr = lane_transition(ui, id, .Translate)
+        retarget_f32(mut ui.elements[idx].anim.anim_tx, tx, tr)
+        retarget_f32(mut ui.elements[idx].anim.anim_ty, ty, tr)
+    }
+    if ui.elements[idx].anim.dim_w != style.width {
+        let v = dim_value(style.width)
+        if dim_kind(ui.elements[idx].anim.dim_w) == dim_kind(style.width) {
+            let tr = lane_transition(ui, id, .Width)
+            retarget_f32(mut ui.elements[idx].anim.anim_w, v, tr)
+        } else {
+            ui.elements[idx].anim.anim_w = mosaic_core.AnimatedF32.at(v)
+        }
+        ui.elements[idx].anim.dim_w = style.width
+    }
+    if ui.elements[idx].anim.dim_h != style.height {
+        let v = dim_value(style.height)
+        if dim_kind(ui.elements[idx].anim.dim_h) == dim_kind(style.height) {
+            let tr = lane_transition(ui, id, .Height)
+            retarget_f32(mut ui.elements[idx].anim.anim_h, v, tr)
+        } else {
+            ui.elements[idx].anim.anim_h = mosaic_core.AnimatedF32.at(v)
+        }
+        ui.elements[idx].anim.dim_h = style.height
+    }
+    ui.elements[idx].anim.min_w = style.min_width
+    ui.elements[idx].anim.min_h = style.min_height
+    if ui.elements[idx].anim.anim_gap.target != style.gap {
+        let tr = lane_transition(ui, id, .Gap)
+        retarget_f32(mut ui.elements[idx].anim.anim_gap, style.gap, tr)
+    }
+    let padding = edges_quad(style.padding)
+    if ui.elements[idx].anim.anim_padding.to != padding {
+        let tr = lane_transition(ui, id, .Padding)
+        retarget_quad(mut ui.elements[idx].anim.anim_padding, padding, tr)
+    }
+    let margin = edges_quad(style.margin)
+    if ui.elements[idx].anim.anim_margin.to != margin {
+        let tr = lane_transition(ui, id, .Margin)
+        retarget_quad(mut ui.elements[idx].anim.anim_margin, margin, tr)
+    }
+
+    let staged = style
+    stage_lanes(ui.elements[idx].anim, LaneStep { width: true, height: true, boxes: true }, mut staged)
+    stage_slide(ui, idx, mut staged)
+    staged.translate = display_translate(ui, idx)
+    let node = ui.elements[idx].layout_node
+    ui.layout.set_style(node, move staged)
+    refresh_animating(mut ui, id)
+}
+
+priv fn stage_lanes(a: ElementAnimState, which: LaneStep, mut style: mosaic_layout.Style) {
+    if which.width {
+        style.width = dim_with(a.dim_w, a.anim_w.current)
+    }
+    if which.height {
+        style.height = dim_with(a.dim_h, a.anim_h.current)
+    }
+    if which.boxes {
+        style.gap = std.f32.max(a.anim_gap.current, 0.0)
+        style.padding = quad_edges(a.anim_padding.current)
+        style.margin = quad_edges(a.anim_margin.current)
+    }
+}
+
+/// Rewrites only the layout fields whose lanes moved. Split panes and scroll views write their
+/// own fields straight into the layout tree, and those must survive.
+priv fn restage_layout(mut ui: UiTree, id: ElementId, which: LaneStep) {
+    let idx = id.index.to_u64()
+    let axis: SlideAxis = if ui.elements[idx].fx is .Some(fx) { fx.slide } else { .None }
+    let slid = which.fx && axis != .None
+    if !which.width && !which.height && !which.boxes && !slid { return }
+    let node = ui.elements[idx].layout_node
+    let staged = ui.layout.style_of(node)
+    let touched = which
+    if slid && axis == .Horizontal {
+        touched.width = true
+        staged.min_width = ui.elements[idx].anim.min_w
+    }
+    if slid && axis == .Vertical {
+        touched.height = true
+        staged.min_height = ui.elements[idx].anim.min_h
+    }
+    stage_lanes(ui.elements[idx].anim, touched, mut staged)
+    stage_slide(ui, idx, mut staged)
+    ui.layout.set_style(node, move staged)
+}
+
+/// Fill the element is heading for: press, then hover, then base. Glass surfaces have no fill.
+priv fn fill_target(ui: UiTree, id: ElementId) -> (u8, mosaic_core.Color) {
+    let idx = id.index.to_u64()
+    if ui.elements[idx].visual.backdrop is .Some(_) {
+        return (0u8, mosaic_core.COLOR_TRANSPARENT)
+    }
+    if ui.elements[idx].visual.press_fill is .Some(_) && ui.is_pressed(id) {
+        return paint_mode(ui.elements[idx].visual.press_fill)
+    }
+    if ui.elements[idx].visual.hover_fill is .Some(_) && ui.is_hovered(id) {
+        return paint_mode(ui.elements[idx].visual.hover_fill)
+    }
+    paint_mode(ui.elements[idx].visual.fill)
+}
+
+priv fn sync_fill_lane(mut ui: UiTree, id: ElementId) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    let (mode, color) = fill_target(ui, id)
+    let prev = ui.elements[idx].anim.fill_mode
+    if prev == mode && ui.elements[idx].anim.anim_fill.to == color { return }
+    let tr: Option<mosaic_core.Transition> = if mode == 2 || prev == 2 {
+        .None
+    } else {
+        lane_transition(ui, id, .Fill)
+    }
+    retarget_color(mut ui.elements[idx].anim.anim_fill, color, tr)
+    ui.elements[idx].anim.fill_mode = mode
+    refresh_animating(mut ui, id)
+}
+
+/// Retargets every visual lane to the element's authored `Visual`.
+priv fn sync_visual_lanes(mut ui: UiTree, id: ElementId) {
+    let idx = id.index.to_u64()
+    let opacity = ui.elements[idx].visual.opacity
+    if ui.elements[idx].anim.anim_opacity.target != opacity {
+        let tr = lane_transition(ui, id, .Opacity)
+        retarget_f32(mut ui.elements[idx].anim.anim_opacity, opacity, tr)
+    }
+    let rotation = ui.elements[idx].visual.rotation
+    if ui.elements[idx].anim.anim_rot.target != rotation {
+        let tr = lane_transition(ui, id, .Rotation)
+        retarget_f32(mut ui.elements[idx].anim.anim_rot, rotation, tr)
+    }
+    let radii = radii_quad(ui.elements[idx].visual.radii)
+    if ui.elements[idx].anim.anim_radii.to != radii {
+        let tr = lane_transition(ui, id, .Radii)
+        retarget_quad(mut ui.elements[idx].anim.anim_radii, radii, tr)
+    }
+    let exps = exps_quad(ui.elements[idx].visual.exps)
+    if ui.elements[idx].anim.anim_exps.to != exps {
+        let tr = lane_transition(ui, id, .Exponents)
+        retarget_quad(mut ui.elements[idx].anim.anim_exps, exps, tr)
+    }
+    let glass = ui.elements[idx].visual.backdrop is .Some(_)
+    let strokes: Vec<mosaic_render.Stroke> = if glass { [] } else { ui.elements[idx].visual.strokes.clone() }
+    if ui.elements[idx].anim.anim_strokes.to != strokes {
+        let tr = lane_transition(ui, id, .Strokes)
+        retarget_strokes(mut ui.elements[idx].anim.anim_strokes, strokes, tr)
+    }
+    if ui.elements[idx].anim.anim_shadow.to != ui.elements[idx].visual.shadows {
+        let shadows = ui.elements[idx].visual.shadows.clone()
+        let tr = lane_transition(ui, id, .Shadows)
+        retarget_shadows(mut ui.elements[idx].anim.anim_shadow, shadows, tr)
+    }
+    if ui.elements[idx].anim.anim_backdrop.to != ui.elements[idx].visual.backdrop {
+        let backdrop = ui.elements[idx].visual.backdrop.clone()
+        let tr = lane_transition(ui, id, .Filters)
+        retarget_backdrop(mut ui.elements[idx].anim.anim_backdrop, backdrop, tr)
+    }
+    sync_fill_lane(mut ui, id)
+    refresh_animating(mut ui, id)
+}
+
+/// Retargets the font lanes to the element's own text style. A newly set value snaps, because
+/// the inherited value it replaces belongs to an ancestor's lane.
+priv fn sync_font_lanes(mut ui: UiTree, id: ElementId) {
+    let idx = id.index.to_u64()
+    let color = ui.elements[idx].text_style.font_color
+    if color is .Some(c) {
+        if !ui.elements[idx].anim.has_font_color {
+            ui.elements[idx].anim.anim_font_color = color_lane(c)
+        } else if ui.elements[idx].anim.anim_font_color.to != c {
+            let tr = lane_transition(ui, id, .FontColor)
+            retarget_color(mut ui.elements[idx].anim.anim_font_color, c, tr)
+        }
+    }
+    ui.elements[idx].anim.has_font_color = color is .Some(_)
+    let size = ui.elements[idx].text_style.font_size
+    if size is .Some(sz) {
+        if !ui.elements[idx].anim.has_font_size {
+            ui.elements[idx].anim.anim_font_size = mosaic_core.AnimatedF32.at(sz)
+        } else if ui.elements[idx].anim.anim_font_size.target != sz {
+            let tr = lane_transition(ui, id, .FontSize)
+            retarget_f32(mut ui.elements[idx].anim.anim_font_size, sz, tr)
+        }
+    }
+    ui.elements[idx].anim.has_font_size = size is .Some(_)
+    refresh_animating(mut ui, id)
+}
+
+/// Displayed (possibly mid-transition) font color cascading down to `id`.
+priv fn displayed_font_color(ui: UiTree, id: ElementId) -> mosaic_core.Color {
+    loop (cur: Option<ElementId> = .Some(id)) {
+        let .Some(eid) = cur else { break }
+        if !ui.alive(eid) { break }
+        let idx = eid.index.to_u64()
+        if ui.elements[idx].anim.has_font_color {
+            return ui.elements[idx].anim.anim_font_color.current
+        }
+        continue(ui.elements[idx].parent)
+    }
+    mosaic_core.COLOR_WHITE
+}
+
+/// Moves the hover target and lets both affected elements animate their fill.
+priv fn change_hovered(mut ui: UiTree, next: Option<ElementId>) {
+    let prev = ui.hovered
+    if prev == next { return }
+    ui.hovered = next
+    if prev is .Some(p) { sync_fill_lane(mut ui, p) }
+    if next is .Some(n) { sync_fill_lane(mut ui, n) }
+}
+
+/// Moves pointer capture and lets both affected elements animate their press fill.
+priv fn change_captured(mut ui: UiTree, next: Option<ElementId>) {
+    let prev = ui.captured
+    if prev == next { return }
+    ui.captured = next
+    if prev is .Some(p) { sync_fill_lane(mut ui, p) }
+    if next is .Some(n) { sync_fill_lane(mut ui, n) }
+}
+
+/// Advances every animating element. Returns `true` while anything moved.
+priv fn tick_lanes(mut ui: UiTree, dt: f32) -> bool {
+    let active = false
+    let gone: Vec<ElementId> = []
+    for i in 0..ui.elements.len() {
+        if !ui.elements[i].alive || !ui.elements[i].animating { continue }
+        let id = ElementId { index: i.to_u32(), gen: ui.elements[i].gen }
+        let step = step_lanes(mut ui.elements[i].anim, dt)
+        if step.any {
+            active = true
+            ui.dirty = true
+        }
+        if step.moved { apply_translate(mut ui, id) }
+        restage_layout(mut ui, id, step)
+        if step.text { mark_text_dirty(mut ui, id) }
+        if ui.elements[i].exiting && !ui.elements[i].anim.fx_progress.active {
+            gone.push(id)
+            continue
+        }
+        if anim_any_active(ui.elements[i].anim) { continue }
+        // A released drag stays above its siblings until it has come to rest.
+        if ui.elements[i].lifted && !gesture_owns(ui, id) {
+            ui.elements[i].lifted = false
+            active = true
+            ui.dirty = true
+        }
+        ui.elements[i].animating = ui.elements[i].lifted
+    }
+    for id in gone {
+        ui.remove_element(id)
+    }
+    active
+}
+
+// ---------------------------------------------------------------------------
+// Cascading transitions
+// ---------------------------------------------------------------------------
+
+/// Hands `tr` down to every descendant of `id` that does not set the property itself.
+/// `width`, `height`, and `translate` are never inherited. `id` itself is unaffected.
+pub fn UiTree.set_inherited_transition(mut ui: UiTree, id: ElementId, move tr: ElementTransition) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].inherited_transition = .Some(move tr)
+}
+
+// ---------------------------------------------------------------------------
+// Enter / exit effects
+// ---------------------------------------------------------------------------
+
+/// Axis along which a slide effect expands or collapses the element.
+@derive(Copy, Eq)
+pub enum SlideAxis {
+    None
+    Vertical
+    Horizontal
+}
+
+/// Effect played when an element enters the tree and, reversed, when it exits.
+@derive(Copy, Eq)
+pub struct EnterExitFx {
+    pub transition: mosaic_core.Transition
+    pub fade: bool = false
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub slide: SlideAxis = .None
+}
+
+/// Fades between transparent and the element's own opacity.
+pub fn EnterExitFx.fade(tr: mosaic_core.Transition) -> EnterExitFx {
+    EnterExitFx { fade: true, transition: tr }
+}
+
+/// Flies in from (and out to) an offset of `(dx, dy)` logical pixels.
+pub fn EnterExitFx.fly(dx: f32, dy: f32, tr: mosaic_core.Transition) -> EnterExitFx {
+    EnterExitFx { dx, dy, transition: tr }
+}
+
+/// Expands from (and collapses to) zero height, clipping content.
+pub fn EnterExitFx.slide(tr: mosaic_core.Transition) -> EnterExitFx {
+    EnterExitFx { slide: .Vertical, transition: tr }
+}
+
+/// Expands from (and collapses to) zero width, clipping content.
+pub fn EnterExitFx.slide_x(tr: mosaic_core.Transition) -> EnterExitFx {
+    EnterExitFx { slide: .Horizontal, transition: tr }
+}
+
+/// Adds a fade to a fly or slide effect.
+pub fn EnterExitFx.with_fade(fx: EnterExitFx) -> EnterExitFx {
+    let out = fx
+    out.fade = true
+    out
+}
+
+/// Attaches an enter/exit effect. It plays immediately on an element that has not been laid out yet.
+pub fn UiTree.set_fx(mut ui: UiTree, id: ElementId, move fx: EnterExitFx) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    ui.elements[idx].fx = .Some(fx)
+    if ui.elements[idx].born_frame == ui.frame && !ui.elements[idx].exiting {
+        ui.elements[idx].anim.fx_progress = mosaic_core.AnimatedF32.at(0.0)
+        ui.elements[idx].anim.fx_progress.set_target(1.0, fx.transition)
+        ui.elements[idx].anim.fx_extent = -1.0
+    }
+    apply_translate(mut ui, id)
+    refresh_animating(mut ui, id)
+    ui.dirty = true
+}
+
+/// Starts the exit effect. The element keeps painting and occupying layout, ignores input, and is
+/// removed once the effect settles. Without an effect it is removed at once.
+pub fn UiTree.begin_exit(mut ui: UiTree, id: ElementId) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].exiting { return }
+    let .Some(fx) = ui.elements[idx].fx else {
+        ui.remove_element(id)
+        return
+    }
+    if !ui.elements[idx].anim.fx_progress.active || ui.elements[idx].anim.fx_extent < 0.0 {
+        let rect = ui.layout_rect(id)
+        ui.elements[idx].anim.fx_extent = if fx.slide == .Horizontal { rect.width } else { rect.height }
+    }
+    ui.elements[idx].exiting = true
+    release_subtree_input(mut ui, id)
+    ui.elements[idx].anim.fx_progress.set_target(0.0, fx.transition)
+    if !ui.elements[idx].anim.fx_progress.active {
+        ui.remove_element(id)
+        return
+    }
+    refresh_animating(mut ui, id)
+    ui.dirty = true
+}
+
+/// Revives an exiting element from wherever its exit effect currently is.
+pub fn UiTree.cancel_exit(mut ui: UiTree, id: ElementId) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if !ui.elements[idx].exiting { return }
+    ui.elements[idx].exiting = false
+    if ui.elements[idx].fx is .Some(fx) {
+        ui.elements[idx].anim.fx_progress.set_target(1.0, fx.transition)
+    }
+    apply_translate(mut ui, id)
+    restage_layout(mut ui, id, LaneStep { fx: true })
+    refresh_animating(mut ui, id)
+    ui.dirty = true
+}
+
+pub fn UiTree.is_exiting(ui: UiTree, id: ElementId) -> bool {
+    ui.alive(id) && ui.elements[id.index.to_u64()].exiting
+}
+
+priv fn in_subtree(ui: UiTree, id: ElementId, ancestor: ElementId) -> bool {
+    for a in ui.ancestors(id) {
+        if a == ancestor { return true }
+    }
+    false
+}
+
+priv fn release_subtree_input(mut ui: UiTree, id: ElementId) {
+    if ui.hovered is .Some(h) && in_subtree(ui, h, id) { change_hovered(mut ui, .None) }
+    if ui.captured is .Some(c) && in_subtree(ui, c, id) { change_captured(mut ui, .None) }
+    if ui.focused is .Some(f) && in_subtree(ui, f, id) { ui.focused = .None }
+    if ui.gesture is .Some(g) && in_subtree(ui, g.id, id) { ui.gesture = .None }
+}
+
+/// Records the natural extent of entering slides and collapses them. Returns `true` when any
+/// layout style changed, so the caller lays out again before the first paint.
+priv fn measure_slides(mut ui: UiTree) -> bool {
+    let changed = false
+    for i in 0..ui.elements.len() {
+        if !ui.elements[i].alive || !ui.elements[i].animating { continue }
+        if ui.elements[i].anim.fx_extent >= 0.0 || !slide_active(ui, i) { continue }
+        let .Some(fx) = ui.elements[i].fx else { continue }
+        let id = ElementId { index: i.to_u32(), gen: ui.elements[i].gen }
+        let rect = ui.layout_rect(id)
+        ui.elements[i].anim.fx_extent = if fx.slide == .Horizontal { rect.width } else { rect.height }
+        restage_layout(mut ui, id, LaneStep { fx: true })
+        changed = true
+    }
+    changed
+}
+
+/// Combines `next` with children of `old` that are still playing their exit effect, each kept
+/// near its previous position.
+priv fn keep_exiting_children(ui: UiTree, old: Vec<ElementId>, next: Vec<ElementId>) -> Vec<ElementId> {
+    let out = next.clone()
+    for i in 0..old.len() {
+        let ghost = old[i]
+        if !ui.is_exiting(ghost) || out.contains(ghost) { continue }
+        let merged: Vec<ElementId> = Vec.with_capacity(out.len() + 1)
+        let at = std.num.min(i, out.len())
+        for j in 0..out.len() {
+            if j == at { merged.push(ghost) }
+            merged.push(out[j])
+        }
+        if at == out.len() { merged.push(ghost) }
+        out = move merged
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Carrying lanes across view rebuilds
+// ---------------------------------------------------------------------------
+
+/// Continues `old` on a rebuilt element: unchanged targets resume, changed ones retarget from
+/// the displayed value.
+priv fn restore_anim_state(mut ui: UiTree, id: ElementId, old: ElementAnimState) {
+    let idx = id.index.to_u64()
+
+    let opacity = old.anim_opacity
+    let opacity_tr = resolve_transition(ui, id, .Opacity)
+    retarget_f32(mut opacity, ui.elements[idx].anim.anim_opacity.target, opacity_tr)
+    ui.elements[idx].anim.anim_opacity = opacity
+
+    let tx = old.anim_tx
+    let ty = old.anim_ty
+    let move_tr = resolve_transition(ui, id, .Translate)
+    retarget_f32(mut tx, ui.elements[idx].anim.anim_tx.target, move_tr)
+    retarget_f32(mut ty, ui.elements[idx].anim.anim_ty.target, move_tr)
+    ui.elements[idx].anim.anim_tx = tx
+    ui.elements[idx].anim.anim_ty = ty
+
+    if dim_kind(old.dim_w) == dim_kind(ui.elements[idx].anim.dim_w) {
+        let w = old.anim_w
+        let tr = resolve_transition(ui, id, .Width)
+        retarget_f32(mut w, ui.elements[idx].anim.anim_w.target, tr)
+        ui.elements[idx].anim.anim_w = w
+    }
+    if dim_kind(old.dim_h) == dim_kind(ui.elements[idx].anim.dim_h) {
+        let h = old.anim_h
+        let tr = resolve_transition(ui, id, .Height)
+        retarget_f32(mut h, ui.elements[idx].anim.anim_h.target, tr)
+        ui.elements[idx].anim.anim_h = h
+    }
+
+    let gap = old.anim_gap
+    let gap_tr = resolve_transition(ui, id, .Gap)
+    retarget_f32(mut gap, ui.elements[idx].anim.anim_gap.target, gap_tr)
+    ui.elements[idx].anim.anim_gap = gap
+
+    let padding = old.anim_padding.clone()
+    let padding_tr = resolve_transition(ui, id, .Padding)
+    retarget_quad(mut padding, ui.elements[idx].anim.anim_padding.to, padding_tr)
+    ui.elements[idx].anim.anim_padding = move padding
+
+    let margin = old.anim_margin.clone()
+    let margin_tr = resolve_transition(ui, id, .Margin)
+    retarget_quad(mut margin, ui.elements[idx].anim.anim_margin.to, margin_tr)
+    ui.elements[idx].anim.anim_margin = move margin
+
+    let rot = old.anim_rot
+    let rot_tr = resolve_transition(ui, id, .Rotation)
+    retarget_f32(mut rot, ui.elements[idx].anim.anim_rot.target, rot_tr)
+    ui.elements[idx].anim.anim_rot = rot
+
+    let radii = old.anim_radii.clone()
+    let radii_tr = resolve_transition(ui, id, .Radii)
+    retarget_quad(mut radii, ui.elements[idx].anim.anim_radii.to, radii_tr)
+    ui.elements[idx].anim.anim_radii = move radii
+
+    let exps = old.anim_exps.clone()
+    let exps_tr = resolve_transition(ui, id, .Exponents)
+    retarget_quad(mut exps, ui.elements[idx].anim.anim_exps.to, exps_tr)
+    ui.elements[idx].anim.anim_exps = move exps
+
+    let strokes = old.anim_strokes.clone()
+    let strokes_tr = resolve_transition(ui, id, .Strokes)
+    retarget_strokes(mut strokes, ui.elements[idx].anim.anim_strokes.to, strokes_tr)
+    ui.elements[idx].anim.anim_strokes = move strokes
+
+    let shadow = old.anim_shadow.clone()
+    let shadow_tr = resolve_transition(ui, id, .Shadows)
+    retarget_shadows(mut shadow, ui.elements[idx].anim.anim_shadow.to, shadow_tr)
+    ui.elements[idx].anim.anim_shadow = move shadow
+
+    let glass = old.anim_backdrop.clone()
+    let glass_tr = resolve_transition(ui, id, .Filters)
+    retarget_backdrop(mut glass, ui.elements[idx].anim.anim_backdrop.to, glass_tr)
+    ui.elements[idx].anim.anim_backdrop = move glass
+
+    if old.fill_mode != 2 && ui.elements[idx].anim.fill_mode != 2 {
+        let fill = old.anim_fill.clone()
+        let tr = resolve_transition(ui, id, .Fill)
+        retarget_color(mut fill, ui.elements[idx].anim.anim_fill.to, tr)
+        ui.elements[idx].anim.anim_fill = move fill
+    }
+    if old.has_font_color && ui.elements[idx].anim.has_font_color {
+        let color = old.anim_font_color.clone()
+        let tr = resolve_transition(ui, id, .FontColor)
+        retarget_color(mut color, ui.elements[idx].anim.anim_font_color.to, tr)
+        ui.elements[idx].anim.anim_font_color = move color
+    }
+    if old.has_font_size && ui.elements[idx].anim.has_font_size {
+        let size = old.anim_font_size
+        let tr = resolve_transition(ui, id, .FontSize)
+        retarget_f32(mut size, ui.elements[idx].anim.anim_font_size.target, tr)
+        ui.elements[idx].anim.anim_font_size = size
+        if size.active { mark_text_dirty(mut ui, id) }
+    }
+    if ui.elements[idx].fx is .Some(_) {
+        ui.elements[idx].anim.fx_progress = old.fx_progress
+        ui.elements[idx].anim.fx_extent = old.fx_extent
+    }
+    ui.elements[idx].anim.anim_drag_x = old.anim_drag_x
+    ui.elements[idx].anim.anim_drag_y = old.anim_drag_y
+
+    let boxes = ui.elements[idx].anim.anim_gap.active
+        || ui.elements[idx].anim.anim_padding.progress.active
+        || ui.elements[idx].anim.anim_margin.progress.active
+    let which = LaneStep {
+        width: ui.elements[idx].anim.anim_w.active,
+        height: ui.elements[idx].anim.anim_h.active,
+        boxes,
+        fx: true,
+    }
+    restage_layout(mut ui, id, which)
+    apply_translate(mut ui, id)
+    refresh_animating(mut ui, id)
+}

@@ -8,10 +8,12 @@
 #include <SDL3/SDL_metal.h>
 #endif
 
-#define MOSAIC_CURSOR_COUNT 9
+#define MOSAIC_CURSOR_COUNT (MOSAIC_CURSOR_RESIZE_NESW + 1)
 
 typedef struct MosaicWindowSlot {
     SDL_Window *window;
+    int32_t csd_resize_border_px;
+    int csd_cursor_draggable;
 #ifdef __APPLE__
     SDL_MetalView metal_view;
 #endif
@@ -21,6 +23,9 @@ static int g_sdl_refcount = 0;
 static SDL_Cursor *g_cursors[MOSAIC_CURSOR_COUNT] = {0};
 static char g_last_preedit[512] = {0};
 static uint32_t g_last_preedit_len = 0;
+static char g_last_text_input[512] = {0};
+static size_t g_last_text_input_len = 0;
+static char *g_long_text_input = NULL;
 
 static uint32_t translate_theme(SDL_SystemTheme t) {
     const char *override = getenv("MOSAIC_THEME");
@@ -43,6 +48,8 @@ static SDL_SystemCursor sdl_cursor_for(uint32_t kind) {
         case MOSAIC_CURSOR_GRABBING: return SDL_SYSTEM_CURSOR_MOVE;
         case MOSAIC_CURSOR_RESIZE_EW: return SDL_SYSTEM_CURSOR_EW_RESIZE;
         case MOSAIC_CURSOR_RESIZE_NS: return SDL_SYSTEM_CURSOR_NS_RESIZE;
+        case MOSAIC_CURSOR_RESIZE_NWSE: return SDL_SYSTEM_CURSOR_NWSE_RESIZE;
+        case MOSAIC_CURSOR_RESIZE_NESW: return SDL_SYSTEM_CURSOR_NESW_RESIZE;
         case MOSAIC_CURSOR_CROSSHAIR: return SDL_SYSTEM_CURSOR_CROSSHAIR;
         case MOSAIC_CURSOR_NOT_ALLOWED: return SDL_SYSTEM_CURSOR_NOT_ALLOWED;
         default: return SDL_SYSTEM_CURSOR_DEFAULT;
@@ -131,6 +138,9 @@ void mosaic_window_destroy(uint64_t handle) {
         g_sdl_refcount--;
         if (g_sdl_refcount == 0) {
             destroy_cached_cursors();
+            SDL_free(g_long_text_input);
+            g_long_text_input = NULL;
+            g_last_text_input_len = 0;
             SDL_Quit();
         }
     }
@@ -194,6 +204,59 @@ void mosaic_window_set_cursor(uint64_t handle, uint32_t cursor_kind) {
     }
 }
 
+static SDL_HitTestResult SDLCALL csd_hit_test(SDL_Window *window, const SDL_Point *point, void *data) {
+    const MosaicWindowSlot *slot = data;
+    const int border = slot->csd_resize_border_px;
+    int width, height;
+    if (border > 0 && SDL_GetWindowSize(window, &width, &height)) {
+        const bool left = point->x < border;
+        const bool right = point->x >= width - border;
+        const bool top = point->y < border;
+        const bool bottom = point->y >= height - border;
+        if (top && left) return SDL_HITTEST_RESIZE_TOPLEFT;
+        if (top && right) return SDL_HITTEST_RESIZE_TOPRIGHT;
+        if (bottom && left) return SDL_HITTEST_RESIZE_BOTTOMLEFT;
+        if (bottom && right) return SDL_HITTEST_RESIZE_BOTTOMRIGHT;
+        if (top) return SDL_HITTEST_RESIZE_TOP;
+        if (bottom) return SDL_HITTEST_RESIZE_BOTTOM;
+        if (left) return SDL_HITTEST_RESIZE_LEFT;
+        if (right) return SDL_HITTEST_RESIZE_RIGHT;
+    }
+    return slot->csd_cursor_draggable ? SDL_HITTEST_DRAGGABLE : SDL_HITTEST_NORMAL;
+}
+
+static void set_csd_hit_test(MosaicWindowSlot *slot, int32_t border, int draggable) {
+    const bool was_enabled = slot->csd_resize_border_px > 0 || slot->csd_cursor_draggable;
+    const bool enabled = border > 0 || draggable;
+    slot->csd_resize_border_px = border;
+    slot->csd_cursor_draggable = draggable;
+    /* A pointer move only changes the callback data while a border is active. */
+    if (enabled != was_enabled) {
+        SDL_SetWindowHitTest(slot->window, enabled ? csd_hit_test : NULL, enabled ? slot : NULL);
+    }
+}
+
+void mosaic_window_set_csd_resize_border(uint64_t handle, int32_t border_px) {
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    if (slot && slot->window) {
+        set_csd_hit_test(slot, border_px > 0 ? border_px : 0, slot->csd_cursor_draggable);
+    }
+}
+
+void mosaic_window_set_cursor_draggable(uint64_t handle, uint32_t draggable) {
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    if (slot && slot->window) {
+        set_csd_hit_test(slot, slot->csd_resize_border_px, draggable != 0);
+    }
+}
+
+void mosaic_window_set_min_size(uint64_t handle, int32_t min_w, int32_t min_h) {
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    if (slot && slot->window) {
+        SDL_SetWindowMinimumSize(slot->window, min_w > 0 ? min_w : 0, min_h > 0 ? min_h : 0);
+    }
+}
+
 void mosaic_window_minimize(uint64_t handle) {
     if (handle == 0) {
         return;
@@ -245,6 +308,39 @@ uint32_t mosaic_platform_last_preedit(uint8_t *buf, uint32_t cap) {
         memcpy(buf, g_last_preedit, n);
     }
     return g_last_preedit_len;
+}
+
+/* The event owns its text. Keep short commits inline and preserve longer ones
+ * intact, including scalars that straddle the inline buffer boundary. */
+static void remember_text_input(const char *text) {
+    SDL_free(g_long_text_input);
+    g_long_text_input = NULL;
+    g_last_text_input_len = strlen(text);
+    if (g_last_text_input_len < sizeof(g_last_text_input)) {
+        memcpy(g_last_text_input, text, g_last_text_input_len + 1);
+    } else {
+        g_long_text_input = SDL_strdup(text);
+        if (!g_long_text_input) {
+            g_last_text_input_len = SDL_utf8strlcpy(g_last_text_input, text, sizeof(g_last_text_input));
+        }
+    }
+}
+
+size_t mosaic_text_input_len(void) {
+    return g_last_text_input_len;
+}
+
+size_t mosaic_text_input_copy(uint8_t *buf, size_t cap) {
+    if (!buf || !cap) return 0;
+    size_t n = g_last_text_input_len < cap ? g_last_text_input_len : cap;
+    memcpy(buf, g_long_text_input ? g_long_text_input : g_last_text_input, n);
+    return n;
+}
+
+uint64_t mosaic_platform_last_text_input(uint8_t *buf, uint64_t cap) {
+    size_t len = mosaic_text_input_len();
+    if (!cap) return len;
+    return mosaic_text_input_copy(buf, cap < len ? (size_t)cap : len);
 }
 
 int32_t mosaic_window_surface(uint64_t handle, MosaicSurfaceHandle *out) {
@@ -426,7 +522,9 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
             out->u0 = translate_theme(SDL_GetSystemTheme());
             return 1;
 
+        /* Runtime maps the primary finger itself. Ignore SDL's duplicate mouse stream. */
         case SDL_EVENT_MOUSE_MOTION:
+            if (ev->motion.which == SDL_TOUCH_MOUSEID) return 0;
             out->kind = MOSAIC_EVENT_POINTER_MOVE;
             out->window_id = (uint32_t)ev->motion.windowID;
             out->a = ev->motion.x;
@@ -434,6 +532,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
             return 1;
 
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            if (ev->button.which == SDL_TOUCH_MOUSEID) return 0;
             SDL_CaptureMouse(true);
             out->kind = MOSAIC_EVENT_POINTER_DOWN;
             out->window_id = (uint32_t)ev->button.windowID;
@@ -443,6 +542,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
             return 1;
 
         case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (ev->button.which == SDL_TOUCH_MOUSEID) return 0;
             if (SDL_GetMouseState(NULL, NULL) == 0) {
                 SDL_CaptureMouse(false);
             }
@@ -483,18 +583,11 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
 
         case SDL_EVENT_TEXT_INPUT:
             if (ev->text.text && ev->text.text[0] != '\0') {
-                const unsigned char *s = (const unsigned char *)ev->text.text;
-                uint32_t cp = s[0];
-                if ((cp & 0xE0) == 0xC0 && s[1]) {
-                    cp = ((cp & 0x1Fu) << 6) | (s[1] & 0x3Fu);
-                } else if ((cp & 0xF0) == 0xE0 && s[1] && s[2]) {
-                    cp = ((cp & 0x0Fu) << 12) | ((s[1] & 0x3Fu) << 6) | (s[2] & 0x3Fu);
-                } else if ((cp & 0xF8) == 0xF0 && s[1] && s[2] && s[3]) {
-                    cp = ((cp & 0x07u) << 18) | ((s[1] & 0x3Fu) << 12) | ((s[2] & 0x3Fu) << 6) | (s[3] & 0x3Fu);
-                }
+                const char *text = ev->text.text;
+                remember_text_input(text);
                 out->kind = MOSAIC_EVENT_TEXT_CHAR;
                 out->window_id = (uint32_t)ev->text.windowID;
-                out->u0 = cp;
+                out->u0 = SDL_StepUTF8(&text, NULL);
                 return 1;
             }
             return 0;

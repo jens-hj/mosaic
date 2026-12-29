@@ -20,13 +20,19 @@ priv struct RelayApp {
     wide_mode: bool
     pending_drag: Option<WidgetKind>
     pending_drag_pos: mosaic_core.Point
+    picker_w: Vec<f32> // Settled width of each picker, 0 until measured
 }
 
 priv struct RelayDom {
+    canvas_el: Option<mosaic_widgets.ElementId>
     dots_el: Option<mosaic_widgets.ElementId>
-    card_els: Vec<Option<mosaic_widgets.ElementId>>
+    card_els: Map<u64, mosaic_widgets.ElementId>
     body_slots: Vec<Option<mosaic_widgets.ElementId>>
     catalog_el: Option<mosaic_widgets.ElementId>
+    catalog_icon: Option<mosaic_widgets.ElementId>
+    rail_el: Option<mosaic_widgets.ElementId>
+    picker_shells: Map<u64, mosaic_widgets.ElementId>
+    picker_faces: Map<u64, mosaic_widgets.ElementId>
     picker_toggle_btns: Map<u32, u64>
     svc_opt_btns: Map<u32, u64>
     reg_opt_btns: Map<u32, u64>
@@ -46,10 +52,15 @@ priv struct RelayDom {
 
 priv fn RelayDom.empty() -> RelayDom {
     RelayDom {
+        canvas_el: .None,
         dots_el: .None,
-        card_els: Vec.filled(12u64, .None),
+        card_els: Map.new(),
         body_slots: Vec.filled(12u64, .None),
         catalog_el: .None,
+        catalog_icon: .None,
+        rail_el: .None,
+        picker_shells: Map.new(),
+        picker_faces: Map.new(),
         picker_toggle_btns: Map.new(),
         svc_opt_btns: Map.new(),
         reg_opt_btns: Map.new(),
@@ -177,6 +188,44 @@ priv fn card_visual(state: ViewState, dragging: bool, focused: bool) -> mosaic_w
             strokes: [mosaic_render.Stroke.inset(stroke_col, stroke_w)],
             clip_children: true,
         }
+    }
+}
+
+/// Cards sit at the canvas origin and are placed by `translate`, so a swap is a pure translate lane.
+priv fn card_style(px: mosaic_core.Rect) -> mosaic_layout.Style {
+    mosaic_layout.Style {
+        direction: .Col,
+        width: .Px(px.width),
+        height: .Px(px.height),
+        shrink: 0.0,
+        inset_x: .Some(0.0),
+        inset_y: .Some(0.0),
+        translate: mosaic_core.Vec2.new(px.x, px.y),
+        z_index: 0,
+    }
+}
+
+/// 150ms glass lift plus a snappy spring glide between slots. A card that follows the pointer or
+/// the camera tracks it exactly. `glide: false` places every card at once.
+priv fn card_transition(board: BoardState, kind: WidgetKind, glide: bool) -> mosaic_widgets.ElementTransition {
+    let lift = mosaic_core.Transition.timed(0.15, .EaseOut)
+    let resizing = board.resizing == .Some(kind)
+    let dragging = board.dragging == .Some(kind)
+    let camera_moving = board.panning || board.pan_settling
+    let size: Option<mosaic_core.Transition> = if resizing { .None } else { .Some(lift) }
+    let travel: Option<mosaic_core.Transition> = if glide && !dragging && !resizing && !camera_moving {
+        .Some(mosaic_core.Transition.spring(mosaic_core.Spring.snappy()))
+    } else {
+        .None
+    }
+    mosaic_widgets.ElementTransition {
+        width: size,
+        height: size,
+        translate: travel,
+        fill: .Some(lift),
+        strokes: .Some(lift),
+        shadows: .Some(lift),
+        filters: .Some(lift),
     }
 }
 
@@ -1244,6 +1293,27 @@ priv fn refresh_live_telemetry_in_place(
 // System Cards: CommandBar (with 3 Compact Collapsible Pickers), WindowChrome, Catalog
 // ---------------------------------------------------------------------------
 
+priv fn picker_key(picker_id: u64) -> str {
+    match picker_id {
+        1 => "picker_svc",
+        2 => "picker_reg",
+        _ => "picker_rng",
+    }
+}
+
+/// `width` of 0 hugs the content, which only happens before the first measurement.
+priv fn picker_shell_style(width: f32) -> mosaic_layout.Style {
+    mosaic_layout.Style {
+        direction: .Row,
+        width: if width > 0.0 { .Px(width) } else { .Auto },
+        height: .Px(36.0),
+        shrink: 0.0,
+        align: .Center,
+    }
+}
+
+/// A clipping shell whose width eases between the collapsed label and the expanded options. The
+/// content inside always has its natural width; `sync_picker_widths` sends the shell after it.
 priv fn build_collapsible_picker(
     mut ui: mosaic_widgets.UiTree,
     app: RelayApp,
@@ -1253,7 +1323,28 @@ priv fn build_collapsible_picker(
     selected: u64,
     mut dom: RelayDom,
 ) -> mosaic_widgets.ElementId {
-    if app.open_picker != picker_id {
+    let open = app.open_picker == picker_id
+    let shell = ui.add_element(
+        picker_shell_style(app.picker_w[picker_id - 1]),
+        mosaic_widgets.Visual {
+            fill: .Some(.Solid(state.col_control)),
+            radii: mosaic_render.CornerRadii.all(9.0),
+            exps: mosaic_render.CORNER_EXPS_CHAMFER,
+            strokes: if open { [mosaic_render.Stroke.inset(state.col_edge, 1.0)] } else { [] },
+            clip_children: true,
+        },
+        mosaic_widgets.INTERACTION_NONE,
+    )
+    let tint = mosaic_core.Transition.timed(0.20, .EaseInOut)
+    ui.set_key(shell, picker_key(picker_id))
+    ui.set_transition(shell, mosaic_widgets.ElementTransition {
+        width: .Some(mosaic_core.Transition.timed(0.26, mosaic_core.Easing.bezier(0.22, 1.0, 0.36, 1.0))),
+        fill: .Some(tint),
+        strokes: .Some(tint),
+    })
+    dom.picker_shells.insert(picker_id - 1, shell)
+
+    if !open {
         let btn = ui.button(
             mosaic_layout.Style {
                 direction: .Row,
@@ -1265,7 +1356,7 @@ priv fn build_collapsible_picker(
                 justify: .Center,
             },
             mosaic_widgets.Visual {
-                fill: .Some(.Solid(state.col_control)),
+                fill: .Some(.Solid(mosaic_core.COLOR_TRANSPARENT)),
                 hover_fill: .Some(.Solid(state.col_control_hover)),
                 radii: mosaic_render.CornerRadii.all(9.0),
                 exps: mosaic_render.CORNER_EXPS_CHAMFER,
@@ -1284,27 +1375,20 @@ priv fn build_collapsible_picker(
         ui.set_children(btn, [lbl])
         dom.picker_toggle_btns.insert(btn.index, picker_id)
         register_btn(mut dom, btn)
-        return btn
+        ui.set_children(shell, [btn])
+        dom.picker_faces.insert(picker_id - 1, btn)
+        return shell
     }
 
-    let shell = ui.add_element(
-        mosaic_layout.Style {
-            direction: .Row,
-            width: .Auto,
-            height: .Px(36.0),
-            shrink: 0.0,
-            padding: mosaic_core.Edges.all(2.0),
-            gap: 2.0,
-            align: .Center,
-        },
-        mosaic_widgets.Visual {
-            fill: .Some(.Solid(state.col_control)),
-            radii: mosaic_render.CornerRadii.all(9.0),
-            exps: mosaic_render.CORNER_EXPS_CHAMFER,
-            strokes: [mosaic_render.Stroke.inset(state.col_edge, 1.0)],
-        },
-        mosaic_widgets.INTERACTION_NONE,
-    )
+    let segments = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        width: .Auto,
+        height: .Px(36.0),
+        shrink: 0.0,
+        padding: mosaic_core.Edges.all(2.0),
+        gap: 2.0,
+        align: .Center,
+    })
     for i in 0u64..options.len() {
         let on = i == selected
         let b = ui.mount_button(
@@ -1323,7 +1407,7 @@ priv fn build_collapsible_picker(
                 font_color: .Some(if on { state.fg_inverse } else { state.fg_ink }),
             },
         )
-        ui.append_child(shell, b)
+        ui.append_child(segments, b)
         if picker_id == 1 {
             dom.svc_opt_btns.insert(b.index, i)
         } else if picker_id == 2 {
@@ -1333,7 +1417,44 @@ priv fn build_collapsible_picker(
         }
         register_btn(mut dom, b)
     }
+    ui.set_children(shell, [segments])
+    dom.picker_faces.insert(picker_id - 1, segments)
     shell
+}
+
+/// Sends each picker shell to the width its content was laid out at in the last frame. Returns
+/// `true` when a shell was given a new width.
+priv fn sync_picker_widths(mut ui: mosaic_widgets.UiTree, mut app: RelayApp, dom: RelayDom) -> bool {
+    let changed = false
+    for i in 0u64..3u64 {
+        let .Some(shell) = dom.picker_shells.lookup(i) else { continue }
+        let .Some(face) = dom.picker_faces.lookup(i) else { continue }
+        let w = ui.layout_rect(face).width
+        if w <= 0.0 || std.f32.abs(w - app.picker_w[i]) < 0.01 { continue }
+        app.picker_w[i] = w
+        ui.set_style(shell, picker_shell_style(w))
+        changed = true
+    }
+    changed
+}
+
+priv fn catalog_btn_visual(state: ViewState) -> mosaic_widgets.Visual {
+    mosaic_widgets.Visual {
+        fill: .Some(.Solid(if state.show_catalog { state.col_control_hover } else { state.col_control })),
+        hover_fill: .Some(.Solid(state.col_control_hover)),
+        radii: mosaic_render.CornerRadii.all(9.0),
+        exps: mosaic_render.CORNER_EXPS_CHAMFER,
+        strokes: if state.show_catalog { [mosaic_render.Stroke.inset(state.col_lime, 1.0)] } else { [] },
+    }
+}
+
+/// The plus turns 45 degrees into a cross while the catalog is open.
+priv fn catalog_icon_visual(icons: RelayIcons, state: ViewState) -> mosaic_widgets.Visual {
+    mosaic_widgets.Visual {
+        icon: .Some(icons.plus.clone()),
+        icon_color: .Some(if state.show_catalog { state.col_lime } else { state.fg_ink }),
+        rotation: if state.show_catalog { 0.7853982 } else { 0.0 },
+    }
 }
 
 priv fn build_command_bar(
@@ -1422,6 +1543,9 @@ priv fn build_command_bar(
             font_color: .Some(if state.live { state.fg_inverse } else { state.fg_ink }),
         },
     )
+    let tint = mosaic_core.Transition.timed(0.18, .EaseInOut)
+    ui.set_key(live_btn, "live_btn")
+    ui.set_transition(live_btn, mosaic_widgets.ElementTransition { fill: .Some(tint), font_color: .Some(tint) })
     dom.live_btn = .Some(live_btn)
     register_btn(mut dom, live_btn)
 
@@ -1434,24 +1558,22 @@ priv fn build_command_bar(
             align: .Center,
             justify: .Center,
         },
-        mosaic_widgets.Visual {
-            fill: .Some(.Solid(if state.show_catalog { state.col_control_hover } else { state.col_control })),
-            hover_fill: .Some(.Solid(state.col_control_hover)),
-            radii: mosaic_render.CornerRadii.all(9.0),
-            exps: mosaic_render.CORNER_EXPS_CHAMFER,
-            strokes: if state.show_catalog { [mosaic_render.Stroke.inset(state.col_lime, 1.0)] } else { [] },
-        },
+        catalog_btn_visual(state),
     )
+    ui.set_key(cat_btn, "catalog_btn")
+    ui.set_transition(cat_btn, mosaic_widgets.ElementTransition { fill: .Some(tint), strokes: .Some(tint) })
     let cat_ic = ui.add_element(
         mosaic_layout.Style.fixed(15.0, 15.0),
-        mosaic_widgets.Visual {
-            icon: .Some(app.icons.plus.clone()),
-            icon_color: .Some(if state.show_catalog { state.col_lime } else { state.fg_ink }),
-            rotation: if state.show_catalog { 0.7853982 } else { 0.0 },
-        },
+        catalog_icon_visual(app.icons, state),
         mosaic_widgets.INTERACTION_NONE,
     )
+    ui.set_key(cat_ic, "catalog_plus_icon")
+    ui.set_transition(cat_ic, mosaic_widgets.ElementTransition {
+        rotation: .Some(mosaic_core.Transition.spring(mosaic_core.Spring.snappy())),
+        fill: .Some(tint),
+    })
     ui.set_children(cat_btn, [cat_ic])
+    dom.catalog_icon = .Some(cat_ic)
     dom.catalog_toggle_btn = .Some(cat_btn)
     register_btn(mut dom, cat_btn)
 
@@ -1470,10 +1592,12 @@ priv fn build_command_bar(
             gap: 7.0,
             align: .Center,
         })
+        // Empty stretch between the brand and the buttons; it moves the window like the wide rail.
         let spacer = ui.container(mosaic_layout.Style {
             width: .Fill,
-            height: .Px(1.0),
+            height: .Px(34.0),
         })
+        dom.rail_el = .Some(spacer)
         ui.set_children(row1, [brand, spacer, live_btn, cat_btn])
         let row2 = ui.container(mosaic_layout.Style {
             direction: .Row,
@@ -1519,6 +1643,7 @@ priv fn build_command_bar(
         mosaic_widgets.INTERACTION_NONE,
     )
     ui.set_children(rail, [l1, l2])
+    dom.rail_el = .Some(rail)
 
     // Right controls: 3 compact collapsible pickers + Live/Paused + Catalog toggle
     let controls = ui.container(mosaic_layout.Style {
@@ -1686,7 +1811,6 @@ priv fn build_catalog_panel(
             ui.set_children(add_btn, [plus_ic, lbl])
             ui.append_child(chips, add_btn)
             dom.catalog_add_btns.insert(add_btn.index, k.idx())
-            register_btn(mut dom, add_btn)
         }
     }
     if hidden_count == 0 {
@@ -1730,7 +1854,6 @@ priv fn build_catalog_panel(
     )
     ui.set_children(theme_btn, [ed_ic, th_lbl])
     dom.theme_btn = .Some(theme_btn)
-    register_btn(mut dom, theme_btn)
 
     let reset_btn = ui.mount_button(
         "RESET",
@@ -1748,11 +1871,55 @@ priv fn build_catalog_panel(
         },
     )
     dom.reset_btn = .Some(reset_btn)
-    register_btn(mut dom, reset_btn)
 
     ui.set_children(panel, [heading, chips, theme_btn, reset_btn])
+    ui.set_key(panel, "catalog_panel")
+    ui.set_fx(panel, mosaic_widgets.EnterExitFx.fade(mosaic_core.Transition.timed(0.16, .EaseOut)))
     dom.catalog_el = .Some(panel)
     panel
+}
+
+/// Floating catalog, one cell below the Command card and moving with it.
+priv fn catalog_style(board: BoardState) -> Option<mosaic_layout.Style> {
+    let .Some(px) = board.card_pixel_rect(.Command) else { return .None }
+    let lift = if board.dragging == .Some(WidgetKind.Command) { DRAG_LIFT } else { 0.0 }
+    .Some(mosaic_layout.Style {
+        direction: .Row,
+        width: .Px(px.width - lift),
+        height: .Auto,
+        shrink: 0.0,
+        padding: mosaic_core.Edges.xy(16.0, 10.0),
+        gap: 10.0,
+        align: .Center,
+        inset_x: .Some(0.0),
+        inset_y: .Some(0.0),
+        translate: mosaic_core.Vec2.new(px.x + lift * 0.5, px.y + px.height - lift * 0.5 + CELL),
+        z_index: 80,
+    })
+}
+
+priv fn mount_floating_catalog(mut ui: mosaic_widgets.UiTree, app: RelayApp, mut dom: RelayDom) {
+    let .Some(canvas) = dom.canvas_el else { return }
+    let .Some(style) = catalog_style(app.board) else { return }
+    let panel = build_catalog_panel(mut ui, app, app.state, move style, mut dom)
+    ui.set_transition(panel, card_transition(app.board, .Command, true))
+    ui.append_child(canvas, panel)
+}
+
+/// Shows or hides the floating catalog to match `show_catalog` without touching the board, so the
+/// panel can fade both ways and the plus icon can spin.
+priv fn sync_catalog_in_place(mut ui: mosaic_widgets.UiTree, app: RelayApp, mut dom: RelayDom) {
+    if app.state.show_catalog {
+        if dom.catalog_el is .None { mount_floating_catalog(mut ui, app, mut dom) }
+    } else if dom.catalog_el is .Some(panel) {
+        ui.begin_exit(panel)
+        dom.catalog_el = .None
+        dom.catalog_add_btns = Map.new()
+        dom.theme_btn = .None
+        dom.reset_btn = .None
+    }
+    if dom.catalog_toggle_btn is .Some(btn) { ui.set_visual(btn, catalog_btn_visual(app.state)) }
+    if dom.catalog_icon is .Some(ic) { ui.set_visual(ic, catalog_icon_visual(app.icons, app.state)) }
 }
 
 priv fn build_card_contents(
@@ -1824,6 +1991,7 @@ priv fn build_relay_tree(
     mut ui: mosaic_widgets.UiTree,
     app: RelayApp,
     vp: mosaic_core.Size,
+    glide: bool,
 ) -> (ViewBindings, RelayDom) {
     let view = build_view_with_state(mut ui, app.state)
     let dom = RelayDom.empty()
@@ -1864,6 +2032,14 @@ priv fn build_relay_tree(
         mosaic_widgets.INTERACTION_NONE,
     )
     ui.append_child(view.root, canvas_el)
+    dom.canvas_el = .Some(canvas_el)
+    let ease = mosaic_core.Transition.timed(0.14, .EaseInOut)
+    ui.set_inherited_transition(canvas_el, mosaic_widgets.ElementTransition {
+        fill: .Some(ease),
+        strokes: .Some(ease),
+        font_color: .Some(ease),
+        cascade: true,
+    })
 
     if app.wide_mode {
         let inner_w = std.f32.max(vp.width - 2.0, 0.0)
@@ -1891,73 +2067,26 @@ priv fn build_relay_tree(
         ui.append_child(canvas_el, dots_el)
         dom.dots_el = .Some(dots_el)
 
-        let deferred_drag: Option<WidgetKind> = .None
         for k in all_widgets() {
             if !app.board.is_visible(k) { continue }
-            if app.board.dragging == .Some(k) {
-                deferred_drag = .Some(k)
-                continue
-            }
             let .Some(px) = app.board.card_pixel_rect(k) else { continue }
-            let is_focused = app.board.focused_card == .Some(k)
+            let dragging = app.board.dragging == .Some(k)
             let card = ui.add_element(
-                mosaic_layout.Style {
-                    direction: .Col,
-                    width: .Px(px.width),
-                    height: .Px(px.height),
-                    shrink: 0.0,
-                    inset_x: .Some(px.x),
-                    inset_y: .Some(px.y),
-                    z_index: 0,
-                },
-                card_visual(app.state, false, is_focused),
+                card_style(px),
+                card_visual(app.state, dragging, app.board.focused_card == .Some(k)),
                 mosaic_widgets.INTERACTION_NONE,
             )
+            ui.set_key(card, "card_${k.idx()}")
+            ui.set_transition(card, card_transition(app.board, k, glide))
+            ui.set_overlay(card, dragging)
             let content = build_card_contents(mut ui, app, k, summary, mut dom)
             ui.set_children(card, [content])
             ui.append_child(canvas_el, card)
-            dom.card_els[k.idx()] = .Some(card)
+            dom.card_els.insert(k.idx(), card)
         }
 
         if app.state.show_catalog {
-            if app.board.card_pixel_rect(.Command) is .Some(cmd_px) {
-                let cat_style = mosaic_layout.Style {
-                    direction: .Row,
-                    width: .Px(cmd_px.width),
-                    height: .Auto,
-                    shrink: 0.0,
-                    padding: mosaic_core.Edges.xy(16.0, 10.0),
-                    gap: 10.0,
-                    align: .Center,
-                    inset_x: .Some(cmd_px.x),
-                    inset_y: .Some(cmd_px.y + cmd_px.height + CELL),
-                    z_index: 80,
-                }
-                let cat = build_catalog_panel(mut ui, app, app.state, move cat_style, mut dom)
-                ui.append_child(canvas_el, cat)
-            }
-        }
-
-        if deferred_drag is .Some(dk) {
-            if app.board.card_pixel_rect(dk) is .Some(px) {
-                let card = ui.add_element(
-                    mosaic_layout.Style {
-                        direction: .Col,
-                        width: .Px(px.width),
-                        height: .Px(px.height),
-                        shrink: 0.0,
-                        inset_x: .Some(px.x),
-                        inset_y: .Some(px.y),
-                        z_index: 100,
-                    },
-                    card_visual(app.state, true, true),
-                    mosaic_widgets.INTERACTION_NONE,
-                )
-                let content = build_card_contents(mut ui, app, dk, summary, mut dom)
-                ui.set_children(card, [content])
-                ui.append_child(canvas_el, card)
-                dom.card_els[dk.idx()] = .Some(card)
-            }
+            mount_floating_catalog(mut ui, app, mut dom)
         }
     } else {
         // Responsive NarrowBoard (< 760px) matching Rust `shell.rs` + `canvas.rs`
@@ -2035,7 +2164,7 @@ priv fn build_relay_tree(
             let content = build_card_contents(mut ui, app, k, summary, mut dom)
             ui.set_children(card, [content])
             ui.append_child(scroll, card)
-            dom.card_els[k.idx()] = .Some(card)
+            dom.card_els.insert(k.idx(), card)
         }
         ui.append_child(shell, scroll)
         ui.append_child(canvas_el, shell)
@@ -2043,12 +2172,15 @@ priv fn build_relay_tree(
     (move view, move dom)
 }
 
-/// Fast in-place geometry sync during pan, resize, and drag preview (zero tree rebuild!).
+/// Moves every card to where the board state puts it, on the elements that are already mounted.
+/// Drag start, preview, swap, release, resize, pan, focus, and keyboard moves all go through here:
+/// lanes retarget from wherever they are, so the glass lift and the slot glide never restart.
 priv fn sync_board_geometry_in_place(
     mut ui: mosaic_widgets.UiTree,
     app: RelayApp,
     dom: RelayDom,
     vp: mosaic_core.Size,
+    glide: bool,
 ) {
     if !app.wide_mode { return }
     if dom.dots_el is .Some(dots_id) {
@@ -2069,44 +2201,58 @@ priv fn sync_board_geometry_in_place(
         )
     }
     for k in all_widgets() {
-        let idx = k.idx()
-        if dom.card_els[idx] is .Some(cid) {
-            if app.board.card_pixel_rect(k) is .Some(px) {
-                let is_drag = app.board.dragging == .Some(k)
-                ui.set_style(
-                    cid,
-                    mosaic_layout.Style {
-                        direction: .Col,
-                        width: .Px(px.width),
-                        height: .Px(px.height),
-                        shrink: 0.0,
-                        inset_x: .Some(px.x),
-                        inset_y: .Some(px.y),
-                        z_index: if is_drag { 100 } else { 0 },
-                    },
-                )
+        let .Some(card) = dom.card_els.lookup(k.idx()) else { continue }
+        let .Some(px) = app.board.card_pixel_rect(k) else { continue }
+        let dragging = app.board.dragging == .Some(k)
+        // The transition goes first: the setters below retarget lanes with it.
+        ui.set_transition(card, card_transition(app.board, k, glide))
+        ui.set_style(card, card_style(px))
+        ui.set_visual(card, card_visual(app.state, dragging, app.board.focused_card == .Some(k)))
+        if dragging {
+            ui.set_overlay(card, true)
+        } else if app.board.dragging.is_some() {
+            // Only the card in hand floats; one still gliding home must not cover it.
+            ui.set_overlay(card, false)
+        }
+    }
+    if dom.catalog_el is .Some(panel) {
+        if catalog_style(app.board) is .Some(style) {
+            ui.set_transition(panel, card_transition(app.board, .Command, glide))
+            ui.set_style(panel, move style)
+        }
+    }
+}
+
+/// Drops released cards back into the board once they have glided home. Returns `true` while one is
+/// still on its way.
+priv fn clear_settled_overlays(
+    mut ui: mosaic_widgets.UiTree,
+    app: RelayApp,
+    dom: RelayDom,
+    animating: bool,
+) -> bool {
+    let pending = false
+    for k in all_widgets() {
+        let .Some(card) = dom.card_els.lookup(k.idx()) else { continue }
+        if !ui.is_overlay(card) || app.board.dragging == .Some(k) { continue }
+        let home = match app.board.card_pixel_rect(k) {
+            .Some(px) => {
+                // Board pixels start inside the 1px window frame.
+                let r = ui.layout_rect(card)
+                std.f32.abs(r.x - 1.0 - px.x) < 0.5
+                    && std.f32.abs(r.y - 1.0 - px.y) < 0.5
+                    && std.f32.abs(r.width - px.width) < 0.5
+                    && std.f32.abs(r.height - px.height) < 0.5
             }
+            .None => true,
+        }
+        if home || !animating {
+            ui.set_overlay(card, false)
+        } else {
+            pending = true
         }
     }
-    if dom.catalog_el is .Some(cat_id) {
-        if app.board.card_pixel_rect(.Command) is .Some(cmd_px) {
-            ui.set_style(
-                cat_id,
-                mosaic_layout.Style {
-                    direction: .Row,
-                    width: .Px(cmd_px.width),
-                    height: .Auto,
-                    shrink: 0.0,
-                    padding: mosaic_core.Edges.xy(16.0, 10.0),
-                    gap: 10.0,
-                    align: .Center,
-                    inset_x: .Some(cmd_px.x),
-                    inset_y: .Some(cmd_px.y + cmd_px.height + CELL),
-                    z_index: 80,
-                },
-            )
-        }
-    }
+    pending
 }
 
 priv fn hit_is_control(
@@ -2151,17 +2297,51 @@ priv fn hit_spatial_card(board: BoardState, pos: mosaic_core.Point) -> Option<Wi
 }
 
 priv fn cursor_for_resize_edges(edges: u8) -> mosaic_platform.CursorKind {
-    let horiz = (edges & (RESIZE_LEFT | RESIZE_RIGHT)) != 0
-    let vert = (edges & (RESIZE_TOP | RESIZE_BOTTOM)) != 0
-    if horiz && !vert {
+    let left = (edges & RESIZE_LEFT) != 0
+    let right = (edges & RESIZE_RIGHT) != 0
+    let top = (edges & RESIZE_TOP) != 0
+    let bottom = (edges & RESIZE_BOTTOM) != 0
+    if (left && top) || (right && bottom) {
+        .ResizeNWSE
+    } else if (right && top) || (left && bottom) {
+        .ResizeNESW
+    } else if left || right {
         .ResizeEW
-    } else if vert && !horiz {
+    } else if top || bottom {
         .ResizeNS
-    } else if horiz && vert {
-        .ResizeEW
     } else {
         .Default
     }
+}
+
+/// Whether `pos` is on the command bar's drag rail with nothing else going on.
+priv fn over_drag_rail(
+    ui: mosaic_widgets.UiTree,
+    app: RelayApp,
+    dom: RelayDom,
+    pos: mosaic_core.Point,
+) -> bool {
+    if app.board.is_interacting() || app.pending_drag.is_some() { return false }
+    if ui.captured_element() is .Some(_) { return false }
+    let .Some(rail) = dom.rail_el else { return false }
+    ui.layout_rect(rail).contains(pos)
+}
+
+/// Cursor for the board under an idle pointer. Controls keep the cursor the UI tree gave them.
+priv fn idle_board_cursor(
+    ui: mosaic_widgets.UiTree,
+    root: mosaic_widgets.ElementId,
+    app: RelayApp,
+    dom: RelayDom,
+    pos: mosaic_core.Point,
+) -> Option<mosaic_platform.CursorKind> {
+    if hit_is_control(ui, root, dom, pos) { return .None }
+    if over_drag_rail(ui, app, dom, pos) { return .Some(.Default) }
+    let local_pos = mosaic_core.Point.new(pos.x - 1.0, pos.y - 1.0)
+    let .Some(k) = hit_spatial_card(app.board, local_pos) else { return .Some(.Default) }
+    let .Some(r) = app.board.card_pixel_rect(k) else { return .Some(.Default) }
+    let edges = detect_resize_edges(r, local_pos)
+    if edges != RESIZE_NONE { .Some(cursor_for_resize_edges(edges)) } else { .Some(.Grab) }
 }
 
 priv fn run_relay() -> u8 needs {
@@ -2181,7 +2361,7 @@ priv fn run_relay() -> u8 needs {
         .Err(_) => return 1,
     }
 
-    let vp0 = rt.metrics.logical_size()
+    let vp0 = rt.viewport_size()
     let state = ViewState.new()
     apply_relay_mode(mut state, rt.dark_mode)
     let board = BoardState.new()
@@ -2199,12 +2379,14 @@ priv fn run_relay() -> u8 needs {
         range_idx: 1,
         open_picker: 0,
         tick: 0,
-        wide_mode: vp0.width >= WIDE_BREAKPOINT,
+        wide_mode: vp0.width - 2.0 >= WIDE_BREAKPOINT,
         pending_drag: .None,
         pending_drag_pos: mosaic_core.POINT_ZERO,
+        picker_w: [0.0, 0.0, 0.0],
     }
 
-    let (view, dom) = build_relay_tree(mut rt.ui, app, vp0)
+    let (view, dom) = build_relay_tree(mut rt.ui, app, vp0, false)
+    let last_vp = vp0
     let structural_dirty = false
     let geometry_dirty = false
     let active = true
@@ -2241,22 +2423,11 @@ priv fn run_relay() -> u8 needs {
                         structural_dirty = true
                     }
                 }
-                .Resized { logical, physical_width: _, physical_height: _, scale: _ } => {
-                    let inner_w = std.f32.max(logical.width - 2.0, 0.0)
-                    let inner_h = std.f32.max(logical.height - 2.0, 0.0)
-                    let next_wide = inner_w >= WIDE_BREAKPOINT
-                    app.board.fit_canvas(inner_w, inner_h)
-                    if next_wide != app.wide_mode {
-                        app.wide_mode = next_wide
-                        structural_dirty = true
-                    } else {
-                        geometry_dirty = true
-                    }
-                }
                 .PointerDown { pos, button } => {
                     if button == 1 && app.wide_mode {
-                        if !hit_is_control(rt.ui, view.root, dom, pos) {
-                            let local_pos = mosaic_core.Point.new(pos.x - 1.0, pos.y - 1.0)
+                        let ui_pos = rt.ui_point(pos)
+                        if !hit_is_control(rt.ui, view.root, dom, ui_pos) {
+                            let local_pos = mosaic_core.Point.new(ui_pos.x - 1.0, ui_pos.y - 1.0)
                             if app.open_picker != 0 {
                                 app.open_picker = 0
                                 structural_dirty = true
@@ -2265,7 +2436,7 @@ priv fn run_relay() -> u8 needs {
                                 let prev_focus = app.board.focused_card
                                 app.board.focused_card = .Some(kind)
                                 if prev_focus != app.board.focused_card {
-                                    structural_dirty = true
+                                    geometry_dirty = true
                                 }
                                 let edges = match app.board.card_pixel_rect(kind) {
                                     .Some(r) => detect_resize_edges(r, local_pos),
@@ -2282,7 +2453,7 @@ priv fn run_relay() -> u8 needs {
                             } else {
                                 if app.board.focused_card.is_some() {
                                     app.board.focused_card = .None
-                                    structural_dirty = true
+                                    geometry_dirty = true
                                 }
                                 app.board.begin_pan(local_pos)
                                 rt.set_cursor(.Grabbing)
@@ -2293,7 +2464,8 @@ priv fn run_relay() -> u8 needs {
                 }
                 .PointerMove { pos } => {
                     if app.wide_mode {
-                        let local_pos = mosaic_core.Point.new(pos.x - 1.0, pos.y - 1.0)
+                        let ui_pos = rt.ui_point(pos)
+                        let local_pos = mosaic_core.Point.new(ui_pos.x - 1.0, ui_pos.y - 1.0)
                         if app.board.resizing.is_some() {
                             app.board.update_resize(local_pos)
                             geometry_dirty = true
@@ -2309,7 +2481,7 @@ priv fn run_relay() -> u8 needs {
                                 app.pending_drag = .None
                                 app.board.begin_card_drag(pk, app.pending_drag_pos)
                                 app.board.preview_drag(local_pos)
-                                structural_dirty = true
+                                geometry_dirty = true
                                 rt.set_cursor(.Grabbing)
                                 pass_to_ui = false
                             }
@@ -2322,36 +2494,41 @@ priv fn run_relay() -> u8 needs {
                     }
                 }
                 .PointerUp { pos, button } => {
+                    // The release always reaches the UI tree too: the press that armed a card drag
+                    // did, and the tree must let go of what it captured.
                     if button == 1 {
-                        let local_pos = mosaic_core.Point.new(pos.x - 1.0, pos.y - 1.0)
+                        let ui_pos = rt.ui_point(pos)
+                        let local_pos = mosaic_core.Point.new(ui_pos.x - 1.0, ui_pos.y - 1.0)
                         app.pending_drag = .None
                         if app.board.resizing.is_some() {
                             let _ = app.board.finish_resize()
-                            structural_dirty = true
-                            pass_to_ui = false
+                            geometry_dirty = true
                         } else if app.board.dragging.is_some() {
                             let _ = app.board.finish_drag(local_pos)
-                            structural_dirty = true
-                            pass_to_ui = false
+                            geometry_dirty = true
                         } else if app.board.panning {
                             app.board.finish_pan()
                             geometry_dirty = true
-                            pass_to_ui = false
                         }
                     }
                 }
                 .KeyDown { keycode, scancode: _, mods, repeat: _ } => {
-                    let shift = (mods & 1) != 0
-                    let ctrl = (mods & 2) != 0
+                    // SDL_Keymod: either Shift, and either Ctrl or Cmd.
+                    let shift = (mods & 0x0003) != 0
+                    let ctrl = (mods & (0x00c0 | 0x0c00)) != 0
                     if keycode == 27 {
                         if app.board.cancel_interaction() {
-                            structural_dirty = true
+                            geometry_dirty = true
                         } else if app.open_picker != 0 {
                             app.open_picker = 0
                             structural_dirty = true
                         } else if app.state.show_catalog {
                             app.state.show_catalog = false
-                            structural_dirty = true
+                            if app.wide_mode {
+                                sync_catalog_in_place(mut rt.ui, app, mut dom)
+                            } else {
+                                structural_dirty = true
+                            }
                         } else {
                             rt.running = false
                         }
@@ -2360,7 +2537,7 @@ priv fn run_relay() -> u8 needs {
                         apply_relay_mode(mut app.state, !app.state.dark)
                         structural_dirty = true
                         pass_to_ui = false
-                    } else if app.wide_mode && app.board.focused_card is .Some(fk) {
+                    } else if app.wide_mode && !ctrl && app.board.focused_card is .Some(fk) {
                         let step: i32 = if shift { 4 } else { 1 }
                         if keycode == 1073741904 {
                             if app.board.move_by(fk, -step, 0) { geometry_dirty = true }
@@ -2413,7 +2590,11 @@ priv fn run_relay() -> u8 needs {
                             structural_dirty = true
                         } else if dom.catalog_toggle_btn == .Some(cid) {
                             app.state.show_catalog = !app.state.show_catalog
-                            structural_dirty = true
+                            if app.wide_mode {
+                                sync_catalog_in_place(mut rt.ui, app, mut dom)
+                            } else {
+                                structural_dirty = true
+                            }
                         } else if dom.close_win_btn == .Some(cid) {
                             rt.running = false
                         } else if dom.min_win_btn == .Some(cid) {
@@ -2461,25 +2642,14 @@ priv fn run_relay() -> u8 needs {
                         }
                     }
                 }
-                // Update hover cursor for spatial card edges/bodies when idle.
+            }
+
+            if ev is .PointerMove { pos } {
+                let ui_pos = rt.ui_point(pos)
+                rt.window.set_cursor_draggable(over_drag_rail(rt.ui, app, dom, ui_pos))
                 if app.wide_mode && !app.board.is_interacting() {
-                    if ev is .PointerMove { pos } {
-                        if !hit_is_control(rt.ui, view.root, dom, pos) {
-                            let local_pos = mosaic_core.Point.new(pos.x - 1.0, pos.y - 1.0)
-                            if hit_spatial_card(app.board, local_pos) is .Some(k) {
-                                let edges = match app.board.card_pixel_rect(k) {
-                                    .Some(r) => detect_resize_edges(r, local_pos),
-                                    .None => RESIZE_NONE,
-                                }
-                                if edges != RESIZE_NONE {
-                                    rt.set_cursor(cursor_for_resize_edges(edges))
-                                } else {
-                                    rt.set_cursor(.Grab)
-                                }
-                            } else {
-                                rt.set_cursor(.Default)
-                            }
-                        }
+                    if idle_board_cursor(rt.ui, view.root, app, dom, ui_pos) is .Some(cursor) {
+                        rt.set_cursor(cursor)
                     }
                 }
             }
@@ -2490,8 +2660,10 @@ priv fn run_relay() -> u8 needs {
         if !rt.running { break }
 
         let (dt, rt_anim) = rt.tick_frame()
+        // The step that lands on the grid reports no more motion, yet still moves the board.
+        let was_settling = app.board.pan_settling
         let pan_anim = app.board.step_pan_settle(dt)
-        if pan_anim {
+        if was_settling {
             geometry_dirty = true
         }
         if app.state.live {
@@ -2506,19 +2678,47 @@ priv fn run_relay() -> u8 needs {
         }
         active = rt_anim || pan_anim
 
-        let cur_vp = rt.metrics.logical_size()
+        // Window resizes and Ctrl +/-/0 zoom both change the viewport. The board refits at once.
+        let glide = true
+        let cur_vp = rt.viewport_size()
+        if cur_vp != last_vp {
+            last_vp = cur_vp
+            glide = false
+            geometry_dirty = true
+            let inner_w = std.f32.max(cur_vp.width - 2.0, 0.0)
+            let inner_h = std.f32.max(cur_vp.height - 2.0, 0.0)
+            app.board.fit_canvas(inner_w, inner_h)
+            let next_wide = inner_w >= WIDE_BREAKPOINT
+            if next_wide != app.wide_mode {
+                app.wide_mode = next_wide
+                app.pending_drag = .None
+                let _ = app.board.cancel_interaction()
+                structural_dirty = true
+            }
+        }
+
+        // Lanes retargeted below start moving on the next tick, so the loop must not go idle.
         if structural_dirty {
             structural_dirty = false
             geometry_dirty = false
             let snap = rt.ui.capture_state(view.root)
             rt.ui.remove_element(view.root)
-            let (next_view, next_dom) = build_relay_tree(mut rt.ui, app, cur_vp)
+            let (next_view, next_dom) = build_relay_tree(mut rt.ui, app, cur_vp, glide)
             view = move next_view
             dom = move next_dom
             rt.ui.restore_state(view.root, snap)
-        } else if geometry_dirty {
-            geometry_dirty = false
-            sync_board_geometry_in_place(mut rt.ui, app, dom, cur_vp)
+            active = true
+        } else {
+            if geometry_dirty {
+                geometry_dirty = false
+                sync_board_geometry_in_place(mut rt.ui, app, dom, cur_vp, glide)
+                active = true
+            } else if clear_settled_overlays(mut rt.ui, app, dom, rt_anim) {
+                active = true
+            }
+            if sync_picker_widths(mut rt.ui, mut app, dom) {
+                active = true
+            }
         }
 
         let scene = mosaic_render.Scene.new(mosaic_core.COLOR_TRANSPARENT)

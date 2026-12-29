@@ -32,6 +32,8 @@ pub enum CursorKind {
     ResizeNS
     Crosshair
     NotAllowed
+    ResizeNWSE
+    ResizeNESW
 }
 
 pub fn CursorKind.code(c: CursorKind) -> u32 {
@@ -45,6 +47,34 @@ pub fn CursorKind.code(c: CursorKind) -> u32 {
         .ResizeNS => 6,
         .Crosshair => 7,
         .NotAllowed => 8,
+        .ResizeNWSE => 9,
+        .ResizeNESW => 10,
+    }
+}
+
+/// Logical window edge or corner matching `MosaicResizeEdge`.
+@derive(Copy, Eq)
+pub enum ResizeEdge {
+    North
+    South
+    West
+    East
+    NorthWest
+    NorthEast
+    SouthWest
+    SouthEast
+}
+
+pub fn ResizeEdge.code(edge: ResizeEdge) -> u32 {
+    match edge {
+        .North => 1,
+        .South => 2,
+        .West => 3,
+        .East => 4,
+        .NorthWest => 5,
+        .NorthEast => 6,
+        .SouthWest => 7,
+        .SouthEast => 8,
     }
 }
 
@@ -148,6 +178,7 @@ pub enum Event {
     ThemeChanged { theme: SystemTheme }
     FocusChanged { focused: bool }
     RedrawRequested
+    /// First scalar of a commit. Read `last_text_input()` for the whole string.
     TextChar { codepoint: u32 }
     /// IME composition updated; call `last_preedit()` to read the UTF-8 composition text.
     TextEditing { cursor: u32, length: u32 }
@@ -172,6 +203,9 @@ pub struct WindowConfig {
     pub resizable: bool = true
     pub transparent: bool = false
     pub borderless: bool = false
+    /// Both dimensions must be positive to request a minimum logical size at open.
+    pub min_width: i32 = 0
+    pub min_height: i32 = 0
 }
 
 pub extern service PlatformSys {
@@ -189,6 +223,9 @@ pub extern service PlatformSys {
         cursor: i32,
     ) = "mosaic_window_set_text_input_area"
     fn window_set_cursor(win: u64, cursor_kind: u32) = "mosaic_window_set_cursor"
+    fn window_set_csd_resize_border(win: u64, border_px: i32) = "mosaic_window_set_csd_resize_border"
+    fn window_set_cursor_draggable(win: u64, draggable: u32) = "mosaic_window_set_cursor_draggable"
+    fn window_set_min_size(win: u64, min_w: i32, min_h: i32) = "mosaic_window_set_min_size"
     fn window_minimize(win: u64) = "mosaic_window_minimize"
     fn window_toggle_maximize(win: u64) = "mosaic_window_toggle_maximize"
     fn window_surface(win: u64, mut out: SurfaceHandle) -> i32 = "mosaic_window_surface"
@@ -196,6 +233,7 @@ pub extern service PlatformSys {
     fn clipboard_set(utf8: std.ffi.CStr) = "mosaic_clipboard_set"
     fn clipboard_get(@ptr mut buf: [u8], cap: u32) -> u32 = "mosaic_clipboard_get"
     fn last_preedit(@ptr mut buf: [u8], cap: u32) -> u32 = "mosaic_platform_last_preedit"
+    fn last_text_input(@ptr mut buf: [u8], cap: u64) -> u64 = "mosaic_platform_last_text_input"
     fn poll_event(mut out: RawEvent) -> i32 = "mosaic_platform_poll_event"
     fn wait_event(timeout_ms: i32, mut out: RawEvent) -> i32 = "mosaic_platform_wait_event"
     fn now_ns() -> u64 = "mosaic_platform_now_ns"
@@ -218,6 +256,12 @@ pub fn Window.open(
     if raw == 0 {
         fail .WindowCreationFailed
     }
+    if cfg.min_width > 0 && cfg.min_height > 0 {
+        PlatformSys.window_set_min_size(raw, cfg.min_width, cfg.min_height)
+    }
+    if cfg.borderless && cfg.resizable {
+        PlatformSys.window_set_csd_resize_border(raw, 6)
+    }
     Window { raw }
 }
 
@@ -239,6 +283,7 @@ pub fn Window.set_text_input(w: Window, enabled: bool) needs { PlatformSys } {
     PlatformSys.window_set_text_input(w.raw, if enabled { 1 } else { 0 })
 }
 
+/// Logical window coordinates. `cursor_x` is the horizontal offset from `rect.x`.
 pub fn Window.set_text_input_area(w: Window, rect: mosaic_core.Rect, cursor_x: f32) needs { PlatformSys } {
     PlatformSys.window_set_text_input_area(
         w.raw,
@@ -252,6 +297,21 @@ pub fn Window.set_text_input_area(w: Window, rect: mosaic_core.Rect, cursor_x: f
 
 pub fn Window.set_cursor(w: Window, cursor: CursorKind) needs { PlatformSys } {
     PlatformSys.window_set_cursor(w.raw, cursor.code())
+}
+
+/// Resize border in logical pixels. Zero disables native edge and corner resizing.
+pub fn Window.set_csd_resize_border(w: Window, border_px: i32) needs { PlatformSys } {
+    PlatformSys.window_set_csd_resize_border(w.raw, border_px)
+}
+
+/// Update on pointer movement. Pass false over titlebar buttons and other controls.
+pub fn Window.set_cursor_draggable(w: Window, draggable: bool) needs { PlatformSys } {
+    PlatformSys.window_set_cursor_draggable(w.raw, if draggable { 1 } else { 0 })
+}
+
+/// Set minimum logical client dimensions. Zero clears the limit for that axis.
+pub fn Window.set_min_size(w: Window, min_w: i32, min_h: i32) needs { PlatformSys } {
+    PlatformSys.window_set_min_size(w.raw, min_w, min_h)
 }
 
 pub fn Window.minimize(w: Window) needs { PlatformSys } {
@@ -299,6 +359,19 @@ pub fn get_clipboard() -> Option<str> needs { PlatformSys } {
     let got = PlatformSys.clipboard_get(mut buf.items.slice_mut(0, buf.len()), cap)
     let n = std.num.min(got.to_u64(), buf.len())
     (try std.text.from_utf8_slice(buf.view_of()[0..n])).ok()
+}
+
+/// Full UTF-8 commit for the latest `Event.TextChar` across all windows.
+/// Read during dispatch, before polling another commit. Empty if unavailable.
+pub fn last_text_input() -> str needs { PlatformSys } {
+    let empty: Vec<u8> = []
+    let len = PlatformSys.last_text_input(mut empty.items.slice_mut(0, 0), 0)
+    if len == 0 {
+        return ""
+    }
+    let buf: Vec<u8> = Vec.filled(len, 0)
+    let got = PlatformSys.last_text_input(mut buf.items.slice_mut(0, len), len)
+    (try std.text.from_utf8_slice(buf.view_of()[0..got])).ok() ?? ""
 }
 
 /// Reads the UTF-8 IME composition string from the most recent `Event.TextEditing`.
@@ -397,6 +470,27 @@ pub fn wait_event(timeout_ms: i32) -> Option<Event> needs { PlatformSys } {
 
 pub fn now_ns() -> u64 needs { PlatformSys } {
     PlatformSys.now_ns()
+}
+
+test "window defaults and resize ABI codes" {
+    let cfg = WindowConfig {}
+    assert cfg.min_width == 0 && cfg.min_height == 0
+    assert CursorKind.NotAllowed.code() == 8
+    assert CursorKind.ResizeNWSE.code() == 9
+    assert CursorKind.ResizeNESW.code() == 10
+    assert ResizeEdge.North.code() == 1
+    assert ResizeEdge.South.code() == 2
+    assert ResizeEdge.West.code() == 3
+    assert ResizeEdge.East.code() == 4
+    assert ResizeEdge.NorthWest.code() == 5
+    assert ResizeEdge.NorthEast.code() == 6
+    assert ResizeEdge.SouthWest.code() == 7
+    assert ResizeEdge.SouthEast.code() == 8
+}
+
+test "text commits retain the first scalar in the event" {
+    let raw = RawEvent { kind: 12, window_id: 11, u0: 128578 }
+    assert decode_event(raw) == .Some(.TextChar { codepoint: 128578 })
 }
 
 test "surface handle kind, cursor code, and multi-window event decoding" {
