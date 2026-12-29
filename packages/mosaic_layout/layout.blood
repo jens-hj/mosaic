@@ -484,31 +484,54 @@ pub fn LayoutTree.visual_rect(t: LayoutTree, id: LayoutNodeId) -> mosaic_core.Re
     rect
 }
 
-pub fn LayoutTree.append_child(mut t: LayoutTree, parent: LayoutNodeId, child: LayoutNodeId) {
-    if !t.alive(parent) || !t.alive(child) {
-        return
+/// The only place that adds a tree edge. Refuses dead nodes, edges which would close a cycle
+/// and children already listed under `parent`; takes the child away from any other parent.
+priv fn LayoutTree.adopt(mut t: LayoutTree, parent: LayoutNodeId, child: LayoutNodeId) -> bool {
+    if !t.alive(parent) || !t.alive(child) || parent == child {
+        return false
     }
-    t.nodes[child.index.to_u64()].parent = .Some(parent)
+    let cidx = child.index.to_u64()
+    let previous = t.nodes[cidx].parent
+    if previous == .Some(parent) {
+        return false
+    }
+    // Only a node with children can be an ancestor.
+    if !t.nodes[cidx].children.is_empty() {
+        loop (cur: Option<LayoutNodeId> = t.nodes[parent.index.to_u64()].parent) {
+            let .Some(id) = cur else { break }
+            if id == child { return false }
+            continue(t.nodes[id.index.to_u64()].parent)
+        }
+    }
+    if previous is .Some(old) {
+        t.nodes[old.index.to_u64()].children.retain { c => c != child }
+        t.mark_dirty(old)
+    }
+    t.nodes[cidx].parent = .Some(parent)
     t.nodes[parent.index.to_u64()].children.push(child)
-    t.mark_dirty(parent)
+    true
 }
 
+/// Appends `child`, detaching it from its previous parent. Edges to a dead node, to `parent`
+/// itself or to one of its ancestors are ignored, as is a child which `parent` already has.
+pub fn LayoutTree.append_child(mut t: LayoutTree, parent: LayoutNodeId, child: LayoutNodeId) {
+    if t.adopt(parent, child) {
+        t.mark_dirty(parent)
+    }
+}
+
+/// Replaces the child list under the same rules as `append_child`. Children left out lose their parent.
 pub fn LayoutTree.set_children(mut t: LayoutTree, parent: LayoutNodeId, move children: Vec<LayoutNodeId>) {
     if !t.alive(parent) {
         return
     }
-    let pidx = parent.index.to_u64()
-    for old_child in t.nodes[pidx].children {
-        if t.alive(old_child) {
-            t.nodes[old_child.index.to_u64()].parent = .None
-        }
+    let dropped = std.mem.take(mut t.nodes[parent.index.to_u64()].children)
+    for c in dropped {
+        t.nodes[c.index.to_u64()].parent = .None
     }
     for c in children {
-        if t.alive(c) {
-            t.nodes[c.index.to_u64()].parent = .Some(parent)
-        }
+        let _ = t.adopt(parent, c)
     }
-    t.nodes[pidx].children = move children
     t.mark_dirty(parent)
 }
 

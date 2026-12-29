@@ -425,3 +425,101 @@ test "intrinsic grid tracks distinguish wrapped minimum from unbroken maximum" {
     assert t.layout_rect(right).width == 80.0
     assert t.layout_rect(right).x == 45.0
 }
+
+test "R-LAY-05 self and ancestor edges are refused" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style.col())
+    let mid = t.add_node(Style { height: .Auto })
+    let leaf = t.add_node(Style { height: .Auto })
+    t.set_intrinsic_size(leaf, mosaic_core.Size.new(10.0, 10.0))
+    t.append_child(root, mid)
+    t.append_child(mid, leaf)
+    t.append_child(leaf, leaf)
+    t.append_child(leaf, root)
+    t.set_children(leaf, [leaf, mid, root])
+    assert t.nodes[leaf.index.to_u64()].children.is_empty()
+    t.compute_layout(root, mosaic_core.Size.new(100.0, 100.0))
+    assert approx(t.layout_rect(mid).height, 10.0, 0.001)
+    assert t.stats().computed_nodes == 3
+}
+
+test "R-LAY-05 a second parent takes the child from the first" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style.row())
+    let a = t.add_node(Style { width: .Auto, shrink: 0.0 })
+    let b = t.add_node(Style { width: .Auto })
+    let c = t.add_node(Style.fixed(30.0, 10.0))
+    let d = t.add_node(Style.fixed(20.0, 10.0))
+    t.set_children(root, [a, b])
+    t.set_children(a, [c, d])
+    let viewport = mosaic_core.Size.new(200.0, 100.0)
+    t.compute_layout(root, viewport)
+    assert approx(t.layout_rect(b).x, 30.0, 0.001)
+    t.append_child(b, c)
+    assert t.nodes[a.index.to_u64()].children == [d]
+    assert t.nodes[b.index.to_u64()].children == [c]
+    // The old parent is dirty as well, so its content width follows.
+    t.compute_layout(root, viewport)
+    assert approx(t.layout_rect(b).x, 20.0, 0.001)
+    assert approx(t.layout_rect(c).x, 20.0, 0.001)
+    // Duplicates collapse, and dropped children lose their parent.
+    t.append_child(b, c)
+    t.set_children(b, [d, d])
+    assert t.nodes[a.index.to_u64()].children.is_empty()
+    assert t.nodes[b.index.to_u64()].children == [d]
+    assert t.nodes[c.index.to_u64()].parent is .None
+    t.remove_node(d)
+    t.append_child(b, d)
+    t.set_children(a, [d, c])
+    assert t.nodes[a.index.to_u64()].children == [c]
+    assert t.nodes[b.index.to_u64()].children.is_empty()
+}
+
+test "random edge operations keep a forest" (seed: u64, mut tape: std.Tape) {
+    let t = LayoutTree.new()
+    let ids: Vec<LayoutNodeId> = []
+    for _ in 0..7 { ids.push(t.add_node(Style { height: .Auto })) }
+    for _ in 0..24 {
+        let parent = ids[tape.pick(7)]
+        match tape.pick(8) {
+            0 => {
+                let slot = tape.pick(7)
+                t.remove_node(ids[slot])
+                // Keep some stale handles in play.
+                if tape.pick(2) == 0 { ids[slot] = t.add_node(Style { height: .Auto }) }
+            }
+            1 | 2 | 3 => {
+                let list: Vec<LayoutNodeId> = []
+                for _ in 0..tape.pick(5) { list.push(ids[tape.pick(7)]) }
+                t.set_children(parent, move list)
+            }
+            _ => t.append_child(parent, ids[tape.pick(7)]),
+        }
+        assert_forest(t)
+    }
+    for id in ids { t.compute_layout(id, mosaic_core.Size.new(100.0, 100.0)) }
+}
+
+priv fn assert_forest(t: LayoutTree) {
+    let listed: Vec<u64> = Vec.filled(t.nodes.len(), 0)
+    for i in 0..t.nodes.len() {
+        if !t.nodes[i].alive { continue }
+        for child in t.nodes[i].children {
+            assert t.alive(child)
+            listed[child.index.to_u64()] += 1
+            assert t.nodes[child.index.to_u64()].parent == .Some(LayoutNodeId { index: i.to_u32(), gen: t.nodes[i].gen })
+        }
+    }
+    for i in 0..t.nodes.len() {
+        let attached = t.nodes[i].alive && t.nodes[i].parent is .Some(_)
+        assert listed[i] == (if attached { 1 } else { 0 })
+        // A cycle would never reach a root.
+        let depth: u64 = 0
+        loop (cur: Option<LayoutNodeId> = t.nodes[i].parent) {
+            let .Some(id) = cur else { break }
+            depth += 1
+            assert depth <= t.nodes.len()
+            continue(t.nodes[id.index.to_u64()].parent)
+        }
+    }
+}
