@@ -37,57 +37,125 @@ test "file watcher detects initial mtime and handles missing paths cleanly" {
     }
 }
 
-test "live dylib hot-reload loads v1, invokes symbol, unloads, compiles v2, and reloads live" {
+test "R-WIN-04 watcher sees a size change with unchanged mtime and a restored file" {
     provide { std.sys.Host, HotSys } {
-        let td = std.r#test.TempDir.with_prefix("mosaic-hot-live")?
-        let c1 = std.path.join(td.path(), "v1.c")
-        let so1 = std.path.join(td.path(), "libhot_v1.so")
-        let c2 = std.path.join(td.path(), "v2.c")
-        let so2 = std.path.join(td.path(), "libhot_v2.so")
+        let dir = std.r#test.TempDir.with_prefix("mosaic-watch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "view.mosaic")
+        let backup = std.path.join(dir.path(), "backup")
+        std.sys.write_text(file, "col {}")?
+        let watcher = FileWatcher.new(file)
+        std.sys.write_text(file, "col { el }")?
+        watcher.last_mtime_ns = file_mtime_ns(file)
+        assert watcher.poll_changed()
+        let stamp = watcher.last_mtime_ns
+        std.sys.Fs.rename(file, backup)?
+        assert !watcher.poll_changed() && watcher.last_mtime_ns == stamp
+        std.sys.Fs.rename(backup, file)?
+        assert watcher.poll_changed() && !watcher.poll_changed()
+    }
+}
 
-        let w1 = (try std.sys.write_text(c1, "#include <stdint.h>\nuint64_t mosaic_entry(uint64_t x) { return x + 101ULL; }\n")).is_ok()
-        let w2 = (try std.sys.write_text(c2, "#include <stdint.h>\nuint64_t mosaic_entry(uint64_t x) { return x + 202ULL; }\n")).is_ok()
+// A real .so for each contract violation, including an undeclared export
+// with the right scalar signature.
+priv fn fixture(dir: str, version: u64, hash: u64, entry: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let path = std.path.join(dir, "libtest-${version}-${hash}-${entry}.so")
+    let src = std.path.join(dir, "test.c")
+    let abi = if version == 0 { "" } else { "uint64_t mosaic_hot_abi_version(void) { return ${version}ULL; }" }
+    std.sys.write_text(src, """
+#include <stdint.h>
+$abi
+uint64_t mosaic_hot_type_hash(void) { return ${hash}ULL; }
+uint64_t $entry(uint64_t state) { return state + 101; }
+uint64_t not_in_table(uint64_t state) { return state; }
+""")?
+    let cmd = std.sys.command("clang")
+    cmd.args = ["-shared", "-fPIC", src.clone(), "-o", path.clone()]
+    let _ = std.sys.Process.run(cmd)?
+    path
+}
 
-        let cmd1 = std.sys.command("clang")
-        cmd1.args.push("-shared")
-        cmd1.args.push("-fPIC")
-        cmd1.args.push(c1)
-        cmd1.args.push("-o")
-        cmd1.args.push(so1.clone())
-        let o1: Option<std.sys.Output> = try std.sys.Process.run(cmd1)
-        let b1 = o1.is_some()
-
-        let cmd2 = std.sys.command("clang")
-        cmd2.args.push("-shared")
-        cmd2.args.push("-fPIC")
-        cmd2.args.push(c2)
-        cmd2.args.push("-o")
-        cmd2.args.push(so2.clone())
-        let o2: Option<std.sys.Output> = try std.sys.Process.run(cmd2)
-        let b2 = o2.is_some()
-
-        let r1: u64 = 0
-        let r2: u64 = 0
-        if b1 && b2 {
-            match try HotLibrary.load(so1, 1) {
-                .Ok(lib1) => {
-                    r1 = (try lib1.call_u64("mosaic_entry", 5)).ok() ?? 0
-                    HotLibrary.close(move lib1)
-                }
-                .Err(_) => {}
-            }
-            match try HotLibrary.load(so2, 2) {
-                .Ok(lib2) => {
-                    r2 = (try lib2.call_u64("mosaic_entry", 5)).ok() ?? 0
-                    HotLibrary.close(move lib2)
-                }
-                .Err(_) => {}
-            }
+priv fn load_error(path: str) -> Option<HotError> needs { HotSys } {
+    match try HotLibrary.load(path, 1) {
+        .Ok(lib) => {
+            HotLibrary.close(move lib)
+            .None
         }
+        .Err(err) => .Some(err),
+    }
+}
 
-        std.r#test.TempDir.close(move td)?
-        assert w1 && w2 && b1 && b2
-        assert r1 == 106
-        assert r2 == 207
+test "R-HOT-02 mismatched version, state layout and missing entry are refused on load" {
+    provide { std.sys.Host, HotSys } {
+        let dir = std.r#test.TempDir.with_prefix("mosaic-abi")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert load_error(fixture(dir.path(), 0, TYPE_HASH, "mosaic_entry")?) == .Some(.SymbolNotFound)
+        assert load_error(fixture(dir.path(), 2, TYPE_HASH, "mosaic_entry")?) == .Some(.AbiMismatch)
+        assert load_error(fixture(dir.path(), 1, 23, "mosaic_entry")?) == .Some(.StateMismatch)
+        assert load_error(fixture(dir.path(), 1, TYPE_HASH, "different")?) == .Some(.SymbolNotFound)
+    }
+}
+
+test "R-HOT-02 only a declared u64 entry can be called" {
+    provide { std.sys.Host, HotSys } {
+        let dir = std.r#test.TempDir.with_prefix("mosaic-entry")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = fixture(dir.path(), 1, TYPE_HASH, "mosaic_entry")?
+        let lib = HotLibrary.load(path, 1)?
+        defer HotLibrary.close(move lib)
+        assert lib.call_u64("mosaic_entry", 5)? == 106
+        assert (try lib.call_u64("not_in_table", 5)).is_err()
+    }
+}
+
+priv fn plugin(expr: str) -> str {
+    """
+namespace app
+pub struct State { pub value: u64 }
+@export("mosaic_hot_abi_version")
+pub fn version() -> u64 { 1 }
+@export("mosaic_hot_type_hash")
+pub fn layout() -> u64 { 0x08687fd63fe4afa5 }
+@export("mosaic_entry")
+pub fn step(x: u64) -> u64 { $expr }
+"""
+}
+
+test "R-HOT-02 Blood runner stages verified code and swaps at a frame boundary with state intact" {
+    provide { std.sys.Host, HotSys } {
+        let dir = std.r#test.TempDir.with_prefix("mosaic-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "project")
+        let live = std.path.join(dir.path(), "live")
+        let source = std.path.join(root, "app/lib.blood")
+        std.sys.Fs.make_dir_all(std.path.join(root, "app"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.write_text(std.path.join(root, "workspace.blood"), "Workspace { members: [\"app\"] }")?
+        std.sys.write_text(std.path.join(root, "app/package.blood"),
+            "Package { name: \"app\", ffi: Ffi { symbols: [\"mosaic_*\"] } }")?
+        std.sys.write_text(source, plugin("x + 1"))?
+        let runner = HotRunner.new(root, "app", live, [source.clone()], 40)
+        defer HotRunner.close(move runner)
+        assert runner.poll_build()?
+        assert runner.generation() == 0
+        assert runner.frame()? == 41 && runner.generation() == 1
+        assert !runner.poll_build()?
+        std.sys.write_text(source, plugin("x + 10"))?
+        assert runner.poll_build()?
+        assert runner.generation() == 1
+        assert runner.frame()? == 51 && runner.generation() == 2
+
+        // Even a plugin lying about its layout cannot bypass the compiler sidecar.
+        std.sys.write_text(source, plugin("x + 100").replace("value: u64", "value: u32"))?
+        assert (try runner.poll_build()).err() == .Some(.StateMismatch)
+        assert runner.frame()? == 61
+        std.sys.write_text(source, "bad build")?
+        assert (try runner.poll_build()).err() == .Some(.BuildFailed)
+        assert runner.frame()? == 71 && runner.generation() == 2
+        std.sys.write_text(source, plugin("x / (x - x)"))?
+        assert runner.poll_build()?
+        assert (try runner.frame()).err() == .Some(.CallFailed)
+        assert runner.frame()? == 81 && runner.generation() == 2
     }
 }

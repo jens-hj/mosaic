@@ -1,0 +1,89 @@
+/// A single-threaded, frame-driven Blood plugin host. The state crosses the ABI
+/// by value. No callbacks, borrowed data or function pointers escape a frame.
+namespace mosaic_hot
+
+@derive(std.Json)
+priv struct StateAbi {
+    schema: str
+    hash: str
+}
+
+pub linear struct HotRunner {
+    priv workspace: str
+    priv package_name: str
+    priv live_dir: str
+    priv sources: Vec<FileWatcher>
+    priv attempt: u64
+    priv current: HotLibrary
+    priv staged: HotLibrary
+    priv state: u64
+}
+
+priv fn empty_library() -> HotLibrary {
+    HotLibrary { raw: 0, generation: 0 }
+}
+
+/// Supply absolute paths. Give each runner its own live directory outside the
+/// workspace for its compiler store and its per-generation libraries.
+pub fn HotRunner.new(workspace: str, package_name: str, live_dir: str, sources: Vec<str>, initial: u64) -> HotRunner
+    needs { HotSys } {
+    HotRunner {
+        workspace: workspace.clone(), package_name: package_name.clone(), live_dir: live_dir.clone(),
+        sources: [FileWatcher.new(path) for path in sources], attempt: 0,
+        current: empty_library(), staged: empty_library(), state: initial,
+    }
+}
+
+pub fn HotRunner.generation(r: HotRunner) -> u64 { r.current.generation }
+
+/// Blood 0.0.25's dylib exports just the selected entry and requires an
+/// --export-rt host. cdylib roots all @exports and emits the same state ABI.
+pub fn HotRunner.poll_build(mut r: HotRunner) -> bool
+    needs { std.sys.Process, std.sys.Fs, HotSys } fails { HotError } {
+    let changed = r.attempt == 0
+    for w in mut r.sources {
+        if w.poll_changed() { changed = true }
+    }
+    if !changed { return false }
+    HotLibrary.close(std.mem.replace(mut r.staged, empty_library()))
+    r.attempt += 1
+    if (try std.sys.Fs.make_dir_all(r.live_dir)).is_err() { fail .BuildFailed }
+    let path = std.path.join(r.live_dir, "plugin-${r.attempt}.so")
+    let cmd = std.sys.command("blood")
+    cmd.cwd = r.workspace.clone()
+    cmd.args = [
+        "--db", std.path.join(r.live_dir, "db"), "build", r.package_name.clone(),
+        "--dev", "--emit", "cdylib", "--state-type", "${r.package_name}.State", "-o", path.clone(),
+    ]
+    let output: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if output.is_none() { fail .BuildFailed }
+    let sidecar: Option<str> = try std.sys.Fs.read_text("${path}.state-abi.json")
+    let .Some(json) = sidecar else { fail .StateMismatch }
+    let .Ok(abi) = try std.json.decode<StateAbi>(json) else { fail .StateMismatch }
+    if abi.schema != "blood.hot_state_abi.v3" || abi.hash != STATE_ABI { fail .StateMismatch }
+    let lib = HotLibrary.load(path, r.current.generation + 1)?
+    HotLibrary.close(std.mem.replace(mut r.staged, move lib))
+    true
+}
+
+/// Run the next frame against a copy of the active state. A trap leaves the
+/// old generation and its state untouched. After a successful call no frame
+/// can still be borrowing the old library, so it is safe to unmap it.
+pub fn HotRunner.frame(mut r: HotRunner) -> u64 needs { HotSys } fails { HotError } {
+    if r.staged.generation != 0 {
+        let candidate = std.mem.replace(mut r.staged, empty_library())
+        errdefer HotLibrary.close(move candidate)
+        let next = candidate.call_u64("mosaic_entry", r.state)?
+        HotLibrary.close(std.mem.replace(mut r.current, move candidate))
+        r.state = next
+    } else {
+        r.state = r.current.call_u64("mosaic_entry", r.state)?
+    }
+    r.state
+}
+
+pub fn HotRunner.close(move r: HotRunner) needs { HotSys } {
+    let HotRunner { current, staged, .. } = move r
+    HotLibrary.close(move staged)
+    HotLibrary.close(move current)
+}
