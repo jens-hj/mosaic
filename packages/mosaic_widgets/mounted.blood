@@ -44,6 +44,11 @@ pub enum WidgetKind {
         bg: mosaic_core.Color
         text_color: mosaic_core.Color
         muted_color: mosaic_core.Color
+        caret_x: f32
+        sel_start_x: f32
+        sel_end_x: f32
+        scroll_x: f32
+        line_height: f32
     }
     CodeEditor {
         state: CodeEditorState
@@ -114,6 +119,7 @@ pub struct TextShapeReq {
 /// Extra text labels drawn inside composite widgets (`Tabs`, `Select` dropdown, `ReorderList`)
 /// so `mosaic_runtime` can render them cleanly with `TextEngine` in painter order.
 pub struct WidgetTextDraw {
+    pub id: ElementId
     pub origin: mosaic_core.Point
     pub text: str
     pub font_size: f32
@@ -124,6 +130,37 @@ pub struct WidgetTextDraw {
     pub overlay: bool
     pub monospace: bool = false
     pub clip_rect: Option<mosaic_core.Rect> = .None
+}
+
+/// Pre-shaped composite widget text run emitted in painter order inside `UiTree.paint`.
+pub struct ClippedTextRun {
+    pub run: mosaic_render.TextRun
+    pub clip_rect: Option<mosaic_core.Rect> = .None
+}
+
+/// Measurement request exported from mounted `TextInput` elements so `Runtime` can compute
+/// exact SDF caret, selection highlight, horizontal scroll, and line height metrics.
+pub struct TextInputMetricReq {
+    pub id: ElementId
+    pub text: str
+    pub style: ResolvedTextStyle
+    pub cursor: u64
+    pub sel_start: u64
+    pub sel_end: u64
+    pub has_selection: bool
+    pub multiline: bool
+    pub inner_width: f32
+    pub prev_scroll_x: f32
+}
+
+/// Hit-test metadata for the currently focused single-line `TextInput`.
+pub struct TextInputHitInfo {
+    pub id: ElementId
+    pub text: str
+    pub style: ResolvedTextStyle
+    pub rect: mosaic_core.Rect
+    pub padding: mosaic_core.Edges
+    pub scroll_x: f32
 }
 
 // ---------------------------------------------------------------------------
@@ -396,13 +433,14 @@ pub fn UiTree.mount_select(
 ) -> ElementId {
     let id = ui.add_element(
         move style,
-        Visual { text_padding: mosaic_core.Edges.xy(12.0, 9.0) },
+        Visual { text_padding: mosaic_core.Edges.new(6.0, 28.0, 6.0, 12.0) },
         INTERACTION_BUTTON,
     )
     let st = SelectState.new(move options, selected)
     let lbl = st.selected_label()
     ui.elements[id.index.to_u64()].widget = .Select { state: move st, bg, border, accent, text_color }
     ui.set_text_style(id, InheritedTextStyle { font_size: .Some(14.0), font_color: .Some(text_color) })
+    ui.set_text_options(id, TextOptions { ellipsis: true })
     ui.set_text(id, lbl)
     ui.set_cursor(id, .Pointer)
     ui.set_accessibility(id, .Button, "Select")
@@ -424,7 +462,7 @@ pub fn UiTree.mount_text_input(
 ) -> ElementId {
     let id = ui.add_element(
         move style,
-        Visual { text_padding: mosaic_core.Edges.xy(12.0, 10.0) },
+        Visual { text_padding: mosaic_core.Edges.xy(10.0, if multiline { 8.0 } else { 4.0 }) },
         INTERACTION_BUTTON,
     )
     let buf = EditBuffer.from_str(initial)
@@ -437,6 +475,11 @@ pub fn UiTree.mount_text_input(
         bg,
         text_color,
         muted_color,
+        caret_x: 0.0,
+        sel_start_x: 0.0,
+        sel_end_x: 0.0,
+        scroll_x: 0.0,
+        line_height: 18.0,
     }
     ui.set_text_options(id, TextOptions { wrap: multiline })
     ui.set_cursor(id, .Text)
@@ -678,7 +721,7 @@ pub fn UiTree.select_selected_label(ui: UiTree, id: ElementId) -> str {
 pub fn UiTree.text_input_str(ui: UiTree, id: ElementId) -> str {
     if !ui.alive(id) { return "" }
     match ui.elements[id.index.to_u64()].widget {
-        .TextInput { buffer, placeholder: _, multiline: _, accent: _, border: _, bg: _, text_color: _, muted_color: _ } => buffer.to_str(),
+        .TextInput { buffer, .. } => buffer.to_str(),
         _ => "",
     }
 }
@@ -686,7 +729,10 @@ pub fn UiTree.text_input_str(ui: UiTree, id: ElementId) -> str {
 pub fn UiTree.set_text_input_str(mut ui: UiTree, id: ElementId, text: str) {
     if !ui.alive(id) { return }
     let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .TextInput { buffer: _, placeholder, multiline, accent, border, bg, text_color, muted_color } {
+    if ui.elements[idx].widget is .TextInput {
+        buffer: _, placeholder, multiline, accent, border, bg, text_color, muted_color,
+        caret_x: _, sel_start_x: _, sel_end_x: _, scroll_x: _, line_height,
+    } {
         ui.elements[idx].widget = .TextInput {
             buffer: EditBuffer.from_str(text),
             placeholder: placeholder.clone(),
@@ -696,6 +742,11 @@ pub fn UiTree.set_text_input_str(mut ui: UiTree, id: ElementId, text: str) {
             bg,
             text_color,
             muted_color,
+            caret_x: 0.0,
+            sel_start_x: 0.0,
+            sel_end_x: 0.0,
+            scroll_x: 0.0,
+            line_height,
         }
         ui.sync_text_input_display(id)
     }
@@ -1004,7 +1055,10 @@ priv fn UiTree.restore_node_state(mut ui: UiTree, id: ElementId, snap: UiTreeSna
             ui.focused = .Some(id)
         }
         match ui.elements[idx].widget {
-            .TextInput { buffer: _, placeholder, multiline, accent, border, bg, text_color, muted_color } => {
+            .TextInput {
+                buffer: _, placeholder, multiline, accent, border, bg, text_color, muted_color,
+                caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
+            } => {
                 if snap.text_inputs.lookup(k) is .Some(buf) {
                     ui.elements[idx].widget = .TextInput {
                         buffer: move buf,
@@ -1015,6 +1069,11 @@ priv fn UiTree.restore_node_state(mut ui: UiTree, id: ElementId, snap: UiTreeSna
                         bg,
                         text_color,
                         muted_color,
+                        caret_x,
+                        sel_start_x,
+                        sel_end_x,
+                        scroll_x,
+                        line_height,
                     }
                     ui.sync_text_input_display(id)
                 } else if ui.is_focused(id) {
@@ -1126,23 +1185,183 @@ pub fn UiTree.popover_set_open(mut ui: UiTree, id: ElementId, open: bool) {
     }
 }
 
-/// Synchronizes a `TextInput` element's displayed string & color (text+caret vs placeholder).
+/// Synchronizes a `TextInput` element's displayed string & color (text vs placeholder, no ASCII `|`).
 pub fn UiTree.sync_text_input_display(mut ui: UiTree, id: ElementId) {
     if !ui.alive(id) { return }
     let idx = id.index.to_u64()
     let focused = ui.is_focused(id)
     let (disp, col): (str, mosaic_core.Color) = match ui.elements[idx].widget {
-        .TextInput { buffer, placeholder, multiline: _, accent: _, border: _, bg: _, text_color, muted_color } => {
-            if buffer.len_chars() == 0 && !focused {
+        .TextInput { buffer, placeholder, text_color, muted_color, .. } => {
+            if buffer.len_chars() == 0 && buffer.preedit.is_empty() && !focused {
                 (placeholder.clone(), muted_color)
             } else {
-                (buffer.display_str(focused), text_color)
+                (buffer.text_with_preedit(), text_color)
             }
         }
         _ => return,
     }
-    ui.set_text_style(id, InheritedTextStyle { font_size: .Some(14.0), font_color: .Some(col) })
+    let cur_ts = ui.elements[idx].text_style.clone()
+    let fsize: Option<f32> = .Some(cur_ts.font_size ?? 13.5)
+    ui.set_text_style(id, InheritedTextStyle {
+        font_family: cur_ts.font_family,
+        font_size: fsize,
+        font_weight: cur_ts.font_weight,
+        font_italic: cur_ts.font_italic,
+        font_color: .Some(col),
+        letter_spacing: cur_ts.letter_spacing,
+    })
     ui.set_text(id, disp)
+}
+
+/// Collects metric measurement requests for all visible mounted `TextInput` elements under `root`.
+pub fn UiTree.collect_text_input_metric_reqs(
+    ui: UiTree,
+    root: ElementId,
+    mut out: Vec<TextInputMetricReq>,
+) {
+    if !ui.alive(root) { return }
+    let idx = root.index.to_u64()
+    if !ui.elements[idx].visible { return }
+    if ui.elements[idx].widget is .TextInput { buffer, multiline, scroll_x, .. } {
+        let rect = ui.layout_rect(root)
+        let pad = ui.elements[idx].visual.text_padding
+        let inner_w = std.f32.max(rect.width - pad.horizontal(), 1.0)
+        let (slo, shi) = buffer.selection_range()
+        let pre_extra: u64 = if buffer.preedit.is_empty() { 0 } else { str_to_scalars(buffer.preedit).len() + 2 }
+        out.push(TextInputMetricReq {
+            id: root,
+            text: buffer.text_with_preedit(),
+            style: ui.resolved_text_style(root),
+            cursor: buffer.cursor + pre_extra,
+            sel_start: slo,
+            sel_end: shi,
+            has_selection: buffer.has_selection(),
+            multiline,
+            inner_width: inner_w,
+            prev_scroll_x: scroll_x,
+        })
+    }
+    for c in ui.elements[idx].children {
+        ui.collect_text_input_metric_reqs(c, mut out)
+    }
+}
+
+/// Updates measured caret, selection, horizontal scroll, and line height on a mounted `TextInput`.
+pub fn UiTree.set_text_input_metrics(
+    mut ui: UiTree,
+    id: ElementId,
+    caret_x: f32,
+    sel_start_x: f32,
+    sel_end_x: f32,
+    scroll_x: f32,
+    line_height: f32,
+) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].widget is .TextInput {
+        buffer, placeholder, multiline, accent, border, bg, text_color, muted_color, ..
+    } {
+        ui.elements[idx].widget = .TextInput {
+            buffer: buffer.clone(),
+            placeholder: placeholder.clone(),
+            multiline,
+            accent,
+            border,
+            bg,
+            text_color,
+            muted_color,
+            caret_x,
+            sel_start_x,
+            sel_end_x,
+            scroll_x,
+            line_height,
+        }
+    }
+}
+
+/// Repositions the caret of a mounted `TextInput` to `char_idx` (e.g. from pointer hit-testing).
+pub fn UiTree.set_text_input_cursor_from_click(mut ui: UiTree, id: ElementId, char_idx: u64) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].widget is .TextInput {
+        buffer, placeholder, multiline, accent, border, bg, text_color, muted_color,
+        caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
+    } {
+        let next_buf = buffer.clone()
+        next_buf.set_cursor(char_idx, false)
+        ui.elements[idx].widget = .TextInput {
+            buffer: move next_buf,
+            placeholder: placeholder.clone(),
+            multiline,
+            accent,
+            border,
+            bg,
+            text_color,
+            muted_color,
+            caret_x,
+            sel_start_x,
+            sel_end_x,
+            scroll_x,
+            line_height,
+        }
+        ui.sync_text_input_display(id)
+        ui.dirty = true
+    }
+}
+
+/// Returns hit-test info if the currently focused element is a single-line `TextInput`.
+pub fn UiTree.focused_single_line_text_input_hit_info(ui: UiTree) -> Option<TextInputHitInfo> {
+    let .Some(fid) = ui.focused else { return .None }
+    if !ui.alive(fid) { return .None }
+    let idx = fid.index.to_u64()
+    if ui.elements[idx].widget is .TextInput { buffer, multiline, scroll_x, .. } {
+        if multiline { return .None }
+        return .Some(TextInputHitInfo {
+            id: fid,
+            text: buffer.to_str(),
+            style: ui.resolved_text_style(fid),
+            rect: ui.layout_rect(fid),
+            padding: ui.elements[idx].visual.text_padding,
+            scroll_x,
+        })
+    }
+    .None
+}
+
+/// Returns `true` when `pos` hits an overlay scrollbar thumb belonging to widget `id`.
+pub fn UiTree.hits_widget_scrollbar(
+    ui: UiTree,
+    id: ElementId,
+    rect: mosaic_core.Rect,
+    pos: mosaic_core.Point,
+) -> bool {
+    let idx = id.index.to_u64()
+    match ui.elements[idx].widget {
+        .ScrollView { state, .. } => {
+            let s = state
+            let csz = ui.layout.content_size(ui.elements[idx].layout_node)
+            s.viewport_width = rect.width
+            s.content_width = csz.width
+            s.viewport_height = rect.height
+            s.content_height = csz.height
+            s.hits_thumb(rect, pos)
+        }
+        .CodeEditor { state, .. } => {
+            let s = state.clone()
+            s.sync_scroll_extents(rect)
+            s.hits_scrollbar(rect, pos)
+        }
+        _ => false,
+    }
+}
+
+/// Returns the current horizontal scroll offset of a mounted `CodeEditor`.
+pub fn UiTree.code_editor_scroll_offset_x(ui: UiTree, id: ElementId) -> f32 {
+    if !ui.alive(id) { return 0.0 }
+    match ui.elements[id.index.to_u64()].widget {
+        .CodeEditor { state, .. } => state.scroll.offset_x,
+        _ => 0.0,
+    }
 }
 
 /// Helper to check whether the currently focused element accepts text input (`TextInput` or `CodeEditor`).
@@ -1252,9 +1471,7 @@ pub fn UiTree.tick_widgets(mut ui: UiTree, dt: f32) -> bool {
                 let rect = ui.layout_rect(eid)
                 if rect.height > 0.0 {
                     let next = state.clone()
-                    let total_lines = next.buffer.line_count()
-                    next.scroll.viewport_height = rect.height
-                    next.scroll.content_height = total_lines.to_f32() * next.line_height + next.pad_y * 2.0
+                    next.sync_scroll_extents(rect)
                     let moved = next.scroll.step(dt)
                     if moved {
                         active = true
@@ -1378,7 +1595,7 @@ pub fn UiTree.dispatch_input(
                 match ui.elements[idx].widget {
                     .Slider { state, accent, track, thumb, track_h, thumb_r } => {
                         let next = state
-                        if next.dragging && next.set_from_x(rect, pos.x) {
+                        if next.dragging && next.set_from_x_styled(rect, pos.x, thumb_r) {
                             events.push(.ChangedF32 { id: cid, value: next.value })
                             ui.set_accessibility_state(cid, AccessibilityState {
                                 value_num: .Some(next.value),
@@ -1409,8 +1626,9 @@ pub fn UiTree.dispatch_input(
                     }
                     .CodeEditor { state, theme } => {
                         let next = state.clone()
-                        if next.scroll.dragging_thumb {
-                            if next.scroll.update_thumb_drag(rect, pos.y) {
+                        if next.scroll.dragging_thumb || next.scroll.dragging_hthumb {
+                            let cr = next.code_rect(rect)
+                            if next.scroll.update_dual_thumb_drag(cr, pos) {
                                 events.push(.Scrolled { id: cid, offset_y: next.scroll.offset_y })
                                 ui.dirty = true
                             }
@@ -1549,7 +1767,7 @@ pub fn UiTree.dispatch_input(
                         .Slider { state, accent, track, thumb, track_h, thumb_r } => {
                             let next = state
                             next.dragging = true
-                            if next.set_from_x(rect, pos.x) {
+                            if next.set_from_x_styled(rect, pos.x, thumb_r) {
                                 events.push(.ChangedF32 { id: cid, value: next.value })
                             }
                             ui.elements[idx].widget = .Slider { state: next, accent, track, thumb, track_h, thumb_r }
@@ -1557,15 +1775,19 @@ pub fn UiTree.dispatch_input(
                         }
                         .ScrollView { state, thumb_color } => {
                             let next = state
+                            let csz = ui.layout.content_size(ui.elements[idx].layout_node)
+                            next.viewport_width = rect.width
+                            next.content_width = csz.width
+                            next.viewport_height = rect.height
+                            next.content_height = csz.height
                             let _ = next.begin_thumb_drag(rect, pos)
                             ui.elements[idx].widget = .ScrollView { state: next, thumb_color }
                         }
                         .CodeEditor { state, theme } => {
                             let next = state.clone()
-                            let total_lines = next.buffer.line_count()
-                            next.scroll.viewport_height = rect.height
-                            next.scroll.content_height = total_lines.to_f32() * next.line_height + next.pad_y * 2.0
-                            if !next.scroll.begin_thumb_drag(rect, pos) {
+                            next.sync_scroll_extents(rect)
+                            let cr = next.code_rect(rect)
+                            if !next.scroll.begin_dual_thumb_drag(cr, pos) {
                                 let cidx = next.char_from_point(rect, pos)
                                 next.buffer.set_cursor(cidx, false)
                                 next.dragging_sel = true
@@ -1646,7 +1868,7 @@ pub fn UiTree.dispatch_input(
                         }
                         .CodeEditor { state, theme } => {
                             let next = state.clone()
-                            next.scroll.end_thumb_drag()
+                            next.scroll.end_dual_thumb_drag()
                             next.dragging_sel = false
                             ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
                             return (true, move events)
@@ -1787,9 +2009,10 @@ pub fn UiTree.dispatch_input(
             (out.consumed, move events)
         }
         .MouseWheel { pos, delta_x, delta_y } => {
-            // Find innermost ScrollView or CodeEditor containing `pos` by walking up from hit element.
+            // Walk ancestors from hit element; bubble across scroll edges and prefer enclosing vertical ScrollView over horizontal fallback.
             let hit = ui.hit_test(root, pos)
             if hit is .Some(hid) {
+                let fallback_hscroll: Option<ElementId> = .None
                 for anc in ui.ancestors(hid) {
                     let aidx = anc.index.to_u64()
                     if ui.elements[aidx].widget is .ScrollView { state, thumb_color } {
@@ -1799,32 +2022,78 @@ pub fn UiTree.dispatch_input(
                         if next.horizontal {
                             next.viewport_width = rect.width
                             next.content_width = csz.width
-                            let delta = if std.f32.abs(delta_x) > 0.01 { delta_x } else { delta_y }
-                            next.scroll_by_x(delta * 48.0)
-                            ui.elements[aidx].widget = .ScrollView { state: next, thumb_color }
-                            events.push(.Scrolled { id: anc, offset_y: next.target_x })
+                            if next.max_scroll_x() <= 0.5 {
+                                continue
+                            }
+                            if std.f32.abs(delta_x) > 0.001 {
+                                let prev_tx = next.target_x
+                                next.scroll_by_x(delta_x * 48.0)
+                                if std.f32.abs(next.target_x - prev_tx) > 0.01 {
+                                    ui.elements[aidx].widget = .ScrollView { state: next, thumb_color }
+                                    events.push(.Scrolled { id: anc, offset_y: next.target_x })
+                                    ui.dirty = true
+                                    return (true, move events)
+                                }
+                            } else if fallback_hscroll is .None {
+                                fallback_hscroll = .Some(anc)
+                            }
                         } else {
                             next.viewport_height = rect.height
                             next.content_height = csz.height
+                            if std.f32.abs(delta_y) <= 0.001 || next.max_scroll() <= 0.5 {
+                                continue
+                            }
+                            let prev_ty = next.target_y
                             next.scroll_by(delta_y * 48.0)
-                            ui.elements[aidx].widget = .ScrollView { state: next, thumb_color }
-                            events.push(.Scrolled { id: anc, offset_y: next.target_y })
+                            if std.f32.abs(next.target_y - prev_ty) > 0.01 {
+                                ui.elements[aidx].widget = .ScrollView { state: next, thumb_color }
+                                events.push(.Scrolled { id: anc, offset_y: next.target_y })
+                                ui.dirty = true
+                                return (true, move events)
+                            }
                         }
-                        ui.dirty = true
-                        return (true, move events)
                     }
                     if ui.elements[aidx].widget is .CodeEditor { state, theme } {
                         let next = state.clone()
                         let rect = ui.layout_rect(anc)
-                        let total_lines = next.buffer.line_count()
-                        next.scroll.viewport_height = rect.height
-                        next.scroll.content_height = total_lines.to_f32() * next.line_height + next.pad_y * 2.0
-                        next.scroll.scroll_by(delta_y * 48.0)
-                        let ty = next.scroll.target_y
-                        ui.elements[aidx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-                        events.push(.Scrolled { id: anc, offset_y: ty })
-                        ui.dirty = true
-                        return (true, move events)
+                        next.sync_scroll_extents(rect)
+                        let prev_ty = next.scroll.target_y
+                        let prev_tx = next.scroll.target_x
+                        if std.f32.abs(delta_y) > 0.001 {
+                            next.scroll.scroll_by(delta_y * 48.0)
+                        }
+                        if std.f32.abs(delta_x) > 0.001 {
+                            next.scroll.scroll_by_x(delta_x * 48.0)
+                        }
+                        let moved_y = std.f32.abs(next.scroll.target_y - prev_ty) > 0.01
+                        let moved_x = std.f32.abs(next.scroll.target_x - prev_tx) > 0.01
+                        if moved_y || moved_x {
+                            let ty = next.scroll.target_y
+                            ui.elements[aidx].widget = .CodeEditor { state: move next, theme: theme.clone() }
+                            events.push(.Scrolled { id: anc, offset_y: ty })
+                            ui.dirty = true
+                            return (true, move events)
+                        }
+                    }
+                }
+                if std.f32.abs(delta_y) > 0.001 {
+                    if fallback_hscroll is .Some(h_anc) {
+                        let hidx = h_anc.index.to_u64()
+                        if ui.elements[hidx].widget is .ScrollView { state, thumb_color } {
+                            let next = state
+                            let rect = ui.layout_rect(h_anc)
+                            let csz = ui.layout.content_size(ui.elements[hidx].layout_node)
+                            next.viewport_width = rect.width
+                            next.content_width = csz.width
+                            let prev_tx = next.target_x
+                            next.scroll_by_x(delta_y * 48.0)
+                            if std.f32.abs(next.target_x - prev_tx) > 0.01 {
+                                ui.elements[hidx].widget = .ScrollView { state: next, thumb_color }
+                                events.push(.Scrolled { id: h_anc, offset_y: next.target_x })
+                                ui.dirty = true
+                                return (true, move events)
+                            }
+                        }
                     }
                 }
             }
@@ -1898,7 +2167,10 @@ pub fn UiTree.dispatch_input(
             if !ui.alive(fid) { return (false, move events) }
             let fidx = fid.index.to_u64()
             match ui.elements[fidx].widget {
-                .TextInput { buffer, placeholder, multiline, accent, border, bg, text_color, muted_color } => {
+                .TextInput {
+                    buffer, placeholder, multiline, accent, border, bg, text_color, muted_color,
+                    caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
+                } => {
                     let next_buf = EditBuffer {
                         chars: buffer.chars.clone(),
                         cursor: buffer.cursor,
@@ -1935,6 +2207,8 @@ pub fn UiTree.dispatch_input(
                         next_buf.move_end()
                     } else if ctrl && (keycode == 97 || keycode == 65) { // Ctrl+A
                         next_buf.select_all()
+                    } else if ctrl && shift && (keycode == 122 || keycode == 90) { // Ctrl+Shift+Z
+                        changed = next_buf.redo()
                     } else if ctrl && (keycode == 122 || keycode == 90) { // Ctrl+Z
                         changed = next_buf.undo()
                     } else if ctrl && (keycode == 121 || keycode == 89) { // Ctrl+Y
@@ -1952,6 +2226,11 @@ pub fn UiTree.dispatch_input(
                         bg,
                         text_color,
                         muted_color,
+                        caret_x,
+                        sel_start_x,
+                        sel_end_x,
+                        scroll_x,
+                        line_height,
                     }
                     if handled {
                         ui.sync_text_input_display(fid)
@@ -2025,6 +2304,8 @@ pub fn UiTree.dispatch_input(
                         for _ in 0..12 { next.buffer.move_down(shift) }
                     } else if ctrl && (keycode == 97 || keycode == 65) { // Ctrl+A
                         next.buffer.select_all()
+                    } else if ctrl && shift && (keycode == 122 || keycode == 90) { // Ctrl+Shift+Z
+                        changed = next.buffer.redo()
                     } else if ctrl && (keycode == 122 || keycode == 90) { // Ctrl+Z
                         changed = next.buffer.undo()
                     } else if ctrl && (keycode == 121 || keycode == 89) { // Ctrl+Y
@@ -2122,7 +2403,10 @@ pub fn UiTree.dispatch_input(
             let .Some(fid) = ui.focused else { return (false, move events) }
             if !ui.alive(fid) { return (false, move events) }
             let fidx = fid.index.to_u64()
-            if ui.elements[fidx].widget is .TextInput { buffer, placeholder, multiline, accent, border, bg, text_color, muted_color } {
+            if ui.elements[fidx].widget is .TextInput {
+                buffer, placeholder, multiline, accent, border, bg, text_color, muted_color,
+                caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
+            } {
                 let next_buf = EditBuffer {
                     chars: buffer.chars.clone(),
                     cursor: buffer.cursor,
@@ -2142,6 +2426,11 @@ pub fn UiTree.dispatch_input(
                     bg,
                     text_color,
                     muted_color,
+                    caret_x,
+                    sel_start_x,
+                    sel_end_x,
+                    scroll_x,
+                    line_height,
                 }
                 ui.sync_text_input_display(fid)
                 events.push(.ChangedText { id: fid, text: cur_str })
@@ -2166,7 +2455,10 @@ pub fn UiTree.dispatch_input(
             let .Some(fid) = ui.focused else { return (false, move events) }
             if !ui.alive(fid) { return (false, move events) }
             let fidx = fid.index.to_u64()
-            if ui.elements[fidx].widget is .TextInput { buffer, placeholder, multiline, accent, border, bg, text_color, muted_color } {
+            if ui.elements[fidx].widget is .TextInput {
+                buffer, placeholder, multiline, accent, border, bg, text_color, muted_color,
+                caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
+            } {
                 let next_buf = EditBuffer {
                     chars: buffer.chars.clone(),
                     cursor: buffer.cursor,
@@ -2184,6 +2476,11 @@ pub fn UiTree.dispatch_input(
                     bg,
                     text_color,
                     muted_color,
+                    caret_x,
+                    sel_start_x,
+                    sel_end_x,
+                    scroll_x,
+                    line_height,
                 }
                 ui.sync_text_input_display(fid)
                 return (true, move events)
@@ -2265,15 +2562,16 @@ pub fn UiTree.paint_widget(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mu
                 })
             }
         }
-        .Select { state, bg, border, accent, text_color: _ } => {
+        .Select { state, bg, border, accent, text_color } => {
             let bcol = if state.open || ui.is_focused(id) { accent } else { border }
-            state.paint_trigger(rect, bg, bcol, bcol, mut scene)
+            let chev = if state.open || ui.is_focused(id) { accent } else { text_color.with_alpha(0.75) }
+            state.paint_trigger(rect, bg, bcol, chev, mut scene)
         }
-        .TextInput { buffer: _, placeholder: _, multiline: _, accent, border, bg, text_color: _, muted_color: _ } => {
+        .TextInput { accent, border, bg, .. } => {
             let focused = ui.is_focused(id)
             scene.push_shape(mosaic_render.Shape {
                 rect,
-                radii: mosaic_render.CornerRadii.all(10.0),
+                radii: mosaic_render.CornerRadii.all(std.f32.min(10.0, rect.height * 0.28)),
                 exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
                 fill: .Some(.Solid(bg)),
                 strokes: [mosaic_render.Stroke.inset(if focused { accent } else { border }, if focused { 2.0 } else { 1.0 })],
@@ -2381,8 +2679,6 @@ pub fn UiTree.paint_widget(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mu
                 })
             }
 
-            // Overlay scrollbar thumb.
-            state.scroll.paint_scrollbar(rect, theme.scrollbar, mut scene)
             scene.pop_clip()
         }
         .ScrollView { .. } => {}
@@ -2432,7 +2728,19 @@ pub fn UiTree.paint_widget(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mu
 pub fn UiTree.paint_widget_after_children(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mut scene: mosaic_render.Scene) {
     let idx = id.index.to_u64()
     if ui.elements[idx].widget is .ScrollView { state, thumb_color } {
-        state.paint_scrollbar(rect, thumb_color, mut scene)
+        let s = state
+        let csz = ui.layout.content_size(ui.elements[idx].layout_node)
+        s.viewport_width = rect.width
+        s.content_width = csz.width
+        s.viewport_height = rect.height
+        s.content_height = csz.height
+        s.paint_scrollbar(rect, thumb_color, mut scene)
+    } else if ui.elements[idx].widget is .CodeEditor { state, theme } {
+        if rect.width > 1.0 && rect.height > 1.0 {
+            let s = state.clone()
+            s.sync_scroll_extents(rect)
+            s.scroll.paint_dual_scrollbars(s.code_rect(rect), theme.scrollbar, mut scene)
+        }
     }
 }
 
@@ -2515,6 +2823,7 @@ pub fn UiTree.collect_widget_text_draws(
                 }
             }
             out.push(WidgetTextDraw {
+                id: root,
                 origin: mosaic_core.Point.new(rect.x + third * 0.5, cy),
                 text: "-",
                 font_size: 14.0,
@@ -2525,6 +2834,7 @@ pub fn UiTree.collect_widget_text_draws(
                 overlay: false,
             })
             out.push(WidgetTextDraw {
+                id: root,
                 origin: mosaic_core.Point.new(rect.x + rect.width * 0.5, cy),
                 text: move val_str,
                 font_size: 13.0,
@@ -2535,6 +2845,7 @@ pub fn UiTree.collect_widget_text_draws(
                 overlay: false,
             })
             out.push(WidgetTextDraw {
+                id: root,
                 origin: mosaic_core.Point.new(rect.max_x() - third * 0.5, cy),
                 text: "+",
                 font_size: 14.0,
@@ -2569,6 +2880,7 @@ pub fn UiTree.collect_widget_text_draws(
                 let lnum_str = "${ln + 1}"
                 let lnum_col = if ln == cur_line { theme.line_num_active } else { theme.line_num }
                 out.push(WidgetTextDraw {
+                    id: root,
                     origin: mosaic_core.Point.new(rect.x + gw * 0.5, row_y),
                     text: move lnum_str,
                     font_size: state.font_size - 1.0,
@@ -2592,6 +2904,7 @@ pub fn UiTree.collect_widget_text_draws(
                         .Plain => theme.plain,
                     }
                     out.push(WidgetTextDraw {
+                        id: root,
                         origin: mosaic_core.Point.new(text_origin_x + tk.start_col.to_f32() * cw, row_y),
                         text: tk.text.clone(),
                         font_size: state.font_size,
@@ -2615,6 +2928,7 @@ pub fn UiTree.collect_widget_text_draws(
                     let cy = rect.y + rect.height * 0.5 - 7.0
                     let col = if i == state.active { text_color } else { muted_color }
                     out.push(WidgetTextDraw {
+                        id: root,
                         origin: mosaic_core.Point.new(cx, cy),
                         text: state.labels[i].clone(),
                         font_size: 13.0,
@@ -2628,11 +2942,14 @@ pub fn UiTree.collect_widget_text_draws(
             }
         }
         .ReorderList { state, labels, accent: _, card_bg: _, border: _, text_color } => {
-            for slot in 0..state.order.len() {
+            let n = state.order.len()
+            for slot in 0..n {
+                if state.dragging_slot == .Some(slot) { continue }
                 let key = state.order[slot]
                 let lbl = if key < labels.len() { labels[key].clone() } else { "Item $key" }
                 let iy = rect.y + state.slot_y(slot)
                 out.push(WidgetTextDraw {
+                    id: root,
                     origin: mosaic_core.Point.new(rect.x + 14.0, iy + state.item_height * 0.5 - 8.0),
                     text: move lbl,
                     font_size: 14.0,
@@ -2640,7 +2957,23 @@ pub fn UiTree.collect_widget_text_draws(
                     color: text_color,
                     max_width: std.f32.max(rect.width - 28.0, 20.0),
                     centered: false,
-                    overlay: state.dragging_slot == .Some(slot),
+                    overlay: false,
+                })
+            }
+            if state.dragging_slot is .Some(ds) && ds < n {
+                let key = state.order[ds]
+                let lbl = if key < labels.len() { labels[key].clone() } else { "Item $key" }
+                let iy = rect.y + state.slot_y(ds)
+                out.push(WidgetTextDraw {
+                    id: root,
+                    origin: mosaic_core.Point.new(rect.x + 14.0, iy + state.item_height * 0.5 - 8.0),
+                    text: move lbl,
+                    font_size: 14.0,
+                    font_weight: 600,
+                    color: text_color,
+                    max_width: std.f32.max(rect.width - 28.0, 20.0),
+                    centered: false,
+                    overlay: false,
                 })
             }
         }
@@ -2650,6 +2983,7 @@ pub fn UiTree.collect_widget_text_draws(
                 for i in 0..state.options.len() {
                     let ry = menu.y + 6.0 + i.to_f32() * state.item_height + state.item_height * 0.5 - 8.0
                     out.push(WidgetTextDraw {
+                        id: root,
                         origin: mosaic_core.Point.new(menu.x + 16.0, ry),
                         text: state.options[i].clone(),
                         font_size: 14.0,
@@ -2685,7 +3019,13 @@ pub fn UiTree.collect_text_reqs(
         let wrap = ui.elements[idx].text_wrap
         let pad = ui.elements[idx].visual.text_padding
         let rect = ui.layout_rect(root)
-        let target_w: f32 = if post_layout && wrap && rect.width > pad.horizontal() + 4.0 {
+        let is_single_line_input = match ui.elements[idx].widget {
+            .TextInput { multiline, .. } => !multiline,
+            _ => false,
+        }
+        let target_w: f32 = if is_single_line_input {
+            0.0
+        } else if post_layout && wrap && rect.width > pad.horizontal() + 4.0 {
             rect.width - pad.horizontal()
         } else if !post_layout && !wrap {
             0.0

@@ -367,3 +367,71 @@ test "all 15 WGSL shaders wired: solid_box fast paths and multi-mask + image-mas
     assert flat.mask_ops[0].image_key == 0 && flat.mask_ops[0].composite == 0
     assert flat.mask_ops[1].image_key == 77 && flat.mask_ops[1].composite == 1
 }
+
+test "nested clip intersection, empty-clip culling, and inverted clip parity on images and backdrops" {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+
+    // Outer clip [0, 0, 100, 100], inner clip [50, 50, 100, 100] -> effective clip [50, 50, 50, 50] (center 75,75 half 25,25).
+    scene.push_clip(mosaic_render.ClipShape { rect: mosaic_core.Rect.new(0.0, 0.0, 100.0, 100.0) })
+    scene.push_clip(mosaic_render.ClipShape { rect: mosaic_core.Rect.new(50.0, 50.0, 100.0, 100.0) })
+    scene.push_shape(mosaic_render.Shape.rect_solid(
+        mosaic_core.Rect.new(40.0, 40.0, 60.0, 60.0),
+        mosaic_core.COLOR_WHITE,
+    ))
+
+    // Disjoint third clip -> empty intersection culls shape, text, image, and non-foreground backdrop!
+    scene.push_clip(mosaic_render.ClipShape { rect: mosaic_core.Rect.new(200.0, 200.0, 40.0, 40.0) })
+    scene.push_shape(mosaic_render.Shape.rect_solid(
+        mosaic_core.Rect.new(205.0, 205.0, 20.0, 20.0),
+        mosaic_core.COLOR_WHITE,
+    ))
+    scene.push_image(mosaic_render.ImageDraw {
+        key: 99,
+        rect: mosaic_core.Rect.new(205.0, 205.0, 20.0, 20.0),
+    })
+    scene.push_text(mosaic_render.TextRun {
+        origin: mosaic_core.Point.new(205.0, 205.0),
+        glyphs: [mosaic_render.PositionedGlyph { key: 1, rect: mosaic_core.Rect.new(0.0, 0.0, 10.0, 10.0) }],
+    })
+    scene.push_backdrop(mosaic_render.BackdropFilter {
+        rect: mosaic_core.Rect.new(205.0, 205.0, 20.0, 20.0),
+    })
+    scene.pop_clip()
+    scene.pop_clip()
+    scene.pop_clip()
+
+    // Inverted clip must encode clip_rot.z == 2.0 on images and backdrops alike.
+    scene.push_clip(mosaic_render.ClipShape {
+        rect: mosaic_core.Rect.new(10.0, 10.0, 40.0, 40.0),
+        inverted: true,
+    })
+    scene.push_image(mosaic_render.ImageDraw {
+        key: 55,
+        rect: mosaic_core.Rect.new(0.0, 0.0, 80.0, 80.0),
+    })
+    scene.push_backdrop(mosaic_render.BackdropFilter {
+        rect: mosaic_core.Rect.new(0.0, 0.0, 80.0, 80.0),
+    })
+    scene.pop_clip()
+
+    let flat = FlattenedScene.new()
+    flat.flatten(scene)
+
+    // Only the first shape survived (the clipped-out shape/image/text/backdrop were culled).
+    assert flat.shapes.len() == 1
+    assert std.f32.abs(flat.shapes[0].clip_bounds[0] - 75.0) < 1e-3
+    assert std.f32.abs(flat.shapes[0].clip_bounds[1] - 75.0) < 1e-3
+    assert std.f32.abs(flat.shapes[0].clip_bounds[2] - 25.0) < 1e-3
+    assert std.f32.abs(flat.shapes[0].clip_bounds[3] - 25.0) < 1e-3
+    assert flat.glyphs.is_empty()
+    assert flat.images.len() == 1 && flat.images[0].key == 55
+    assert std.f32.abs(flat.images[0].clip_rot[2] - 2.0) < 1e-3
+    assert flat.backdrops.len() == 1
+    assert std.f32.abs(flat.backdrops[0].clip_rotation[2] - 2.0) < 1e-3
+
+    // Verify backdrop WGSL contains inverted clip support and AABB clamp.
+    let bd_wgsl = backdrop_shader_source()
+    assert bd_wgsl.contains("params.clip_rotation.z < 1.5")
+    assert bd_wgsl.contains("hi = max(hi, lo);")
+    assert bd_wgsl.contains("select(clip_d_raw, -clip_d_raw, params.clip_rotation.z > 1.5)")
+}

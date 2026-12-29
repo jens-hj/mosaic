@@ -5,7 +5,24 @@ namespace mail_app
 
 priv const ROW_HEIGHT: f32 = 78.0
 priv const VIRT_OVERSCAN: u64 = 3
-priv const VIRT_WINDOW: u64 = 26
+
+priv fn compute_virt_window(viewport_h: f32) -> u64 {
+    std.f32.ceil(std.f32.max(viewport_h, 400.0) / ROW_HEIGHT).to_u64() + VIRT_OVERSCAN * 2 + 4
+}
+
+priv fn list_viewport_height(
+    ui: mosaic_widgets.UiTree,
+    sv_opt: Option<mosaic_widgets.ElementId>,
+    fallback_h: f32,
+) -> f32 {
+    if sv_opt is .Some(sv) {
+        let r = ui.layout_rect(sv)
+        if r.height > 0.0 {
+            return r.height
+        }
+    }
+    fallback_h
+}
 
 priv struct MailBindings {
     folder_btns: Map<u32, u64>
@@ -18,6 +35,7 @@ priv struct MailBindings {
     new_folder_cancel: Option<mosaic_widgets.ElementId>
     new_folder_create: Option<mosaic_widgets.ElementId>
     virt_start: u64
+    virt_window: u64
 }
 
 priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
@@ -116,6 +134,7 @@ priv fn render_message_window(
     st: ViewState,
     store: MailStore,
     scroll_y: f32,
+    viewport_h: f32,
     mut bindings: MailBindings,
 ) {
     ui.clear_children(sv)
@@ -125,6 +144,7 @@ priv fn render_message_window(
     let total_vis = store.cached_vis.len()
     if total_vis == 0 {
         bindings.virt_start = 0
+        bindings.virt_window = 0
         let empty = ui.container(mosaic_layout.Style {
             direction: .Col,
             width: .Fill,
@@ -158,8 +178,10 @@ priv fn render_message_window(
     }
 
     let start = compute_virt_start(scroll_y, total_vis)
-    let end = std.num.min(total_vis, start + VIRT_WINDOW)
+    let win = compute_virt_window(viewport_h)
+    let end = std.num.min(total_vis, start + win)
     bindings.virt_start = start
+    bindings.virt_window = win
 
     let top_h = start.to_f32() * ROW_HEIGHT
     if top_h > 0.0 {
@@ -370,6 +392,7 @@ priv fn populate_mail(
     st: ViewState,
     store: MailStore,
     initial_list_scroll_y: f32,
+    viewport_h: f32,
 ) -> MailBindings {
     let bindings = MailBindings {
         folder_btns: Map.new(),
@@ -382,6 +405,7 @@ priv fn populate_mail(
         new_folder_cancel: .None,
         new_folder_create: .None,
         virt_start: 0,
+        virt_window: 0,
     }
 
     // 0. Responsive list pane width (`fill` when panes == 1, `372px` when panes >= 2)
@@ -629,7 +653,7 @@ priv fn populate_mail(
             mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill },
         )
         ui.set_key(sv, "message_list_scroll")
-        render_message_window(mut ui, sv, st, store, initial_list_scroll_y, mut bindings)
+        render_message_window(mut ui, sv, st, store, initial_list_scroll_y, viewport_h, mut bindings)
         ui.append_child(mlist, sv)
         bindings.msg_scroll = .Some(sv)
     }
@@ -773,7 +797,7 @@ priv fn run_postbox() -> u8 needs {
     mosaic_text.TextSys,
 } {
     let max_frames = parse_max_frames()
-    let rt = match try mosaic_runtime.AppConfig.new("Mosaic — Postbox Mail (.mosaic)").size(1180, 780).open() {
+    let rt = match try mosaic_runtime.AppConfig.new("Mosaic — mail").size(1180, 780).open() {
         .Ok(r) => move r,
         .Err(_) => return 1,
     }
@@ -785,18 +809,24 @@ priv fn run_postbox() -> u8 needs {
     sync_view_state(mut state, store, panes_for_width(rt.metrics.logical_width))
 
     let view = build_view_with_state(mut rt.ui, state)
-    let dyn = populate_mail(mut rt.ui, view, state, store, 0.0)
+    let dyn = populate_mail(mut rt.ui, view, state, store, 0.0, rt.metrics.logical_height)
     let dirty = false
     let reset_list_scroll = false
     let reset_prose_scroll = false
     let focus_new_folder = false
     let active = true
+    let next_arrival_s: f64 = rt.monotonic_secs() + 6.0
 
     loop () {
         if !rt.running { break }
         if max_frames > 0 && rt.clock.frame_count >= max_frames { break }
 
-        let ev_opt = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(active) }
+        let ev_opt = if max_frames > 0 {
+            rt.poll_event()
+        } else {
+            let rem_ms = std.f32.clamp(((next_arrival_s - rt.monotonic_secs()) * 1000.0).to_f32(), 10.0, 6000.0).to_i32()
+            rt.wait_event_if_idle_timeout(active, rem_ms)
+        }
         loop () {
             let .Some(ev) = ev_opt else { break }
             if ev is .KeyDown { keycode: 27, scancode: _, mods: _, repeat: _ } {
@@ -812,6 +842,20 @@ priv fn run_postbox() -> u8 needs {
                     dirty = true
                 } else {
                     rt.running = false
+                }
+            }
+            if ev is .PointerDown { pos, button } && button == 1 && store.move_popover_open {
+                let in_menu = match view.slots.lookup("move_menu") {
+                    .Some(mid) => rt.ui.layout_rect(mid).contains(pos),
+                    .None => false,
+                }
+                let in_btn = match view.slots.lookup("move_btn") {
+                    .Some(bid) => rt.ui.layout_rect(bid).contains(pos),
+                    .None => false,
+                }
+                if !in_menu && !in_btn {
+                    store.move_popover_open = false
+                    dirty = true
                 }
             }
             for uev in rt.dispatch_ui_event(view.root, ev) {
@@ -895,18 +939,20 @@ priv fn run_postbox() -> u8 needs {
                                 state.show_composer = false
                                 dirty = true
                             } else if act == "send_draft" {
-                                let _ = send_custom_message(
-                                    mut store,
-                                    state.draft_to,
-                                    state.draft_subject,
-                                    state.draft_body,
-                                )
-                                state.draft_to = ""
-                                state.draft_subject = ""
-                                state.draft_body = ""
-                                state.draft_chars = "0 characters"
-                                state.show_composer = false
-                                dirty = true
+                                if !state.draft_subject.trim().is_empty() || !state.draft_body.trim().is_empty() {
+                                    let _ = send_custom_message(
+                                        mut store,
+                                        state.draft_to,
+                                        state.draft_subject,
+                                        state.draft_body,
+                                    )
+                                    state.draft_to = ""
+                                    state.draft_subject = ""
+                                    state.draft_body = ""
+                                    state.draft_chars = "0 characters"
+                                    state.show_composer = false
+                                    dirty = true
+                                }
                             } else if act == "toggle_star_sel" {
                                 if store.selected is .Some(mid) {
                                     store.star_override.insert(mid, !is_starred(store, mid))
@@ -950,7 +996,8 @@ priv fn run_postbox() -> u8 needs {
                                 }
                                 if dyn.msg_scroll is .Some(sv_id) {
                                     rt.ui.set_scroll_offset(sv_id, 0.0, 0.0)
-                                    render_message_window(mut rt.ui, sv_id, state, store, 0.0, mut dyn)
+                                    let vh = list_viewport_height(rt.ui, .Some(sv_id), rt.metrics.logical_height)
+                                    render_message_window(mut rt.ui, sv_id, state, store, 0.0, vh, mut dyn)
                                 }
                             } else if act == "set_draft_to" {
                                 state.draft_to = text.clone()
@@ -980,9 +1027,11 @@ priv fn run_postbox() -> u8 needs {
                     .Scrolled { id, offset_y: _ } => {
                         if !dirty && dyn.msg_scroll == .Some(id) {
                             let cur_y = rt.ui.scroll_offset_y(id)
+                            let vh = list_viewport_height(rt.ui, .Some(id), rt.metrics.logical_height)
                             let target_start = compute_virt_start(cur_y, store.cached_vis.len())
-                            if target_start != dyn.virt_start {
-                                render_message_window(mut rt.ui, id, state, store, cur_y, mut dyn)
+                            let target_win = compute_virt_window(vh)
+                            if target_start != dyn.virt_start || (store.cached_vis.len() > 0 && target_win != dyn.virt_window) {
+                                render_message_window(mut rt.ui, id, state, store, cur_y, vh, mut dyn)
                             }
                         }
                     }
@@ -994,23 +1043,25 @@ priv fn run_postbox() -> u8 needs {
         }
         if !rt.running { break }
 
-        let (dt, rt_anim) = rt.tick_frame()
+        let (_, rt_anim) = rt.tick_frame()
 
-        // Keep virtualized message slice synced smoothly while scroll springs animate.
+        // Keep virtualized message slice synced smoothly while scroll springs animate or window resizes.
         if !dirty {
             if dyn.msg_scroll is .Some(sv_id) {
                 let cur_y = rt.ui.scroll_offset_y(sv_id)
+                let vh = list_viewport_height(rt.ui, .Some(sv_id), rt.metrics.logical_height)
                 let want_start = compute_virt_start(cur_y, store.cached_vis.len())
-                if want_start != dyn.virt_start {
-                    render_message_window(mut rt.ui, sv_id, state, store, cur_y, mut dyn)
+                let want_win = compute_virt_window(vh)
+                if want_start != dyn.virt_start || (store.cached_vis.len() > 0 && want_win != dyn.virt_window) {
+                    render_message_window(mut rt.ui, sv_id, state, store, cur_y, vh, mut dyn)
                 }
             }
         }
 
-        // 6-second incoming mail arrival (preserves focus, active drafts/search, and scroll via capture/restore).
-        store.arrival_acc = store.arrival_acc + dt
-        if store.arrival_acc >= 6.0 {
-            store.arrival_acc = 0.0
+        // 6-second incoming mail arrival using monotonic clock (works while idle!).
+        let now_s = rt.monotonic_secs()
+        if now_s >= next_arrival_s {
+            next_arrival_s = now_s + 6.0
             store.total = store.total + 1
             store.overrides_rev = store.overrides_rev + 1
             dirty = true
@@ -1025,6 +1076,7 @@ priv fn run_postbox() -> u8 needs {
         if dirty {
             dirty = false
             let snap = rt.ui.capture_state(view.root)
+            let prev_vh = list_viewport_height(rt.ui, dyn.msg_scroll, rt.metrics.logical_height)
             let saved_list_y = if reset_list_scroll {
                 0.0
             } else {
@@ -1038,7 +1090,7 @@ priv fn run_postbox() -> u8 needs {
 
             rt.ui.remove_element(view.root)
             view = build_view_with_state(mut rt.ui, state)
-            dyn = populate_mail(mut rt.ui, view, state, store, saved_list_y)
+            dyn = populate_mail(mut rt.ui, view, state, store, saved_list_y, prev_vh)
             rt.ui.restore_state(view.root, snap)
 
             if reset_list_scroll {

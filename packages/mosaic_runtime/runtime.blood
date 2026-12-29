@@ -260,6 +260,79 @@ priv fn font_spec_from_req(req: mosaic_widgets.TextShapeReq) -> mosaic_text.Font
     }
 }
 
+priv fn font_spec_from_resolved(style: mosaic_widgets.ResolvedTextStyle) -> mosaic_text.FontSpec {
+    mosaic_text.FontSpec {
+        family: style.font_family.clone(),
+        size: style.font_size,
+        weight: style.font_weight,
+        italic: style.font_italic,
+        line_height: 1.35,
+        letter_spacing: style.letter_spacing,
+        align: .Left,
+        overflow: .Clip,
+        decoration: .None,
+        max_lines: 0,
+    }
+}
+
+priv fn Runtime.sync_text_input_metrics(
+    mut r: Runtime,
+    root: mosaic_widgets.ElementId,
+) needs { mosaic_text.TextSys } {
+    let scale = r.metrics.scale
+    let reqs: Vec<mosaic_widgets.TextInputMetricReq> = []
+    r.ui.collect_text_input_metric_reqs(root, mut reqs)
+    for req in reqs {
+        let spec = font_spec_from_resolved(req.style)
+        let total_sz = r.text.measure(if req.text.is_empty() { "M" } else { req.text }, spec, scale, 0.0)
+        let lh = if req.multiline {
+            spec.size * spec.line_height
+        } else if total_sz.height > 1.0 {
+            total_sz.height
+        } else {
+            spec.size * spec.line_height
+        }
+        let text_w = if req.text.is_empty() { 0.0 } else { total_sz.width }
+        let caret_x = if req.multiline {
+            let lines = mosaic_widgets.split_editor_lines(req.text)
+            let (l1, c1) = mosaic_widgets.line_col_at_char(req.text, req.cursor)
+            let line_idx = if l1 > 0 { l1 - 1 } else { 0 }
+            let col0 = if c1 > 0 { c1 - 1 } else { 0 }
+            if line_idx < lines.len() {
+                r.text.caret_x(lines[line_idx], spec, scale, col0)
+            } else {
+                0.0
+            }
+        } else {
+            r.text.caret_x(req.text, spec, scale, req.cursor)
+        }
+        let sel_start_x = if !req.multiline && req.has_selection {
+            r.text.caret_x(req.text, spec, scale, req.sel_start)
+        } else {
+            0.0
+        }
+        let sel_end_x = if !req.multiline && req.has_selection {
+            r.text.caret_x(req.text, spec, scale, req.sel_end)
+        } else {
+            0.0
+        }
+        let scroll_x: f32 = if req.multiline || text_w <= req.inner_width - 2.0 {
+            0.0
+        } else {
+            let sx = req.prev_scroll_x
+            let vis_w = std.f32.max(req.inner_width - 2.0, 1.0)
+            if caret_x - sx > vis_w {
+                sx = caret_x - vis_w
+            } else if caret_x - sx < 0.0 {
+                sx = caret_x
+            }
+            let max_sx = std.f32.max(text_w - vis_w + 4.0, 0.0)
+            std.f32.clamp(sx, 0.0, max_sx)
+        }
+        r.ui.set_text_input_metrics(req.id, caret_x, sel_start_x, sel_end_x, scroll_x, lh)
+    }
+}
+
 priv fn Runtime.apply_text_reqs(mut r: Runtime, reqs: Vec<mosaic_widgets.TextShapeReq>) needs {
     mosaic_text.TextSys,
 } {
@@ -321,8 +394,9 @@ pub fn Runtime.layout_and_paint(
         r.ui.compute_layout_with_safe_area(root, vp, safe)
     }
 
-    // 4. Paint retained UiTree + mounted widgets + non-overlay composite widget text.
-    r.ui.paint(root, mut scene)
+    // 4. Shape non-overlay composite widget text + TextInput metrics BEFORE painting so all
+    //    composite widget text obeys parent ScrollView/Modal clips and z-order!
+    r.ui.clear_widget_text_runs(root)
     let wtexts: Vec<mosaic_widgets.WidgetTextDraw> = []
     r.ui.collect_widget_text_draws(root, vp, mut wtexts)
     for wt in wtexts {
@@ -332,22 +406,30 @@ pub fn Runtime.layout_and_paint(
         } else {
             mosaic_text.FontSpec.sans(wt.font_size, wt.font_weight)
         }
+        let shaped = r.text.shape(wt.text, spec, scale, wt.max_width)
         let ox = if wt.centered {
-            let sz = r.text.measure(wt.text, spec, scale, 0.0)
-            wt.origin.x - sz.width * 0.5
+            wt.origin.x - shaped.size.width * 0.5
         } else {
             wt.origin.x
         }
-        if wt.clip_rect is .Some(cr) {
-            scene.push_clip(mosaic_render.ClipShape { rect: cr })
+        let run = mosaic_render.TextRun {
+            origin: mosaic_core.Point.new(ox, wt.origin.y),
+            paint: .Solid(wt.color),
+            rotation: 0.0,
+            glyphs: move shaped.glyphs,
         }
-        let _ = r.text.draw_text(mut scene, wt.text, mosaic_core.Point.new(ox, wt.origin.y), spec, .Solid(wt.color), scale, wt.max_width)
-        if wt.clip_rect is .Some(_) {
-            scene.pop_clip()
-        }
+        r.ui.push_widget_text_run(wt.id, mosaic_widgets.ClippedTextRun {
+            run: move run,
+            clip_rect: wt.clip_rect,
+        })
     }
+    r.sync_text_input_metrics(root)
+    r.text.flush_uploads(mut scene)
 
-    // 5. Paint floating overlays (`Select` dropdowns, dragged `ReorderList` labels) above everything.
+    // 5. Paint retained UiTree + mounted widgets + painter-order composite widget text.
+    r.ui.paint(root, mut scene)
+
+    // 6. Paint floating overlays (`Select` dropdowns) above everything.
     r.ui.paint_overlays(root, vp, mut scene)
     for wt in wtexts {
         if !wt.overlay { continue }
@@ -411,12 +493,12 @@ pub fn Runtime.layout_and_paint(
 }
 
 /// Routes a native platform event through `rt.ui.dispatch_input`, automatically syncing
-/// OS mouse cursor and native clipboard (`Ctrl+C` / `Ctrl+V`) for focused `TextInput`s.
+/// OS mouse cursor, single-line `TextInput` click-to-caret hit-testing, and native clipboard (`Ctrl+C` / `Ctrl+V`).
 pub fn Runtime.dispatch_ui_event(
     mut r: Runtime,
     root: mosaic_widgets.ElementId,
     ev: mosaic_platform.Event,
-) -> Vec<mosaic_widgets.UiEvent> needs { mosaic_platform.PlatformSys } {
+) -> Vec<mosaic_widgets.UiEvent> needs { mosaic_platform.PlatformSys, mosaic_text.TextSys } {
     let vp = r.metrics.logical_size()
     let input_opt: Option<mosaic_widgets.UiInput> = match ev {
         .PointerMove { pos } => .Some(.PointerMove(pos)),
@@ -466,6 +548,17 @@ pub fn Runtime.dispatch_ui_event(
             evs
         }
         .None => [],
+    }
+    if ev is .PointerDown { pos, button } && button == 1 {
+        if r.ui.focused_single_line_text_input_hit_info() is .Some(info) {
+            if info.rect.contains(pos) {
+                let spec = font_spec_from_resolved(info.style)
+                let local_x = pos.x - (info.rect.x + info.padding.left) + info.scroll_x
+                let cidx = r.text.hit_test_x(info.text, spec, r.metrics.scale, local_x)
+                r.ui.set_text_input_cursor_from_click(info.id, cidx)
+                r.needs_redraw = true
+            }
+        }
     }
     r.sync_cursor_from_ui()
     r.sync_text_input_mode()
@@ -524,9 +617,23 @@ pub fn Runtime.poll_event(mut r: Runtime) -> Option<mosaic_platform.Event> needs
     ev
 }
 
-/// Blocks on OS events when idle (0% CPU/GPU usage) and wakes immediately on input or animation.
-/// Pass `animating = true` while springs/transitions are active to stay on continuous frame ticks.
-pub fn Runtime.wait_event_if_idle(mut r: Runtime, animating: bool) -> Option<mosaic_platform.Event> needs {
+/// Returns elapsed monotonic seconds since `Runtime.open`.
+pub fn Runtime.monotonic_secs(r: Runtime) -> f64 needs { mosaic_platform.PlatformSys } {
+    let now = mosaic_platform.now_ns()
+    if now >= r.start_ns {
+        (now - r.start_ns).to_f64() / 1_000_000_000.0
+    } else {
+        0.0
+    }
+}
+
+/// Blocks on OS events when idle up to `max_wait_ms` (`< 0` = wait indefinitely),
+/// waking immediately on input, tooltip delay, or when `animating` is true.
+pub fn Runtime.wait_event_if_idle_timeout(
+    mut r: Runtime,
+    animating: bool,
+    max_wait_ms: i32,
+) -> Option<mosaic_platform.Event> needs {
     mosaic_platform.PlatformSys,
     mosaic_render_wgpu.WgpuSys,
 } {
@@ -534,7 +641,14 @@ pub fn Runtime.wait_event_if_idle(mut r: Runtime, animating: bool) -> Option<mos
     let ev = if busy {
         mosaic_platform.poll_event()
     } else {
-        let timeout: i32 = if r.tooltip.target is .Some(_) && !r.tooltip.visible { 16 } else { -1 }
+        let tooltip_ms: i32 = if r.tooltip.target is .Some(_) && !r.tooltip.visible { 16 } else { -1 }
+        let timeout: i32 = if tooltip_ms >= 0 && max_wait_ms >= 0 {
+            std.num.min(tooltip_ms, max_wait_ms)
+        } else if tooltip_ms >= 0 {
+            tooltip_ms
+        } else {
+            max_wait_ms
+        }
         let waited = mosaic_platform.wait_event(timeout)
         // Reset frame clock anchor after sleeping so the next frame has a clean dt.
         r.prev_ns = mosaic_platform.now_ns()
@@ -544,6 +658,15 @@ pub fn Runtime.wait_event_if_idle(mut r: Runtime, animating: bool) -> Option<mos
         r.handle_system_event(e)
     }
     ev
+}
+
+/// Blocks on OS events when idle (0% CPU/GPU usage) and wakes immediately on input or animation.
+/// Pass `animating = true` while springs/transitions are active to stay on continuous frame ticks.
+pub fn Runtime.wait_event_if_idle(mut r: Runtime, animating: bool) -> Option<mosaic_platform.Event> needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+} {
+    r.wait_event_if_idle_timeout(animating, -1)
 }
 
 /// Steps the frame clock, theme registry, UI property transitions, and tooltip timer.

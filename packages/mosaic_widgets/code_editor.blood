@@ -777,26 +777,90 @@ pub fn CodeEditorState.replace_all(mut st: CodeEditorState, replacement: str) ->
     count
 }
 
-/// Ensures the caret's line stays scrolled into view inside `viewport`.
-pub fn CodeEditorState.ensure_cursor_visible(mut st: CodeEditorState, viewport: mosaic_core.Rect) {
-    if viewport.height <= 1.0 { return }
+/// Returns the longest line length in characters across the buffer.
+pub fn CodeEditorState.max_line_cols(st: CodeEditorState) -> u64 {
+    let chars = str_to_scalars(st.buffer.to_str())
+    let max_c: u64 = 0
+    let cur: u64 = 0
+    for cp in chars {
+        if cp == 10 {
+            if cur > max_c { max_c = cur }
+            cur = 0
+        } else {
+            cur = cur + 1
+        }
+    }
+    if cur > max_c { max_c = cur }
+    max_c
+}
+
+/// Returns the scrollable code viewport rect (excluding the line-number gutter).
+pub fn CodeEditorState.code_rect(st: CodeEditorState, viewport: mosaic_core.Rect) -> mosaic_core.Rect {
+    let gw = std.f32.min(st.gutter_width, viewport.width)
+    mosaic_core.Rect.new(
+        viewport.x + gw + 1.0,
+        viewport.y,
+        std.f32.max(viewport.width - gw - 1.0, 0.0),
+        viewport.height,
+    )
+}
+
+/// Synchronizes both vertical and horizontal content/viewport scroll extents for `viewport`.
+pub fn CodeEditorState.sync_scroll_extents(mut st: CodeEditorState, viewport: mosaic_core.Rect) {
+    let cr = st.code_rect(viewport)
     let total_lines = st.buffer.line_count()
+    let max_cols = st.max_line_cols()
     st.scroll.viewport_height = viewport.height
     st.scroll.content_height = total_lines.to_f32() * st.line_height + st.pad_y * 2.0
-    let (line0, _) = st.buffer.line_col(st.buffer.cursor)
+    st.scroll.viewport_width = cr.width
+    st.scroll.content_width = max_cols.to_f32() * std.f32.max(st.char_width, 1.0) + st.pad_x * 2.0 + 24.0
+}
+
+/// Returns `true` when `pos` hits either the vertical or horizontal overlay scrollbar thumb.
+pub fn CodeEditorState.hits_scrollbar(
+    st: CodeEditorState,
+    viewport: mosaic_core.Rect,
+    pos: mosaic_core.Point,
+) -> bool {
+    let cr = st.code_rect(viewport)
+    if st.scroll.vbar_thumb_rect(cr) is .Some(vt) {
+        let hit = mosaic_core.Rect.new(vt.x - 4.0, vt.y, vt.width + 8.0, vt.height)
+        if hit.contains(pos) { return true }
+    }
+    if st.scroll.hbar_thumb_rect(cr) is .Some(ht) {
+        let hit = mosaic_core.Rect.new(ht.x, ht.y - 4.0, ht.width, ht.height + 8.0)
+        if hit.contains(pos) { return true }
+    }
+    false
+}
+
+/// Ensures the caret's line and column stay scrolled into view inside `viewport`.
+pub fn CodeEditorState.ensure_cursor_visible(mut st: CodeEditorState, viewport: mosaic_core.Rect) {
+    if viewport.height <= 1.0 { return }
+    st.sync_scroll_extents(viewport)
+    let (line0, col0) = st.buffer.line_col(st.buffer.cursor)
     let line_top = st.pad_y + line0.to_f32() * st.line_height
     let line_bot = line_top + st.line_height
     let margin = st.line_height
     if line_top < st.scroll.target_y + margin {
         let next_y = std.f32.max(line_top - margin, 0.0)
-        st.scroll.target_y = std.f32.clamp(next_y, 0.0, st.scroll.max_scroll())
-        st.scroll.offset_y = st.scroll.target_y
-        st.scroll.motion = mosaic_core.SpringMotion.at(st.scroll.target_y)
+        st.scroll.jump_to(next_y)
     } else if line_bot > st.scroll.target_y + viewport.height - margin {
         let next_y = line_bot - viewport.height + margin
-        st.scroll.target_y = std.f32.clamp(next_y, 0.0, st.scroll.max_scroll())
-        st.scroll.offset_y = st.scroll.target_y
-        st.scroll.motion = mosaic_core.SpringMotion.at(st.scroll.target_y)
+        st.scroll.jump_to(next_y)
+    }
+    let cr = st.code_rect(viewport)
+    if cr.width > 1.0 {
+        let cw = std.f32.max(st.char_width, 1.0)
+        let caret_x = st.pad_x + col0.to_f32() * cw
+        let hmargin = cw * 3.0
+        if caret_x < st.scroll.target_x + hmargin {
+            let next_x = std.f32.max(caret_x - hmargin, 0.0)
+            st.scroll.jump_to_x(next_x)
+        } else if caret_x > st.scroll.target_x + cr.width - hmargin {
+            let next_x = caret_x - cr.width + hmargin
+            st.scroll.jump_to_x(next_x)
+        }
     }
 }
 

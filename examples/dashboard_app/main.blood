@@ -17,7 +17,6 @@ priv struct RelayApp {
     range_idx: u64
     open_picker: u64 // 0=None, 1=Service, 2=Region, 3=Range
     tick: u64
-    tick_acc: f32
     wide_mode: bool
     pending_drag: Option<WidgetKind>
     pending_drag_pos: mosaic_core.Point
@@ -40,6 +39,7 @@ priv struct RelayDom {
     theme_btn: Option<mosaic_widgets.ElementId>
     reset_btn: Option<mosaic_widgets.ElementId>
     inc_btns: Map<u32, u64>
+    scroll_ids: Set<u32>
     interactive_ids: Set<u32>
 }
 
@@ -61,6 +61,7 @@ priv fn RelayDom.empty() -> RelayDom {
         theme_btn: .None,
         reset_btn: .None,
         inc_btns: Map.new(),
+        scroll_ids: Set.new(),
         interactive_ids: Set.new(),
     }
 }
@@ -265,42 +266,6 @@ priv fn populate_health(
     ui.set_text_options(slbl, mosaic_widgets.TextOptions { ellipsis: true })
     ui.set_children(status_row, [dot, slbl])
 
-    let badge_row = ui.add_element(
-        mosaic_layout.Style {
-            direction: .Row,
-            width: .Fill,
-            height: .Auto,
-            padding: mosaic_core.Edges.xy(10.0, 7.0),
-            align: .Center,
-            justify: .SpaceBetween,
-        },
-        mosaic_widgets.Visual {
-            fill: .Some(.Solid(if nominal { state.col_lime_soft } else { state.col_coral_soft })),
-            radii: mosaic_render.CornerRadii.all(9.0),
-        },
-        mosaic_widgets.INTERACTION_NONE,
-    )
-    let b_left = ui.mount_label(
-        if nominal { "SLO HEALTHY" } else { "INCIDENT ACTIVE" },
-        mosaic_layout.Style { width: .Auto, height: .Auto },
-        mosaic_widgets.InheritedTextStyle {
-            font_size: .Some(9.5),
-            font_weight: .Some(750),
-            font_color: .Some(if nominal { state.col_lime } else { state.col_coral }),
-        },
-    )
-    let b_right = ui.mount_label(
-        "P50 ${fmt_int_f32(summary.latency_p50 * 0.72)}ms",
-        mosaic_layout.Style { width: .Auto, height: .Auto },
-        mosaic_widgets.InheritedTextStyle {
-            font_family: .Some("monospace"),
-            font_size: .Some(9.5),
-            font_weight: .Some(600),
-            font_color: .Some(state.fg_dim),
-        },
-    )
-    ui.set_children(badge_row, [b_left, b_right])
-
     let metrics_row = ui.container(mosaic_layout.Style {
         direction: .Row,
         width: .Fill,
@@ -324,7 +289,7 @@ priv fn populate_health(
         state.fg_faint,
     )
     ui.set_children(metrics_row, [m_avail, m_err])
-    ui.set_children(root, [status_row, badge_row, metrics_row])
+    ui.set_children(root, [status_row, metrics_row])
     ui.append_child(slot, root)
 }
 
@@ -415,11 +380,10 @@ priv fn populate_latency(
         justify: .SpaceEvenly,
         gap: 8.0,
     })
-    let p50 = summary.latency_p50
     let labels = ["P50", "P95", "P99"]
-    let factors: Vec<f32> = [0.72, 1.48, 1.91]
+    let values: Vec<f32> = [summary.latency_p50, summary.latency_p95, summary.latency_p99]
     for i in 0u64..3u64 {
-        let val = p50 * factors[i]
+        let val = values[i]
         let pct = std.f32.clamp(val / 220.0, 0.08, 1.0) * 100.0
         let row = ui.container(mosaic_layout.Style {
             direction: .Row,
@@ -1017,9 +981,16 @@ priv fn populate_incidents(
     }
     let sv = ui.mount_scroll_view(
         state.fg_faint,
-        mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill, gap: 7.0 },
+        mosaic_layout.Style {
+            direction: .Col,
+            width: .Fill,
+            height: .Fill,
+            padding: mosaic_core.Edges.new(0.0, 14.0, 0.0, 0.0),
+            gap: 7.0,
+        },
     )
     ui.set_key(sv, "incidents_scroll")
+    let _ = dom.scroll_ids.insert(sv.index)
     for idx in visible_indices {
         let is_open = app.incidents[idx].status == 0
         let row = ui.add_element(
@@ -1258,14 +1229,22 @@ priv fn populate_events(
     slot: mosaic_widgets.ElementId,
     app: RelayApp,
     state: ViewState,
+    mut dom: RelayDom,
 ) {
     ui.clear_children(slot)
     let svcs = service_names()
     let sv = ui.mount_scroll_view(
         state.fg_faint,
-        mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill, gap: 7.0 },
+        mosaic_layout.Style {
+            direction: .Col,
+            width: .Fill,
+            height: .Fill,
+            padding: mosaic_core.Edges.new(0.0, 14.0, 0.0, 0.0),
+            gap: 7.0,
+        },
     )
     ui.set_key(sv, "events_scroll")
+    let _ = dom.scroll_ids.insert(sv.index)
     for ev in app.events {
         if app.svc_filter > 0 {
             let want = svcs[app.svc_filter - 1]
@@ -1435,16 +1414,6 @@ priv fn build_command_bar(
     state: ViewState,
     mut dom: RelayDom,
 ) -> mosaic_widgets.ElementId {
-    let bar = ui.container(mosaic_layout.Style {
-        direction: .Row,
-        width: .Fill,
-        height: .Fill,
-        padding: mosaic_core.Edges.xy(14.0, 9.0),
-        gap: 12.0,
-        align: .Center,
-        justify: .SpaceBetween,
-    })
-
     // Left brand: 34x34 lime badge with Pulse SVG + RELAY / CLOUD OPERATIONS
     let brand = ui.container(mosaic_layout.Style {
         direction: .Row,
@@ -1500,36 +1469,6 @@ priv fn build_command_bar(
     ui.set_children(titles, [t_relay, t_sub])
     ui.set_children(brand, [badge, titles])
 
-    // Subtle 2-line drag rail
-    let rail = ui.container(mosaic_layout.Style {
-        direction: .Col,
-        width: .Fill,
-        height: .Px(34.0),
-        min_width: 16.0,
-        justify: .Center,
-        gap: 5.0,
-    })
-    let l1 = ui.add_element(
-        mosaic_layout.Style { width: .Fill, height: .Px(1.0), shrink: 0.0 },
-        mosaic_widgets.Visual { fill: .Some(.Solid(state.col_edge)) },
-        mosaic_widgets.INTERACTION_NONE,
-    )
-    let l2 = ui.add_element(
-        mosaic_layout.Style { width: .Fill, height: .Px(1.0), shrink: 0.0 },
-        mosaic_widgets.Visual { fill: .Some(.Solid(state.col_edge)) },
-        mosaic_widgets.INTERACTION_NONE,
-    )
-    ui.set_children(rail, [l1, l2])
-
-    // Right controls: 3 compact collapsible pickers + Live/Paused + Catalog toggle
-    let controls = ui.container(mosaic_layout.Style {
-        direction: .Row,
-        width: .Auto,
-        height: .Px(40.0),
-        shrink: 0.0,
-        gap: 7.0,
-        align: .Center,
-    })
     let svc_opts: Vec<str> = ["All services", "Gateway", "Auth", "Billing", "Search", "Media"]
     let reg_opts: Vec<str> = ["All regions", "US East", "US West", "EU West", "AP South"]
     let rng_opts = range_labels()
@@ -1575,7 +1514,7 @@ priv fn build_command_bar(
     let cat_ic = ui.add_element(
         mosaic_layout.Style.fixed(15.0, 15.0),
         mosaic_widgets.Visual {
-            icon: .Some(if state.show_catalog { app.icons.close.clone() } else { app.icons.plus.clone() }),
+            icon: .Some(app.icons.plus.clone()),
             icon_color: .Some(if state.show_catalog { state.col_lime } else { state.fg_ink }),
             rotation: if state.show_catalog { 0.7853982 } else { 0.0 },
         },
@@ -1584,6 +1523,81 @@ priv fn build_command_bar(
     ui.set_children(cat_btn, [cat_ic])
     dom.catalog_toggle_btn = .Some(cat_btn)
     register_btn(mut dom, cat_btn)
+
+    if !app.wide_mode {
+        let narrow_bar = ui.container(mosaic_layout.Style {
+            direction: .Col,
+            width: .Fill,
+            height: .Auto,
+            padding: mosaic_core.Edges.xy(12.0, 9.0),
+            gap: 8.0,
+        })
+        let row1 = ui.container(mosaic_layout.Style {
+            direction: .Row,
+            width: .Fill,
+            height: .Auto,
+            gap: 7.0,
+            align: .Center,
+        })
+        let spacer = ui.container(mosaic_layout.Style {
+            width: .Fill,
+            height: .Px(1.0),
+        })
+        ui.set_children(row1, [brand, spacer, live_btn, cat_btn])
+        let row2 = ui.container(mosaic_layout.Style {
+            direction: .Row,
+            width: .Fill,
+            height: .Auto,
+            min_height: if app.open_picker == 1 || app.open_picker == 2 { 74.0 } else { 34.0 },
+            wrap: true,
+            gap: 6.0,
+            align: .Center,
+        })
+        ui.set_children(row2, [p_svc, p_reg, p_rng])
+        ui.set_children(narrow_bar, [row1, row2])
+        return narrow_bar
+    }
+
+    let bar = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        width: .Fill,
+        height: .Fill,
+        padding: mosaic_core.Edges.xy(14.0, 9.0),
+        gap: 12.0,
+        align: .Center,
+        justify: .SpaceBetween,
+    })
+
+    // Subtle 2-line drag rail
+    let rail = ui.container(mosaic_layout.Style {
+        direction: .Col,
+        width: .Fill,
+        height: .Px(34.0),
+        min_width: 16.0,
+        justify: .Center,
+        gap: 5.0,
+    })
+    let l1 = ui.add_element(
+        mosaic_layout.Style { width: .Fill, height: .Px(1.0), shrink: 0.0 },
+        mosaic_widgets.Visual { fill: .Some(.Solid(state.col_edge)) },
+        mosaic_widgets.INTERACTION_NONE,
+    )
+    let l2 = ui.add_element(
+        mosaic_layout.Style { width: .Fill, height: .Px(1.0), shrink: 0.0 },
+        mosaic_widgets.Visual { fill: .Some(.Solid(state.col_edge)) },
+        mosaic_widgets.INTERACTION_NONE,
+    )
+    ui.set_children(rail, [l1, l2])
+
+    // Right controls: 3 compact collapsible pickers + Live/Paused + Catalog toggle
+    let controls = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        width: .Auto,
+        height: .Px(40.0),
+        shrink: 0.0,
+        gap: 7.0,
+        align: .Center,
+    })
 
     ui.set_children(controls, [p_svc, p_reg, p_rng, live_btn, cat_btn])
     ui.set_children(bar, [brand, rail, controls])
@@ -1861,7 +1875,7 @@ priv fn build_card_contents(
                 .Regions => populate_regions(mut ui, body, app, app.state),
                 .Deployments => populate_deployments(mut ui, body, app, app.state),
                 .Saturation => populate_saturation(mut ui, body, app, app.state, summary),
-                .Events => populate_events(mut ui, body, app, app.state),
+                .Events => populate_events(mut ui, body, app, app.state, mut dom),
                 _ => {}
             }
             ui.set_children(wrap, [hdr, body])
@@ -1979,12 +1993,13 @@ priv fn build_relay_tree(
         let top_row = ui.container(mosaic_layout.Style {
             direction: .Row,
             width: .Fill,
-            height: .Px(68.0),
+            height: .Auto,
             shrink: 0.0,
             gap: 10.0,
+            align: .Stretch,
         })
         let cmd_card = ui.add_element(
-            mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill },
+            mosaic_layout.Style { direction: .Col, width: .Fill, height: .Auto },
             card_visual(app.state, false, false),
             mosaic_widgets.INTERACTION_NONE,
         )
@@ -2127,6 +2142,9 @@ priv fn hit_is_control(
         }
     }
     let .Some(hit) = ui.hit_test(root, pos) else { return false }
+    if dom.scroll_ids.contains(hit.index) {
+        return true
+    }
     for anc in ui.ancestors(hit) {
         if dom.interactive_ids.contains(anc.index) {
             return true
@@ -2197,7 +2215,6 @@ priv fn run_relay() -> u8 needs {
         range_idx: 1,
         open_picker: 0,
         tick: 0,
-        tick_acc: 0.0,
         wide_mode: vp0.width >= WIDE_BREAKPOINT,
         pending_drag: .None,
         pending_drag_pos: mosaic_core.POINT_ZERO,
@@ -2207,6 +2224,7 @@ priv fn run_relay() -> u8 needs {
     let structural_dirty = false
     let geometry_dirty = false
     let active = true
+    let next_tick_s: f64 = rt.monotonic_secs() + 1.0
 
     loop () {
         if !rt.running { break }
@@ -2215,7 +2233,18 @@ priv fn run_relay() -> u8 needs {
         let ev_opt = if max_frames > 0 {
             rt.poll_event()
         } else {
-            rt.wait_event_if_idle(active || app.state.live || app.board.is_interacting())
+            let rem_ms: i32 = if app.state.live {
+                let rem_s = next_tick_s - rt.monotonic_secs()
+                if rem_s <= 0.0 {
+                    0
+                } else {
+                    let ms = (rem_s * 1000.0).to_i32() + 1
+                    if ms > 1000 { 1000 } else { ms }
+                }
+            } else {
+                -1
+            }
+            rt.wait_event_if_idle_timeout(active || app.board.is_interacting(), rem_ms)
         }
         loop () {
             let .Some(ev) = ev_opt else { break }
@@ -2383,6 +2412,9 @@ priv fn run_relay() -> u8 needs {
                             structural_dirty = true
                         } else if dom.live_btn == .Some(cid) {
                             app.state.live = !app.state.live
+                            if app.state.live {
+                                next_tick_s = rt.monotonic_secs() + 1.0
+                            }
                             structural_dirty = true
                         } else if dom.catalog_toggle_btn == .Some(cid) {
                             app.state.show_catalog = !app.state.show_catalog
@@ -2467,9 +2499,9 @@ priv fn run_relay() -> u8 needs {
             geometry_dirty = true
         }
         if app.state.live {
-            app.tick_acc = app.tick_acc + dt
-            if app.tick_acc >= 1.0 {
-                app.tick_acc = app.tick_acc - 1.0
+            let now_s = rt.monotonic_secs()
+            if now_s >= next_tick_s {
+                next_tick_s = now_s + 1.0
                 app.tick = app.tick + 1
                 if !structural_dirty {
                     refresh_live_telemetry_in_place(mut rt.ui, app, dom)

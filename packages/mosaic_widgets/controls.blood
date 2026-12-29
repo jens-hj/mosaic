@@ -26,9 +26,15 @@ pub fn Slider.fraction(s: Slider) -> f32 {
     }
 }
 
-/// Maps a pointer x-coordinate inside `track_rect` to a clamped, step-snapped value.
-pub fn Slider.set_from_x(mut s: Slider, track_rect: mosaic_core.Rect, pointer_x: f32) -> bool {
-    let pad = 10.0
+/// Maps a pointer x-coordinate inside `track_rect` to a clamped, step-snapped value,
+/// matching `paint_styled`'s horizontal track inset (`max(thumb_r, 4.0) + 1.5`).
+pub fn Slider.set_from_x_styled(
+    mut s: Slider,
+    track_rect: mosaic_core.Rect,
+    pointer_x: f32,
+    thumb_r: f32,
+) -> bool {
+    let pad = std.f32.max(thumb_r, 4.0) + 1.5
     let usable = std.f32.max(track_rect.width - pad * 2.0, 1.0)
     let t = std.f32.clamp((pointer_x - (track_rect.x + pad)) / usable, 0.0, 1.0)
     let raw = s.min + (s.max - s.min) * t
@@ -44,6 +50,11 @@ pub fn Slider.set_from_x(mut s: Slider, track_rect: mosaic_core.Rect, pointer_x:
     } else {
         false
     }
+}
+
+/// Maps a pointer x-coordinate inside `track_rect` to a clamped, step-snapped value.
+pub fn Slider.set_from_x(mut s: Slider, track_rect: mosaic_core.Rect, pointer_x: f32) -> bool {
+    s.set_from_x_styled(track_rect, pointer_x, 8.5)
 }
 
 /// Paints a customizable pill slider track, filled progress bar, and thumb into `scene`.
@@ -203,6 +214,7 @@ pub fn Toggle.paint(t: Toggle, rect: mosaic_core.Rect, accent: mosaic_core.Color
 pub struct ScrollState {
     pub horizontal: bool = false
     pub dragging_thumb: bool = false
+    pub dragging_hthumb: bool = false
     pub offset_x: f32 = 0.0
     pub target_x: f32 = 0.0
     pub content_width: f32 = 0.0
@@ -214,6 +226,7 @@ pub struct ScrollState {
     pub viewport_height: f32 = 0.0
     pub motion: mosaic_core.SpringMotion = mosaic_core.SpringMotion { value: 0.0, velocity: 0.0 }
     pub drag_grab_offset: f32 = 0.0
+    pub drag_grab_offset_x: f32 = 0.0
 }
 
 pub fn ScrollState.max_scroll(s: ScrollState) -> f32 {
@@ -309,6 +322,17 @@ pub fn ScrollState.scrollbar_thumb_rect(s: ScrollState, viewport: mosaic_core.Re
     .Some(mosaic_core.Rect.new(thumb_x, thumb_y, thumb_w, thumb_h))
 }
 
+/// Returns `true` when `pos` hits the overlay scrollbar thumb (including 4px perpendicular hit slop).
+pub fn ScrollState.hits_thumb(s: ScrollState, viewport: mosaic_core.Rect, pos: mosaic_core.Point) -> bool {
+    let .Some(thumb) = s.scrollbar_thumb_rect(viewport) else { return false }
+    let hit = if s.horizontal {
+        mosaic_core.Rect.new(thumb.x, thumb.y - 4.0, thumb.width, thumb.height + 8.0)
+    } else {
+        mosaic_core.Rect.new(thumb.x - 4.0, thumb.y, thumb.width + 8.0, thumb.height)
+    }
+    hit.contains(pos)
+}
+
 pub fn ScrollState.begin_thumb_drag(mut s: ScrollState, viewport: mosaic_core.Rect, pos: mosaic_core.Point) -> bool {
     let .Some(thumb) = s.scrollbar_thumb_rect(viewport) else { return false }
     if s.horizontal {
@@ -369,6 +393,124 @@ pub fn ScrollState.paint_scrollbar(
         exps: mosaic_render.CORNER_EXPS_CIRCULAR,
         fill: .Some(.Solid(thumb_color)),
     })
+}
+
+/// Computes the vertical scrollbar thumb rect for a dual-axis scrollable surface (e.g. `CodeEditor`).
+pub fn ScrollState.vbar_thumb_rect(s: ScrollState, viewport: mosaic_core.Rect) -> Option<mosaic_core.Rect> {
+    let max_y = s.max_scroll()
+    if max_y <= 1.0 || s.content_height <= 1.0 || viewport.height <= 20.0 {
+        return .None
+    }
+    let pad = 4.0
+    let corner = if s.max_scroll_x() > 1.0 { 10.0 } else { 0.0 }
+    let track_h = std.f32.max(viewport.height - pad * 2.0 - corner, 20.0)
+    let ratio = std.f32.clamp(s.viewport_height / s.content_height, 0.04, 1.0)
+    let thumb_h = std.f32.max(track_h * ratio, 28.0)
+    let travel = std.f32.max(track_h - thumb_h, 0.0)
+    let frac = std.f32.clamp(s.offset_y / max_y, 0.0, 1.0)
+    let thumb_w = 6.0
+    let thumb_x = viewport.max_x() - thumb_w - pad
+    let thumb_y = viewport.y + pad + travel * frac
+    .Some(mosaic_core.Rect.new(thumb_x, thumb_y, thumb_w, thumb_h))
+}
+
+/// Computes the horizontal scrollbar thumb rect for a dual-axis scrollable surface (e.g. `CodeEditor`).
+pub fn ScrollState.hbar_thumb_rect(s: ScrollState, viewport: mosaic_core.Rect) -> Option<mosaic_core.Rect> {
+    let max_x = s.max_scroll_x()
+    if max_x <= 1.0 || s.content_width <= 1.0 || viewport.width <= 20.0 {
+        return .None
+    }
+    let pad = 4.0
+    let corner = if s.max_scroll() > 1.0 { 10.0 } else { 0.0 }
+    let track_w = std.f32.max(viewport.width - pad * 2.0 - corner, 20.0)
+    let ratio = std.f32.clamp(s.viewport_width / s.content_width, 0.04, 1.0)
+    let thumb_w = std.f32.max(track_w * ratio, 28.0)
+    let travel = std.f32.max(track_w - thumb_w, 0.0)
+    let frac = std.f32.clamp(s.offset_x / max_x, 0.0, 1.0)
+    let thumb_h = 6.0
+    let thumb_x = viewport.x + pad + travel * frac
+    let thumb_y = viewport.max_y() - thumb_h - pad
+    .Some(mosaic_core.Rect.new(thumb_x, thumb_y, thumb_w, thumb_h))
+}
+
+/// Begins dragging either the vertical or horizontal thumb of a dual-axis scrollable surface.
+pub fn ScrollState.begin_dual_thumb_drag(mut s: ScrollState, viewport: mosaic_core.Rect, pos: mosaic_core.Point) -> bool {
+    if s.vbar_thumb_rect(viewport) is .Some(vt) {
+        let hit = mosaic_core.Rect.new(vt.x - 4.0, vt.y, vt.width + 8.0, vt.height)
+        if hit.contains(pos) {
+            s.dragging_thumb = true
+            s.dragging_hthumb = false
+            s.drag_grab_offset = pos.y - vt.y
+            return true
+        }
+    }
+    if s.hbar_thumb_rect(viewport) is .Some(ht) {
+        let hit = mosaic_core.Rect.new(ht.x, ht.y - 4.0, ht.width, ht.height + 8.0)
+        if hit.contains(pos) {
+            s.dragging_hthumb = true
+            s.dragging_thumb = false
+            s.drag_grab_offset_x = pos.x - ht.x
+            return true
+        }
+    }
+    false
+}
+
+/// Updates an active dual-axis thumb drag from pointer position `pos`.
+pub fn ScrollState.update_dual_thumb_drag(mut s: ScrollState, viewport: mosaic_core.Rect, pos: mosaic_core.Point) -> bool {
+    let pad = 4.0
+    if s.dragging_thumb {
+        let .Some(vt) = s.vbar_thumb_rect(viewport) else { return false }
+        let corner = if s.max_scroll_x() > 1.0 { 10.0 } else { 0.0 }
+        let track_h = std.f32.max(viewport.height - pad * 2.0 - corner, 20.0)
+        let travel = std.f32.max(track_h - vt.height, 1.0)
+        let next_top = pos.y - s.drag_grab_offset - (viewport.y + pad)
+        let frac = std.f32.clamp(next_top / travel, 0.0, 1.0)
+        s.jump_to(frac * s.max_scroll())
+        return true
+    }
+    if s.dragging_hthumb {
+        let .Some(ht) = s.hbar_thumb_rect(viewport) else { return false }
+        let corner = if s.max_scroll() > 1.0 { 10.0 } else { 0.0 }
+        let track_w = std.f32.max(viewport.width - pad * 2.0 - corner, 20.0)
+        let travel = std.f32.max(track_w - ht.width, 1.0)
+        let next_left = pos.x - s.drag_grab_offset_x - (viewport.x + pad)
+        let frac = std.f32.clamp(next_left / travel, 0.0, 1.0)
+        s.jump_to_x(frac * s.max_scroll_x())
+        return true
+    }
+    false
+}
+
+/// Ends any active dual-axis scrollbar thumb drag.
+pub fn ScrollState.end_dual_thumb_drag(mut s: ScrollState) {
+    s.dragging_thumb = false
+    s.dragging_hthumb = false
+}
+
+/// Paints both vertical and horizontal overlay scrollbar thumbs when each axis overflows.
+pub fn ScrollState.paint_dual_scrollbars(
+    s: ScrollState,
+    viewport: mosaic_core.Rect,
+    thumb_color: mosaic_core.Color,
+    mut scene: mosaic_render.Scene,
+) {
+    if s.vbar_thumb_rect(viewport) is .Some(vt) {
+        scene.push_shape(mosaic_render.Shape {
+            rect: vt,
+            radii: mosaic_render.CornerRadii.all(vt.width * 0.5),
+            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            fill: .Some(.Solid(thumb_color)),
+        })
+    }
+    if s.hbar_thumb_rect(viewport) is .Some(ht) {
+        scene.push_shape(mosaic_render.Shape {
+            rect: ht,
+            radii: mosaic_render.CornerRadii.all(ht.height * 0.5),
+            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            fill: .Some(.Solid(thumb_color)),
+        })
+    }
 }
 
 priv struct EditSnapshot {
@@ -890,6 +1032,29 @@ pub fn EditBuffer.to_str(b: EditBuffer) -> str {
     let out = ""
     for cp in b.chars {
         std.text.push_scalar(mut out, cp)
+    }
+    out
+}
+
+/// Returns buffer text with `[preedit]` inserted at `cursor` only when IME preedit is active (never ASCII `|`).
+pub fn EditBuffer.text_with_preedit(b: EditBuffer) -> str {
+    if b.preedit.is_empty() {
+        return b.to_str()
+    }
+    let out = ""
+    let cur = if b.cursor > b.chars.len() { b.chars.len() } else { b.cursor }
+    for i in 0..b.chars.len() {
+        if i == cur {
+            out.push("[")
+            out.push(b.preedit)
+            out.push("]")
+        }
+        std.text.push_scalar(mut out, b.chars[i])
+    }
+    if cur == b.chars.len() {
+        out.push("[")
+        out.push(b.preedit)
+        out.push("]")
     }
     out
 }

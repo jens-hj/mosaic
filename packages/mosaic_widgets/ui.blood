@@ -162,9 +162,11 @@ priv struct ElementNode {
     text_decoration: u8
     text_dirty: bool
     last_shape_width: f32
+    last_shape_height: f32
     last_shape_scale: f32
     text_run: Option<mosaic_render.TextRun>
     decoration_rects: Vec<mosaic_core.Rect>
+    widget_text_runs: Vec<ClippedTextRun>
     widget: WidgetKind
     key: str
     disabled: bool
@@ -307,9 +309,11 @@ pub fn UiTree.add_element(
             text_decoration: 0,
             text_dirty: false,
             last_shape_width: -1.0,
+            last_shape_height: 0.0,
             last_shape_scale: 0.0,
             text_run: .None,
             decoration_rects: [],
+            widget_text_runs: [],
             widget: .None,
             key: "",
             disabled: false,
@@ -351,9 +355,11 @@ pub fn UiTree.add_element(
             text_decoration: 0,
             text_dirty: false,
             last_shape_width: -1.0,
+            last_shape_height: 0.0,
             last_shape_scale: 0.0,
             text_run: .None,
             decoration_rects: [],
+            widget_text_runs: [],
             widget: .None,
             key: "",
             disabled: false,
@@ -451,6 +457,7 @@ priv fn UiTree.dispose_subtree(mut ui: UiTree, id: ElementId) {
     ui.elements[idx].text_content = .None
     ui.elements[idx].text_run = .None
     ui.elements[idx].decoration_rects.clear()
+    ui.elements[idx].widget_text_runs.clear()
     ui.elements[idx].widget = .None
     ui.elements[idx].key = ""
     ui.elements[idx].disabled = false
@@ -951,6 +958,7 @@ pub fn UiTree.set_shaped_text_decorated(
     ui.elements[idx].decoration_rects = move decorations
     ui.elements[idx].text_dirty = false
     ui.elements[idx].last_shape_width = shaped_width
+    ui.elements[idx].last_shape_height = intrinsic_size.height
     ui.elements[idx].last_shape_scale = scale
     let pad = ui.elements[idx].visual.text_padding
     ui.layout.set_intrinsic_size(
@@ -1025,6 +1033,23 @@ pub fn UiTree.layout_rect(ui: UiTree, id: ElementId) -> mosaic_core.Rect {
     ui.layout.layout_rect(ui.elements[id.index.to_u64()].layout_node)
 }
 
+/// Clears pre-shaped composite widget text runs on `root` and all descendants.
+pub fn UiTree.clear_widget_text_runs(mut ui: UiTree, root: ElementId) {
+    if !ui.alive(root) { return }
+    let idx = root.index.to_u64()
+    ui.elements[idx].widget_text_runs.clear()
+    let kids = ui.elements[idx].children.clone()
+    for c in kids {
+        ui.clear_widget_text_runs(c)
+    }
+}
+
+/// Attaches a pre-shaped composite widget text run onto element `id` for painter-order emission.
+pub fn UiTree.push_widget_text_run(mut ui: UiTree, id: ElementId, move ctr: ClippedTextRun) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].widget_text_runs.push(move ctr)
+}
+
 /// Reverse painter-order hit test: topmost `hit_testable` visible element containing `p` wins.
 pub fn UiTree.hit_test(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Option<ElementId> {
     if !ui.alive(root) {
@@ -1038,16 +1063,41 @@ pub fn UiTree.hit_test(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Opt
     if ui.elements[idx].visual.clip_children && !rect.contains(p) {
         return .None
     }
-    let n = ui.elements[idx].children.len()
-    loop (i: u64 = n) {
-        if i == 0 {
-            break
+    if ui.hits_widget_scrollbar(root, rect, p) {
+        return .Some(root)
+    }
+    let has_z = for c in ui.elements[idx].children {
+        if ui.alive(c) && ui.elements[c.index.to_u64()].z_index != 0 {
+            break true
         }
-        let cid = ui.elements[idx].children[i - 1]
-        if ui.hit_test(cid, p) is .Some(hit) {
-            return .Some(hit)
+    } else {
+        false
+    }
+    if has_z {
+        let ordered = ui.ordered_children(idx)
+        let n = ordered.len()
+        loop (i: u64 = n) {
+            if i == 0 {
+                break
+            }
+            let cid = ordered[i - 1]
+            if ui.hit_test(cid, p) is .Some(hit) {
+                return .Some(hit)
+            }
+            continue(i - 1)
         }
-        continue(i - 1)
+    } else {
+        let n = ui.elements[idx].children.len()
+        loop (i: u64 = n) {
+            if i == 0 {
+                break
+            }
+            let cid = ui.elements[idx].children[i - 1]
+            if ui.hit_test(cid, p) is .Some(hit) {
+                return .Some(hit)
+            }
+            continue(i - 1)
+        }
     }
     if ui.elements[idx].hit_testable && rect.contains(p) {
         .Some(root)
@@ -1312,7 +1362,7 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     if vis.icon is .Some(svg) {
         let icon_rect = rect.inset(mosaic_core.Edges.all(vis.icon_padding))
         let col = vis.icon_color ?? ui.resolved_text_style(root).font_color
-        svg.paint(icon_rect, col, mut scene)
+        svg.paint_rotated(icon_rect, col, vis.rotation, mut scene)
     }
 
     // 2d. Optional element-local custom SDF shapes (charts, gauges, sparklines).
@@ -1336,11 +1386,104 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     // 2e. Mounted interactive widget visuals (`Slider`, `Toggle`, `Checkbox`, `Radio`, `Progress`, `Tabs`, `Select`, `TextInput`, `SplitPane`, `ReorderList`).
     ui.paint_widget(root, rect, mut scene)
 
-    // 3. Optional shaped text run + underline/strikethrough rects anchored to element's padded content origin.
-    if ui.elements[idx].text_run is .Some(tr) {
+    // 2f. Painter-order pre-shaped composite widget text runs (respects ancestor clips and sibling z-order).
+    for wtr in ui.elements[idx].widget_text_runs {
+        if wtr.clip_rect is .Some(cr) {
+            scene.push_clip(mosaic_render.ClipShape { rect: cr })
+        }
+        scene.push_text(wtr.run.clone())
+        if wtr.clip_rect is .Some(_) {
+            scene.pop_clip()
+        }
+    }
+
+    // 3. Optional shaped text run + underline/strikethrough rects (with TextInput inner clip/selection/caret and Select vertical centering).
+    if ui.elements[idx].widget is .TextInput {
+        buffer,
+        multiline,
+        accent,
+        caret_x,
+        sel_start_x,
+        sel_end_x,
+        scroll_x,
+        line_height,
+        ..
+    } {
+        let pad = vis.text_padding
+        let inner_x = rect.x + pad.left
+        let inner_w = std.f32.max(rect.width - pad.horizontal(), 1.0)
+        let lh = std.f32.max(line_height, 12.0)
+        let oy = if !multiline {
+            rect.y + std.f32.max((rect.height - lh) * 0.5, 2.0)
+        } else {
+            rect.y + pad.top
+        }
+        let focused = ui.is_focused(root)
+        scene.push_clip(mosaic_render.ClipShape {
+            rect: mosaic_core.Rect.new(
+                inner_x - 1.0,
+                rect.y + 1.0,
+                inner_w + 2.0,
+                std.f32.max(rect.height - 2.0, 1.0),
+            ),
+        })
+        if focused && buffer.has_selection() && !multiline {
+            let sx0 = std.f32.min(sel_start_x, sel_end_x)
+            let sx1 = std.f32.max(sel_start_x, sel_end_x)
+            let sw = sx1 - sx0
+            if sw > 0.5 {
+                scene.push_shape(mosaic_render.Shape {
+                    rect: mosaic_core.Rect.new(inner_x - scroll_x + sx0, oy - 1.0, sw, lh + 2.0),
+                    radii: mosaic_render.CornerRadii.all(2.0),
+                    fill: .Some(.Solid(accent.with_alpha(0.32))),
+                })
+            }
+        }
+        if ui.elements[idx].text_run is .Some(tr) {
+            let text_ox = inner_x - scroll_x + tr.origin.x
+            let text_oy = oy + tr.origin.y
+            for dr in ui.elements[idx].decoration_rects {
+                scene.push_shape(mosaic_render.Shape {
+                    rect: mosaic_core.Rect.new(text_ox + dr.x, text_oy + dr.y, dr.width, dr.height),
+                    fill: .Some(tr.paint.clone()),
+                })
+            }
+            let positioned_run = mosaic_render.TextRun {
+                origin: mosaic_core.Point.new(text_ox, text_oy),
+                paint: tr.paint.clone(),
+                rotation: tr.rotation,
+                glyphs: tr.glyphs.clone(),
+            }
+            scene.push_text(move positioned_run)
+        }
+        if focused {
+            let cx = inner_x - scroll_x + caret_x
+            let caret_y = if multiline {
+                let (line0, _) = buffer.line_col(buffer.cursor)
+                oy + line0.to_f32() * lh
+            } else {
+                oy
+            }
+            scene.push_shape(mosaic_render.Shape {
+                rect: mosaic_core.Rect.new(cx, caret_y, 1.5, std.f32.max(lh, 10.0)),
+                radii: mosaic_render.CornerRadii.all(0.75),
+                fill: .Some(.Solid(accent)),
+            })
+        }
+        scene.pop_clip()
+    } else if ui.elements[idx].text_run is .Some(tr) {
         let inner = rect.inset(vis.text_padding)
         let ox = inner.x + tr.origin.x
-        let oy = inner.y + tr.origin.y
+        let oy = if ui.elements[idx].widget is .Select { .. } {
+            let run_h = if ui.elements[idx].last_shape_height > 0.5 {
+                ui.elements[idx].last_shape_height
+            } else {
+                ui.resolved_text_style(root).font_size * 1.35
+            }
+            rect.y + std.f32.max((rect.height - run_h) * 0.5, 2.0) + tr.origin.y
+        } else {
+            inner.y + tr.origin.y
+        }
         for dr in ui.elements[idx].decoration_rects {
             scene.push_shape(mosaic_render.Shape {
                 rect: mosaic_core.Rect.new(ox + dr.x, oy + dr.y, dr.width, dr.height),

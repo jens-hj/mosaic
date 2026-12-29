@@ -80,7 +80,7 @@ priv fn apply_chrome_metrics_and_motion(
             sb,
             mosaic_layout.Style {
                 direction: .Col,
-                width: .Px(248.0),
+                width: .Px(248.0 * m.scale),
                 height: .Fill,
                 shrink: 0.0,
                 padding: mosaic_core.Edges.all(m.pad_md),
@@ -88,6 +88,16 @@ priv fn apply_chrome_metrics_and_motion(
             },
         )
         attach_surface_transition(mut ui, sb, prefs.animate, prev_sidebar, st.bg_sidebar)
+    }
+
+    if view.slots.lookup("search_input") is .Some(sinp) {
+        ui.set_style(
+            sinp,
+            mosaic_layout.Style {
+                width: .Fill,
+                height: .Px(std.f32.max(34.0 * m.scale, 28.0)),
+            },
+        )
     }
 
     if view.slots.lookup("toolbar_row") is .Some(tb) {
@@ -112,6 +122,32 @@ priv fn apply_chrome_metrics_and_motion(
             mosaic_widgets.InheritedTextStyle {
                 font_size: .Some(m.font_title),
                 font_weight: .Some(700),
+                font_color: .Some(st.fg_ink),
+            },
+        )
+    }
+
+    if view.slots.lookup("reset_btn") is .Some(rb) {
+        ui.set_style(
+            rb,
+            mosaic_layout.Style {
+                direction: .Row,
+                width: .Auto,
+                height: .Auto,
+                shrink: 0.0,
+                padding: mosaic_core.Edges.xy(12.0 * m.scale, 6.0 * m.scale),
+                gap: 6.0 * m.scale,
+                align: .Center,
+            },
+        )
+    }
+
+    if view.slots.lookup("reset_btn_lbl") is .Some(rlbl) {
+        ui.set_text_style(
+            rlbl,
+            mosaic_widgets.InheritedTextStyle {
+                font_size: .Some(m.font_label),
+                font_weight: .Some(600),
                 font_color: .Some(st.fg_ink),
             },
         )
@@ -320,7 +356,7 @@ priv fn populate_category_rail(
     let icon_sz = std.f32.max(17.0 * m.scale, 13.0)
 
     for ci in 0..5u64 {
-        let active = ci.to_i64() == st.active_cat && !searching
+        let active = ci.to_i64() == st.active_cat
         let fg = if active { st.fg_ink } else { st.fg_dim }
         let row = ui.add_element(
             mosaic_layout.Style {
@@ -481,9 +517,7 @@ priv fn populate_settings_panel(
     let searching = !st.query.trim().is_empty()
     let shown: Vec<FieldMeta> = []
     for f in fields {
-        if searching {
-            if field_matches(f, st.query) { shown.push(f.clone()) }
-        } else if f.category.to_i64() == st.active_cat {
+        if f.category.to_i64() == st.active_cat && (!searching || field_matches(f, st.query)) {
             shown.push(f.clone())
         }
     }
@@ -498,8 +532,9 @@ priv fn populate_settings_panel(
             padding: mosaic_core.Edges.all(m.pad_lg),
             gap: m.gap_sm,
         })
+        let cat_lbl = category_name(st.active_cat.to_u64())
         let empty = ui.mount_label(
-            "Nothing here matches \"${st.query.trim()}\"",
+            "No matching settings in ${cat_lbl}",
             mosaic_layout.Style { width: .Auto, height: .Auto, shrink: 0.0 },
             mosaic_widgets.InheritedTextStyle {
                 font_size: .Some(m.font_label),
@@ -511,6 +546,7 @@ priv fn populate_settings_panel(
     } else {
         let tog_w = 44.0 * m.scale
         let tog_h = 24.0 * m.scale
+        let cb_sz = std.f32.max(20.0 * m.scale, 16.0)
         let slider_w = 180.0 * m.scale
         let slider_h = std.f32.max(22.0 * m.scale, 18.0)
 
@@ -617,15 +653,12 @@ priv fn populate_settings_panel(
                         e
                     }
                     1 => {
-                        let e = ui.mount_toggle_styled(
+                        let e = ui.mount_checkbox(
                             prefs.restore_tabs,
                             st.col_accent,
-                            st.col_ctrl_rest,
-                            st.fg_on_accent,
                             st.col_edge,
-                            mosaic_layout.Style { width: .Px(tog_w), height: .Px(tog_h), shrink: 0.0 },
+                            mosaic_layout.Style { width: .Px(cb_sz), height: .Px(cb_sz), shrink: 0.0 },
                         )
-                        ui.set_key(e, "toggle_1")
                         dyn.field_controls.insert(e.index, 1)
                         e
                     }
@@ -649,7 +682,7 @@ priv fn populate_settings_panel(
                             },
                         )
                         let s = ui.mount_slider_styled(
-                            80.0,
+                            75.0,
                             150.0,
                             5.0,
                             prefs.zoom,
@@ -764,15 +797,12 @@ priv fn populate_settings_panel(
                         mut dyn.seg_btns,
                     ),
                     15 => {
-                        let e = ui.mount_toggle_styled(
+                        let e = ui.mount_checkbox(
                             prefs.crash_reports,
                             st.col_accent,
-                            st.col_ctrl_rest,
-                            st.fg_on_accent,
                             st.col_edge,
-                            mosaic_layout.Style { width: .Px(tog_w), height: .Px(tog_h), shrink: 0.0 },
+                            mosaic_layout.Style { width: .Px(cb_sz), height: .Px(cb_sz), shrink: 0.0 },
                         )
-                        ui.set_key(e, "toggle_15")
                         dyn.field_controls.insert(e.index, 15)
                         e
                     }
@@ -1006,11 +1036,7 @@ priv fn run_settings() -> u8 needs {
                     .Click(cid) => {
                         if dyn.cat_btns.lookup(cid.index) is .Some(cat) {
                             state.active_cat = cat.to_i64()
-                            state.query = ""
                             state.cat_title = category_name(cat)
-                            if view.slots.lookup("search_input") is .Some(sinp) {
-                                rt.ui.set_text_input_str(sinp, "")
-                            }
                             if view.slots.lookup("toolbar_title") is .Some(tt) {
                                 rt.ui.set_text(tt, state.cat_title)
                             }
@@ -1131,11 +1157,7 @@ priv fn run_settings() -> u8 needs {
                     .ChangedText { id, text } => {
                         if view.handlers.lookup(id.index) is .Some(act) && act == "set_query" {
                             state.query = text.clone()
-                            if state.query.trim().is_empty() {
-                                state.cat_title = category_name(state.active_cat.to_u64())
-                            } else {
-                                state.cat_title = "Search results"
-                            }
+                            state.cat_title = category_name(state.active_cat.to_u64())
                             needs_search_refresh = true
                         }
                     }

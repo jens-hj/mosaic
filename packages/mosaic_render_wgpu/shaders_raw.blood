@@ -1724,7 +1724,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) params_index
                            s * params.bounds.z + c * params.bounds.w);
     var lo = max(params.bounds.xy - extent - vec2<f32>(1.0 / u.scale), vec2<f32>(0.0));
     var hi = min(params.bounds.xy + extent + vec2<f32>(1.0 / u.scale), u.viewport);
-    if (params.clip_rotation.z > 0.5) {
+    if (params.clip_rotation.z > 0.5 && params.clip_rotation.z < 1.5) {
         let cc = abs(params.clip_rotation.x);
         let cs = abs(params.clip_rotation.y);
         let clip_extent = vec2<f32>(cc * params.clip_bounds.z + cs * params.clip_bounds.w,
@@ -1732,6 +1732,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) params_index
         lo = max(lo, params.clip_bounds.xy - clip_extent - vec2<f32>(1.0 / u.scale));
         hi = min(hi, params.clip_bounds.xy + clip_extent + vec2<f32>(1.0 / u.scale));
     }
+    hi = max(hi, lo);
     out.world = lo + corner * (hi - lo);
     let ndc = out.world / u.viewport * 2.0 - vec2<f32>(1.0);
     out.pos = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
@@ -1945,7 +1946,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let cc = params.clip_rotation.x;
         let cs = params.clip_rotation.y;
         let clip_local = vec2<f32>(cc * clip_rel.x + cs * clip_rel.y, -cs * clip_rel.x + cc * clip_rel.y);
-        let clip_d = field(clip_local, params.clip_bounds.zw, params.clip_radii, params.clip_exps);
+        let clip_d_raw = field(clip_local, params.clip_bounds.zw, params.clip_radii, params.clip_exps);
+        let clip_d = select(clip_d_raw, -clip_d_raw, params.clip_rotation.z > 1.5);
         if (clip_d > aa) { return vec4<f32>(0.0); }
         mask *= clamp(0.5 - clip_d / aa, 0.0, 1.0);
     }

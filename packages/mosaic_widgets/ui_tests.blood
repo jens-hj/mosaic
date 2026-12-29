@@ -663,4 +663,120 @@ test "CodeEditor supports typing, cursor movement, indentation, find/replace, an
     assert !wtexts.is_empty()
     assert wtexts[0].monospace
     assert wtexts[0].clip_rect is .Some(_)
+    assert wtexts[0].id == ed
+}
+
+test "hit_test respects z_index priority and overlay scrollbar thumb priority" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let high_z = ui.button(
+        mosaic_layout.Style { width: .Px(120.0), height: .Px(40.0), inset_x: .Some(10.0), inset_y: .Some(10.0), z_index: 10 },
+        Visual.none(),
+    )
+    let low_z = ui.button(
+        mosaic_layout.Style { width: .Px(120.0), height: .Px(40.0), inset_x: .Some(10.0), inset_y: .Some(10.0), z_index: 0 },
+        Visual.none(),
+    )
+    // low_z is later in DOM order, but high_z has higher z_index so high_z paints on top and wins hit_test!
+    ui.set_children(root, [high_z, low_z])
+    let vp = mosaic_core.Size.new(300.0, 200.0)
+    ui.compute_layout(root, vp)
+    assert ui.hit_test(root, mosaic_core.Point.new(40.0, 25.0)) == .Some(high_z)
+
+    // ScrollView overlay scrollbar thumb wins hit_test even over full-width hit-testable child rows!
+    let sv_host = ui.container(mosaic_layout.Style.col())
+    let sv = ui.mount_scroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(200.0, 100.0))
+    let tall_btn = ui.button(mosaic_layout.Style.fixed(200.0, 400.0), Visual.none())
+    ui.set_children(sv, [tall_btn])
+    ui.set_children(sv_host, [sv])
+    ui.compute_layout(sv_host, vp)
+    let sv_r = ui.layout_rect(sv)
+    // Right edge of ScrollView (sv_r.max_x() - 7, y = 20) sits directly on the vertical scrollbar thumb.
+    assert ui.hit_test(sv_host, mosaic_core.Point.new(sv_r.max_x() - 7.0, sv_r.y + 20.0)) == .Some(sv)
+    // Middle of ScrollView still hits the child button.
+    assert ui.hit_test(sv_host, mosaic_core.Point.new(sv_r.x + 80.0, sv_r.y + 20.0)) == .Some(tall_btn)
+}
+
+test "Slider.set_from_x_styled parity, MouseWheel bubbling, CodeEditor hscroll, and Ctrl+Shift+Z redo" {
+    // 1. Slider.set_from_x_styled matches paint_styled pad = max(thumb_r, 4.0) + 1.5.
+    let sl = Slider.new(0.0, 100.0, 0.0, 0.0)
+    let tr = mosaic_core.Rect.new(10.0, 0.0, 224.0, 28.0)
+    // With thumb_r = 10.5, pad = 12.0, usable = 200.0; x = 10 + 12 + 50 = 72 -> 25%.
+    assert sl.set_from_x_styled(tr, 72.0, 10.5)
+    assert std.f32.abs(sl.value - 25.0) < 1e-3
+    assert sl.set_from_x_styled(tr, 222.0, 10.5)
+    assert std.f32.abs(sl.value - 100.0) < 1e-3
+
+    // 2. MouseWheel bubbling: vertical wheel over horizontal ScrollView nested inside vertical ScrollView
+    //    scrolls the enclosing vertical ScrollView first, and falls back to horizontal when vertical hits edge!
+    let ui = UiTree.new()
+    let vsv = ui.mount_scroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(200.0, 120.0))
+    let inner_col = ui.container(mosaic_layout.Style { direction: .Col, width: .Px(200.0), height: .Px(400.0) })
+    let hsv = ui.mount_hscroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(200.0, 60.0))
+    let wide_a = ui.container(mosaic_layout.Style.fixed(200.0, 50.0))
+    let wide_b = ui.container(mosaic_layout.Style.fixed(200.0, 50.0))
+    ui.set_children(hsv, [wide_a, wide_b])
+    ui.set_children(inner_col, [hsv])
+    ui.set_children(vsv, [inner_col])
+    let vp = mosaic_core.Size.new(300.0, 300.0)
+    ui.compute_layout(vsv, vp)
+
+    let pt = mosaic_core.Point.new(50.0, 30.0)
+    // Vertical wheel down (delta_y = -1.0) scrolls outer vertical ScrollView, NOT inner horizontal ScrollView!
+    let (c_v, _) = ui.dispatch_input(vsv, .MouseWheel { pos: pt, delta_x: 0.0, delta_y: -1.0 }, vp)
+    assert c_v
+    for _ in 0..60 { let _ = ui.tick(1.0 / 60.0) }
+    assert ui.scroll_offset_y(vsv) > 20.0
+    assert ui.scroll_offset_x(hsv) < 1.0
+
+    // Horizontal wheel (delta_x = -1.0) scrolls inner horizontal ScrollView directly!
+    let (c_h, _) = ui.dispatch_input(vsv, .MouseWheel { pos: pt, delta_x: -1.0, delta_y: 0.0 }, vp)
+    assert c_h
+    for _ in 0..60 { let _ = ui.tick(1.0 / 60.0) }
+    assert ui.scroll_offset_x(hsv) > 20.0
+
+    // 3. CodeEditor horizontal scroll + Ctrl+Shift+Z redo + TextInput Ctrl+Shift+Z redo & no ASCII '|'.
+    let ui2 = UiTree.new()
+    let root2 = ui2.container(mosaic_layout.Style.col())
+    let long_line = "let very_long_identifier_name_for_horizontal_scroll_testing_1234567890 = 42"
+    let ed = ui2.mount_code_editor(long_line, CODE_LANG_BLOOD, CodeEditorTheme.dark(), mosaic_layout.Style.fixed(260.0, 100.0))
+    let ti = ui2.mount_text_input(
+        "abc",
+        "Hint",
+        false,
+        mosaic_core.COLOR_BLACK,
+        mosaic_core.COLOR_WHITE,
+        mosaic_core.COLOR_WHITE,
+        mosaic_core.COLOR_WHITE,
+        mosaic_core.COLOR_WHITE,
+        mosaic_layout.Style.fixed(200.0, 32.0),
+    )
+    ui2.set_children(root2, [ed, ti])
+    ui2.compute_layout(root2, vp)
+
+    // Wheel delta_x scrolls CodeEditor horizontally.
+    let ed_pt = ui2.layout_rect(ed).center()
+    let (c_ed, _) = ui2.dispatch_input(root2, .MouseWheel { pos: ed_pt, delta_x: -2.0, delta_y: 0.0 }, vp)
+    assert c_ed
+    for _ in 0..60 { let _ = ui2.tick(1.0 / 60.0) }
+    assert ui2.code_editor_scroll_offset_x(ed) > 40.0
+
+    // CodeEditor Ctrl+Z undo + Ctrl+Shift+Z redo (mods = 3: shift=1 | ctrl=2).
+    ui2.set_focused(.Some(ed))
+    let (_, _) = ui2.dispatch_input(root2, .TextInput("X"), vp)
+    assert ui2.code_editor_text(ed).starts_with("Xlet ")
+    let (_, _) = ui2.dispatch_input(root2, .KeyDown { keycode: 122, mods: 2, repeat: false }, vp)
+    assert ui2.code_editor_text(ed).starts_with("let ")
+    let (_, _) = ui2.dispatch_input(root2, .KeyDown { keycode: 122, mods: 3, repeat: false }, vp)
+    assert ui2.code_editor_text(ed).starts_with("Xlet ")
+
+    // TextInput never puts ASCII '|' into text_of, and Ctrl+Shift+Z redoes!
+    ui2.set_focused(.Some(ti))
+    assert ui2.text_of(ti) == .Some("abc")
+    let (_, _) = ui2.dispatch_input(root2, .TextInput("d"), vp)
+    assert ui2.text_input_str(ti) == "abcd"
+    let (_, _) = ui2.dispatch_input(root2, .KeyDown { keycode: 122, mods: 2, repeat: false }, vp)
+    assert ui2.text_input_str(ti) == "abc"
+    let (_, _) = ui2.dispatch_input(root2, .KeyDown { keycode: 122, mods: 3, repeat: false }, vp)
+    assert ui2.text_input_str(ti) == "abcd"
 }

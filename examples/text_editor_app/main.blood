@@ -4,6 +4,9 @@
 /// live StatusBar cursor coordinates, and ConfirmDiscard modal.
 namespace text_editor_app
 
+priv const PHONE_WIDTH: f32 = 680.0
+priv const OUTLINE_AT: f32 = 980.0
+
 priv struct IdeBindings {
     folder_rows: Map<u32, u64>
     file_rows: Map<u32, u64>
@@ -11,7 +14,15 @@ priv struct IdeBindings {
     revert_btns: Map<u32, u64>
     tab_btns: Map<u32, u64>
     close_tab_btns: Map<u32, u64>
+    tab_rows: Map<u64, mosaic_widgets.ElementId>
+    tab_dots: Map<u64, mosaic_widgets.ElementId>
+    tab_closes: Map<u64, mosaic_widgets.ElementId>
+    tab_dirty: Map<u64, bool>
     outline_btns: Map<u32, (u64, u64)>
+    drawer_actions: Map<u32, str>
+    drawer_explorer_tree: Option<mosaic_widgets.ElementId>
+    drawer_explorer_root_row: Option<mosaic_widgets.ElementId>
+    drawer_outline_list: Option<mosaic_widgets.ElementId>
     code_editor: Option<mosaic_widgets.ElementId>
 }
 
@@ -53,6 +64,71 @@ priv fn apply_panel_width(mut ui: mosaic_widgets.UiTree, id: mosaic_widgets.Elem
         height: .Fill,
         shrink: 0.0,
     })
+}
+
+priv fn sync_responsive_state(mut st: ViewState, viewport_w: f32) -> bool {
+    let next_exp_inline = viewport_w >= PHONE_WIDTH && st.explorer_open
+    let next_out_inline = viewport_w >= OUTLINE_AT && st.outline_open
+    let next_drawer = st.drawer_mode
+    if next_drawer == 1 && viewport_w >= PHONE_WIDTH {
+        next_drawer = 0
+    } else if next_drawer == 2 && viewport_w >= OUTLINE_AT {
+        next_drawer = 0
+    }
+    let changed = next_exp_inline != st.show_explorer_inline
+        || next_out_inline != st.show_outline_inline
+        || next_drawer != st.drawer_mode
+    st.show_explorer_inline = next_exp_inline
+    st.show_outline_inline = next_out_inline
+    st.drawer_mode = next_drawer
+    changed
+}
+
+priv fn compute_outline_sig(project: ProjectModel) -> str {
+    let .Some(aid) = project.active_id else { return "" }
+    let .Some(idx) = project.find_file_idx(aid) else { return "" }
+    let syms = extract_symbols_with_offset(project.files[idx].path, project.files[idx].text)
+    let sig = ""
+    for sym in syms {
+        sig.push("${sym.name}:${sym.line};")
+    }
+    sig
+}
+
+priv fn hit_explorer_edge(
+    ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    state: ViewState,
+    pos: mosaic_core.Point,
+) -> bool {
+    if !state.show_explorer_inline || state.drawer_mode != 0 || state.show_discard_modal {
+        return false
+    }
+    if view.slots.lookup("explorer_panel") is .Some(ep) {
+        let r = ui.layout_rect(ep)
+        if !r.is_empty() && pos.y >= r.y && pos.y <= r.max_y() {
+            return std.f32.abs(pos.x - r.max_x()) <= 4.0
+        }
+    }
+    false
+}
+
+priv fn hit_outline_edge(
+    ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    state: ViewState,
+    pos: mosaic_core.Point,
+) -> bool {
+    if !state.show_outline_inline || state.drawer_mode != 0 || state.show_discard_modal {
+        return false
+    }
+    if view.slots.lookup("outline_panel") is .Some(op) {
+        let r = ui.layout_rect(op)
+        if !r.is_empty() && pos.y >= r.y && pos.y <= r.max_y() {
+            return std.f32.abs(pos.x - r.x) <= 4.0
+        }
+    }
+    false
 }
 
 priv fn sync_ide_state(mut st: ViewState, project: ProjectModel, pending: Option<PendingDiscard>) {
@@ -150,7 +226,7 @@ priv fn attach_chrome_icons(
         "btn_toggle_explorer",
         ICON_SIDEBAR,
         14.0,
-        if st.explorer_open { st.fg_ink } else { st.fg_dim },
+        if st.show_explorer_inline || st.drawer_mode == 1 { st.fg_ink } else { st.fg_dim },
     )
     mount_slot_icon(
         mut ui,
@@ -158,8 +234,23 @@ priv fn attach_chrome_icons(
         "btn_toggle_outline",
         ICON_OUTLINE,
         14.0,
-        if st.outline_open { st.fg_ink } else { st.fg_dim },
+        if st.show_outline_inline || st.drawer_mode == 2 { st.fg_ink } else { st.fg_dim },
     )
+
+    if view.slots.lookup("find_input") is .Some(fi) {
+        ui.set_text_style(fi, mosaic_widgets.InheritedTextStyle {
+            font_family: .Some("monospace"),
+            font_size: .Some(12.0),
+        })
+        ui.sync_text_input_display(fi)
+    }
+    if view.slots.lookup("replace_input") is .Some(ri) {
+        ui.set_text_style(ri, mosaic_widgets.InheritedTextStyle {
+            font_family: .Some("monospace"),
+            font_size: .Some(12.0),
+        })
+        ui.sync_text_input_display(ri)
+    }
 
     if view.slots.lookup("discard_card") is .Some(card) {
         ui.set_cursor(card, .Default)
@@ -168,16 +259,8 @@ priv fn attach_chrome_icons(
     if view.slots.lookup("explorer_panel") is .Some(ep) {
         apply_panel_width(mut ui, ep, explorer_width)
     }
-    if view.slots.lookup("explorer_resize") is .Some(eh) {
-        ui.set_hit_testable(eh, true)
-        ui.set_cursor(eh, .ResizeH)
-    }
     if view.slots.lookup("outline_panel") is .Some(op) {
         apply_panel_width(mut ui, op, outline_width)
-    }
-    if view.slots.lookup("outline_resize") is .Some(oh) {
-        ui.set_hit_testable(oh, true)
-        ui.set_cursor(oh, .ResizeH)
     }
 }
 
@@ -211,6 +294,186 @@ priv fn make_compact_icon_btn(
     btn
 }
 
+priv fn populate_drawer_slots(
+    mut ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    st: ViewState,
+    mut dyn: IdeBindings,
+) {
+    dyn.drawer_actions = Map.new()
+    dyn.drawer_explorer_tree = .None
+    dyn.drawer_explorer_root_row = .None
+    dyn.drawer_outline_list = .None
+
+    if view.slots.lookup("drawer_explorer_slot") is .Some(dslot) {
+        ui.clear_children(dslot)
+        ui.set_hit_testable(dslot, true)
+        ui.set_cursor(dslot, .Default)
+
+        let hdr = ui.add_element(
+            mosaic_layout.Style {
+                direction: .Row,
+                width: .Fill,
+                height: .Px(34.0),
+                shrink: 0.0,
+                padding: mosaic_core.Edges.xy(10.0, 0.0),
+                gap: 4.0,
+                align: .Center,
+                justify: .SpaceBetween,
+            },
+            mosaic_widgets.Visual {
+                strokes: [mosaic_render.Stroke { paint: .Solid(st.col_edge), width: 1.0, offset: -0.5, edge_mask: 8 }],
+            },
+            mosaic_widgets.INTERACTION_NONE,
+        )
+        let title = ui.mount_label(
+            "EXPLORER",
+            mosaic_layout.Style { width: .Auto, height: .Auto },
+            mosaic_widgets.InheritedTextStyle {
+                font_family: .Some("monospace"),
+                font_size: .Some(11.0),
+                font_weight: .Some(600),
+                font_color: .Some(st.fg_dim),
+            },
+        )
+        let btns = ui.container(mosaic_layout.Style {
+            direction: .Row,
+            width: .Auto,
+            height: .Auto,
+            gap: 3.0,
+            align: .Center,
+        })
+        let b_new_file = make_compact_icon_btn(mut ui, ICON_PLUS, 13.0, 24.0, st.fg_ink, st.bg_hover, "New file")
+        let b_new_folder = make_compact_icon_btn(mut ui, ICON_FOLDER, 13.0, 24.0, st.fg_ink, st.bg_hover, "New folder")
+        let b_rename = ui.add_element(
+            mosaic_layout.Style {
+                direction: .Row,
+                width: .Px(24.0),
+                height: .Px(24.0),
+                shrink: 0.0,
+                align: .Center,
+                justify: .Center,
+            },
+            mosaic_widgets.Visual {
+                fill: .Some(.Solid(mosaic_core.COLOR_TRANSPARENT)),
+                hover_fill: .Some(.Solid(st.bg_hover)),
+                radii: mosaic_render.CornerRadii.all(4.0),
+            },
+            mosaic_widgets.INTERACTION_BUTTON,
+        )
+        ui.set_tooltip(b_rename, .Some("Rename"))
+        ui.append_child(
+            b_rename,
+            ui.mount_label(
+                "R",
+                mosaic_layout.Style { width: .Auto, height: .Auto },
+                mosaic_widgets.InheritedTextStyle {
+                    font_family: .Some("monospace"),
+                    font_size: .Some(11.0),
+                    font_weight: .Some(600),
+                    font_color: .Some(st.fg_ink),
+                },
+            ),
+        )
+        let b_dup = make_compact_icon_btn(mut ui, ICON_DUPLICATE, 13.0, 24.0, st.fg_ink, st.bg_hover, "Duplicate")
+        let b_del = make_compact_icon_btn(mut ui, ICON_TRASH, 13.0, 24.0, st.col_danger, st.bg_hover, "Delete")
+        dyn.drawer_actions.insert(b_new_file.index, "new_file")
+        dyn.drawer_actions.insert(b_new_folder.index, "new_folder")
+        dyn.drawer_actions.insert(b_rename.index, "rename_entry")
+        dyn.drawer_actions.insert(b_dup.index, "dup_entry")
+        dyn.drawer_actions.insert(b_del.index, "del_entry")
+        ui.set_children(btns, [b_new_file, b_new_folder, b_rename, b_dup, b_del])
+        ui.set_children(hdr, [title, btns])
+
+        let rrow = ui.add_element(
+            mosaic_layout.Style {
+                direction: .Row,
+                width: .Fill,
+                height: .Px(28.0),
+                shrink: 0.0,
+                padding: mosaic_core.Edges.xy(10.0, 0.0),
+                gap: 7.0,
+                align: .Center,
+            },
+            mosaic_widgets.Visual {
+                fill: .Some(.Solid(mosaic_core.COLOR_TRANSPARENT)),
+                hover_fill: .Some(.Solid(st.bg_hover)),
+            },
+            mosaic_widgets.INTERACTION_BUTTON,
+        )
+        let rf_ic = ui.icon(14.0, mosaic_render.SvgIcon.parse(ICON_FOLDER), st.fg_dim)
+        let rf_lbl = ui.mount_label(
+            "NOCTURNE",
+            mosaic_layout.Style { width: .Auto, height: .Auto },
+            mosaic_widgets.InheritedTextStyle {
+                font_family: .Some("monospace"),
+                font_size: .Some(12.0),
+                font_weight: .Some(600),
+                font_color: .Some(st.fg_dim),
+            },
+        )
+        ui.set_children(rrow, [rf_ic, rf_lbl])
+        dyn.drawer_actions.insert(rrow.index, "select_root")
+        dyn.drawer_explorer_root_row = .Some(rrow)
+
+        let sv = ui.mount_scroll_view(
+            st.col_edge,
+            mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill, gap: 1.0 },
+        )
+        ui.set_key(sv, "drawer_explorer_scroll")
+        dyn.drawer_explorer_tree = .Some(sv)
+
+        ui.set_children(dslot, [hdr, rrow, sv])
+    }
+
+    if view.slots.lookup("drawer_outline_slot") is .Some(oslot) {
+        ui.clear_children(oslot)
+        ui.set_hit_testable(oslot, true)
+        ui.set_cursor(oslot, .Default)
+
+        let hdr = ui.add_element(
+            mosaic_layout.Style {
+                direction: .Row,
+                width: .Fill,
+                height: .Px(34.0),
+                shrink: 0.0,
+                padding: mosaic_core.Edges.xy(10.0, 0.0),
+                align: .Center,
+            },
+            mosaic_widgets.Visual {
+                strokes: [mosaic_render.Stroke { paint: .Solid(st.col_edge), width: 1.0, offset: -0.5, edge_mask: 8 }],
+            },
+            mosaic_widgets.INTERACTION_NONE,
+        )
+        let title = ui.mount_label(
+            "OUTLINE",
+            mosaic_layout.Style { width: .Auto, height: .Auto },
+            mosaic_widgets.InheritedTextStyle {
+                font_family: .Some("monospace"),
+                font_size: .Some(11.0),
+                font_weight: .Some(600),
+                font_color: .Some(st.fg_dim),
+            },
+        )
+        ui.set_children(hdr, [title])
+
+        let sv = ui.mount_scroll_view(
+            st.col_edge,
+            mosaic_layout.Style {
+                direction: .Col,
+                width: .Fill,
+                height: .Fill,
+                padding: mosaic_core.Edges.xy(0.0, 4.0),
+                gap: 1.0,
+            },
+        )
+        ui.set_key(sv, "drawer_outline_scroll")
+        dyn.drawer_outline_list = .Some(sv)
+
+        ui.set_children(oslot, [hdr, sv])
+    }
+}
+
 priv fn refresh_explorer_tree(
     mut ui: mosaic_widgets.UiTree,
     view: ViewBindings,
@@ -223,11 +486,19 @@ priv fn refresh_explorer_tree(
     dyn.save_btns = Map.new()
     dyn.revert_btns = Map.new()
 
+    let root_fill = if project.selected == .Root { st.bg_selected } else { mosaic_core.COLOR_TRANSPARENT }
     if view.slots.lookup("explorer_root_row") is .Some(rrow) {
-        ui.set_fill(rrow, .Some(.Solid(if project.selected == .Root { st.bg_selected } else { mosaic_core.COLOR_TRANSPARENT })))
+        ui.set_fill(rrow, .Some(.Solid(root_fill)))
+    }
+    if dyn.drawer_explorer_root_row is .Some(drrow) {
+        ui.set_fill(drrow, .Some(.Solid(root_fill)))
     }
 
-    let .Some(tree) = view.slots.lookup("explorer_tree") else { return }
+    let tree_opt: Option<mosaic_widgets.ElementId> = match view.slots.lookup("explorer_tree") {
+        .Some(t) => .Some(t),
+        .None => dyn.drawer_explorer_tree,
+    }
+    let .Some(tree) = tree_opt else { return }
     ui.clear_children(tree)
 
     for node in project.explorer_nodes() {
@@ -322,15 +593,60 @@ priv fn refresh_explorer_tree(
     }
 }
 
+priv fn sync_tab_indicator(
+    mut ui: mosaic_widgets.UiTree,
+    dyn: IdeBindings,
+    active_id: Option<u64>,
+    hovered_tab: Option<u64>,
+    tid: u64,
+) {
+    let is_dirty = dyn.tab_dirty.lookup(tid) ?? false
+    let is_hovered = hovered_tab == .Some(tid)
+    let is_active = active_id == .Some(tid)
+    let show_dot = is_dirty && !is_hovered
+    let show_close = is_hovered || (!is_dirty && is_active)
+    if dyn.tab_dots.lookup(tid) is .Some(dot_id) {
+        ui.set_visible(dot_id, show_dot)
+    }
+    if dyn.tab_closes.lookup(tid) is .Some(close_id) {
+        ui.set_visible(close_id, show_close)
+    }
+}
+
+priv fn hit_tab_id(
+    ui: mosaic_widgets.UiTree,
+    project: ProjectModel,
+    dyn: IdeBindings,
+    state: ViewState,
+    pos: mosaic_core.Point,
+) -> Option<u64> {
+    if state.show_discard_modal || state.drawer_mode != 0 {
+        return .None
+    }
+    for tid in project.open_tabs {
+        if dyn.tab_rows.lookup(tid) is .Some(row_id) {
+            if ui.layout_rect(row_id).contains(pos) {
+                return .Some(tid)
+            }
+        }
+    }
+    .None
+}
+
 priv fn refresh_tab_bar(
     mut ui: mosaic_widgets.UiTree,
     view: ViewBindings,
     st: ViewState,
     project: ProjectModel,
+    hovered_tab: Option<u64>,
     mut dyn: IdeBindings,
 ) {
     dyn.tab_btns = Map.new()
     dyn.close_tab_btns = Map.new()
+    dyn.tab_rows = Map.new()
+    dyn.tab_dots = Map.new()
+    dyn.tab_closes = Map.new()
+    dyn.tab_dirty = Map.new()
     let .Some(tbar) = view.slots.lookup("tab_bar") else { return }
     ui.clear_children(tbar)
 
@@ -367,24 +683,40 @@ priv fn refresh_tab_bar(
                 font_color: .Some(if is_act { st.fg_ink } else { st.fg_dim }),
             },
         )
+        let indicator_slot = ui.container(mosaic_layout.Style {
+            direction: .Stack,
+            width: .Px(20.0),
+            height: .Px(20.0),
+            shrink: 0.0,
+        })
+        let dot_wrap = ui.container(mosaic_layout.Style {
+            direction: .Row,
+            width: .Px(20.0),
+            height: .Px(20.0),
+            align: .Center,
+            justify: .Center,
+        })
+        let dot_lbl = ui.mount_label(
+            "●",
+            mosaic_layout.Style { width: .Auto, height: .Auto },
+            mosaic_widgets.InheritedTextStyle {
+                font_size: .Some(10.0),
+                font_color: .Some(st.col_accent),
+            },
+        )
+        ui.set_children(dot_wrap, [dot_lbl])
         let xbtn = make_compact_icon_btn(mut ui, ICON_CLOSE, 11.0, 20.0, st.fg_dim, st.bg_hover, "Close tab")
-        ui.append_child(tab, ic)
-        ui.append_child(tab, tlbl)
-        if is_dirty {
-            let dot = ui.mount_label(
-                "●",
-                mosaic_layout.Style { width: .Auto, height: .Auto },
-                mosaic_widgets.InheritedTextStyle {
-                    font_size: .Some(10.0),
-                    font_color: .Some(st.col_accent),
-                },
-            )
-            ui.append_child(tab, dot)
-        }
-        ui.append_child(tab, xbtn)
+        ui.set_children(indicator_slot, [dot_wrap, xbtn])
+        ui.set_children(tab, [ic, tlbl, indicator_slot])
         ui.append_child(tbar, tab)
+
         dyn.tab_btns.insert(tab.index, tid)
         dyn.close_tab_btns.insert(xbtn.index, tid)
+        dyn.tab_rows.insert(tid, tab)
+        dyn.tab_dots.insert(tid, dot_wrap)
+        dyn.tab_closes.insert(tid, xbtn)
+        dyn.tab_dirty.insert(tid, is_dirty)
+        sync_tab_indicator(mut ui, dyn, project.active_id, hovered_tab, tid)
     }
 }
 
@@ -397,7 +729,11 @@ priv fn refresh_outline(
     mut dyn: IdeBindings,
 ) {
     dyn.outline_btns = Map.new()
-    let .Some(olist) = view.slots.lookup("outline_list") else { return }
+    let olist_opt: Option<mosaic_widgets.ElementId> = match view.slots.lookup("outline_list") {
+        .Some(ol) => .Some(ol),
+        .None => dyn.drawer_outline_list,
+    }
+    let .Some(olist) = olist_opt else { return }
     ui.clear_children(olist)
 
     let .Some(aid) = project.active_id else { return }
@@ -523,6 +859,7 @@ priv fn populate_ide(
     st: ViewState,
     project: ProjectModel,
     active_line: u64,
+    hovered_tab: Option<u64>,
 ) -> IdeBindings {
     let dyn = IdeBindings {
         folder_rows: Map.new(),
@@ -531,11 +868,20 @@ priv fn populate_ide(
         revert_btns: Map.new(),
         tab_btns: Map.new(),
         close_tab_btns: Map.new(),
+        tab_rows: Map.new(),
+        tab_dots: Map.new(),
+        tab_closes: Map.new(),
+        tab_dirty: Map.new(),
         outline_btns: Map.new(),
+        drawer_actions: Map.new(),
+        drawer_explorer_tree: .None,
+        drawer_explorer_root_row: .None,
+        drawer_outline_list: .None,
         code_editor: .None,
     }
+    populate_drawer_slots(mut ui, view, st, mut dyn)
     refresh_explorer_tree(mut ui, view, st, project, mut dyn)
-    refresh_tab_bar(mut ui, view, st, project, mut dyn)
+    refresh_tab_bar(mut ui, view, st, project, hovered_tab, mut dyn)
     mount_editor_body(mut ui, view, st, project, mut dyn)
     refresh_outline(mut ui, view, st, project, active_line, mut dyn)
     dyn
@@ -593,15 +939,19 @@ priv fn run_nocturne() -> u8 needs {
     let dragging_outline = false
     let drag_start_x: f32 = 0.0
     let drag_start_w: f32 = 0.0
+    let hovered_tab: Option<u64> = .None
+    let last_outline_sig = compute_outline_sig(project)
 
     let state = ViewState.new()
     apply_nocturne_mode(mut state, true)
+    let _ = sync_responsive_state(mut state, rt.metrics.logical_width)
     sync_ide_state(mut state, project, pending_discard)
 
     let view = build_view_with_state(mut rt.ui, state)
     attach_chrome_icons(mut rt.ui, view, state, project, explorer_width, outline_width)
-    let dyn = populate_ide(mut rt.ui, view, state, project, active_line)
+    let dyn = populate_ide(mut rt.ui, view, state, project, active_line, hovered_tab)
     if dyn.code_editor is .Some(ed) {
+        rt.ui.set_focused(.Some(ed))
         let (ln, col) = rt.ui.code_editor_line_col(ed)
         active_line = ln
         update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
@@ -620,17 +970,22 @@ priv fn run_nocturne() -> u8 needs {
         loop () {
             let .Some(ev) = ev_opt else { break }
 
-            // Handle panel resize divider drags before regular widget dispatch.
+            // Handle responsive breakpoint transitions & zero-gap panel edge resize drags.
             let handled_resize = false
             match ev {
-                .PointerDown { pos, button } if button == 1 && !state.show_discard_modal => {
-                    if view.slots.lookup("explorer_resize") is .Some(eh) && rt.ui.layout_rect(eh).contains(pos) {
+                .Resized { logical, physical_width: _, physical_height: _, scale: _ } => {
+                    if sync_responsive_state(mut state, logical.width) {
+                        dirty = true
+                    }
+                }
+                .PointerDown { pos, button } if button == 1 => {
+                    if hit_explorer_edge(rt.ui, view, state, pos) {
                         dragging_explorer = true
                         drag_start_x = pos.x
                         drag_start_w = explorer_width
                         rt.set_cursor(.ResizeEW)
                         handled_resize = true
-                    } else if view.slots.lookup("outline_resize") is .Some(oh) && rt.ui.layout_rect(oh).contains(pos) {
+                    } else if hit_outline_edge(rt.ui, view, state, pos) {
                         dragging_outline = true
                         drag_start_x = pos.x
                         drag_start_w = outline_width
@@ -655,6 +1010,19 @@ priv fn run_nocturne() -> u8 needs {
                         rt.set_cursor(.ResizeEW)
                         rt.needs_redraw = true
                         handled_resize = true
+                    } else {
+                        let next_tab = hit_tab_id(rt.ui, project, dyn, state, pos)
+                        if next_tab != hovered_tab {
+                            let prev_tab = hovered_tab
+                            hovered_tab = next_tab
+                            if prev_tab is .Some(pt) {
+                                sync_tab_indicator(mut rt.ui, dyn, project.active_id, hovered_tab, pt)
+                            }
+                            if next_tab is .Some(nt) {
+                                sync_tab_indicator(mut rt.ui, dyn, project.active_id, hovered_tab, nt)
+                            }
+                            rt.needs_redraw = true
+                        }
                     }
                 }
                 .PointerUp { pos: _, button: _ } => {
@@ -682,6 +1050,10 @@ priv fn run_nocturne() -> u8 needs {
                         state.show_discard_modal = false
                         dirty = true
                         consumed_shortcut = true
+                    } else if state.drawer_mode != 0 {
+                        state.drawer_mode = 0
+                        dirty = true
+                        consumed_shortcut = true
                     } else if state.find_open {
                         state.find_open = false
                         want_focus_editor = true
@@ -700,7 +1072,7 @@ priv fn run_nocturne() -> u8 needs {
                 } else if ctrl && (keycode == 115 || keycode == 83) {
                     if project.active_id is .Some(aid) {
                         project.save(aid)
-                        refresh_tab_bar(mut rt.ui, view, state, project, mut dyn)
+                        refresh_tab_bar(mut rt.ui, view, state, project, hovered_tab, mut dyn)
                         refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
                         consumed_shortcut = true
                     }
@@ -716,7 +1088,7 @@ priv fn run_nocturne() -> u8 needs {
                     .Click(cid) => {
                         if dyn.save_btns.lookup(cid.index) is .Some(fid) {
                             project.save(fid)
-                            refresh_tab_bar(mut rt.ui, view, state, project, mut dyn)
+                            refresh_tab_bar(mut rt.ui, view, state, project, hovered_tab, mut dyn)
                             refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
                         } else if dyn.revert_btns.lookup(cid.index) is .Some(fid) {
                             if project.revert(fid) is .Some(rev_text) {
@@ -728,10 +1100,11 @@ priv fn run_nocturne() -> u8 needs {
                                         active_line = ln
                                         update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
                                         update_find_status_inplace(mut rt.ui, view, mut state, .Some(ed))
+                                        last_outline_sig = compute_outline_sig(project)
                                         refresh_outline(mut rt.ui, view, state, project, ln, mut dyn)
                                     }
                                 }
-                                refresh_tab_bar(mut rt.ui, view, state, project, mut dyn)
+                                refresh_tab_bar(mut rt.ui, view, state, project, hovered_tab, mut dyn)
                                 refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
                             }
                         } else if dyn.close_tab_btns.lookup(cid.index) is .Some(tid) {
@@ -762,141 +1135,176 @@ priv fn run_nocturne() -> u8 needs {
                                 update_cursor_status_inplace(mut rt.ui, view, mut state, cl, cc)
                             }
                             refresh_outline(mut rt.ui, view, state, project, ln, mut dyn)
-                        } else if view.handlers.lookup(cid.index) is .Some(act) {
-                            if act == "toggle_theme" {
-                                apply_nocturne_mode(mut state, !state.dark)
-                                dirty = true
-                            } else if act == "win_minimize" {
-                                rt.window.minimize()
-                            } else if act == "win_maximize" {
-                                rt.window.toggle_maximize()
-                            } else if act == "win_close" {
-                                rt.running = false
-                            } else if act == "toggle_explorer" {
-                                state.explorer_open = !state.explorer_open
-                                dirty = true
-                            } else if act == "toggle_outline" {
-                                state.outline_open = !state.outline_open
-                                dirty = true
-                            } else if act == "select_root" {
-                                project.select_root()
-                                refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
-                            } else if act == "new_file" {
-                                let _ = project.create_suggested_file()
-                                active_line = 1
-                                want_focus_editor = true
-                                dirty = true
-                            } else if act == "new_folder" {
-                                let _ = project.create_suggested_folder()
-                                refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
-                            } else if act == "rename_entry" {
-                                if project.rename_selected_suggested() {
+                        } else {
+                            let act_opt: Option<str> = match view.handlers.lookup(cid.index) {
+                                .Some(a) => .Some(a),
+                                .None => dyn.drawer_actions.lookup(cid.index),
+                            }
+                            if act_opt is .Some(act) {
+                                if act == "toggle_theme" {
+                                    apply_nocturne_mode(mut state, !state.dark)
                                     dirty = true
-                                }
-                            } else if act == "dup_entry" {
-                                if project.duplicate_selected() {
-                                    dirty = true
-                                }
-                            } else if act == "del_entry" {
-                                let sel = project.selected
-                                if sel != .Root {
-                                    if project.delete_entry(sel, false) {
-                                        dirty = true
+                                } else if act == "win_minimize" {
+                                    rt.window.minimize()
+                                } else if act == "win_maximize" {
+                                    rt.window.toggle_maximize()
+                                } else if act == "win_close" {
+                                    rt.running = false
+                                } else if act == "toggle_explorer" {
+                                    let w = rt.metrics.logical_width
+                                    if w < PHONE_WIDTH {
+                                        state.drawer_mode = if state.drawer_mode == 1 { 0 } else { 1 }
                                     } else {
-                                        pending_discard = .Some(.DeleteEntry(sel))
+                                        state.explorer_open = !state.explorer_open
+                                        let _ = sync_responsive_state(mut state, w)
+                                    }
+                                    dirty = true
+                                } else if act == "toggle_outline" {
+                                    let w = rt.metrics.logical_width
+                                    if w < OUTLINE_AT {
+                                        state.drawer_mode = if state.drawer_mode == 2 { 0 } else { 2 }
+                                    } else {
+                                        state.outline_open = !state.outline_open
+                                        let _ = sync_responsive_state(mut state, w)
+                                    }
+                                    dirty = true
+                                } else if act == "close_drawer" {
+                                    if state.drawer_mode != 0 {
+                                        state.drawer_mode = 0
                                         dirty = true
                                     }
-                                }
-                            } else if act == "find_next" {
-                                if dyn.code_editor is .Some(ed) {
-                                    let _ = rt.ui.code_editor_find_next(ed, false)
-                                    let (ln, col) = rt.ui.code_editor_line_col(ed)
-                                    active_line = ln
-                                    update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
-                                }
-                            } else if act == "find_prev" {
-                                if dyn.code_editor is .Some(ed) {
-                                    let _ = rt.ui.code_editor_find_next(ed, true)
-                                    let (ln, col) = rt.ui.code_editor_line_col(ed)
-                                    active_line = ln
-                                    update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
-                                }
-                            } else if act == "replace_one" {
-                                if dyn.code_editor is .Some(ed) {
-                                    if rt.ui.code_editor_replace_current(ed, state.replace_text) {
-                                        if project.active_id is .Some(aid) {
-                                            if project.find_file_idx(aid) is .Some(idx) {
-                                                project.files[idx].text = rt.ui.code_editor_text(ed)
-                                            }
+                                } else if act == "select_root" {
+                                    project.select_root()
+                                    refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
+                                } else if act == "new_file" {
+                                    let _ = project.create_suggested_file()
+                                    active_line = 1
+                                    want_focus_editor = true
+                                    dirty = true
+                                } else if act == "new_folder" {
+                                    let _ = project.create_suggested_folder()
+                                    refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
+                                } else if act == "rename_entry" {
+                                    if project.rename_selected_suggested() {
+                                        dirty = true
+                                    }
+                                } else if act == "dup_entry" {
+                                    if project.duplicate_selected() {
+                                        dirty = true
+                                    }
+                                } else if act == "del_entry" {
+                                    let sel = project.selected
+                                    if sel != .Root {
+                                        if project.delete_entry(sel, false) {
+                                            dirty = true
+                                        } else {
+                                            pending_discard = .Some(.DeleteEntry(sel))
+                                            dirty = true
                                         }
+                                    }
+                                } else if act == "find_next" {
+                                    if dyn.code_editor is .Some(ed) {
+                                        let _ = rt.ui.code_editor_find_next(ed, false)
                                         let (ln, col) = rt.ui.code_editor_line_col(ed)
                                         active_line = ln
                                         update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
-                                        update_find_status_inplace(mut rt.ui, view, mut state, .Some(ed))
-                                        refresh_tab_bar(mut rt.ui, view, state, project, mut dyn)
-                                        refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
-                                        refresh_outline(mut rt.ui, view, state, project, ln, mut dyn)
                                     }
-                                }
-                            } else if act == "replace_all" {
-                                if dyn.code_editor is .Some(ed) {
-                                    let count = rt.ui.code_editor_replace_all(ed, state.replace_text)
-                                    if count > 0 {
-                                        if project.active_id is .Some(aid) {
-                                            if project.find_file_idx(aid) is .Some(idx) {
-                                                project.files[idx].text = rt.ui.code_editor_text(ed)
-                                            }
-                                        }
+                                } else if act == "find_prev" {
+                                    if dyn.code_editor is .Some(ed) {
+                                        let _ = rt.ui.code_editor_find_next(ed, true)
                                         let (ln, col) = rt.ui.code_editor_line_col(ed)
                                         active_line = ln
                                         update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
-                                        update_find_status_inplace(mut rt.ui, view, mut state, .Some(ed))
-                                        refresh_tab_bar(mut rt.ui, view, state, project, mut dyn)
-                                        refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
-                                        refresh_outline(mut rt.ui, view, state, project, ln, mut dyn)
                                     }
+                                } else if act == "replace_one" {
+                                    if dyn.code_editor is .Some(ed) {
+                                        if rt.ui.code_editor_replace_current(ed, state.replace_text) {
+                                            if project.active_id is .Some(aid) {
+                                                if project.find_file_idx(aid) is .Some(idx) {
+                                                    project.files[idx].text = rt.ui.code_editor_text(ed)
+                                                }
+                                            }
+                                            let (ln, col) = rt.ui.code_editor_line_col(ed)
+                                            active_line = ln
+                                            update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
+                                            update_find_status_inplace(mut rt.ui, view, mut state, .Some(ed))
+                                            refresh_tab_bar(mut rt.ui, view, state, project, hovered_tab, mut dyn)
+                                            refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
+                                            last_outline_sig = compute_outline_sig(project)
+                                            refresh_outline(mut rt.ui, view, state, project, ln, mut dyn)
+                                        }
+                                    }
+                                } else if act == "replace_all" {
+                                    if dyn.code_editor is .Some(ed) {
+                                        let count = rt.ui.code_editor_replace_all(ed, state.replace_text)
+                                        if count > 0 {
+                                            if project.active_id is .Some(aid) {
+                                                if project.find_file_idx(aid) is .Some(idx) {
+                                                    project.files[idx].text = rt.ui.code_editor_text(ed)
+                                                }
+                                            }
+                                            let (ln, col) = rt.ui.code_editor_line_col(ed)
+                                            active_line = ln
+                                            update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
+                                            update_find_status_inplace(mut rt.ui, view, mut state, .Some(ed))
+                                            refresh_tab_bar(mut rt.ui, view, state, project, hovered_tab, mut dyn)
+                                            refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
+                                            last_outline_sig = compute_outline_sig(project)
+                                            refresh_outline(mut rt.ui, view, state, project, ln, mut dyn)
+                                        }
+                                    }
+                                } else if act == "toggle_case" {
+                                    state.match_case = !state.match_case
+                                    dirty = true
+                                } else if act == "close_find" {
+                                    state.find_open = false
+                                    want_focus_editor = true
+                                    dirty = true
+                                } else if act == "cancel_discard" {
+                                    pending_discard = .None
+                                    state.show_discard_modal = false
+                                    dirty = true
+                                } else if act == "confirm_discard" {
+                                    match pending_discard {
+                                        .Some(.CloseTab(tid)) => {
+                                            let _ = project.close_tab(tid, true)
+                                        }
+                                        .Some(.DeleteEntry(entry)) => {
+                                            let _ = project.delete_entry(entry, true)
+                                        }
+                                        .None => {}
+                                    }
+                                    pending_discard = .None
+                                    state.show_discard_modal = false
+                                    dirty = true
                                 }
-                            } else if act == "toggle_case" {
-                                state.match_case = !state.match_case
-                                dirty = true
-                            } else if act == "close_find" {
-                                state.find_open = false
-                                want_focus_editor = true
-                                dirty = true
-                            } else if act == "cancel_discard" {
-                                pending_discard = .None
-                                state.show_discard_modal = false
-                                dirty = true
-                            } else if act == "confirm_discard" {
-                                match pending_discard {
-                                    .Some(.CloseTab(tid)) => {
-                                        let _ = project.close_tab(tid, true)
-                                    }
-                                    .Some(.DeleteEntry(entry)) => {
-                                        let _ = project.delete_entry(entry, true)
-                                    }
-                                    .None => {}
-                                }
-                                pending_discard = .None
-                                state.show_discard_modal = false
-                                dirty = true
                             }
                         }
                     }
                     .ChangedText { id, text } => {
                         if dyn.code_editor is .Some(ed) && ed == id {
+                            let was_dirty = false
+                            let now_dirty = false
                             if project.active_id is .Some(aid) {
                                 if project.find_file_idx(aid) is .Some(idx) {
+                                    was_dirty = project.files[idx].dirty()
                                     project.files[idx].text = text.clone()
+                                    now_dirty = project.files[idx].dirty()
                                 }
                             }
                             let (ln, col) = rt.ui.code_editor_line_col(ed)
                             active_line = ln
                             update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
                             update_find_status_inplace(mut rt.ui, view, mut state, .Some(ed))
-                            refresh_tab_bar(mut rt.ui, view, state, project, mut dyn)
-                            refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
-                            refresh_outline(mut rt.ui, view, state, project, ln, mut dyn)
+                            if was_dirty != now_dirty {
+                                refresh_tab_bar(mut rt.ui, view, state, project, hovered_tab, mut dyn)
+                                refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
+                            }
+                            let next_sig = compute_outline_sig(project)
+                            if next_sig != last_outline_sig {
+                                last_outline_sig = move next_sig
+                                refresh_outline(mut rt.ui, view, state, project, ln, mut dyn)
+                            }
                         } else if view.handlers.lookup(id.index) is .Some(act) {
                             if act == "set_find" {
                                 state.find_query = text.clone()
@@ -928,6 +1336,12 @@ priv fn run_nocturne() -> u8 needs {
                     _ => {}
                 }
             }
+            // Show horizontal resize cursor when hovering within ±4px of Explorer/Outline edges.
+            if ev is .PointerMove { pos } {
+                if hit_explorer_edge(rt.ui, view, state, pos) || hit_outline_edge(rt.ui, view, state, pos) {
+                    rt.set_cursor(.ResizeEW)
+                }
+            }
             ev_opt = rt.poll_event()
             continue()
         }
@@ -939,11 +1353,13 @@ priv fn run_nocturne() -> u8 needs {
         if dirty {
             dirty = false
             let snap = rt.ui.capture_state(view.root)
+            let _ = sync_responsive_state(mut state, rt.metrics.logical_width)
             sync_ide_state(mut state, project, pending_discard)
             rt.ui.remove_element(view.root)
             view = build_view_with_state(mut rt.ui, state)
             attach_chrome_icons(mut rt.ui, view, state, project, explorer_width, outline_width)
-            dyn = populate_ide(mut rt.ui, view, state, project, active_line)
+            dyn = populate_ide(mut rt.ui, view, state, project, active_line, hovered_tab)
+            last_outline_sig = compute_outline_sig(project)
             rt.ui.restore_state(view.root, snap)
             if dyn.code_editor is .Some(ed) {
                 if state.find_open && !state.find_query.is_empty() {

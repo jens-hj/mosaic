@@ -145,6 +145,11 @@ priv fn populate_library_slots(
         for tid in visible {
             let tr = tracks[tid]
             let active = tid == current
+            let card_strokes: Vec<mosaic_render.Stroke> = if active {
+                [mosaic_render.Stroke.inset(st.col_accent.with_alpha(0.45), 1.0)]
+            } else {
+                []
+            }
             let card = ui.add_element(
                 mosaic_layout.Style {
                     direction: .Col,
@@ -159,6 +164,7 @@ priv fn populate_library_slots(
                     hover_fill: .Some(.Solid(if active { st.col_accent_soft } else { st.col_entry_hover })),
                     press_fill: .Some(.Solid(st.col_entry_press)),
                     radii: mosaic_render.CornerRadii.all(38.0),
+                    strokes: move card_strokes,
                 },
                 mosaic_widgets.INTERACTION_BUTTON,
             )
@@ -203,6 +209,12 @@ priv fn populate_library_slots(
             for tid in visible {
                 let tr = tracks[tid]
                 let active = tid == current
+                let row_active_fill = st.col_accent.with_alpha(0.14)
+                let row_strokes: Vec<mosaic_render.Stroke> = if active {
+                    [mosaic_render.Stroke.inset(st.col_accent.with_alpha(0.45), 1.0)]
+                } else {
+                    []
+                }
                 let row = ui.add_element(
                     mosaic_layout.Style {
                         direction: .Row,
@@ -214,10 +226,11 @@ priv fn populate_library_slots(
                         align: .Center,
                     },
                     mosaic_widgets.Visual {
-                        fill: .Some(.Solid(if active { st.col_accent_soft } else { mosaic_core.COLOR_TRANSPARENT })),
-                        hover_fill: .Some(.Solid(if active { st.col_accent_soft } else { st.col_entry_hover })),
+                        fill: .Some(.Solid(if active { row_active_fill } else { mosaic_core.COLOR_TRANSPARENT })),
+                        hover_fill: .Some(.Solid(if active { row_active_fill } else { st.col_entry_hover })),
                         press_fill: .Some(.Solid(st.col_entry_press)),
                         radii: mosaic_render.CornerRadii.all(27.0),
+                        strokes: move row_strokes,
                     },
                     mosaic_widgets.INTERACTION_BUTTON,
                 )
@@ -255,7 +268,7 @@ priv fn populate_library_slots(
                     mosaic_widgets.InheritedTextStyle {
                         font_family: .Some("monospace"),
                         font_size: .Some(11.0),
-                        font_color: .Some(st.fg_faint),
+                        font_color: .Some(if active { st.fg_dim } else { st.fg_faint }),
                     },
                 )
 
@@ -306,13 +319,20 @@ priv fn populate_queue_slot(
         for tid in queue {
             let tr = tracks[tid]
             let active = tid == current
+            let q_active_fill = st.col_accent.with_alpha(0.14)
+            let q_strokes: Vec<mosaic_render.Stroke> = if active {
+                [mosaic_render.Stroke.inset(st.col_accent.with_alpha(0.45), 1.0)]
+            } else {
+                []
+            }
             let row = ui.add_element(
                 queue_row_style(0.0, 0),
                 mosaic_widgets.Visual {
-                    fill: .Some(.Solid(if active { st.col_accent_soft } else { mosaic_core.COLOR_TRANSPARENT })),
-                    hover_fill: .Some(.Solid(if active { st.col_accent_soft } else { st.col_entry_hover })),
+                    fill: .Some(.Solid(if active { q_active_fill } else { mosaic_core.COLOR_TRANSPARENT })),
+                    hover_fill: .Some(.Solid(if active { q_active_fill } else { st.col_entry_hover })),
                     press_fill: .Some(.Solid(st.col_entry_press)),
                     radii: mosaic_render.CornerRadii.all(32.0),
+                    strokes: move q_strokes,
                 },
                 mosaic_widgets.INTERACTION_BUTTON,
             )
@@ -333,7 +353,7 @@ priv fn populate_queue_slot(
                 mosaic_widgets.InheritedTextStyle {
                     font_size: .Some(12.0),
                     font_weight: .Some(650),
-                    font_color: .Some(if active { st.col_accent } else { st.fg_ink }),
+                    font_color: .Some(st.fg_ink),
                 },
             )
             ui.set_text_options(t_lbl, mosaic_widgets.TextOptions { ellipsis: true })
@@ -476,7 +496,10 @@ priv fn populate_all_slots(
         ui.set_children(sb, [sico])
     }
 
-    // 3. Transport glass bar hit-testing guard + Cover badge + SVG icon buttons + styled sliders
+    // 3. Glass header & transport bar hit-testing guards + Cover badge + SVG icon buttons + styled sliders
+    if view.slots.lookup("library_header") is .Some(lh) {
+        ui.set_hit_testable(lh, true)
+    }
     if view.slots.lookup("transport_bar") is .Some(tb) {
         ui.set_hit_testable(tb, true)
     }
@@ -647,14 +670,36 @@ priv fn run_vesper() -> u8 needs {
                         rt.ui.set_transition(qdrag.row_id, mosaic_widgets.ElementTransition {})
                         rt.ui.set_cursor(qdrag.row_id, .Grabbing)
                         rt.ui.set_visual(qdrag.row_id, mosaic_widgets.Visual {
-                            fill: .Some(.Solid(state.bg_glass)),
                             radii: mosaic_render.CornerRadii.all(32.0),
+                            exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
                             strokes: [mosaic_render.Stroke.inset(state.col_accent, 1.5)],
                             shadows: [mosaic_render.Shadow {
                                 color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.34),
                                 offset: mosaic_core.Vec2.new(0.0, 8.0),
                                 blur: 20.0,
                             }],
+                            backdrop: .Some(mosaic_render.BackdropFilter {
+                                rect: mosaic_core.RECT_ZERO,
+                                radii: mosaic_render.CornerRadii.all(32.0),
+                                exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+                                blur_sigma: 3.0,
+                                refraction: .Some(mosaic_render.Refraction {
+                                    profile: .Dome,
+                                    bezel: 12.0,
+                                    thickness: 36.0,
+                                    index: 1.48,
+                                    dispersion: 0.20,
+                                }),
+                                gloss: 0.32,
+                                lights: [mosaic_render.Light {
+                                    kind: .Directional { angle: 1.5707964, elevation: 0.08 },
+                                    color: mosaic_core.COLOR_WHITE,
+                                    intensity: 0.34,
+                                    wrap: 0.45,
+                                }],
+                                tint: .Some(state.bg_glass),
+                                border: .Some(mosaic_render.Stroke.inset(state.col_accent, 1.5)),
+                            }),
                         })
                     }
                     if qdrag.dragging {

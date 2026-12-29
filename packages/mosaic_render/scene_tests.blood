@@ -88,3 +88,71 @@ test "Paint.resolve_in_rect resolves angle gradients per rect and translates loc
         assert false
     }
 }
+
+test "ClipShape.intersect handles overlapping, nested, disjoint, and merged corner radii" {
+    let outer = ClipShape {
+        rect: mosaic_core.Rect.new(0.0, 0.0, 200.0, 100.0),
+        radii: CornerRadii.new(12.0, 16.0, 8.0, 4.0),
+        exps: CORNER_EXPS_SQUIRCLE,
+    }
+
+    // 1. Strictly nested inside outer -> returns inner unchanged.
+    let nested = ClipShape {
+        rect: mosaic_core.Rect.new(20.0, 10.0, 100.0, 60.0),
+        radii: CornerRadii.all(6.0),
+        exps: CORNER_EXPS_CIRCULAR,
+    }
+    let res_nested = nested.intersect(outer)
+    assert res_nested == .Some(nested)
+
+    // 2. Disjoint -> returns .None.
+    let disjoint = ClipShape {
+        rect: mosaic_core.Rect.new(250.0, 0.0, 80.0, 80.0),
+        radii: CornerRadii.all(4.0),
+    }
+    assert disjoint.intersect(outer) is .None
+
+    // 3. Overlapping -> intersected rect + merged corners.
+    // inner shares outer's TL (0, 0), extends past right/bottom -> BR is outer's corner (200, 100),
+    // TR is inner.top x outer.right -> outer's TR corner, BL is outer.left x inner.bottom -> outer's BL corner!
+    let overlap = ClipShape {
+        rect: mosaic_core.Rect.new(0.0, 0.0, 260.0, 140.0),
+        radii: CornerRadii.new(20.0, 5.0, 5.0, 5.0),
+        exps: CORNER_EXPS_CIRCULAR,
+    }
+    let res_ov = overlap.intersect(outer)
+    assert res_ov is .Some(_)
+    if res_ov is .Some(c) {
+        assert std.f32.abs(c.rect.x - 0.0) < 1e-3
+        assert std.f32.abs(c.rect.y - 0.0) < 1e-3
+        assert std.f32.abs(c.rect.width - 200.0) < 1e-3
+        assert std.f32.abs(c.rect.height - 100.0) < 1e-3
+        // TL shared: inner radius 20 > outer radius 12 -> picks inner (20, circular 2.0).
+        assert std.f32.abs(c.radii.tl - 20.0) < 1e-3
+        assert std.f32.abs(c.exps.tl - 2.0) < 1e-3
+        // TR/BR/BL come from outer -> keep outer's radii and squircle exponent 4.0.
+        assert std.f32.abs(c.radii.tr - 16.0) < 1e-3
+        assert std.f32.abs(c.radii.br - 8.0) < 1e-3
+        assert std.f32.abs(c.radii.bl - 4.0) < 1e-3
+        assert std.f32.abs(c.exps.br - 4.0) < 1e-3
+    }
+
+    // 4. Crossing edges create sharp 0-radius corners where neither clip owns the corner.
+    let cross = ClipShape {
+        rect: mosaic_core.Rect.new(50.0, -20.0, 100.0, 80.0),
+        radii: CornerRadii.all(10.0),
+    }
+    let res_cross = cross.intersect(outer)
+    assert res_cross is .Some(_)
+    if res_cross is .Some(c) {
+        assert std.f32.abs(c.rect.x - 50.0) < 1e-3
+        assert std.f32.abs(c.rect.y - 0.0) < 1e-3
+        assert std.f32.abs(c.rect.width - 100.0) < 1e-3
+        assert std.f32.abs(c.rect.height - 60.0) < 1e-3
+        // TL and TR are crossings of inner L/R with outer T -> sharp 0.0 radius.
+        assert c.radii.tl == 0.0 && c.radii.tr == 0.0
+        // BL and BR belong to inner -> 10.0 radius.
+        assert std.f32.abs(c.radii.bl - 10.0) < 1e-3
+        assert std.f32.abs(c.radii.br - 10.0) < 1e-3
+    }
+}

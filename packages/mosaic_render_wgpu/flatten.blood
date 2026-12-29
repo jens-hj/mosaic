@@ -238,7 +238,7 @@ pub struct FlattenedScene {
     pub backdrops: Vec<BackdropParamsGpu>
     pub dynamic_backdrops: Vec<DynamicBackdropReq>
     pub batches: Vec<DrawBatchGpu>
-    priv clip_stack: Vec<mosaic_render.ClipShape>
+    priv clip_stack: Vec<Option<mosaic_render.ClipShape>>
     priv layer_stack: Vec<u32>
     priv fg_backdrop_stack: Vec<u32>
 }
@@ -446,15 +446,30 @@ priv fn FlattenedScene.push_shape_instance(mut f: FlattenedScene, move inst: Sha
     f.push_shape_instance_with_variant(move inst, 0)
 }
 
-priv fn FlattenedScene.has_inverted_clip(f: FlattenedScene) -> bool {
+priv fn FlattenedScene.is_clipped_out(f: FlattenedScene) -> bool {
     let n = f.clip_stack.len()
-    n > 0 && f.clip_stack[n - 1].inverted
+    n > 0 && f.clip_stack[n - 1] is .None
+}
+
+priv fn FlattenedScene.active_clip(f: FlattenedScene) -> Option<mosaic_render.ClipShape> {
+    let n = f.clip_stack.len()
+    if n == 0 {
+        .None
+    } else {
+        f.clip_stack[n - 1]
+    }
+}
+
+priv fn FlattenedScene.has_inverted_clip(f: FlattenedScene) -> bool {
+    match f.active_clip() {
+        .Some(clip) => clip.inverted,
+        .None => false,
+    }
 }
 
 priv fn FlattenedScene.has_rounded_clip(f: FlattenedScene) -> bool {
-    let n = f.clip_stack.len()
-    if n == 0 { return false }
-    let r = f.clip_stack[n - 1].radii
+    let .Some(clip) = f.active_clip() else { return false }
+    let r = clip.radii
     r.tl > 0.0 || r.tr > 0.0 || r.br > 0.0 || r.bl > 0.0
 }
 
@@ -476,12 +491,10 @@ priv fn FlattenedScene.push_image_draw(mut f: FlattenedScene, move img: ImageDra
 }
 
 priv fn FlattenedScene.stamp_clip(f: FlattenedScene, mut inst: ShapeInstanceGpu, geom_kind: f32) {
-    let n = f.clip_stack.len()
-    if n == 0 {
+    let .Some(clip) = f.active_clip() else {
         inst.clip_rot = [1.0, 0.0, 0.0, geom_kind]
         return
     }
-    let clip = f.clip_stack[n - 1]
     let cc = clip.rect.center()
     let ch = clip.rect.half_size()
     let (s, c) = std.f32.sin_cos(clip.rotation)
@@ -492,12 +505,10 @@ priv fn FlattenedScene.stamp_clip(f: FlattenedScene, mut inst: ShapeInstanceGpu,
 }
 
 priv fn FlattenedScene.stamp_glyph_clip(f: FlattenedScene, mut g: GlyphDrawGpu) {
-    let n = f.clip_stack.len()
-    if n == 0 {
+    let .Some(clip) = f.active_clip() else {
         g.clip_rot = [1.0, 0.0, 0.0, 0.0]
         return
     }
-    let clip = f.clip_stack[n - 1]
     let cc = clip.rect.center()
     let ch = clip.rect.half_size()
     let (s, c) = std.f32.sin_cos(clip.rotation)
@@ -508,19 +519,17 @@ priv fn FlattenedScene.stamp_glyph_clip(f: FlattenedScene, mut g: GlyphDrawGpu) 
 }
 
 priv fn FlattenedScene.stamp_image_clip(f: FlattenedScene, mut img: ImageDrawGpu) {
-    let n = f.clip_stack.len()
-    if n == 0 {
+    let .Some(clip) = f.active_clip() else {
         img.clip_rot = [1.0, 0.0, 0.0, 0.0]
         return
     }
-    let clip = f.clip_stack[n - 1]
     let cc = clip.rect.center()
     let ch = clip.rect.half_size()
     let (s, c) = std.f32.sin_cos(clip.rotation)
     img.clip_bounds = [cc.x, cc.y, ch.x, ch.y]
     img.clip_radii = [clip.radii.tl, clip.radii.tr, clip.radii.br, clip.radii.bl]
     img.clip_exps = [clip.exps.tl, clip.exps.tr, clip.exps.br, clip.exps.bl]
-    img.clip_rot = [c, s, 1.0, 0.0]
+    img.clip_rot = [c, s, if clip.inverted { 2.0 } else { 1.0 }, 0.0]
 }
 
 priv fn pack_light_slots(light: mosaic_render.Light) -> [[f32; 4]; 4] {
@@ -621,10 +630,24 @@ priv fn FlattenedScene.flatten_with_scale(mut f: FlattenedScene, scene: mosaic_r
     for cmd in scene.commands {
         match cmd {
             .PushClip(clip) => {
-                f.clip_stack.push(clip)
+                let n = f.clip_stack.len()
+                if n == 0 {
+                    if clip.rect.is_empty() && !clip.inverted {
+                        f.clip_stack.push(.None)
+                    } else {
+                        f.clip_stack.push(.Some(clip))
+                    }
+                } else {
+                    match f.clip_stack[n - 1] {
+                        .None => f.clip_stack.push(.None),
+                        .Some(outer) => f.clip_stack.push(clip.intersect(outer)),
+                    }
+                }
             }
             .PopClip => {
-                let _ = f.clip_stack.pop() ?? mosaic_render.ClipShape { rect: mosaic_core.RECT_ZERO }
+                if !f.clip_stack.is_empty() {
+                    let _ = f.clip_stack.pop() ?? .None
+                }
             }
             .PushLayer(layer) => {
                 let lidx = f.layers.len().to_u32()
@@ -729,7 +752,7 @@ priv fn FlattenedScene.flatten_with_scale(mut f: FlattenedScene, scene: mosaic_r
 }
 
 priv fn FlattenedScene.flatten_text(mut f: FlattenedScene, run: mosaic_render.TextRun, sc: f32) {
-    if run.glyphs.is_empty() {
+    if f.is_clipped_out() || run.glyphs.is_empty() {
         return
     }
     let ep = f.encode_paint(run.paint)
@@ -758,6 +781,9 @@ priv fn FlattenedScene.flatten_text(mut f: FlattenedScene, run: mosaic_render.Te
 }
 
 priv fn FlattenedScene.flatten_image(mut f: FlattenedScene, img: mosaic_render.ImageDraw) {
+    if f.is_clipped_out() {
+        return
+    }
     let half = img.rect.half_size()
     if half.x <= 0.0 || half.y <= 0.0 {
         return
@@ -775,6 +801,9 @@ priv fn FlattenedScene.flatten_image(mut f: FlattenedScene, img: mosaic_render.I
 }
 
 priv fn FlattenedScene.flatten_shape(mut f: FlattenedScene, sh: mosaic_render.Shape) {
+    if f.is_clipped_out() {
+        return
+    }
     let center = sh.rect.center()
     let half = sh.rect.half_size()
     if half.x <= 0.0 || half.y <= 0.0 {
@@ -926,6 +955,9 @@ priv fn FlattenedScene.flatten_shape(mut f: FlattenedScene, sh: mosaic_render.Sh
 }
 
 priv fn FlattenedScene.flatten_backdrop(mut f: FlattenedScene, bd: mosaic_render.BackdropFilter, foreground: bool) {
+    if !foreground && f.is_clipped_out() {
+        return
+    }
     let center = bd.rect.center()
     let half = bd.rect.half_size()
     if half.x <= 0.0 || half.y <= 0.0 {
@@ -1015,16 +1047,14 @@ priv fn FlattenedScene.flatten_backdrop(mut f: FlattenedScene, bd: mosaic_render
         uniform3: u3,
     }
 
-    let cn = f.clip_stack.len()
-    if cn > 0 {
-        let clip = f.clip_stack[cn - 1]
+    if f.active_clip() is .Some(clip) {
         let cc = clip.rect.center()
         let ch = clip.rect.half_size()
         let (cs, cco) = std.f32.sin_cos(clip.rotation)
         p.clip_bounds = [cc.x, cc.y, ch.x, ch.y]
         p.clip_radii = [clip.radii.tl, clip.radii.tr, clip.radii.br, clip.radii.bl]
         p.clip_exps = [clip.exps.tl, clip.exps.tr, clip.exps.br, clip.exps.bl]
-        p.clip_rotation = [cco, cs, 1.0, 0.0]
+        p.clip_rotation = [cco, cs, if clip.inverted { 2.0 } else { 1.0 }, 0.0]
     }
 
     let dispersion = 0.0

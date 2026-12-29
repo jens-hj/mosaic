@@ -645,33 +645,71 @@ pub fn SvgIcon.paint(
     color: mosaic_core.Color,
     mut scene: mosaic_render.Scene,
 ) {
+    icon.paint_rotated(dst, color, 0.0, mut scene)
+}
+
+/// Paints the parsed `SvgIcon` scaled to fit `dst`, tinted with `color`, and rotated by `rotation` radians around `dst.center()`.
+pub fn SvgIcon.paint_rotated(
+    icon: SvgIcon,
+    dst: mosaic_core.Rect,
+    color: mosaic_core.Color,
+    rotation: f32,
+    mut scene: mosaic_render.Scene,
+) {
     let sx = dst.width / std.f32.max(icon.view_w, 1e-4)
     let sy = dst.height / std.f32.max(icon.view_h, 1e-4)
     let s = std.f32.min(sx, sy)
     let ox = dst.x + (dst.width - icon.view_w * s) * 0.5 - icon.view_x * s
     let oy = dst.y + (dst.height - icon.view_h * s) * 0.5 - icon.view_y * s
     let center = dst.center()
+    let has_rot = std.f32.abs(rotation) > 1e-5
+    let cos_r = if has_rot { std.f32.cos(rotation) } else { 1.0 }
+    let sin_r = if has_rot { std.f32.sin(rotation) } else { 0.0 }
 
     for prim in icon.primitives {
         match prim {
             .Rect { rect, radius, filled, stroked, stroke_width } => {
-                let r = mosaic_core.Rect.new(ox + rect.x * s, oy + rect.y * s, rect.width * s, rect.height * s)
+                let rw = rect.width * s
+                let rh = rect.height * s
+                let rcx = ox + (rect.x + rect.width * 0.5) * s
+                let rcy = oy + (rect.y + rect.height * 0.5) * s
+                let (fcx, fcy) = if has_rot {
+                    let dx = rcx - center.x
+                    let dy = rcy - center.y
+                    (center.x + dx * cos_r - dy * sin_r, center.y + dx * sin_r + dy * cos_r)
+                } else {
+                    (rcx, rcy)
+                }
+                let r = mosaic_core.Rect.new(fcx - rw * 0.5, fcy - rh * 0.5, rw, rh)
                 let strokes: Vec<Stroke> = []
                 if stroked { strokes.push(Stroke.solid(color, stroke_width * s)) }
                 scene.push_shape(Shape {
                     rect: r,
                     radii: CornerRadii.all(radius * s),
+                    rotation,
                     fill: if filled { .Some(.Solid(color)) } else { .None },
                     strokes: move strokes,
                 })
             }
             .Ellipse { rect, filled, stroked, stroke_width } => {
-                let r = mosaic_core.Rect.new(ox + rect.x * s, oy + rect.y * s, rect.width * s, rect.height * s)
+                let rw = rect.width * s
+                let rh = rect.height * s
+                let rcx = ox + (rect.x + rect.width * 0.5) * s
+                let rcy = oy + (rect.y + rect.height * 0.5) * s
+                let (fcx, fcy) = if has_rot {
+                    let dx = rcx - center.x
+                    let dy = rcy - center.y
+                    (center.x + dx * cos_r - dy * sin_r, center.y + dx * sin_r + dy * cos_r)
+                } else {
+                    (rcx, rcy)
+                }
+                let r = mosaic_core.Rect.new(fcx - rw * 0.5, fcy - rh * 0.5, rw, rh)
                 let strokes: Vec<Stroke> = []
                 if stroked { strokes.push(Stroke.solid(color, stroke_width * s)) }
                 scene.push_shape(Shape {
                     rect: r,
                     geometry: .Ellipse {},
+                    rotation,
                     fill: if filled { .Some(.Solid(color)) } else { .None },
                     strokes: move strokes,
                 })
@@ -687,6 +725,7 @@ pub fn SvgIcon.paint(
                 }
                 scene.push_shape(Shape {
                     rect: dst,
+                    rotation,
                     geometry: .Path {
                         points: move local_pts,
                         closed,
