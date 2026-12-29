@@ -1,0 +1,566 @@
+/// Text layout from widths that the page measures.
+///
+/// The browser owns the fonts, so `web/mosaic_text.js` reports one advance per grapheme and the
+/// font's ascent and descent. This file breaks lines and places carets with them, and the text
+/// records carry the finished lines, which the page draws without wrapping again. A run that has
+/// not been measured yet is estimated and reported by `TextMeasures.requests`.
+namespace mosaic_web
+
+/// Font of a run, as the page needs it to measure or draw.
+@derive(Eq)
+pub struct WebFont {
+    pub family: str = "sans-serif"
+    pub size: f32 = 16.0
+    pub weight: u16 = 400
+    pub italic: bool = false
+    pub spacing: f32 = 0.0
+}
+
+/// Text without line breaks that the page has to measure in `font`.
+pub struct MeasureRun {
+    pub text: str
+    pub font: WebFont
+}
+
+@derive(Copy)
+priv struct Grapheme {
+    scalars: u32
+    /// Includes the letter spacing.
+    advance: f32
+}
+
+priv struct Measured {
+    ascent: f32
+    descent: f32
+    graphemes: Vec<Grapheme>
+}
+
+/// Runs kept before the ones that were not used lately are dropped.
+const MEASURE_GENERATION: u64 = 2048
+
+pub struct TextMeasures {
+    priv recent: Map<str, Measured>
+    priv older: Map<str, Measured>
+    priv pending: Map<str, MeasureRun>
+    /// Set by every estimate. Label shaping clears it to learn whether it used one.
+    priv guessed: bool = false
+    /// Whether a label was shaped with an estimate since the last answer.
+    priv estimated: bool = false
+    /// Changes when every label has to be shaped again.
+    priv epoch: u32 = 1
+}
+
+pub fn TextMeasures.new() -> TextMeasures {
+    TextMeasures { recent: Map.new(), older: Map.new(), pending: Map.new() }
+}
+
+/// Drops every measurement, for when a font finished loading.
+pub fn TextMeasures.reset(mut m: TextMeasures) {
+    m.recent.clear()
+    m.older.clear()
+    m.pending.clear()
+    m.epoch += 1
+}
+
+/// Runs that layout estimated because the page has not measured them.
+pub fn TextMeasures.requests(m: TextMeasures) -> [MeasureRun] {
+    m.pending.values_view()
+}
+
+priv fn estimate(text: str, font: WebFont) -> Measured {
+    let graphemes: Vec<Grapheme> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        let scalars: u32 = 0
+        for _ in text[at..next].chars() { scalars += 1 }
+        graphemes.push(Grapheme { scalars, advance: std.f32.max(font.size * 0.6 + font.spacing, 1.0) })
+        at = next
+    }
+    Measured { ascent: font.size * 0.93, descent: font.size * 0.24, graphemes: move graphemes }
+}
+
+priv fn TextMeasures.keep(mut m: TextMeasures, move key: str, move run: Measured) {
+    if m.recent.len() >= MEASURE_GENERATION {
+        m.older = std.mem.replace(mut m.recent, Map.new())
+    }
+    m.recent.insert(move key, move run)
+}
+
+priv fn TextMeasures.run(mut m: TextMeasures, text: str, font: WebFont) -> Measured {
+    let key = "${font.size}|${font.weight}|${font.italic}|${font.spacing}|${font.family}\n$text"
+    if m.recent.lookup(key) is .Some(hit) { return hit }
+    if m.older.lookup(key) is .Some(hit) {
+        m.keep(move key, hit.clone())
+        return hit
+    }
+    m.pending.insert(move key, MeasureRun { text: text.clone(), font: font.clone() })
+    m.guessed = true
+    estimate(text, font)
+}
+
+priv fn limbs(low: f32, high: f32) -> Option<u64> {
+    if !(low >= 0.0 && low < 65536.0 && high >= 0.0 && high < 65536.0) { return .None }
+    .Some(low.to_u64() + (high.to_u64() << 16))
+}
+
+/// Takes the page's answer to every run of `requests`, in order: ascent, descent, the grapheme
+/// count as two 16-bit limbs (low first), then scalars and advance of each grapheme. An answer
+/// that does not fit the runs changes nothing and returns `false`.
+pub fn TextMeasures.supply(mut m: TextMeasures, values: [f32]) -> bool {
+    let answers: Vec<Measured> = []
+    let at: u64 = 0
+    for run in m.pending.values_view() {
+        if values.len() - at < 4 { return false }
+        let ascent = values[at]
+        let descent = values[at + 1]
+        let .Some(count) = limbs(values[at + 2], values[at + 3]) else { return false }
+        at += 4
+        if !std.f32.is_finite(ascent) || !std.f32.is_finite(descent) || count > (values.len() - at) / 2 { return false }
+        let left: u64 = 0
+        for _ in run.text.chars() { left += 1 }
+        let graphemes: Vec<Grapheme> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let scalars = values[at]
+            let advance = values[at + 1]
+            at += 2
+            if !(scalars >= 1.0 && scalars <= left.to_f32()) || !std.f32.is_finite(advance) { return false }
+            left -= std.num.min(scalars.to_u64(), left)
+            graphemes.push(Grapheme { scalars: scalars.to_u32(), advance: std.f32.max(advance, 0.0) })
+        }
+        if left != 0 { return false }
+        answers.push(Measured { ascent, descent, graphemes: move graphemes })
+    }
+    if at != values.len() { return false }
+    let keys = m.pending.keys()
+    m.pending.clear()
+    let i: u64 = 0
+    for answer in move answers {
+        m.keep(keys[i].clone(), move answer)
+        i += 1
+    }
+    if m.estimated {
+        m.estimated = false
+        m.epoch += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Line breaking
+// ---------------------------------------------------------------------------
+
+/// Styled part of a paragraph.
+priv struct TextPart {
+    text: str
+    font: WebFont
+    /// Height of its line box, already snapped to physical pixels.
+    step: f32
+    pad_x: f32 = 0.0
+    pad_y: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Cluster {
+    /// First scalar and byte in the joined text.
+    first: u64
+    byte: u64
+    scalars: u64
+    bytes: u64
+    part: u64
+    advance: f32
+    space: bool
+    hard: bool
+    /// Whether a line may end after this cluster.
+    breaks: bool
+    // Placement.
+    x: f32 = 0.0
+    right: f32 = 0.0
+    line: u64 = 0
+}
+
+@derive(Copy)
+priv struct TextLine {
+    y: f32
+    height: f32
+    width: f32
+    /// Clusters that end up on the line, and those of them that are drawn.
+    start: u64
+    end: u64
+    after: u64
+}
+
+/// Contiguous text of one part on one line.
+priv struct Fragment {
+    text: str
+    part: u64
+    x: f32
+    width: f32
+    /// Top of the part's own line box.
+    y: f32
+    /// Distance from `y` to the baseline.
+    ascent: f32
+}
+
+priv struct TextLayout {
+    size: mosaic_core.Size
+    lines: Vec<TextLine>
+    fragments: Vec<Fragment>
+    clusters: Vec<Cluster>
+    /// Caret after the last scalar.
+    end_x: f32
+    scalars: u64
+}
+
+@derive(Copy)
+priv struct LayoutLimits {
+    width: f32 = 0.0
+    align: u8 = 0
+    max_lines: u32 = 0
+    ellipsis: bool = false
+    /// Device pixels per logical pixel.
+    scale: f32 = 1.0
+}
+
+/// Sums of measured advances differ from the width they were laid out in by rounding only.
+const WIDTH_SLACK: f32 = 0.01
+
+priv fn is_hard_break(c: u32) -> bool {
+    (c >= 10 && c <= 13) || c == 0x85 || c == 0x2028 || c == 0x2029
+}
+
+priv fn is_space(c: u32) -> bool {
+    c == ' ' || c == '\t' || (c >= 0x2000 && c <= 0x200a && c != 0x2007) || c == 0x3000
+}
+
+// Scripts that wrap between any two characters.
+priv fn is_ideographic(c: u32) -> bool {
+    (c >= 0x2e80 && c <= 0x9fff) || (c >= 0xa000 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7af)
+        || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff01 && c <= 0xff60) || (c >= 0x1f300 && c <= 0x1faff)
+        || (c >= 0x20000 && c <= 0x3fffd)
+}
+
+const NO_LINE_START: str = ")]},.!?:;%»”’、。，．：；？！）］｝〉》」』】〕〗ー々ゝゞぁぃぅぇぉっゃゅょァィゥェォッャュョ・…"
+const NO_LINE_END: str = "([{«“‘（［｛〈《「『【〔〖"
+
+priv fn in_set(set: str, c: u32) -> bool {
+    for x in set.chars() {
+        if x == c { return true }
+    }
+    false
+}
+
+priv fn may_break(last: u32, next: u32) -> bool {
+    if is_space(next) || next == 0x200b { return false }
+    if is_space(last) || last == 0x200b { return true }
+    if in_set(NO_LINE_START, next) || in_set(NO_LINE_END, last) { return false }
+    if last == '-' || last == '/' { return !(next >= '0' && next <= '9') }
+    if last == 0x2010 || last == 0x2013 || last == 0x2014 { return true }
+    is_ideographic(last) || is_ideographic(next)
+}
+
+/// First and last scalar of `text`, or zeros when it is empty.
+priv fn ends(text: str) -> (u32, u32) {
+    let first: u32 = 0
+    let last: u32 = 0
+    let empty = true
+    for c in text.chars() {
+        let scalar: u32 = c
+        last = scalar
+        if empty { first = last }
+        empty = false
+    }
+    (first, last)
+}
+
+/// Clusters of `parts` with their advances, and the ascent of each part.
+priv fn clusters_of(
+    mut m: TextMeasures, parts: Vec<TextPart>, scale: f32,
+) -> (Vec<Cluster>, Vec<f32>) {
+    let out: Vec<Cluster> = []
+    let ascents: Vec<f32> = []
+    let first: u64 = 0
+    let offset: u64 = 0
+    // Last scalar of the cluster before, for breaks across parts.
+    let before: u32 = 0
+    for p in 0..parts.len() {
+        let part = parts[p]
+        let ascent = part.font.size * 0.93
+        let descent = part.font.size * 0.24
+        let at: u64 = 0
+        while at < part.text.len() {
+            let end = at
+            let stop: u32 = 0
+            while end < part.text.len() {
+                let d = std.text.decode_char(part.text, end)
+                let scalar: u32 = d.c
+                if is_hard_break(scalar) {
+                    stop = scalar
+                    break
+                }
+                end += d.len
+            }
+            if end > at {
+                let line = part.text[at..end].clone()
+                let run = m.run(line, part.font)
+                ascent = run.ascent
+                descent = run.descent
+                for g in run.graphemes {
+                    let next = at
+                    for _ in 0..g.scalars { next += std.text.decode_char(part.text, next).len }
+                    let (head, tail) = ends(part.text[at..next])
+                    let n = out.len()
+                    if n > 0 && !out[n - 1].hard { out[n - 1].breaks = may_break(before, head) }
+                    out.push(Cluster {
+                        first, byte: offset + at, scalars: g.scalars.to_u64(), bytes: next - at, part: p,
+                        // A tab is four spaces, and the page measures it as one.
+                        advance: if head == '\t' { g.advance * 4.0 } else { g.advance },
+                        space: is_space(head), hard: false, breaks: false,
+                    })
+                    first += g.scalars.to_u64()
+                    before = tail
+                    at = next
+                }
+            }
+            if stop == 0 { break }
+            let next = at + std.text.decode_char(part.text, at).len
+            let scalars: u64 = 1
+            if stop == '\r' && next < part.text.len() && part.text.byte(next) == '\n' {
+                next += 1
+                scalars = 2
+            }
+            out.push(Cluster {
+                first, byte: offset + at, scalars, bytes: next - at, part: p,
+                advance: 0.0, space: false, hard: true, breaks: true,
+            })
+            first += scalars
+            at = next
+        }
+        // The font's own box is centred in the line box, like native text.
+        let baseline = (part.step + ascent - descent) * 0.5
+        ascents.push(std.f32.round(baseline * scale) / scale)
+        offset += part.text.len()
+    }
+    (move out, move ascents)
+}
+
+priv fn step_width(c: Vec<Cluster>, parts: Vec<TextPart>, start: u64, i: u64) -> f32 {
+    // Letter spacing separates graphemes, so the one that starts a part has none before it.
+    let spacing = parts[c[i].part].font.spacing
+    let bare = c[i].advance - spacing
+    if i == start || c[i].part != c[i - 1].part { bare + 2.0 * parts[c[i].part].pad_x } else { c[i].advance }
+}
+
+/// Where the line that starts at `start` stops: its drawn end, and the start of the next line.
+priv fn fit_line(c: Vec<Cluster>, parts: Vec<TextPart>, start: u64, stop: u64, limit: f32) -> (u64, u64) {
+    let width: f32 = 0.0
+    let end = start
+    let legal = start
+    while end < stop {
+        let chip = end > start && c[end].part != c[end - 1].part && parts[c[end].part].pad_x > 0.0
+        if chip && limit > 0.0 {
+            // Keep a padded chip together when it fits on a line of its own.
+            let own: f32 = 0.0
+            for j in end..stop {
+                if c[j].part != c[end].part || own > limit { break }
+                own += step_width(c, parts, end, j)
+            }
+            if own <= limit && width + own > limit { break }
+        }
+        let next = width + step_width(c, parts, start, end)
+        if limit > 0.0 && next > limit + WIDTH_SLACK && end != start {
+            if !c[end].space && legal != start { end = legal }
+            break
+        }
+        width = next
+        end += 1
+        if c[end - 1].breaks || (end < stop && c[end].part != c[end - 1].part && parts[c[end].part].pad_x > 0.0) {
+            legal = end
+        }
+    }
+    let after = end
+    if end < stop {
+        while after < stop && c[after].space { after += 1 }
+        while end > start && c[end - 1].space { end -= 1 }
+    }
+    (end, after)
+}
+
+priv const ELLIPSIS: str = "…"
+
+/// Breaks `parts` into lines and places every grapheme.
+priv fn layout_text(mut m: TextMeasures, parts: Vec<TextPart>, limits: LayoutLimits) -> TextLayout {
+    let (c, ascents) = clusters_of(mut m, parts, limits.scale)
+    let joined = ""
+    for p in parts { joined.push(p.text) }
+    let total: u64 = 0
+    for one in c { total = one.first + one.scalars }
+    let out = TextLayout {
+        size: mosaic_core.SIZE_ZERO, lines: [], fragments: [], clusters: [], end_x: 0.0, scalars: total,
+    }
+    if parts.is_empty() { return out }
+    let pos: u64 = 0
+    let y: f32 = 0.0
+    while true {
+        let stop = pos
+        while stop < c.len() && !c[stop].hard { stop += 1 }
+        let (end, after) = fit_line(c, parts, pos, stop, limits.width)
+        let row = out.lines.len()
+        let last = limits.max_lines > 0 && row + 1 == limits.max_lines.to_u64()
+        let cut = last && limits.ellipsis && (after < c.len()
+            || (pos < stop && limits.width > 0.0 && step_width(c, parts, pos, pos) > limits.width + WIDTH_SLACK))
+        let dots: f32 = 0.0
+        if cut {
+            for g in m.run(ELLIPSIS, parts[c[pos].part].font).graphemes { dots += g.advance }
+            if limits.width > 0.0 {
+                let width = dots
+                let fit = pos
+                while fit < end {
+                    width += step_width(c, parts, pos, fit)
+                    if width > limits.width + WIDTH_SLACK { break }
+                    fit += 1
+                }
+                end = fit
+            }
+        }
+
+        // The line box covers every part on the line, or that of an empty line's own part.
+        let above: f32 = 0.0
+        let below: f32 = 0.0
+        let width = dots
+        let own = if pos < c.len() { c[pos].part } else { parts.len() - 1 }
+        for i in pos..std.num.max(end, pos + 1) {
+            let part = if i < end { c[i].part } else { own }
+            above = std.f32.max(above, ascents[part] + parts[part].pad_y)
+            below = std.f32.max(below, parts[part].step - ascents[part] + parts[part].pad_y)
+            if i < end { width += step_width(c, parts, pos, i) }
+        }
+        let spare = std.f32.max(limits.width - width, 0.0)
+        let x: f32 = match limits.align {
+            1 => spare * 0.5,
+            2 => spare,
+            _ => 0.0,
+        }
+        let i = pos
+        while i < end {
+            let part = c[i].part
+            let from = i
+            x += parts[part].pad_x
+            let left = x
+            while i < end && c[i].part == part {
+                let bare = c[i].advance - parts[part].font.spacing
+                c[i].x = x
+                x += bare
+                c[i].right = x
+                c[i].line = row
+                i += 1
+                if i < end && c[i].part == part { x += parts[part].font.spacing }
+            }
+            let piece = joined[c[from].byte..c[i - 1].byte + c[i - 1].bytes].clone()
+            let text = piece.replace("\t", "    ")
+            if cut && i == end {
+                text.push(ELLIPSIS)
+                x += dots
+            }
+            out.fragments.push(Fragment {
+                text: move text, part, x: left, width: x - left, y: y + above - ascents[part], ascent: ascents[part],
+            })
+            x += parts[part].pad_x
+        }
+        if cut && end == pos {
+            out.fragments.push(Fragment {
+                text: ELLIPSIS, part: own, x, width: dots, y: y + above - ascents[own], ascent: ascents[own],
+            })
+        }
+        // Hidden spaces and the line break sit at the end of the text before them.
+        let edge = if end > pos { c[end - 1].right } else { x }
+        let next = if after == stop && stop < c.len() { stop + 1 } else { after }
+        let hidden = if last { c.len() } else { next }
+        for k in end..hidden {
+            c[k].x = edge
+            c[k].right = edge
+            c[k].line = row
+        }
+        out.lines.push(TextLine { y, height: above + below, width, start: pos, end, after: hidden })
+        out.size.width = std.f32.max(out.size.width, width)
+        out.end_x = edge
+        y += above + below
+        if last || (after == stop && stop == c.len()) { break }
+        pos = next
+    }
+    out.size.height = y
+    if limits.width <= 0.0 && limits.align != 0 { align_unbounded(mut out, mut c, limits.align) }
+    out.clusters = move c
+    out
+}
+
+/// Aligns a paragraph without a width of its own to its widest line.
+priv fn align_unbounded(mut out: TextLayout, mut c: Vec<Cluster>, align: u8) {
+    let shifts: Vec<f32> = []
+    for line in out.lines {
+        shifts.push((out.size.width - line.width) * (if align == 1 { 0.5 } else { 1.0 }))
+    }
+    let row: u64 = 0
+    for i in 0..out.fragments.len() {
+        while row + 1 < out.lines.len() && out.fragments[i].y + out.fragments[i].ascent >= out.lines[row + 1].y { row += 1 }
+        out.fragments[i].x += shifts[row]
+    }
+    for i in 0..c.len() {
+        c[i].x += shifts[c[i].line]
+        c[i].right += shifts[c[i].line]
+    }
+    out.end_x += shifts[shifts.len() - 1]
+}
+
+/// Caret before scalar `index`. Inside a grapheme it is at the grapheme's end.
+priv fn text_caret(l: TextLayout, index: u64) -> mosaic_core.Rect {
+    let x = l.end_x
+    let row = std.num.max(l.lines.len(), 1) - 1
+    if index < l.scalars {
+        for c in l.clusters {
+            if index >= c.first + c.scalars { continue }
+            x = if index <= c.first { c.x } else { c.right }
+            row = c.line
+            break
+        }
+    }
+    if row >= l.lines.len() { return mosaic_core.Rect.new(0.0, 0.0, 1.5, 0.0) }
+    mosaic_core.Rect.new(x, l.lines[row].y, 1.5, l.lines[row].height)
+}
+
+/// One rectangle per line of the scalars `start..end`. A selected line break shows as a stub.
+priv fn text_selection(l: TextLayout, start: u64, end: u64, stub: f32) -> Vec<mosaic_core.Rect> {
+    let out: Vec<mosaic_core.Rect> = []
+    let row: Option<u64> = .None
+    for c in l.clusters {
+        if c.first + c.scalars <= start || c.first >= end { continue }
+        let line = l.lines[c.line]
+        let right = if c.hard { c.right + stub } else { c.right }
+        if row == .Some(c.line) {
+            let n = out.len() - 1
+            out[n].width = std.f32.max(out[n].width, right - out[n].x)
+        } else {
+            row = .Some(c.line)
+            out.push(mosaic_core.Rect.new(c.x, line.y, right - c.x, line.height))
+        }
+    }
+    out
+}
+
+/// Scalar indices for a press at `x`, `y`: the nearest caret, and the grapheme under the point.
+priv fn text_press(l: TextLayout, x: f32, y: f32) -> mosaic_widgets.TextPressPoint {
+    let at = mosaic_widgets.TextPressPoint { caret: 0, cell: 0 }
+    if l.lines.is_empty() || l.clusters.is_empty() { return at }
+    let row: u64 = 0
+    while row + 1 < l.lines.len() && y >= l.lines[row].y + l.lines[row].height { row += 1 }
+    let line = l.lines[row]
+    let head = if line.start < l.clusters.len() { l.clusters[line.start].first } else { l.scalars }
+    at.caret = head
+    at.cell = head
+    for i in line.start..line.end {
+        let c = l.clusters[i]
+        if x >= c.x { at.cell = c.first }
+        if x >= (c.x + c.right) * 0.5 { at.caret = c.first + c.scalars }
+    }
+    at
+}

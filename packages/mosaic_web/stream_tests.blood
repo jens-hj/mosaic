@@ -1,11 +1,15 @@
 namespace mosaic_web
 
+priv fn size_at(words: Vec<f32>, at: u64) -> u64 {
+    limbs(words[at], words[at + 1]) ?? 0
+}
+
 priv fn opcodes(stream: WebCommandStream) -> Vec<f32> {
     let ops: Vec<f32> = []
     let i: u64 = 0
     while i < stream.words.len() {
-        let n = stream.words[i + 1].to_u64()
-        if n < 2 || n > stream.words.len() - i { return [] }
+        let n = size_at(stream.words, i + 1)
+        if n < HEADER_WORDS || n > stream.words.len() - i { return [] }
         ops.push(stream.words[i])
         i += n
     }
@@ -34,12 +38,12 @@ test "web shape preserves asymmetric corners, gradient stops, stroke offset and 
     let stream = WebSceneEncoder.new().encode(scene)
     assert opcodes(stream) == [OP_SHAPE]
     let w = stream.words
-    assert w[6] == 1.0 && w[9] == 4.0 && w[10] == 4.0 && w[14] == 0.25
-    assert w[16] == 2.0 && w[17] == 9.0 && w[20] == 55.0
-    assert w[21] == 2.0 && w[22] == 2.0 && w[23] == 3.0
-    assert w[29] == 0.4 && w[30] == 1.0
-    assert w[39] == 1.0 && w[40] == 2.0 && w[41] == -1.0
-    assert w[48] == 1.0 && w[49] == -3.0 && w[50] == 8.0 && w[51] == 4.0
+    assert w[7] == 1.0 && w[10] == 4.0 && w[11] == 4.0 && w[15] == 0.25
+    assert w[17] == 2.0 && w[18] == 9.0 && w[21] == 55.0
+    assert w[22] == 2.0 && w[23] == 2.0 && size_at(w, 24) == 3
+    assert w[31] == 0.4 && w[32] == 1.0
+    assert size_at(w, 41) == 1 && w[43] == 2.0 && w[44] == -1.0
+    assert size_at(w, 51) == 1 && w[53] == -3.0 && w[54] == 8.0 && w[55] == 4.0
 }
 
 test "web scene nests clips, layers, background and foreground glass in painter order" {
@@ -61,27 +65,84 @@ test "web scene nests clips, layers, background and foreground glass in painter 
     assert opcodes(stream) == [OP_CLEAR, OP_PUSH_CLIP, OP_PUSH_LAYER, OP_BACKDROP,
         OP_PUSH_FOREGROUND, OP_POP_FOREGROUND, OP_POP_LAYER, OP_POP_CLIP]
     let w = stream.words
-    assert w[20] == 0.5 && w[21] == 1.0
-    assert w[24] == 0.25 && w[25] == 1.0 && w[26] == 10.0
-    assert w[45] == 6.5 && w[46] == 12.0 && w[47] == 20.0 && w[48] == 1.5 && w[49] == 0.5
-    assert w[51] == 0.75 && w[55] == 1.0 && w[60] == 1.0
+    let clip = size_at(w, 1)
+    assert w[clip + 15] == 0.5 && w[clip + 16] == 1.0
+    let layer = clip + size_at(w, clip + 1)
+    assert w[layer + 3] == 0.25 && w[layer + 4] == 1.0 && w[layer + 5] == 10.0 && size_at(w, layer + 9) == 0
+    let glass = layer + size_at(w, layer + 1)
+    assert w[glass + 16] == 0.0 && w[glass + 17] == 6.5
+    assert [w[glass + 21], w[glass + 22], w[glass + 23], w[glass + 24]] == [12.0, 20.0, 1.5, 0.5]
+    assert w[glass + 33] == 0.75 && size_at(w, glass + 34) == 0
 }
 
-test "web text spans use UTF-8 byte offsets and preserve per-run font metadata" {
+test "web glass carries its source, optics, lights, and transform" {
+    let scene = mosaic_render.Scene.overlay()
+    scene.push_backdrop(mosaic_render.BackdropFilter {
+        rect: mosaic_core.Rect.new(0.0, 0.0, 40.0, 20.0), sample: .Behind, blur_sigma: 3.0,
+        scale: 1.25, translate: mosaic_core.Vec2.new(7.0, -2.0),
+        refraction: .Some(mosaic_render.Refraction { profile: .CoveLens, bezel: 9.0 }),
+        displacement: .Some(mosaic_render.Displacement { kind: .Outward, amplitude: 5.0, width: 6.0, power: 2.0 }),
+        optical_kernel: .TangentAberration(1.5), gloss: 0.25,
+        lights: [
+            mosaic_render.Light { kind: .Point { pos: mosaic_core.Point.new(1.0, 2.0), height: 30.0 }, intensity: 0.5, reach: 80.0 },
+            mosaic_render.Light { kind: .Directional { angle: 0.0, elevation: 0.0 } },
+        ],
+    })
+    let w = WebSceneEncoder.new().encode(scene).words
+    assert w[16] == 1.0 && w[17] == 3.0 && [w[18], w[19], w[20]] == [1.25, 7.0, -2.0]
+    assert w[21] == 9.0 && w[25] == 6.0
+    assert [w[26], w[27], w[28], w[29]] == [5.0, 6.0, 2.0, 2.0]
+    assert w[30] == 1.0 && w[31] == 1.5 && w[32] == 0.0 && w[33] == 0.25
+    assert size_at(w, 34) == 2
+    assert [w[36], w[37], w[38], w[39], w[43]] == [1.0, 2.0, 30.0, 0.0, 80.0]
+    assert w[44] == 0.5 && w[47] == -1.0
+    assert w[55] == 1.0 && w[56] == -1.0
+}
+
+test "web paths keep every contour, its own closing, and the fill rule in one record" {
+    let square: Vec<mosaic_core.Point> = [mosaic_core.Point.new(-1.0, -1.0), mosaic_core.Point.new(1.0, -1.0), mosaic_core.Point.new(1.0, 1.0)]
+    let points = square.clone()
+    points.append_copy(square)
+    let scene = mosaic_render.Scene.overlay()
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(0.0, 0.0, 10.0, 10.0),
+        geometry: .Path { points: move points, closed: true, contours: [3], fill_rule: .EvenOdd, contour_closed: [true, false] },
+        fill: .Some(.Stack { layers: [mosaic_render.PaintStackLayer { paint: .Solid(mosaic_core.COLOR_WHITE), opacity: 0.25 }] }),
+    })
+    let stream = WebSceneEncoder.new().encode(scene)
+    assert opcodes(stream) == [OP_SHAPE]
+    let w = stream.words
+    assert w[16] == 2.0 && w[20] == 1.0 && size_at(w, 21) == 2
+    assert w[23] == 1.0 && size_at(w, 24) == 3
+    assert w[32] == 0.0 && size_at(w, 33) == 3
+    // Stack of one layer: kind, count, blend, opacity.
+    assert w[41] == 8.0 && size_at(w, 42) == 1 && w[44] == 0.0 && w[45] == 0.25
+}
+
+test "web text spans use UTF-8 byte offsets and carry finished lines" {
     let e = WebSceneEncoder.new()
     let scene = mosaic_render.Scene.overlay()
-    let style = mosaic_widgets.ResolvedTextStyle { font_family: "mono", font_size: 17.0, font_weight: 550 }
-    scene.push_text(e.text_run(1, mosaic_core.Point.new(2.0, 4.0), WebText { text: "é🍒", style: style.clone() }))
-    scene.push_text(e.text_run(2, mosaic_core.POINT_ZERO, WebText { text: "日本", style: move style }))
+    let font = WebFont { family: "mono", size: 17.0, weight: 550 }
+    let color = mosaic_core.COLOR_WHITE
+    scene.push_text(e.text_run(1, mosaic_core.Point.new(2.0, 4.0), WebText {
+        font: font.clone(), color, size: mosaic_core.Size.new(50.0, 40.0),
+        lines: [WebLine { text: "é🍒", x: 3.0, baseline: 15.0, width: 20.0 }, WebLine { text: "b", x: 0.0, baseline: 35.0, width: 9.0 }],
+    }))
+    scene.push_text(e.text_run(2, mosaic_core.POINT_ZERO, WebText {
+        font: move font, color, lines: [WebLine { text: "日本", x: 0.0, baseline: 9.0, width: 30.0 }],
+    }))
     let stream = e.encode(scene)
     assert opcodes(stream) == [OP_TEXT, OP_TEXT]
     let text = std.text.from_utf8_slice(stream.text_pool.view_of())?
-    assert text == "é🍒mono日本mono"
+    assert text == "monoé🍒bmono日本"
     let w = stream.words
-    assert w[2] == 2.0 && w[3] == 4.0 && w[4] == 17.0 && w[5] == 550.0
-    assert w[10] == 0.0 && w[11] == 6.0
-    let second = w[1].to_u64()
-    assert w[second + 10] == 10.0 && w[second + 11] == 6.0
+    assert w[3] == 2.0 && w[4] == 4.0 && w[6] == 17.0 && w[7] == 550.0
+    assert size_at(w, 10) == 0 && size_at(w, 12) == 4
+    assert w[14] == 50.0 && w[16] == 1.0 && size_at(w, 21) == 2
+    assert size_at(w, 23) == 4 && size_at(w, 25) == 6 && [w[27], w[28], w[29]] == [3.0, 15.0, 20.0]
+    assert size_at(w, 30) == 10 && size_at(w, 32) == 1
+    let second = size_at(w, 1)
+    assert size_at(w, second + 10) == 11
 }
 
 test "web uploads and image draws retain all 64 key bits and glyph rectangles" {
@@ -96,7 +157,8 @@ test "web uploads and image draws retain all 64 key bits and glyph rectangles" {
     assert opcodes(stream) == [OP_IMAGE_UPLOAD, OP_GLYPH_UPLOAD, OP_IMAGE, OP_TEXT]
     assert stream.pixels == [31, 42, 63, 255, 128]
     let w = stream.words
-    assert w[34] == 12816.0 && w[37] == 65244.0 && w[46] == 0.125
+    let image = size_at(w, 1) + size_at(w, size_at(w, 1) + 1)
+    assert w[image + 3] == 12816.0 && w[image + 6] == 65244.0 && w[image + 15] == 0.125
     assert w[w.len() - 1] == 11.0
 }
 
@@ -125,8 +187,8 @@ test "web app routes input through retained widgets, emits cursor, IME and typed
     let frame = h.tick_and_encode(0.016)
     assert frame.route == "/docs/intro" && h.router.can_back()
     assert h.dpr == 2.0 && h.ui.layout_rect(field).width == 480.0
-    assert frame.ime_caret.x > focus.ime_caret.x && frame.needs_redraw
-    assert frame.stream.words[2] != first.stream.words[2]
+    assert frame.ime_caret.x > focus.ime_caret.x
+    assert frame.stream.words[HEADER_WORDS] != first.stream.words[HEADER_WORDS]
     let pool = std.text.from_utf8_slice(frame.stream.text_pool.view_of())?
     assert pool.contains("Åβ")
     assert h.push_key_down(8, 0)

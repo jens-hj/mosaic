@@ -1,0 +1,266 @@
+namespace mosaic_web
+
+/// Answers every pending run like a page whose font sets `i` in 3 px and everything else in 12 px.
+priv fn measure_all(mut h: WebAppHost) {
+    let values: Vec<f32> = []
+    for run in h.measures.requests() {
+        let count: u64 = 0
+        let widths: Vec<f32> = []
+        let at: u64 = 0
+        while at < run.text.len() {
+            let next = std.text.next_grapheme(run.text, at)
+            let scalars: f32 = 0.0
+            for _ in run.text[at..next].chars() { scalars += 1.0 }
+            widths.push(scalars)
+            widths.push(if run.text.byte(at) == 'i' { 3.0 } else { 12.0 })
+            count += 1
+            at = next
+        }
+        for v in [run.font.size, 0.0, limb_low(count), limb_high(count)] { values.push(v) }
+        values.append_copy(widths)
+    }
+    assert h.measures.supply(values)
+}
+
+/// A frame after the page measured everything that it needs.
+priv fn settled(mut h: WebAppHost) -> WebFrameOutput {
+    let frame = h.tick_and_encode(0.0)
+    let rounds: u64 = 0
+    while frame.unmeasured > 0 && rounds < 3 {
+        measure_all(mut h)
+        frame = h.tick_and_encode(0.0)
+        rounds += 1
+    }
+    assert frame.unmeasured == 0
+    frame
+}
+
+priv fn live_host(src: str) -> WebAppHost {
+    let h = WebAppHost.new(400.0, 300.0)
+    assert h.set_source(src)
+    assert h.problems == ""
+    h
+}
+
+priv fn click(mut h: WebAppHost, x: f32, y: f32) {
+    let _ = h.push_pointer_down(x, y, 1)
+    let _ = h.push_pointer_up(x, y, 1)
+}
+
+priv fn pool(frame: WebFrameOutput) -> str {
+    (try std.text.from_utf8_slice(frame.stream.text_pool.view_of())).ok() ?? ""
+}
+
+test "R-WEB-01 typing into a DSL input changes it, its state, and the view" {
+    let one = live_host("input \"hello\" w: 200px h: 40px")
+    let _ = settled(mut one)
+    click(mut one, 2.0, 2.0)
+    assert one.push_text_input("Z")
+    let frame = settled(mut one)
+    assert frame.wants_text_input
+    assert one.ui.text_input_str(one.root) != "hello" && one.ui.text_input_str(one.root).len() == 6
+
+    let h = live_host("$$state name = \"hello\"\ncol {\n  input label: $$name w: 200px h: 40px\n  text \"Hi $$name\"\n}")
+    let _ = settled(mut h)
+    click(mut h, 2.0, 2.0)
+    for key in ["X", "Y"] {
+        assert h.push_text_input(key)
+        let _ = settled(mut h)
+    }
+    // The caret stays behind each letter although the view was mounted again after both.
+    let typed = h.ui.text_input_str(h.ui.children_of(h.root)[0])
+    assert typed.contains("XY") && typed.len() == 7
+    assert h.ui.text_of(h.ui.children_of(h.root)[1]) == .Some("Hi $typed")
+    assert settled(mut h).wants_text_input
+}
+
+test "R-WEB-01 a slider drag goes on while the view is mounted again" {
+    let h = live_host("$$state level = 2\ncol w: 200px {\n  slider min: 0 max: 10 value: $$level h: 20px @change: tuned(1)\n  text \"Level $$level\"\n}")
+    let _ = settled(mut h)
+    let track = h.ui.layout_rect(h.ui.children_of(h.root)[0])
+    let y = track.center().y
+    let _ = h.push_pointer_down(track.center().x, y, 1)
+    let mid = h.ui.slider_value(h.ui.children_of(h.root)[0])
+    assert mid > 4.0 && mid < 6.0
+    let _ = settled(mut h)
+    // The pointer has left the track, which only a captured drag survives.
+    let _ = h.push_pointer_move(track.x + track.width, y + 90.0)
+    assert h.ui.slider_value(h.ui.children_of(h.root)[0]) == 10.0
+    assert h.ui.text_of(h.ui.children_of(h.root)[1]) == .Some("Level 10.0")
+    assert !h.calls.is_empty() && h.calls[0].handler == "tuned" && h.calls[0].event == "change" && h.calls[0].args == ["1"]
+
+    // Taking the pointer away goes back to the value before the press.
+    assert h.push_pointer_cancel()
+    assert h.ui.slider_value(h.ui.children_of(h.root)[0]) == 2.0
+    assert h.ui.text_of(h.ui.children_of(h.root)[1]) == .Some("Level 2")
+}
+
+test "R-WEB-01 a source with problems leaves the view alone and says where they are" {
+    let h = live_host("text \"kept\"")
+    assert !h.set_source("col {\n  text \"open\"")
+    assert h.problems.contains(":") && h.problems_changed
+    assert !h.set_source("col {\n  txet \"typo\"\n}")
+    assert h.problems.starts_with("2:3: ")
+    assert pool(settled(mut h)).contains("kept")
+    // A view past the loop limit passes validation and fails when it runs.
+    assert h.set_source("col { for i in 0..100001 { text \"cell\" } }")
+    assert h.problems.contains("100000")
+    assert h.set_source("text \"fine\"")
+    assert h.problems == ""
+}
+
+test "R-WEB-01 events of a view that the host does not run wait for its owner" {
+    let ui = mosaic_widgets.UiTree.new()
+    let p = mosaic_core.Theme.dark().palette
+    let field = ui.mount_text_input("", "Write", false, p.base, p.border, p.accent, p.text, p.subtext0,
+        mosaic_layout.Style { height: .Px(48.0) })
+    let h = WebAppHost.from_tree(move ui, field, 320.0, 200.0)
+    let _ = settled(mut h)
+    click(mut h, 20.0, 20.0)
+    let _ = h.push_text_input("a")
+    let _ = settled(mut h)
+    assert h.events.contains(.ChangedText { id: field, text: "a" })
+}
+
+test "R-WEB-02 measured advances size labels, wrap lines, and place carets" {
+    let h = live_host("row {\n  text \"iii\"\n  text \"WWW\"\n}")
+    let _ = settled(mut h)
+    let kids = h.ui.children_of(h.root)
+    assert h.ui.layout_rect(kids[0]).width == 9.0
+    assert h.ui.layout_rect(kids[1]).width == 36.0
+
+    let m = TextMeasures.new()
+    let parts: Vec<TextPart> = [TextPart { text: "ii WWe\u{301}\u{302}\u{303}\u{304}W\ni", font: WebFont { size: 10.0 }, step: 13.0 }]
+    let measured: [f32] = [
+        // Line one: i, i, space, W, W, one letter with four accents, W.
+        9.0, 3.0, 7.0, 0.0, 1.0, 3.0, 1.0, 3.0, 1.0, 5.0, 1.0, 12.0, 1.0, 12.0, 5.0, 14.0, 1.0, 12.0,
+        9.0, 3.0, 1.0, 0.0, 1.0, 3.0,
+    ]
+    let _ = layout_text(mut m, parts, LayoutLimits { width: 40.0 })
+    assert m.requests().len == 2
+    assert !m.supply(measured[0..measured.len - 1])
+    assert m.requests().len == 2 && m.supply(measured)
+    let l = layout_text(mut m, parts, LayoutLimits { width: 40.0 })
+    assert m.requests().len == 0
+    let lines = [f.text.clone() for f in l.fragments]
+    assert lines == ["ii", "WWe\u{301}\u{302}\u{303}\u{304}", "W", "i"]
+    assert l.size.width == 38.0 && l.size.height == 52.0
+    // The space that the line break swallowed keeps its caret at the end of the first line.
+    assert text_caret(l, 2).x == 6.0 && text_caret(l, 3).x == 0.0 && text_caret(l, 3).y == 13.0
+    // No caret inside the accented letter, neither from an index nor from a press.
+    assert text_caret(l, 5).x == 24.0 && text_caret(l, 7).x == 38.0
+    assert text_press(l, 30.0, 20.0).caret == 5 && text_press(l, 32.0, 20.0).caret == 10
+    assert text_press(l, 32.0, 20.0).cell == 5
+    assert text_caret(l, 12).y == 39.0 && text_caret(l, 13).x == 3.0
+    let marked = text_selection(l, 4, 12, 5.0)
+    assert marked.len() == 2 && marked[0].x == 12.0 && marked[0].width == 26.0 && marked[1].width == 17.0
+}
+
+test "R-WEB-02 rich text wraps and draws like plain text" {
+    let ui = mosaic_widgets.UiTree.new()
+    let root = ui.container(mosaic_layout.Style { width: .Px(60.0) })
+    let label = ui.mount_label("", mosaic_layout.Style { width: .Px(60.0) }, mosaic_widgets.InheritedTextStyle {})
+    let spec = mosaic_text.FontSpec.sans(10.0, 400)
+    let color = mosaic_core.COLOR_WHITE
+    ui.set_text_options(label, mosaic_widgets.TextOptions { wrap: true })
+    ui.set_rich_text(label, [
+        mosaic_text.InlineSpan { text: "ii ", spec: spec.clone(), color },
+        mosaic_text.InlineSpan { text: "WWW", spec: spec.clone(), color, underline: true },
+        mosaic_text.InlineSpan { text: " Wi", spec: move spec, color, background: .Some(mosaic_text.SpanBackground { color }) },
+    ])
+    ui.set_children(root, [label])
+    let h = WebAppHost.from_tree(move ui, root, 320.0, 200.0)
+    let frame = settled(mut h)
+    // 11 px of "ii " and 36 px of "WWW" fill the first line of 60 px. The chip has its own.
+    let at = h.ui.rich_run_origins(label)
+    assert at.len() == 3 && at[0].x == 0.0 && at[1].x == 18.0 && at[2].y > at[0].y
+    assert pool(frame).contains("WWW") && opcodes(frame.stream).contains(OP_SHAPE)
+}
+
+test "R-WEB-05 a focused field sleeps until its caret blinks" {
+    let h = live_host("input \"hello\" w: 200px h: 40px")
+    let _ = settled(mut h)
+    click(mut h, 2.0, 2.0)
+    let frame = settled(mut h)
+    for _ in 0..20 { frame = h.tick_and_encode(0.016) }
+    assert frame.wants_text_input && !frame.needs_redraw
+    assert frame.next_wake_ms > 0 && frame.next_wake_ms < 1000
+    // The sleep itself blinks the caret, however long it was.
+    let shapes = [op for op in opcodes(frame.stream) if op == OP_SHAPE].len()
+    let later = h.tick_and_encode(frame.next_wake_ms.to_f32() / 1000.0)
+    assert [op for op in opcodes(later.stream) if op == OP_SHAPE].len() + 1 == shapes
+    h.blur()
+    let _ = h.tick_and_encode(1.0)
+    let idle = h.tick_and_encode(1.0)
+    assert !idle.needs_redraw && idle.next_wake_ms == -1
+}
+
+test "R-WEB-06 copy keeps the selection and cut removes it" {
+    let h = live_host("$$state name = \"hello\"\ncol { input label: $$name w: 200px h: 40px text \"Hi $$name\" }")
+    let _ = settled(mut h)
+    click(mut h, 2.0, 2.0)
+    assert h.push_key_down(97, 2)
+    assert h.selected_text() == "hello"
+    assert h.cut_selection() == "hello"
+    assert h.ui.text_input_str(h.ui.children_of(h.root)[0]) == ""
+    assert h.ui.text_of(h.ui.children_of(h.root)[1]) == .Some("Hi ")
+    assert h.cut_selection() == ""
+}
+
+test "R-WEB-07 browser Back moves the router instead of growing it" {
+    let h = WebAppHost.new(400.0, 300.0)
+    h.push_route("#/a")
+    h.push_route("#/b")
+    assert h.tick_and_encode(0.0).route_index == 2
+    h.sync_route("#/a", .Some(1))
+    assert h.router.history_len() == 3 && h.router.can_forward()
+    let frame = h.tick_and_encode(0.0)
+    assert frame.route == "/a" && frame.route_index == 1
+    h.sync_route("#/typed", .None)
+    assert h.router.history_len() == 3 && !h.router.can_forward()
+}
+
+test "R-WEB-08 a cancelled reorder leaves the order alone" {
+    let ui = mosaic_widgets.UiTree.new()
+    let p = mosaic_core.Theme.dark().palette
+    let root = ui.container(mosaic_layout.Style {})
+    let list = ui.mount_reorder_list([0, 1, 2], ["a", "b", "c"], 40.0, 8.0, p.accent, p.surface0, p.border, p.text,
+        mosaic_layout.Style { height: .Px(136.0) })
+    ui.set_children(root, [list])
+    let h = WebAppHost.from_tree(move ui, root, 320.0, 400.0)
+    let _ = settled(mut h)
+    let r = h.ui.layout_rect(list)
+    for finish in [false, true] {
+        let _ = h.push_pointer_down(r.x + 20.0, r.y + 10.0, 1)
+        let _ = h.push_pointer_move(r.x + 20.0, r.max_y() - 4.0)
+        if finish { let _ = h.push_pointer_up(r.x + 20.0, r.max_y() - 4.0, 1) } else { let _ = h.push_pointer_cancel() }
+        assert (h.ui.reorder_order(list) == [0, 1, 2]) == !finish
+    }
+}
+
+test "R-WEB-08 two fingers pinch, and lifting one does not click" {
+    let ui = mosaic_widgets.UiTree.new()
+    let pad = ui.mount_button("Zoom", mosaic_layout.Style { width: .Px(200.0), height: .Px(200.0) },
+        mosaic_widgets.Visual.none(), mosaic_widgets.InheritedTextStyle {})
+    ui.set_pinchable(pad, true)
+    let h = WebAppHost.from_tree(move ui, pad, 200.0, 200.0)
+    let _ = settled(mut h)
+    let _ = h.push_touch(5, .Down, 50.0, 100.0)
+    let _ = h.push_touch(9, .Down, 150.0, 100.0)
+    let _ = h.push_touch(9, .Move, 250.0, 100.0)
+    let _ = h.push_touch(5, .Up, 50.0, 100.0)
+    let _ = h.push_touch(9, .Up, 250.0, 100.0)
+    let phases: Vec<mosaic_widgets.PinchPhase> = []
+    let scale: f32 = 1.0
+    for e in h.events {
+        assert !(e is .Click(_))
+        if e is .Pinch { scale: by, phase, .. } {
+            phases.push(phase)
+            scale *= by
+        }
+    }
+    assert phases == [.Begin, .Update, .End] && scale == 2.0
+    let _ = h.push_touch(5, .Down, 50.0, 100.0)
+    let _ = h.push_touch(5, .Up, 50.0, 100.0)
+    assert h.events.contains(.Click(pad))
+}

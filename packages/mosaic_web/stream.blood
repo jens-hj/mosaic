@@ -1,7 +1,11 @@
-/// Variable-length records in painter order. Each starts with [opcode, word_count]
-/// including the header. All coordinates are CSS pixels, colors are linear RGBA.
-/// See web/mosaic_host.js for the matching reader. The legacy stream is independent.
+/// Variable-length records in painter order. Each starts with its opcode and its length in words,
+/// header included. Lengths, counts, and offsets are two 16-bit limbs, low first, because an f32
+/// word is only exact up to 2^24. All coordinates are CSS pixels, colors are linear RGBA.
+/// See `web/mosaic_stream.js` for the matching reader.
 namespace mosaic_web
+
+/// Version of the exports, the frame metadata, and this stream. The page refuses any other.
+pub const WEB_ABI_VERSION: u32 = 4
 
 pub const OP_CLEAR: f32 = 1.0
 pub const OP_SHAPE: f32 = 2.0
@@ -16,6 +20,11 @@ pub const OP_PUSH_FOREGROUND: f32 = 10.0
 pub const OP_POP_FOREGROUND: f32 = 11.0
 pub const OP_IMAGE_UPLOAD: f32 = 12.0
 pub const OP_GLYPH_UPLOAD: f32 = 13.0
+/// Text for the page to measure. Only in the answer to `mosaic_web_measure_requests`.
+pub const OP_MEASURE: f32 = 14.0
+
+/// Words of the opcode and record length.
+const HEADER_WORDS: u64 = 3
 
 pub struct WebCommandStream {
     pub words: Vec<f32> = []
@@ -23,14 +32,21 @@ pub struct WebCommandStream {
     pub pixels: Vec<u8> = []
 }
 
-pub struct WebText {
+/// Finished line of text, relative to the origin of its run.
+pub struct WebLine {
     pub text: str
-    pub style: mosaic_widgets.ResolvedTextStyle
-    pub max_width: f32 = 0.0
-    pub align: u8 = 0
-    pub max_lines: u32 = 0
-    pub ellipsis: bool = false
-    pub decoration: u8 = 0
+    pub x: f32
+    pub baseline: f32
+    pub width: f32
+}
+
+/// Text that the page draws as given, without breaking or aligning it again.
+pub struct WebText {
+    pub font: WebFont
+    pub color: mosaic_core.Color
+    pub lines: Vec<WebLine> = []
+    /// Box that gradients of the run cover.
+    pub size: mosaic_core.Size = mosaic_core.SIZE_ZERO
 }
 
 /// TextRun holds glyphs only. Retain the source at shaping time and carry a
@@ -46,7 +62,7 @@ pub fn WebSceneEncoder.new() -> WebSceneEncoder {
 pub fn WebSceneEncoder.text_run(
     mut e: WebSceneEncoder, key: u64, origin: mosaic_core.Point, move label: WebText,
 ) -> mosaic_render.TextRun {
-    let color = label.style.font_color
+    let color = label.color
     e.labels.insert(key, move label)
     mosaic_render.TextRun {
         origin, paint: .Solid(color),
@@ -54,16 +70,41 @@ pub fn WebSceneEncoder.text_run(
     }
 }
 
+/// Forgets the text of `key`. Returns whether there was any.
+pub fn WebSceneEncoder.forget(mut e: WebSceneEncoder, key: u64) -> bool {
+    let known = e.labels.contains(key)
+    if known { e.labels.remove(key) }
+    known
+}
+
+priv fn limb_low(n: u64) -> f32 {
+    (n & 65535).to_f32()
+}
+
+priv fn limb_high(n: u64) -> f32 {
+    ((n >> 16) & 65535).to_f32()
+}
+
+priv fn WebCommandStream.size(mut s: WebCommandStream, n: u64) {
+    s.words.push(limb_low(n))
+    s.words.push(limb_high(n))
+}
+
+priv fn WebCommandStream.flag(mut s: WebCommandStream, on: bool) {
+    s.words.push(if on { 1.0 } else { 0.0 })
+}
+
 priv fn WebCommandStream.begin(mut s: WebCommandStream, op: f32) -> u64 {
     let start = s.words.len()
     s.words.push(op)
-    s.words.push(0.0)
+    s.size(0)
     start
 }
 
 priv fn WebCommandStream.finish(mut s: WebCommandStream, start: u64) {
     let size = s.words.len() - start
-    s.words[start + 1] = size.to_f32()
+    s.words[start + 1] = limb_low(size)
+    s.words[start + 2] = limb_high(size)
 }
 
 priv fn WebCommandStream.quad(mut s: WebCommandStream, a: f32, b: f32, c: f32, d: f32) {
@@ -98,8 +139,8 @@ priv fn WebCommandStream.key(mut s: WebCommandStream, key: u64) {
 }
 
 priv fn WebCommandStream.string_span(mut s: WebCommandStream, value: str) {
-    s.words.push(s.text_pool.len().to_f32())
-    s.words.push(value.len().to_f32())
+    s.size(s.text_pool.len())
+    s.size(value.len())
     for i in 0..value.len() { s.text_pool.push(value.byte(i)) }
 }
 
@@ -109,7 +150,7 @@ priv fn WebCommandStream.ramp(
 ) {
     s.words.push(space.code().to_f32())
     s.words.push(extend.code().to_f32())
-    s.words.push(stops.len().to_f32())
+    s.size(stops.len())
     for stop in stops {
         s.words.push(stop.offset)
         s.color(stop.color)
@@ -150,14 +191,18 @@ priv fn WebCommandStream.paint(mut s: WebCommandStream, p: mosaic_render.Paint) 
         .MeshGradient { origin, size, cols, rows, colors, space } => {
             s.words.push(7.0)
             s.quad(origin.x, origin.y, size.width, size.height)
-            s.quad(cols.to_f32(), rows.to_f32(), space.code().to_f32(), colors.len().to_f32())
+            s.words.push(cols.to_f32())
+            s.words.push(rows.to_f32())
+            s.words.push(space.code().to_f32())
+            s.size(colors.len())
             for c in colors { s.color(c) }
         }
         .Stack { layers } => {
             s.words.push(8.0)
-            s.words.push(layers.len().to_f32())
+            s.size(layers.len())
             for layer in layers {
                 s.words.push(layer.blend.flag().to_f32())
+                s.words.push(layer.opacity)
                 s.paint(layer.paint)
             }
         }
@@ -178,36 +223,26 @@ priv fn WebCommandStream.shape(mut s: WebCommandStream, sh: mosaic_render.Shape)
         .Box => s.words.push(0.0),
         .Ellipse { start_angle, sweep, cap } => s.quad(1.0, start_angle, sweep, cap.code()),
         .Path { points, closed, cap, join, miter_limit, contours, fill_rule, contour_closed } => {
-            // The current JS reader accepts one contour per record. Preserve its
-            // separate strokes until the web ABI gains compound fills in W4-B.
-            if !contours.is_empty() {
-                s.words.truncate(start)
-                let first: u64 = 0
-                let part = sh.clone()
-                for index in 0..=contours.len() {
-                    let end = mosaic_render.path_contour_end(contours, index, first, points.len())
-                    part.geometry = .Path {
-                        points: points.slice(first, end), closed: contour_closed.get_cloned(index) ?? closed,
-                        cap, join, miter_limit, fill_rule,
-                    }
-                    s.shape(part)
-                    first = end
+            s.quad(2.0, cap.code(), join.code(), miter_limit)
+            s.flag(fill_rule is .EvenOdd)
+            s.size(contours.len() + 1)
+            let first: u64 = 0
+            for index in 0..=contours.len() {
+                let end = mosaic_render.path_contour_end(contours, index, first, points.len())
+                s.flag(contour_closed.get_cloned(index) ?? closed)
+                s.size(end - first)
+                for i in first..end {
+                    s.words.push(points[i].x)
+                    s.words.push(points[i].y)
                 }
-                return
-            }
-            s.quad(2.0, if closed { 1.0 } else { 0.0 }, cap.code(), join.code())
-            s.words.push(miter_limit)
-            s.words.push(points.len().to_f32())
-            for pt in points {
-                s.words.push(pt.x)
-                s.words.push(pt.y)
+                first = end
             }
         }
     }
     if sh.fill is .Some(fill) { s.paint(fill) } else { s.words.push(0.0) }
-    s.words.push(sh.strokes.len().to_f32())
+    s.size(sh.strokes.len())
     for st in sh.strokes { s.stroke(st) }
-    s.words.push(sh.shadows.len().to_f32())
+    s.size(sh.shadows.len())
     for shadow in sh.shadows {
         s.quad(shadow.offset.x, shadow.offset.y, shadow.blur, shadow.spread)
         s.color(shadow.color)
@@ -215,20 +250,75 @@ priv fn WebCommandStream.shape(mut s: WebCommandStream, sh: mosaic_render.Shape)
     s.finish(start)
 }
 
+/// Four vec4 slots per light, as `backdrop.wgsl` reads them:
+/// `(pos, height, kind)`, `(direction | aim and cone cosine, reach)`, `(energy, wrap)`,
+/// `(sine of the spread, falloff, 0, 0)`.
+priv fn WebCommandStream.light(mut s: WebCommandStream, light: mosaic_render.Light) {
+    let c = light.color
+    let energy = c.a * light.intensity
+    match light.kind {
+        .Point { pos, height } => {
+            s.quad(pos.x, pos.y, height, 0.0)
+            s.quad(0.0, 0.0, 0.0, light.reach)
+        }
+        .Directional { angle, elevation } => {
+            let (sa, ca) = std.f32.sin_cos(angle)
+            let (se, ce) = std.f32.sin_cos(elevation)
+            s.quad(0.0, 0.0, 0.0, 1.0)
+            s.quad(-ca * ce, -sa * ce, se, 0.0)
+        }
+        .Spot { pos, height, aim, cone } => {
+            s.quad(pos.x, pos.y, height, 2.0)
+            s.quad(aim.x, aim.y, std.f32.cos(cone * 0.5), light.reach)
+        }
+    }
+    s.quad(c.r * energy, c.g * energy, c.b * energy, light.wrap)
+    s.quad(std.f32.sin(light.spread), light.falloff, 0.0, 0.0)
+}
+
+/// Lights one glass surface can take, like the native renderer.
+const MAX_LIGHTS: u64 = 4
+
 priv fn WebCommandStream.backdrop(mut s: WebCommandStream, op: f32, bd: mosaic_render.BackdropFilter) {
     let start = s.begin(op)
     s.outline(bd.rect, bd.radii, bd.exps, bd.rotation)
+    s.flag(bd.sample is .Behind)
     s.words.push(bd.blur_sigma)
+    s.words.push(bd.scale)
+    s.words.push(bd.translate.x)
+    s.words.push(bd.translate.y)
+    // WGSL that an app wrote cannot run here, so the page reports the stages it leaves out.
+    let programs = false
     if bd.refraction is .Some(r) {
         s.quad(r.bezel, r.thickness, r.index, r.dispersion)
         s.words.push(r.profile.code())
+        if r.profile is .Program(_) { programs = true }
     } else {
         s.quad(0.0, 0.0, 1.0, 0.0)
         s.words.push(0.0)
     }
+    if bd.displacement is .Some(d) {
+        s.quad(d.amplitude, d.width, d.power, d.kind.code())
+        if d.custom_program.is_some() { programs = true }
+    } else {
+        s.quad(0.0, 1.0, 1.0, 0.0)
+    }
+    let (kernel, strength): (f32, f32) = match bd.optical_kernel {
+        .None => if bd.spectral_aberration > 0.0 { (1.0, bd.spectral_aberration) } else { (0.0, 0.0) },
+        .TangentAberration(v) => (1.0, v),
+        .LiquidContour(v) => (2.0, v),
+        .LiquidAdjacent(v) => (3.0, v),
+        .Custom { kernel: _, strength: v } => (4.0, v),
+    }
+    s.words.push(kernel)
+    s.words.push(strength)
+    s.flag(programs)
     s.words.push(bd.gloss)
+    let lights = std.num.min(bd.lights.len(), MAX_LIGHTS)
+    s.size(lights)
+    for i in 0..lights { s.light(bd.lights[i]) }
     s.color(bd.tint ?? mosaic_core.COLOR_TRANSPARENT)
-    s.quad(bd.scale, bd.translate.x, bd.translate.y, bd.spectral_aberration)
+    s.flag(bd.border.is_some())
     if bd.border is .Some(border) { s.stroke(border) }
     s.finish(start)
 }
@@ -246,11 +336,20 @@ priv fn WebCommandStream.mask(mut s: WebCommandStream, mask: mosaic_render.MaskS
 priv fn WebCommandStream.push_layer(mut s: WebCommandStream, layer: mosaic_render.LayerDesc) {
     let start = s.begin(OP_PUSH_LAYER)
     s.words.push(layer.opacity)
-    s.words.push(if layer.bounds.is_some() { 1.0 } else { 0.0 })
+    s.flag(layer.bounds.is_some())
     s.rect(layer.bounds ?? mosaic_core.RECT_ZERO)
+    s.size(layer.masks.len() + (if layer.mask.is_some() { 1 } else { 0 }))
     if layer.mask is .Some(mask) { s.mask(mask) }
     for mask in layer.masks { s.mask(mask) }
     s.finish(start)
+}
+
+priv fn WebCommandStream.font(mut s: WebCommandStream, font: WebFont) {
+    s.words.push(font.size)
+    s.words.push(font.weight.to_f32())
+    s.flag(font.italic)
+    s.words.push(font.spacing)
+    s.string_span(font.family)
 }
 
 priv fn WebCommandStream.text(mut s: WebCommandStream, e: WebSceneEncoder, run: mosaic_render.TextRun) {
@@ -259,19 +358,22 @@ priv fn WebCommandStream.text(mut s: WebCommandStream, e: WebSceneEncoder, run: 
         e.labels.lookup(run.glyphs[0].key)
     } else { .None }
     let is_glyph_run = label.is_none()
-    let spec = label ?? WebText { text: "", style: mosaic_widgets.ResolvedTextStyle {} }
-    let color = match run.paint { .Solid(c) => c, _ => spec.style.font_color }
-    s.quad(run.origin.x, run.origin.y, spec.style.font_size, spec.style.font_weight.to_f32())
-    s.color(color)
-    s.string_span(spec.text)
+    let spec = label ?? WebText { font: WebFont {}, color: mosaic_core.COLOR_TRANSPARENT }
+    s.words.push(run.origin.x)
+    s.words.push(run.origin.y)
     s.words.push(run.rotation)
-    s.string_span(spec.style.font_family)
-    s.quad(if spec.style.font_italic { 1.0 } else { 0.0 }, spec.style.letter_spacing,
-        spec.max_width, spec.align.to_f32())
-    s.words.push(spec.max_lines.to_f32())
-    s.words.push(if spec.ellipsis { 1.0 } else { 0.0 })
-    s.words.push(spec.decoration.to_f32())
+    s.font(spec.font)
+    s.words.push(spec.size.width)
+    s.words.push(spec.size.height)
     s.paint(run.paint)
+    s.size(spec.lines.len())
+    for line in spec.lines {
+        s.string_span(line.text)
+        s.words.push(line.x)
+        s.words.push(line.baseline)
+        s.words.push(line.width)
+    }
+    s.size(if is_glyph_run { run.glyphs.len() } else { 0 })
     if is_glyph_run {
         for g in run.glyphs {
             s.key(g.key)
@@ -279,6 +381,18 @@ priv fn WebCommandStream.text(mut s: WebCommandStream, e: WebSceneEncoder, run: 
         }
     }
     s.finish(start)
+}
+
+/// Records for the page to measure, answered by `TextMeasures.supply`.
+pub fn WebCommandStream.measures(runs: [MeasureRun]) -> WebCommandStream {
+    let s = WebCommandStream {}
+    for run in runs {
+        let start = s.begin(OP_MEASURE)
+        s.font(run.font)
+        s.string_span(run.text)
+        s.finish(start)
+    }
+    s
 }
 
 priv fn WebCommandStream.upload(
@@ -310,7 +424,7 @@ pub fn WebSceneEncoder.encode(e: WebSceneEncoder, scene: mosaic_render.Scene) ->
             .PushClip(c) => {
                 let start = s.begin(OP_PUSH_CLIP)
                 s.outline(c.rect, c.radii, c.exps, c.rotation)
-                s.words.push(if c.inverted { 1.0 } else { 0.0 })
+                s.flag(c.inverted)
                 s.finish(start)
             }
             .PopClip => s.quiet(OP_POP_CLIP),
@@ -334,5 +448,5 @@ pub fn WebSceneEncoder.encode(e: WebSceneEncoder, scene: mosaic_render.Scene) ->
 
 priv fn WebCommandStream.quiet(mut s: WebCommandStream, op: f32) {
     s.words.push(op)
-    s.words.push(2.0)
+    s.size(HEADER_WORDS)
 }

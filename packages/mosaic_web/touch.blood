@@ -1,0 +1,91 @@
+namespace mosaic_web
+
+@derive(Copy)
+priv struct Contact {
+    id: u32
+    pos: mosaic_core.Point
+}
+
+/// Fingers on the canvas. The first two take part. After either lifts, the others stay tracked
+/// until all are up, so a pinch never turns back into a click.
+priv struct TouchState {
+    fingers: Vec<Contact> = []
+    /// Where a single finger went down, while it acts as the pointer.
+    start: Option<mosaic_core.Point> = .None
+    pinching: bool = false
+}
+
+/// What happened to a finger.
+@derive(Copy, Eq)
+pub enum TouchPhase {
+    Down
+    Move
+    Up
+    Cancel
+}
+
+priv fn TouchState.index(t: TouchState, id: u32) -> Option<u64> {
+    for i in 0..t.fingers.len() {
+        if t.fingers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn TouchState.pinch(t: TouchState, phase: mosaic_widgets.PinchPhase, scale: f32) -> mosaic_widgets.UiInput {
+    let a = t.fingers[0].pos
+    let b = t.fingers[1].pos
+    .Pinch { center: mosaic_core.Point.new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5), scale, phase }
+}
+
+/// Follows a finger. One finger presses, pans, and clicks like a pointer, two pinch.
+pub fn WebAppHost.push_touch(
+    mut h: WebAppHost, id: u32, phase: TouchPhase, x: f32, y: f32,
+) -> bool {
+    let pos = mosaic_core.Point.new(x, y)
+    let known = h.touch.index(id)
+    if phase is .Down {
+        if known.is_some() { return false }
+        h.touch.fingers.push(Contact { id, pos })
+        if h.touch.fingers.len() == 1 {
+            h.touch.start = .Some(pos)
+            return h.push_pointer_down(x, y, 1)
+        }
+        if h.touch.start.is_none() { return false }
+        // The second finger takes back what the first one pressed.
+        h.touch.start = .None
+        h.touch.pinching = true
+        let _ = undo_press(mut h)
+        let input = h.touch.pinch(.Begin, 1.0)
+        return dispatch(mut h, move input)
+    }
+    let .Some(i) = known else { return false }
+    if phase is .Move {
+        if h.touch.start is .Some(start) {
+            h.touch.fingers[i].pos = pos
+            if h.ui.drag_scroll_touch(start, pos) is .Some(scrolled) {
+                apply_events(mut h, [scrolled])
+                return true
+            }
+            return h.push_pointer_move(x, y)
+        }
+        if !h.touch.pinching || i > 1 { return false }
+        let other = h.touch.fingers[1 - i].pos
+        let previous = h.touch.fingers[i].pos.distance_to(other)
+        h.touch.fingers[i].pos = pos
+        let distance = pos.distance_to(other)
+        if previous <= 1e-6 || distance <= 1e-6 { return false }
+        let input = h.touch.pinch(.Update, distance / previous)
+        return dispatch(mut h, move input)
+    }
+    let used = false
+    if h.touch.start.is_some() {
+        h.touch.start = .None
+        used = if phase is .Up { h.push_pointer_up(x, y, 1) } else { undo_press(mut h) }
+    } else if h.touch.pinching && i < 2 {
+        h.touch.pinching = false
+        let input: mosaic_widgets.UiInput = if phase is .Up { h.touch.pinch(.End, 1.0) } else { .PointerCancel }
+        used = dispatch(mut h, move input)
+    }
+    let _ = (try h.touch.fingers.remove(i)).ok()
+    used
+}
