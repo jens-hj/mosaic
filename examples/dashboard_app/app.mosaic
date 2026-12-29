@@ -1,216 +1,30 @@
 // Relay — Cloud Operations Telemetry Dashboard (1:1 parity with Rust Mosaic's `examples/dashboard-app`).
-// CommandBar with Service/Region/Range pickers + Live/Paused + Catalog drawer,
-// 10 live telemetry cards (Health, Request Traffic 18-bar, Latency P50/P95/P99,
-// Error Budget 12-cell + 24-bar burn, Services, Active Incidents with ACK->RESOLVE,
-// 4x5 Regional Matrix, Deployments, plus addable Saturation & Event Stream).
+// Spatial 16px dotted grid canvas (`WideBoard` >= 760px) + responsive `NarrowBoard` (< 760px),
+// draggable/resizable Liquid Glass cards, compact collapsible pickers, floating widget catalog,
+// window chrome, and live deterministic telemetry.
 
 $state dark = true
 $state live = true
 $state show_catalog = false
-$state show_saturation = false
-$state show_events = false
-$state range_label = "1H WINDOW"
-$state health_status = "6 ACTIVE INCIDENTS"
-$state availability_str = "99.92%"
-$state error_rate_str = "0.24%"
-$state req_min_str = "18.4k"
-$state p50_str = "28 ms"
-$state p95_str = "84 ms"
-$state p99_str = "156 ms"
-$state p50_frac = 0.13
-$state p95_frac = 0.38
-$state p99_frac = 0.71
-$state budget_rem_str = "68%"
-$state burn_rate_str = "0.74x"
-$state sat_pct_str = "64%"
 $state bg_base = #111310
 $state bg_surface = #1a1d18
 $state bg_raised = #22261f
 $state bg_toolbar = #171a16
+$state drag_glass = #22261f7a
 $state col_edge = #343a31
+$state col_grid = #30362d
+$state col_grid_edit = #566050
 $state fg_ink = #f2f5ec
 $state fg_dim = #aeb7a6
 $state fg_faint = #7f8978
 $state fg_inverse = #11130f
 $state col_lime = #b7eb3a
-$state col_lime_soft = #b7eb3a2e
+$state col_lime_soft = #b7eb3a33
 $state col_coral = #ff7769
-$state col_coral_soft = #ff77692b
+$state col_coral_soft = #ff776933
 $state col_amber = #f2b84b
+$state col_control = #292e26
+$state col_control_hover = #343b30
+$state col_focus = #d0ff63
 
-stack w: fill h: fill bg: $bg_base {
-    col w: fill h: fill pad: 16 gap: 14 clip: true {
-        // Row 1: CommandBar + WindowChrome
-        row w: fill h: 64px gap: 14 {
-            row w: fill h: fill pad_x: 16 gap: 14 align: center bg: $bg_surface radius: 16 stroke: $col_edge {
-                // Brand badge
-                col w: 34px h: 34px radius: 10 bg: $col_lime align: center justify: center {
-                    text "R" font_size: 16 font_weight: 900 color: $fg_inverse
-                }
-                col w: auto h: auto gap: 1 {
-                    text "RELAY" font_size: 13 font_weight: 900 color: $fg_ink
-                    text "CLOUD OPERATIONS" font_size: 9.5 font_weight: 700 color: $fg_faint
-                }
-                row w: fill h: auto gap: 8 align: center slot: "scope_pickers"
-                if $live {
-                    button "● LIVE" @click: toggle_live bg: $col_lime color: $fg_inverse radius: 9 pad_x: 12 pad_y: 7 font_size: 11.5 font_weight: 900
-                } else {
-                    button "❚❚ PAUSED" @click: toggle_live bg: $bg_raised color: $fg_dim radius: 9 pad_x: 12 pad_y: 7 font_size: 11.5 font_weight: 800 stroke: $col_edge
-                }
-                button "+" @click: toggle_catalog bg: $bg_raised color: $fg_ink radius: 9 pad_x: 12 pad_y: 7 font_size: 14 font_weight: 900 stroke: $col_edge
-            }
-
-            // Window Chrome & Mode card (`144px`)
-            row w: 144px h: fill pad_x: 12 gap: 8 align: center justify: center bg: $bg_surface radius: 16 stroke: $col_edge {
-                button "L/D" @click: toggle_mode bg: $bg_raised color: $col_lime radius: 8 pad_x: 10 pad_y: 7 font_size: 11 font_weight: 800 stroke: $col_edge
-                button "RST" @click: reset_board bg: $bg_raised color: $col_amber radius: 8 pad_x: 10 pad_y: 7 font_size: 11 font_weight: 800 stroke: $col_edge
-            }
-        }
-
-        // Optional Widget Catalog bar
-        if $show_catalog {
-            row w: fill h: auto pad_x: 16 pad_y: 10 gap: 10 align: center bg: $bg_raised radius: 12 stroke: $col_edge {
-                text "WIDGET CATALOG" font_size: 10.5 font_weight: 800 color: $fg_faint
-                button "+ Saturation" @click: toggle_saturation bg: $bg_surface color: $col_amber radius: 8 pad_x: 12 pad_y: 6 font_size: 11.5 font_weight: 700 stroke: $col_edge
-                button "+ Event Stream" @click: toggle_events bg: $bg_surface color: $col_lime radius: 8 pad_x: 12 pad_y: 6 font_size: 11.5 font_weight: 700 stroke: $col_edge
-                button "Reset Defaults" @click: reset_board bg: $bg_surface color: $fg_dim radius: 8 pad_x: 12 pad_y: 6 font_size: 11.5 font_weight: 700 stroke: $col_edge
-            }
-        }
-
-        // Main 3-Column Bento Grid (`0.28fr 0.36fr 0.36fr` matching Rust's 21/27/27 cells)
-        grid w: fill h: fill gap: 14 cols: [0.28fr, 0.36fr, 0.36fr] rows: [204px, 1fr] {
-            // Card 1: Overall Health
-            card w: fill h: fill pad: 16 gap: 12 bg: $bg_surface radius: 16 stroke: $col_edge {
-                text "OVERALL HEALTH" font_size: 10 font_weight: 800 color: $fg_faint
-                row w: fill h: auto gap: 8 align: center {
-                    el w: 10px h: 10px radius: 5 bg: $col_coral
-                    text $health_status font_size: 12.5 font_weight: 800 color: $fg_ink
-                }
-                row w: fill h: auto gap: 14 {
-                    col w: fill h: auto gap: 2 {
-                        text $availability_str font_size: 24 font_weight: 800 color: $col_lime font_family: "monospace"
-                        text "AVAILABILITY" font_size: 9.5 font_weight: 700 color: $fg_faint
-                    }
-                    col w: fill h: auto gap: 2 {
-                        text $error_rate_str font_size: 24 font_weight: 800 color: $col_coral font_family: "monospace"
-                        text "ERROR RATE" font_size: 9.5 font_weight: 700 color: $fg_faint
-                    }
-                }
-            }
-
-            // Card 2: Request Traffic (18-bar chart)
-            card w: fill h: fill pad: 16 gap: 10 bg: $bg_surface radius: 16 stroke: $col_edge {
-                row w: fill h: auto justify: between align: center {
-                    text "REQUEST TRAFFIC" font_size: 10 font_weight: 800 color: $fg_faint
-                    text $range_label font_size: 10 font_weight: 700 color: $fg_dim
-                }
-                row w: fill h: auto gap: 10 align: end {
-                    text $req_min_str font_size: 24 font_weight: 800 color: $col_lime font_family: "monospace"
-                    text "REQUESTS / MIN" font_size: 10 font_weight: 700 color: $fg_faint
-                }
-                row w: fill h: fill gap: 3 align: end slot: "traffic_bars"
-            }
-
-            // Card 3: Latency Percentiles (P50 / P95 / P99)
-            card w: fill h: fill pad: 16 gap: 10 bg: $bg_surface radius: 16 stroke: $col_edge {
-                text "LATENCY PERCENTILES" font_size: 10 font_weight: 800 color: $fg_faint
-                col w: fill h: fill gap: 12 justify: center {
-                    col w: fill h: auto gap: 4 {
-                        row w: fill h: auto justify: between {
-                            text "P50" font_size: 11 font_weight: 700 color: $fg_dim
-                            text $p50_str font_size: 11.5 font_weight: 800 color: $col_lime font_family: "monospace"
-                        }
-                        progress value: $p50_frac accent: $col_lime
-                    }
-                    col w: fill h: auto gap: 4 {
-                        row w: fill h: auto justify: between {
-                            text "P95" font_size: 11 font_weight: 700 color: $fg_dim
-                            text $p95_str font_size: 11.5 font_weight: 800 color: $col_lime font_family: "monospace"
-                        }
-                        progress value: $p95_frac accent: $col_lime
-                    }
-                    col w: fill h: auto gap: 4 {
-                        row w: fill h: auto justify: between {
-                            text "P99" font_size: 11 font_weight: 700 color: $fg_dim
-                            text $p99_str font_size: 11.5 font_weight: 800 color: $col_amber font_family: "monospace"
-                        }
-                        progress value: $p99_frac accent: $col_amber
-                    }
-                }
-            }
-
-            // Bottom-Left: Error Budget (tall 33-row card)
-            card w: fill h: fill pad: 16 gap: 12 bg: $bg_surface radius: 16 stroke: $col_edge {
-                text "ERROR BUDGET" font_size: 10 font_weight: 800 color: $fg_faint
-                row w: fill h: auto justify: between {
-                    col w: auto h: auto gap: 2 {
-                        text $budget_rem_str font_size: 24 font_weight: 800 color: $col_lime font_family: "monospace"
-                        text "BUDGET REMAINING" font_size: 9.5 font_weight: 700 color: $fg_faint
-                    }
-                    col w: auto h: auto gap: 2 align: end {
-                        text $burn_rate_str font_size: 20 font_weight: 800 color: $col_amber font_family: "monospace"
-                        text "BURN RATE" font_size: 9.5 font_weight: 700 color: $fg_faint
-                    }
-                }
-                text "30 DAY CONSUMPTION" font_size: 9.5 font_weight: 700 color: $fg_faint
-                row w: fill h: 16px gap: 4 slot: "budget_cells"
-                row w: fill h: auto justify: between {
-                    text "BURN RATE · 24 SAMPLES" font_size: 9.5 font_weight: 700 color: $fg_faint
-                    text "1.00x LIMIT" font_size: 9.5 font_weight: 700 color: $col_amber
-                }
-                row w: fill h: 72px gap: 2 align: end slot: "burn_bars"
-                row w: fill h: auto gap: 8 {
-                    col w: fill h: auto pad: 10 gap: 2 bg: $bg_raised radius: 10 {
-                        text "22d 14h" font_size: 14 font_weight: 800 color: $fg_ink font_family: "monospace"
-                        text "WINDOW LEFT" font_size: 9 font_weight: 700 color: $fg_faint
-                    }
-                    col w: fill h: auto pad: 10 gap: 2 bg: $col_lime_soft radius: 10 {
-                        text "99.94%" font_size: 14 font_weight: 800 color: $col_lime font_family: "monospace"
-                        text "PROJECTED" font_size: 9 font_weight: 700 color: $fg_dim
-                    }
-                }
-                row w: fill h: auto pad_x: 12 pad_y: 8 bg: $col_lime_soft radius: 10 justify: between {
-                    text "ON TRACK" font_size: 10.5 font_weight: 800 color: $col_lime
-                    text "SLO TARGET · 99.90%" font_size: 10.5 font_weight: 700 color: $fg_dim
-                }
-            }
-
-            // Bottom-Middle: Service Health + Regional Matrix (4x5)
-            col w: fill h: fill gap: 14 {
-                card w: fill h: fill pad: 16 gap: 10 bg: $bg_surface radius: 16 stroke: $col_edge {
-                    text "SERVICE HEALTH" font_size: 10 font_weight: 800 color: $fg_faint
-                    col w: fill h: fill gap: 8 slot: "service_rows"
-                }
-                card w: fill h: fill pad: 16 gap: 10 bg: $bg_surface radius: 16 stroke: $col_edge {
-                    text "REGIONAL HEALTH" font_size: 10 font_weight: 800 color: $fg_faint
-                    col w: fill h: fill gap: 6 slot: "region_matrix"
-                }
-            }
-
-            // Bottom-Right: Active Incidents (ACK -> RESOLVE) + Recent Deployments / Catalog
-            col w: fill h: fill gap: 14 {
-                card w: fill h: fill pad: 16 gap: 10 bg: $bg_surface radius: 16 stroke: $col_edge clip: true {
-                    text "ACTIVE INCIDENTS" font_size: 10 font_weight: 800 color: $fg_faint
-                    col w: fill h: fill gap: 6 slot: "incident_rows" clip: true
-                }
-                card w: fill h: fill pad: 16 gap: 10 bg: $bg_surface radius: 16 stroke: $col_edge clip: true {
-                    if $show_events {
-                        text "EVENT STREAM" font_size: 10 font_weight: 800 color: $fg_faint
-                        col w: fill h: fill gap: 6 slot: "event_rows"
-                    } else {
-                        if $show_saturation {
-                            row w: fill h: auto justify: between {
-                                text "FLEET SATURATION" font_size: 10 font_weight: 800 color: $fg_faint
-                                text $sat_pct_str font_size: 14 font_weight: 800 color: $col_amber font_family: "monospace"
-                            }
-                            row w: fill h: fill gap: 3 align: end slot: "saturation_bars"
-                        } else {
-                            text "RECENT DEPLOYMENTS" font_size: 10 font_weight: 800 color: $fg_faint
-                            col w: fill h: fill gap: 8 slot: "deploy_rows"
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
+stack w: fill h: fill bg: $bg_base clip: true slot: "board_root"

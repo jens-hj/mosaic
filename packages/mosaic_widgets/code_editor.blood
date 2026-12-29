@@ -1,0 +1,837 @@
+/// Unified syntax-highlighted, virtualized editable `CodeEditor` model, tokenizer, and find/replace engine.
+namespace mosaic_widgets
+
+/// Language identifiers for `CodeEditorState.lang`.
+pub const CODE_LANG_PLAIN: u8 = 0
+pub const CODE_LANG_RUST: u8 = 1
+pub const CODE_LANG_BLOOD: u8 = 2
+pub const CODE_LANG_TOML: u8 = 3
+pub const CODE_LANG_MARKDOWN: u8 = 4
+
+/// Infers `CodeEditorState.lang` from a filename or extension.
+pub fn code_lang_from_path(path: str) -> u8 {
+    if path.ends_with(".rs") || path == "rust" || path == "rs" {
+        CODE_LANG_RUST
+    } else if path.ends_with(".blood") || path == "blood" {
+        CODE_LANG_BLOOD
+    } else if path.ends_with(".toml") || path == "toml" {
+        CODE_LANG_TOML
+    } else if path.ends_with(".md") || path.ends_with(".markdown") || path == "md" || path == "markdown" {
+        CODE_LANG_MARKDOWN
+    } else {
+        CODE_LANG_PLAIN
+    }
+}
+
+/// Color palette for the mounted `CodeEditor` widget.
+@derive(Eq)
+pub struct CodeEditorTheme {
+    pub bg: mosaic_core.Color
+    pub gutter_bg: mosaic_core.Color
+    pub gutter_border: mosaic_core.Color
+    pub line_num: mosaic_core.Color
+    pub line_num_active: mosaic_core.Color
+    pub current_line_bg: mosaic_core.Color
+    pub selection_bg: mosaic_core.Color
+    pub find_match_bg: mosaic_core.Color
+    pub find_current_bg: mosaic_core.Color
+    pub caret: mosaic_core.Color
+    pub scrollbar: mosaic_core.Color
+    pub plain: mosaic_core.Color
+    pub keyword: mosaic_core.Color
+    pub type_name: mosaic_core.Color
+    pub string_lit: mosaic_core.Color
+    pub number: mosaic_core.Color
+    pub comment: mosaic_core.Color
+    pub punctuation: mosaic_core.Color
+}
+
+pub fn CodeEditorTheme.dark() -> CodeEditorTheme {
+    CodeEditorTheme {
+        bg: mosaic_core.Color.from_hex(0x13131f),
+        gutter_bg: mosaic_core.Color.from_hex(0x10101a),
+        gutter_border: mosaic_core.Color.from_hex(0x252538),
+        line_num: mosaic_core.Color.from_hex(0x5b5d7a),
+        line_num_active: mosaic_core.Color.from_hex(0xcdd6f4),
+        current_line_bg: mosaic_core.Color.from_hex_alpha(0x22223899),
+        selection_bg: mosaic_core.Color.from_hex_alpha(0x89b4fa44),
+        find_match_bg: mosaic_core.Color.from_hex_alpha(0xf9e2af38),
+        find_current_bg: mosaic_core.Color.from_hex_alpha(0xfab38777),
+        caret: mosaic_core.Color.from_hex(0x89b4fa),
+        scrollbar: mosaic_core.Color.from_hex_alpha(0x6c708666),
+        plain: mosaic_core.Color.from_hex(0xcdd6f4),
+        keyword: mosaic_core.Color.from_hex(0xcba6f7),
+        type_name: mosaic_core.Color.from_hex(0x89dceb),
+        string_lit: mosaic_core.Color.from_hex(0xa6e3a1),
+        number: mosaic_core.Color.from_hex(0xfab387),
+        comment: mosaic_core.Color.from_hex(0x6c7086),
+        punctuation: mosaic_core.Color.from_hex(0x9399b2),
+    }
+}
+
+pub fn CodeEditorTheme.light() -> CodeEditorTheme {
+    CodeEditorTheme {
+        bg: mosaic_core.Color.from_hex(0xfbfbfd),
+        gutter_bg: mosaic_core.Color.from_hex(0xf2f3f8),
+        gutter_border: mosaic_core.Color.from_hex(0xdce0eb),
+        line_num: mosaic_core.Color.from_hex(0x8c8fa1),
+        line_num_active: mosaic_core.Color.from_hex(0x383a50),
+        current_line_bg: mosaic_core.Color.from_hex_alpha(0xe6e9f599),
+        selection_bg: mosaic_core.Color.from_hex_alpha(0x1e66f538),
+        find_match_bg: mosaic_core.Color.from_hex_alpha(0xdf8e1d38),
+        find_current_bg: mosaic_core.Color.from_hex_alpha(0xfe640b66),
+        caret: mosaic_core.Color.from_hex(0x1e66f5),
+        scrollbar: mosaic_core.Color.from_hex_alpha(0x8c8fa166),
+        plain: mosaic_core.Color.from_hex(0x4c4f69),
+        keyword: mosaic_core.Color.from_hex(0x8839ef),
+        type_name: mosaic_core.Color.from_hex(0x04a5e5),
+        string_lit: mosaic_core.Color.from_hex(0x40a02b),
+        number: mosaic_core.Color.from_hex(0xfe640b),
+        comment: mosaic_core.Color.from_hex(0x9ca0b0),
+        punctuation: mosaic_core.Color.from_hex(0x6c6f85),
+    }
+}
+
+pub fn CodeEditorTheme.from_palette(p: mosaic_core.Palette) -> CodeEditorTheme {
+    CodeEditorTheme {
+        bg: p.base,
+        gutter_bg: p.mantle,
+        gutter_border: p.border,
+        line_num: p.overlay0,
+        line_num_active: p.text,
+        current_line_bg: p.surface0.with_alpha(0.55),
+        selection_bg: p.accent.with_alpha(0.28),
+        find_match_bg: p.warning.with_alpha(0.24),
+        find_current_bg: p.warning.with_alpha(0.50),
+        caret: p.accent,
+        scrollbar: p.overlay1.with_alpha(0.45),
+        plain: p.text,
+        keyword: p.accent_secondary,
+        type_name: p.info,
+        string_lit: p.success,
+        number: p.warning,
+        comment: p.overlay1,
+        punctuation: p.subtext0,
+    }
+}
+
+/// Syntax token category produced by `tokenize_editor_line`.
+@derive(Copy, Eq)
+pub enum EditorTokenKind {
+    Plain
+    Keyword
+    TypeName
+    StringLit
+    Number
+    Comment
+    Punctuation
+}
+
+/// One positioned syntax token on a single source line (`start_col` is 0-based char column).
+@derive(Eq)
+pub struct EditorToken {
+    pub kind: EditorTokenKind
+    pub start_col: u64
+    pub text: str
+}
+
+/// Retained state for the mounted editable `CodeEditor` widget.
+pub struct CodeEditorState {
+    pub buffer: EditBuffer
+    pub scroll: ScrollState
+    pub lang: u8 = 0
+    pub font_size: f32 = 13.0
+    pub line_height: f32 = 20.0
+    pub char_width: f32 = 7.8
+    pub gutter_width: f32 = 52.0
+    pub pad_x: f32 = 12.0
+    pub pad_y: f32 = 10.0
+    pub dragging_sel: bool = false
+    pub find_query: str = ""
+    pub match_case: bool = false
+    pub active_match: Option<(u64, u64)> = .None
+}
+
+pub fn CodeEditorState.new(initial: str, lang: u8) -> CodeEditorState {
+    let buf = EditBuffer.from_str(initial)
+    buf.set_cursor(0, false)
+    CodeEditorState {
+        buffer: move buf,
+        scroll: ScrollState {},
+        lang,
+    }
+}
+
+priv fn ed_is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn ed_is_alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+priv fn ed_is_alnum(b: u8) -> bool { ed_is_alpha(b) || ed_is_digit(b) }
+
+priv fn ed_is_punct(b: u8) -> bool {
+    b == 40 || b == 41 || b == 91 || b == 93 || b == 123 || b == 125
+        || b == 58 || b == 59 || b == 44 || b == 46 || b == 61 || b == 43
+        || b == 45 || b == 42 || b == 47 || b == 38 || b == 124 || b == 33
+        || b == 60 || b == 62 || b == 63 || b == 35 || b == 64 || b == 37
+        || b == 94 || b == 126
+}
+
+priv fn ed_is_keyword(w: str) -> bool {
+    w == "fn" || w == "pub" || w == "priv" || w == "let" || w == "mut" || w == "move"
+        || w == "struct" || w == "enum" || w == "match" || w == "if" || w == "else"
+        || w == "for" || w == "in" || w == "loop" || w == "break" || w == "continue"
+        || w == "return" || w == "const" || w == "true" || w == "false" || w == "use"
+        || w == "impl" || w == "trait" || w == "needs" || w == "fails" || w == "provide"
+        || w == "namespace" || w == "linear" || w == "mod" || w == "as" || w == "crate"
+        || w == "ref" || w == "self" || w == "Self" || w == "static" || w == "super"
+        || w == "type" || w == "unsafe" || w == "where" || w == "while" || w == "async"
+        || w == "await" || w == "dyn" || w == "try" || w == "catch" || w == "fail"
+        || w == "is" || w == "extern" || w == "service" || w == "view"
+}
+
+priv fn count_chars_in_slice(s: str, from: u64, to: u64) -> u64 {
+    let count: u64 = 0
+    let end = std.num.min(to, s.len())
+    loop (at: u64 = from) {
+        if at >= end { break }
+        let d = std.text.decode_char_bounded(s, at, end)
+        let step = if d.len == 0 { 1u64 } else { d.len }
+        count = count + 1
+        continue(at + step)
+    }
+    count
+}
+
+priv fn tokenize_rust_blood_line(line: str) -> Vec<EditorToken> {
+    let out: Vec<EditorToken> = []
+    let n = line.len()
+    let i: u64 = 0
+    let col: u64 = 0
+    loop () {
+        if i >= n { break }
+        let b = line.byte(i)
+        if b == 32 || b == 9 {
+            i = i + 1
+            col = col + 1
+            continue()
+        }
+        // `//` comment only — `#[derive]` is NOT treated as a comment.
+        if b == 47 && i + 1 < n && line.byte(i + 1) == 47 {
+            let txt = line[i..n].clone()
+            out.push(EditorToken { kind: .Comment, start_col: col, text: move txt })
+            break
+        }
+        // Double-quoted string literal.
+        if b == 34 {
+            let start = i
+            let start_col = col
+            i = i + 1
+            loop () {
+                if i >= n { break }
+                let c = line.byte(i)
+                if c == 92 && i + 1 < n {
+                    i = i + 2
+                    continue()
+                }
+                i = i + 1
+                if c == 34 { break }
+                continue()
+            }
+            let c_len = count_chars_in_slice(line, start, i)
+            out.push(EditorToken { kind: .StringLit, start_col, text: line[start..i].clone() })
+            col = col + c_len
+            continue()
+        }
+        // Char literal `'x'` or `'\n'` without consuming Rust lifetimes like `'a`.
+        if b == 39 {
+            if i + 2 < n && line.byte(i + 1) != 92 && line.byte(i + 2) == 39 {
+                out.push(EditorToken { kind: .StringLit, start_col: col, text: line[i..(i + 3)].clone() })
+                i = i + 3
+                col = col + 3
+                continue()
+            }
+            if i + 3 < n && line.byte(i + 1) == 92 && line.byte(i + 3) == 39 {
+                out.push(EditorToken { kind: .StringLit, start_col: col, text: line[i..(i + 4)].clone() })
+                i = i + 4
+                col = col + 4
+                continue()
+            }
+            out.push(EditorToken { kind: .Punctuation, start_col: col, text: "'" })
+            i = i + 1
+            col = col + 1
+            continue()
+        }
+        // Number literal.
+        if ed_is_digit(b) {
+            let start = i
+            let start_col = col
+            loop () {
+                if i >= n { break }
+                let c = line.byte(i)
+                if ed_is_alnum(c) || c == 46 {
+                    i = i + 1
+                    col = col + 1
+                    continue()
+                }
+                break
+            }
+            out.push(EditorToken { kind: .Number, start_col, text: line[start..i].clone() })
+            continue()
+        }
+        // Identifier / keyword / capitalized type.
+        if ed_is_alpha(b) {
+            let start = i
+            let start_col = col
+            loop () {
+                if i >= n || !ed_is_alnum(line.byte(i)) { break }
+                i = i + 1
+                col = col + 1
+                continue()
+            }
+            let word = line[start..i].clone()
+            let kind: EditorTokenKind = if ed_is_keyword(word) {
+                .Keyword
+            } else if word.len() > 0 && word.byte(0) >= 65 && word.byte(0) <= 90 {
+                .TypeName
+            } else {
+                .Plain
+            }
+            out.push(EditorToken { kind, start_col, text: move word })
+            continue()
+        }
+        // Punctuation run.
+        if ed_is_punct(b) {
+            let start = i
+            let start_col = col
+            loop () {
+                if i >= n { break }
+                let c = line.byte(i)
+                if c == 47 && i + 1 < n && line.byte(i + 1) == 47 { break }
+                if !ed_is_punct(c) { break }
+                i = i + 1
+                col = col + 1
+                continue()
+            }
+            out.push(EditorToken { kind: .Punctuation, start_col, text: line[start..i].clone() })
+            continue()
+        }
+        // Non-ASCII scalar or miscellaneous character.
+        let d = std.text.decode_char_bounded(line, i, n)
+        let step = if d.len == 0 { 1u64 } else { d.len }
+        out.push(EditorToken { kind: .Plain, start_col: col, text: line[i..(i + step)].clone() })
+        i = i + step
+        col = col + 1
+        continue()
+    }
+    out
+}
+
+priv fn tokenize_toml_line(line: str) -> Vec<EditorToken> {
+    let out: Vec<EditorToken> = []
+    let n = line.len()
+    let i: u64 = 0
+    let col: u64 = 0
+    let seen_non_ws = false
+    loop () {
+        if i >= n { break }
+        let b = line.byte(i)
+        if b == 32 || b == 9 {
+            i = i + 1
+            col = col + 1
+            continue()
+        }
+        // `#` comment.
+        if b == 35 {
+            out.push(EditorToken { kind: .Comment, start_col: col, text: line[i..n].clone() })
+            break
+        }
+        // `[table]` header.
+        if !seen_non_ws && b == 91 {
+            let start = i
+            let start_col = col
+            loop () {
+                if i >= n { break }
+                let c = line.byte(i)
+                i = i + 1
+                col = col + 1
+                if c == 93 {
+                    if i < n && line.byte(i) == 93 { i = i + 1; col = col + 1 }
+                    break
+                }
+                continue()
+            }
+            out.push(EditorToken { kind: .Keyword, start_col, text: line[start..i].clone() })
+            seen_non_ws = true
+            continue()
+        }
+        // String literal.
+        if b == 34 || b == 39 {
+            let quote = b
+            let start = i
+            let start_col = col
+            i = i + 1
+            loop () {
+                if i >= n { break }
+                let c = line.byte(i)
+                if c == 92 && quote == 34 && i + 1 < n {
+                    i = i + 2
+                    continue()
+                }
+                i = i + 1
+                if c == quote { break }
+                continue()
+            }
+            let clen = count_chars_in_slice(line, start, i)
+            out.push(EditorToken { kind: .StringLit, start_col, text: line[start..i].clone() })
+            col = col + clen
+            seen_non_ws = true
+            continue()
+        }
+        // Number literal.
+        if ed_is_digit(b) {
+            let start = i
+            let start_col = col
+            loop () {
+                if i >= n { break }
+                let c = line.byte(i)
+                if ed_is_alnum(c) || c == 46 || c == 45 {
+                    i = i + 1
+                    col = col + 1
+                    continue()
+                }
+                break
+            }
+            out.push(EditorToken { kind: .Number, start_col, text: line[start..i].clone() })
+            seen_non_ws = true
+            continue()
+        }
+        // Key / boolean.
+        if ed_is_alpha(b) {
+            let start = i
+            let start_col = col
+            loop () {
+                if i >= n { break }
+                let c = line.byte(i)
+                if ed_is_alnum(c) || c == 45 || c == 46 {
+                    i = i + 1
+                    col = col + 1
+                    continue()
+                }
+                break
+            }
+            let word = line[start..i].clone()
+            let j = i
+            loop () {
+                if j >= n || (line.byte(j) != 32 && line.byte(j) != 9) { break }
+                j = j + 1
+                continue()
+            }
+            let kind: EditorTokenKind = if j < n && line.byte(j) == 61 {
+                .TypeName
+            } else if word == "true" || word == "false" {
+                .Keyword
+            } else {
+                .Plain
+            }
+            out.push(EditorToken { kind, start_col, text: move word })
+            seen_non_ws = true
+            continue()
+        }
+        if ed_is_punct(b) {
+            out.push(EditorToken { kind: .Punctuation, start_col: col, text: line[i..(i + 1)].clone() })
+            i = i + 1
+            col = col + 1
+            seen_non_ws = true
+            continue()
+        }
+        let d = std.text.decode_char_bounded(line, i, n)
+        let step = if d.len == 0 { 1u64 } else { d.len }
+        out.push(EditorToken { kind: .Plain, start_col: col, text: line[i..(i + step)].clone() })
+        i = i + step
+        col = col + 1
+        seen_non_ws = true
+        continue()
+    }
+    out
+}
+
+priv fn tokenize_markdown_line(line: str) -> Vec<EditorToken> {
+    let out: Vec<EditorToken> = []
+    let n = line.len()
+    let i: u64 = 0
+    let col: u64 = 0
+    loop () {
+        if i >= n || (line.byte(i) != 32 && line.byte(i) != 9) { break }
+        i = i + 1
+        col = col + 1
+        continue()
+    }
+    if i >= n { return out }
+    // Heading `# ...`.
+    if line.byte(i) == 35 {
+        out.push(EditorToken { kind: .Keyword, start_col: col, text: line[i..n].clone() })
+        return out
+    }
+    // Unordered bullet `- `, `* `, `+ `.
+    let b0 = line.byte(i)
+    if (b0 == 45 || b0 == 42 || b0 == 43) && i + 1 < n && line.byte(i + 1) == 32 {
+        out.push(EditorToken { kind: .Number, start_col: col, text: line[i..(i + 1)].clone() })
+        i = i + 2
+        col = col + 2
+    } else if ed_is_digit(b0) {
+        let j = i
+        loop () {
+            if j >= n || !ed_is_digit(line.byte(j)) { break }
+            j = j + 1
+            continue()
+        }
+        if j + 1 < n && line.byte(j) == 46 && line.byte(j + 1) == 32 {
+            out.push(EditorToken { kind: .Number, start_col: col, text: line[i..(j + 1)].clone() })
+            col = col + (j + 2 - i)
+            i = j + 2
+        }
+    }
+    loop () {
+        if i >= n { break }
+        let b = line.byte(i)
+        if b == 96 {
+            let start = i
+            let start_col = col
+            i = i + 1
+            loop () {
+                if i >= n { break }
+                let c = line.byte(i)
+                i = i + 1
+                if c == 96 { break }
+                continue()
+            }
+            let clen = count_chars_in_slice(line, start, i)
+            out.push(EditorToken { kind: .StringLit, start_col, text: line[start..i].clone() })
+            col = col + clen
+            continue()
+        }
+        let start = i
+        let start_col = col
+        loop () {
+            if i >= n || line.byte(i) == 96 { break }
+            let d = std.text.decode_char_bounded(line, i, n)
+            let step = if d.len == 0 { 1u64 } else { d.len }
+            i = i + step
+            col = col + 1
+            continue()
+        }
+        if i > start {
+            out.push(EditorToken { kind: .Plain, start_col, text: line[start..i].clone() })
+        }
+        continue()
+    }
+    out
+}
+
+/// Tokenizes a single editor line according to `lang` (`0=Plain, 1=Rust, 2=Blood, 3=Toml, 4=Markdown`).
+pub fn tokenize_editor_line(line: str, lang: u8) -> Vec<EditorToken> {
+    if line.is_empty() {
+        return []
+    }
+    if lang == CODE_LANG_RUST || lang == CODE_LANG_BLOOD {
+        tokenize_rust_blood_line(line)
+    } else if lang == CODE_LANG_TOML {
+        tokenize_toml_line(line)
+    } else if lang == CODE_LANG_MARKDOWN {
+        tokenize_markdown_line(line)
+    } else {
+        [EditorToken { kind: .Plain, start_col: 0, text: line.clone() }]
+    }
+}
+
+priv fn str_to_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = s.len()
+    loop (at: u64 = 0) {
+        if at >= n { break }
+        let d = std.text.decode_char_bounded(s, at, n)
+        if d.len == 0 { break }
+        out.push(std.text.scalar_at(s, at))
+        continue(at + d.len)
+    }
+    out
+}
+
+priv fn fold_ascii_scalar(cp: u32) -> u32 {
+    if cp >= 65 && cp <= 90 { cp + 32 } else { cp }
+}
+
+/// Converts a 0-based char index in `text` to 1-based `(line, col)`.
+pub fn line_col_at_char(text: str, char_idx: u64) -> (u64, u64) {
+    let chars = str_to_scalars(text)
+    let limit = std.num.min(char_idx, chars.len())
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..limit {
+        if chars[i] == 10 {
+            line = line + 1
+            col = 1
+        } else {
+            col = col + 1
+        }
+    }
+    (line, col)
+}
+
+/// Converts 0-based `(line0, col0)` into a 0-based char index in `text`.
+pub fn char_at_line_col(text: str, line0: u64, col0: u64) -> u64 {
+    let chars = str_to_scalars(text)
+    let line: u64 = 0
+    let col: u64 = 0
+    for i in 0..chars.len() {
+        if line == line0 && col == col0 {
+            return i
+        }
+        if chars[i] == 10 {
+            if line == line0 {
+                return i
+            }
+            line = line + 1
+            col = 0
+        } else {
+            col = col + 1
+        }
+    }
+    chars.len()
+}
+
+/// Returns all non-overlapping char-index `(start, end)` match ranges of `query` in `text`.
+pub fn find_matches(text: str, query: str, match_case: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if query.is_empty() { return out }
+    let hay = str_to_scalars(text)
+    let ndl = str_to_scalars(query)
+    let hn = hay.len()
+    let nn = ndl.len()
+    if nn == 0 || nn > hn { return out }
+    let i: u64 = 0
+    loop () {
+        if i + nn > hn { break }
+        let matched = for j in 0..nn {
+            let a = if match_case { hay[i + j] } else { fold_ascii_scalar(hay[i + j]) }
+            let b = if match_case { ndl[j] } else { fold_ascii_scalar(ndl[j]) }
+            if a != b {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            out.push((i, i + nn))
+            i = i + nn
+        } else {
+            i = i + 1
+        }
+        continue()
+    }
+    out
+}
+
+/// Search direction and case-sensitivity options for `find_next`.
+@derive(Copy, Eq)
+pub struct FindOptions {
+    pub backwards: bool = false
+    pub match_case: bool = false
+}
+
+/// Finds the next (or previous if `opts.backwards`) match of `query` starting at char index `from_char` with wrap-around.
+pub fn find_next(
+    text: str,
+    query: str,
+    from_char: u64,
+    opts: FindOptions,
+) -> Option<(u64, u64)> {
+    let matches = find_matches(text, query, opts.match_case)
+    let n = matches.len()
+    if n == 0 { return .None }
+    if opts.backwards {
+        let pick: Option<(u64, u64)> = .None
+        for m in matches {
+            if m.0 < from_char {
+                pick = .Some(m)
+            } else {
+                break
+            }
+        }
+        match pick {
+            .Some(m) => .Some(m),
+            .None => .Some(matches[n - 1]),
+        }
+    } else {
+        for m in matches {
+            if m.0 >= from_char {
+                return .Some(m)
+            }
+        }
+        .Some(matches[0])
+    }
+}
+
+/// Moves cursor to column 0 of the current line.
+pub fn CodeEditorState.move_line_home(mut st: CodeEditorState, extend_selection: bool) {
+    let (line0, _) = st.buffer.line_col(st.buffer.cursor)
+    let idx = st.buffer.index_from_line_col(line0, 0)
+    st.buffer.set_cursor(idx, extend_selection)
+}
+
+/// Moves cursor to the end of the current line (before `\n` or EOF).
+pub fn CodeEditorState.move_line_end(mut st: CodeEditorState, extend_selection: bool) {
+    let (line0, _) = st.buffer.line_col(st.buffer.cursor)
+    let idx = st.buffer.index_from_line_col(line0, 1_000_000_000)
+    st.buffer.set_cursor(idx, extend_selection)
+}
+
+/// Inserts a newline preserving the leading space/tab indentation of the current line.
+pub fn CodeEditorState.insert_newline_with_indent(mut st: CodeEditorState) {
+    let (line0, col0) = st.buffer.line_col(st.buffer.cursor)
+    let line_start = st.buffer.index_from_line_col(line0, 0)
+    let full = st.buffer.to_str()
+    let chars = str_to_scalars(full)
+    let indent = "\n"
+    let limit = std.num.min(line_start + col0, chars.len())
+    for i in line_start..limit {
+        let cp = chars[i]
+        if cp == 32 || cp == 9 {
+            std.text.push_scalar(mut indent, cp)
+        } else {
+            break
+        }
+    }
+    st.buffer.insert_str(indent)
+}
+
+priv fn str_eq_case(a: str, b: str, match_case: bool) -> bool {
+    if match_case { return a == b }
+    let sa = str_to_scalars(a)
+    let sb = str_to_scalars(b)
+    if sa.len() != sb.len() { return false }
+    for i in 0..sa.len() {
+        if fold_ascii_scalar(sa[i]) != fold_ascii_scalar(sb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Replaces the currently selected / active find match with `replacement`, then advances to the next match.
+pub fn CodeEditorState.replace_current(mut st: CodeEditorState, replacement: str) -> bool {
+    if st.find_query.is_empty() { return false }
+    let sel = st.buffer.selected_str()
+    if !st.buffer.has_selection() || !str_eq_case(sel, st.find_query, st.match_case) {
+        let target: Option<(u64, u64)> = match st.active_match {
+            .Some(m) => .Some(m),
+            .None => find_next(
+                st.buffer.to_str(),
+                st.find_query,
+                st.buffer.cursor,
+                FindOptions { backwards: false, match_case: st.match_case },
+            ),
+        }
+        let .Some((lo, hi)) = target else { return false }
+        st.buffer.anchor = lo
+        st.buffer.cursor = hi
+    }
+    let (lo, _) = st.buffer.selection_range()
+    st.buffer.insert_str(replacement)
+    let after = lo + str_to_scalars(replacement).len()
+    let next_m = find_next(
+        st.buffer.to_str(),
+        st.find_query,
+        after,
+        FindOptions { backwards: false, match_case: st.match_case },
+    )
+    st.active_match = next_m
+    if next_m is .Some((nlo, nhi)) {
+        st.buffer.anchor = nlo
+        st.buffer.cursor = nhi
+    }
+    true
+}
+
+/// Replaces all occurrences of `st.find_query` with `replacement` in one atomic undoable edit.
+pub fn CodeEditorState.replace_all(mut st: CodeEditorState, replacement: str) -> u64 {
+    if st.find_query.is_empty() { return 0 }
+    let text = st.buffer.to_str()
+    let matches = find_matches(text, st.find_query, st.match_case)
+    let count = matches.len()
+    if count == 0 { return 0 }
+    let chars = str_to_scalars(text)
+    let out = ""
+    let pos: u64 = 0
+    for m in matches {
+        for i in pos..m.0 {
+            std.text.push_scalar(mut out, chars[i])
+        }
+        out.push(replacement)
+        pos = m.1
+    }
+    for i in pos..chars.len() {
+        std.text.push_scalar(mut out, chars[i])
+    }
+    st.buffer.select_all()
+    st.buffer.insert_str(out)
+    st.active_match = .None
+    count
+}
+
+/// Ensures the caret's line stays scrolled into view inside `viewport`.
+pub fn CodeEditorState.ensure_cursor_visible(mut st: CodeEditorState, viewport: mosaic_core.Rect) {
+    if viewport.height <= 1.0 { return }
+    let total_lines = st.buffer.line_count()
+    st.scroll.viewport_height = viewport.height
+    st.scroll.content_height = total_lines.to_f32() * st.line_height + st.pad_y * 2.0
+    let (line0, _) = st.buffer.line_col(st.buffer.cursor)
+    let line_top = st.pad_y + line0.to_f32() * st.line_height
+    let line_bot = line_top + st.line_height
+    let margin = st.line_height
+    if line_top < st.scroll.target_y + margin {
+        let next_y = std.f32.max(line_top - margin, 0.0)
+        st.scroll.target_y = std.f32.clamp(next_y, 0.0, st.scroll.max_scroll())
+        st.scroll.offset_y = st.scroll.target_y
+        st.scroll.motion = mosaic_core.SpringMotion.at(st.scroll.target_y)
+    } else if line_bot > st.scroll.target_y + viewport.height - margin {
+        let next_y = line_bot - viewport.height + margin
+        st.scroll.target_y = std.f32.clamp(next_y, 0.0, st.scroll.max_scroll())
+        st.scroll.offset_y = st.scroll.target_y
+        st.scroll.motion = mosaic_core.SpringMotion.at(st.scroll.target_y)
+    }
+}
+
+/// Maps a logical pointer position inside `rect` to a 0-based char index in `st.buffer`.
+pub fn CodeEditorState.char_from_point(st: CodeEditorState, rect: mosaic_core.Rect, pos: mosaic_core.Point) -> u64 {
+    let rel_y = pos.y - (rect.y + st.pad_y - st.scroll.offset_y)
+    let line0 = if rel_y <= 0.0 {
+        0u64
+    } else {
+        std.f32.floor(rel_y / std.f32.max(st.line_height, 1.0)).to_u64()
+    }
+    let max_line = if st.buffer.line_count() > 0 { st.buffer.line_count() - 1 } else { 0 }
+    let clamped_line = std.num.min(line0, max_line)
+    let text_x = rect.x + st.gutter_width + st.pad_x - st.scroll.offset_x
+    let rel_x = pos.x - text_x
+    let cw = std.f32.max(st.char_width, 1.0)
+    let col0 = if rel_x <= 0.0 {
+        0u64
+    } else {
+        std.f32.round(rel_x / cw).to_u64()
+    }
+    st.buffer.index_from_line_col(clamped_line, col0)
+}
+
+/// Splits `text` into logical lines preserving empty trailing lines after `\n`.
+pub fn split_editor_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if text.byte(i) == 10 {
+            lines.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    lines.push(text[start..n].clone())
+    lines
+}

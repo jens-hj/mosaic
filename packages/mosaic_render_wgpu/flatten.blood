@@ -377,6 +377,15 @@ priv fn FlattenedScene.push_single_paint_layer(
                 data_count: colors.len().to_u32(),
             })
         }
+        .LinearGradientAngle { angle_deg, stops, space, extend } => {
+            let resolved = mosaic_render.Paint.LinearGradientAngle {
+                angle_deg,
+                stops: stops.clone(),
+                space,
+                extend,
+            }.resolve_in_rect(mosaic_core.Rect.new(0.0, 0.0, 100.0, 100.0), false)
+            f.push_single_paint_layer(resolved, blend_flag, run_len)
+        }
         .Stack { layers: _ } => {
             f.paint_layers.push(PaintLayerGpu {
                 kind: PAINT_SOLID | blend_flag,
@@ -411,6 +420,14 @@ priv fn FlattenedScene.encode_paint(mut f: FlattenedScene, paint: mosaic_render.
             EncodedPaint { color: [1.0, 1.0, 1.0, 1.0], paint_index: idx }
         }
     }
+}
+
+priv fn FlattenedScene.encode_paint_in_rect(
+    mut f: FlattenedScene,
+    paint: mosaic_render.Paint,
+    rect: mosaic_core.Rect,
+) -> EncodedPaint {
+    f.encode_paint(paint.resolve_in_rect(rect, false))
 }
 
 /// `variant`: `0` = general `fs_main`, `1` = `fs_solid_box`, `2` = `fs_box`.
@@ -629,7 +646,7 @@ priv fn FlattenedScene.flatten_with_scale(mut f: FlattenedScene, scene: mosaic_r
                 if all_masks.len() == 1 && all_masks[0].image_key == 0 {
                     // Single paint mask -> zero-extra-pass analytic_layer.wgsl fast path.
                     let m = all_masks[0].clone()
-                    let ep = f.encode_paint(m.paint)
+                    let ep = f.encode_paint_in_rect(m.paint, m.bounds)
                     let mode_bits = (if m.mode is .Luminance { 1.0 } else { 0.0 })
                         + (if m.inverted { 2.0 } else { 0.0 })
                     lc.mask_bounds = [m.bounds.x, m.bounds.y, m.bounds.width, m.bounds.height]
@@ -661,7 +678,7 @@ priv fn FlattenedScene.flatten_with_scale(mut f: FlattenedScene, scene: mosaic_r
                                 flags,
                             })
                         } else {
-                            let ep = f.encode_paint(m.paint)
+                            let ep = f.encode_paint_in_rect(m.paint, m.bounds)
                             f.mask_ops.push(MaskOpGpu {
                                 bounds: [m.bounds.x, m.bounds.y, m.bounds.width, m.bounds.height],
                                 uv: [0.0, 0.0, 1.0, 1.0],
@@ -804,7 +821,7 @@ priv fn FlattenedScene.flatten_shape(mut f: FlattenedScene, sh: mosaic_render.Sh
             .None => 0.0,
         }
         let ep = match sh.fill {
-            .Some(fp) => f.encode_paint(fp),
+            .Some(fp) => f.encode_paint_in_rect(fp, sh.rect),
             .None => EncodedPaint { color: [1.0, 1.0, 1.0, 1.0], paint_index: 0 },
         }
         let reach = std.f32.max(spill.reach, 0.0)
@@ -859,7 +876,7 @@ priv fn FlattenedScene.flatten_shape(mut f: FlattenedScene, sh: mosaic_render.Sh
 
     // 3. Fill.
     if sh.fill is .Some(fill_paint) {
-        let ep = f.encode_paint(fill_paint)
+        let ep = f.encode_paint_in_rect(fill_paint, sh.rect)
         let inst = ShapeInstanceGpu {
             bounds: [center.x, center.y, half.x, half.y],
             radii,
@@ -884,7 +901,7 @@ priv fn FlattenedScene.flatten_shape(mut f: FlattenedScene, sh: mosaic_render.Sh
         if stroke.width <= 0.0 || stroke.edge_mask == 0 {
             continue
         }
-        let ep = f.encode_paint(stroke.paint)
+        let ep = f.encode_paint_in_rect(stroke.paint, sh.rect)
         let outset = std.f32.max(stroke.offset + stroke.width * 0.5, 0.0)
         let pad = outset + AA_PAD
         let mask_val = if is_box { stroke.edge_mask.to_f32() } else { 15.0 }

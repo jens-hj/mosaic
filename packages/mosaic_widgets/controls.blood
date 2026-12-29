@@ -46,44 +46,49 @@ pub fn Slider.set_from_x(mut s: Slider, track_rect: mosaic_core.Rect, pointer_x:
     }
 }
 
-/// Paints a crisp pill slider track, filled progress bar, and thumb into `scene`.
-pub fn Slider.paint(
+/// Paints a customizable pill slider track, filled progress bar, and thumb into `scene`.
+pub fn Slider.paint_styled(
     s: Slider,
     rect: mosaic_core.Rect,
     accent: mosaic_core.Color,
+    track: mosaic_core.Color,
+    thumb: mosaic_core.Color,
+    track_h: f32,
+    thumb_r: f32,
     hovered: bool,
     mut scene: mosaic_render.Scene,
 ) {
-    let track_h = 6.0
-    let pad = 10.0
+    let th = std.f32.max(track_h, 2.0)
+    let base_r = std.f32.max(thumb_r, 4.0)
+    let pad = base_r + 1.5
     let cy = rect.y + rect.height * 0.5
     let track_w = std.f32.max(rect.width - pad * 2.0, 4.0)
     let track_x = rect.x + pad
-    let track_y = cy - track_h * 0.5
+    let track_y = cy - th * 0.5
 
     scene.push_shape(mosaic_render.Shape {
-        rect: mosaic_core.Rect.new(track_x, track_y, track_w, track_h),
-        radii: mosaic_render.CornerRadii.all(3.0),
+        rect: mosaic_core.Rect.new(track_x, track_y, track_w, th),
+        radii: mosaic_render.CornerRadii.all(th * 0.5),
         exps: mosaic_render.CORNER_EXPS_CIRCULAR,
-        fill: .Some(.Solid(mosaic_core.COLOR_WHITE.with_alpha(0.16))),
+        fill: .Some(.Solid(track)),
     })
 
     let frac = s.fraction()
-    let fill_w = std.f32.max(track_w * frac, 6.0)
+    let fill_w = std.f32.max(track_w * frac, th)
     scene.push_shape(mosaic_render.Shape {
-        rect: mosaic_core.Rect.new(track_x, track_y, fill_w, track_h),
-        radii: mosaic_render.CornerRadii.all(3.0),
+        rect: mosaic_core.Rect.new(track_x, track_y, fill_w, th),
+        radii: mosaic_render.CornerRadii.all(th * 0.5),
         exps: mosaic_render.CORNER_EXPS_CIRCULAR,
         fill: .Some(.Solid(accent)),
     })
 
-    let thumb_r = if s.dragging { 10.5 } else if hovered { 9.5 } else { 8.5 }
+    let eff_r = if s.dragging { base_r + 2.0 } else if hovered { base_r + 1.0 } else { base_r }
     let thumb_cx = track_x + track_w * frac
     scene.push_shape(mosaic_render.Shape {
-        rect: mosaic_core.Rect.from_center_half(mosaic_core.Point.new(thumb_cx, cy), thumb_r, thumb_r),
-        radii: mosaic_render.CornerRadii.all(thumb_r),
+        rect: mosaic_core.Rect.from_center_half(mosaic_core.Point.new(thumb_cx, cy), eff_r, eff_r),
+        radii: mosaic_render.CornerRadii.all(eff_r),
         exps: mosaic_render.CORNER_EXPS_CIRCULAR,
-        fill: .Some(.Solid(mosaic_core.COLOR_WHITE)),
+        fill: .Some(.Solid(thumb)),
         shadows: [
             mosaic_render.Shadow {
                 color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.45),
@@ -92,6 +97,26 @@ pub fn Slider.paint(
             },
         ],
     })
+}
+
+/// Paints a crisp pill slider track, filled progress bar, and thumb into `scene`.
+pub fn Slider.paint(
+    s: Slider,
+    rect: mosaic_core.Rect,
+    accent: mosaic_core.Color,
+    hovered: bool,
+    mut scene: mosaic_render.Scene,
+) {
+    s.paint_styled(
+        rect,
+        accent,
+        mosaic_core.COLOR_WHITE.with_alpha(0.16),
+        mosaic_core.COLOR_WHITE,
+        6.0,
+        8.5,
+        hovered,
+        mut scene,
+    )
 }
 
 /// Spring-driven boolean switch widget.
@@ -121,17 +146,24 @@ pub fn Toggle.step(mut t: Toggle, dt: f32) -> bool {
     true
 }
 
-pub fn Toggle.paint(t: Toggle, rect: mosaic_core.Rect, accent: mosaic_core.Color, mut scene: mosaic_render.Scene) {
+pub fn Toggle.paint_styled(
+    t: Toggle,
+    rect: mosaic_core.Rect,
+    accent: mosaic_core.Color,
+    track_off: mosaic_core.Color,
+    knob: mosaic_core.Color,
+    border: mosaic_core.Color,
+    mut scene: mosaic_render.Scene,
+) {
     let p = std.f32.clamp(t.motion.value, 0.0, 1.0)
-    let off_col = mosaic_core.COLOR_WHITE.with_alpha(0.20)
-    let track_col = mosaic_core.Color.mix_linear(off_col, accent, p)
+    let track_col = mosaic_core.Color.mix_linear(track_off, accent, p)
     let radius = rect.height * 0.5
     scene.push_shape(mosaic_render.Shape {
         rect,
         radii: mosaic_render.CornerRadii.all(radius),
         exps: mosaic_render.CORNER_EXPS_CIRCULAR,
         fill: .Some(.Solid(track_col)),
-        strokes: [mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.25), 1.0)],
+        strokes: [mosaic_render.Stroke.inset(border, 1.0)],
     })
 
     let inset = 3.0
@@ -144,7 +176,7 @@ pub fn Toggle.paint(t: Toggle, rect: mosaic_core.Rect, accent: mosaic_core.Color
         rect: mosaic_core.Rect.from_center_half(mosaic_core.Point.new(cx, cy), thumb_r, thumb_r),
         radii: mosaic_render.CornerRadii.all(thumb_r),
         exps: mosaic_render.CORNER_EXPS_CIRCULAR,
-        fill: .Some(.Solid(mosaic_core.COLOR_WHITE)),
+        fill: .Some(.Solid(knob)),
         shadows: [
             mosaic_render.Shadow {
                 color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.38),
@@ -155,15 +187,32 @@ pub fn Toggle.paint(t: Toggle, rect: mosaic_core.Rect, accent: mosaic_core.Color
     })
 }
 
-/// Clamped vertical scroll state with spring-smoothed wheel scrolling and draggable scrollbar.
+pub fn Toggle.paint(t: Toggle, rect: mosaic_core.Rect, accent: mosaic_core.Color, mut scene: mosaic_render.Scene) {
+    t.paint_styled(
+        rect,
+        accent,
+        mosaic_core.COLOR_WHITE.with_alpha(0.20),
+        mosaic_core.COLOR_WHITE,
+        mosaic_core.COLOR_WHITE.with_alpha(0.25),
+        mut scene,
+    )
+}
+
+/// Clamped vertical or horizontal scroll state with spring-smoothed wheel scrolling and draggable scrollbar.
 @derive(Copy, Eq)
 pub struct ScrollState {
+    pub horizontal: bool = false
+    pub dragging_thumb: bool = false
+    pub offset_x: f32 = 0.0
+    pub target_x: f32 = 0.0
+    pub content_width: f32 = 0.0
+    pub viewport_width: f32 = 0.0
+    pub motion_x: mosaic_core.SpringMotion = mosaic_core.SpringMotion { value: 0.0, velocity: 0.0 }
     pub offset_y: f32 = 0.0
     pub target_y: f32 = 0.0
     pub content_height: f32 = 0.0
     pub viewport_height: f32 = 0.0
     pub motion: mosaic_core.SpringMotion = mosaic_core.SpringMotion { value: 0.0, velocity: 0.0 }
-    pub dragging_thumb: bool = false
     pub drag_grab_offset: f32 = 0.0
 }
 
@@ -171,9 +220,18 @@ pub fn ScrollState.max_scroll(s: ScrollState) -> f32 {
     std.f32.max(s.content_height - s.viewport_height, 0.0)
 }
 
+pub fn ScrollState.max_scroll_x(s: ScrollState) -> f32 {
+    std.f32.max(s.content_width - s.viewport_width, 0.0)
+}
+
 pub fn ScrollState.scroll_by(mut s: ScrollState, delta_y: f32) {
     let max_y = s.max_scroll()
     s.target_y = std.f32.clamp(s.target_y - delta_y, 0.0, max_y)
+}
+
+pub fn ScrollState.scroll_by_x(mut s: ScrollState, delta_x: f32) {
+    let max_x = s.max_scroll_x()
+    s.target_x = std.f32.clamp(s.target_x - delta_x, 0.0, max_x)
 }
 
 pub fn ScrollState.jump_to(mut s: ScrollState, y: f32) {
@@ -183,22 +241,58 @@ pub fn ScrollState.jump_to(mut s: ScrollState, y: f32) {
     s.motion = mosaic_core.SpringMotion.at(clamped)
 }
 
+pub fn ScrollState.jump_to_x(mut s: ScrollState, x: f32) {
+    let clamped = std.f32.clamp(x, 0.0, s.max_scroll_x())
+    s.target_x = clamped
+    s.offset_x = clamped
+    s.motion_x = mosaic_core.SpringMotion.at(clamped)
+}
+
 pub fn ScrollState.step(mut s: ScrollState, dt: f32) -> bool {
+    let active = false
     let max_y = s.max_scroll()
     s.target_y = std.f32.clamp(s.target_y, 0.0, max_y)
     if s.motion.settled(s.target_y, 0.1) {
         s.motion.value = s.target_y
         s.motion.velocity = 0.0
         s.offset_y = s.target_y
-        return false
+    } else {
+        s.motion.step(mosaic_core.Spring.snappy(), s.target_y, dt)
+        s.offset_y = std.f32.clamp(s.motion.value, 0.0, max_y)
+        active = true
     }
-    s.motion.step(mosaic_core.Spring.snappy(), s.target_y, dt)
-    s.offset_y = std.f32.clamp(s.motion.value, 0.0, max_y)
-    true
+    let max_x = s.max_scroll_x()
+    s.target_x = std.f32.clamp(s.target_x, 0.0, max_x)
+    if s.motion_x.settled(s.target_x, 0.1) {
+        s.motion_x.value = s.target_x
+        s.motion_x.velocity = 0.0
+        s.offset_x = s.target_x
+    } else {
+        s.motion_x.step(mosaic_core.Spring.snappy(), s.target_x, dt)
+        s.offset_x = std.f32.clamp(s.motion_x.value, 0.0, max_x)
+        active = true
+    }
+    active
 }
 
 /// Computes the overlay scrollbar thumb rect for hit-testing and painting.
 pub fn ScrollState.scrollbar_thumb_rect(s: ScrollState, viewport: mosaic_core.Rect) -> Option<mosaic_core.Rect> {
+    if s.horizontal {
+        let max_x = s.max_scroll_x()
+        if max_x <= 1.0 || s.content_width <= 1.0 || viewport.width <= 20.0 {
+            return .None
+        }
+        let pad = 4.0
+        let track_w = std.f32.max(viewport.width - pad * 2.0, 20.0)
+        let ratio = std.f32.clamp(s.viewport_width / s.content_width, 0.04, 1.0)
+        let thumb_w = std.f32.max(track_w * ratio, 28.0)
+        let travel = std.f32.max(track_w - thumb_w, 0.0)
+        let frac = std.f32.clamp(s.offset_x / max_x, 0.0, 1.0)
+        let thumb_h = 6.0
+        let thumb_x = viewport.x + pad + travel * frac
+        let thumb_y = viewport.max_y() - thumb_h - pad
+        return .Some(mosaic_core.Rect.new(thumb_x, thumb_y, thumb_w, thumb_h))
+    }
     let max_y = s.max_scroll()
     if max_y <= 1.0 || s.content_height <= 1.0 || viewport.height <= 20.0 {
         return .None
@@ -217,6 +311,15 @@ pub fn ScrollState.scrollbar_thumb_rect(s: ScrollState, viewport: mosaic_core.Re
 
 pub fn ScrollState.begin_thumb_drag(mut s: ScrollState, viewport: mosaic_core.Rect, pos: mosaic_core.Point) -> bool {
     let .Some(thumb) = s.scrollbar_thumb_rect(viewport) else { return false }
+    if s.horizontal {
+        let hit = mosaic_core.Rect.new(thumb.x, thumb.y - 4.0, thumb.width, thumb.height + 8.0)
+        if hit.contains(pos) {
+            s.dragging_thumb = true
+            s.drag_grab_offset = pos.x - thumb.x
+            return true
+        }
+        return false
+    }
     let hit = mosaic_core.Rect.new(thumb.x - 4.0, thumb.y, thumb.width + 8.0, thumb.height)
     if hit.contains(pos) {
         s.dragging_thumb = true
@@ -227,13 +330,21 @@ pub fn ScrollState.begin_thumb_drag(mut s: ScrollState, viewport: mosaic_core.Re
     }
 }
 
-pub fn ScrollState.update_thumb_drag(mut s: ScrollState, viewport: mosaic_core.Rect, pointer_y: f32) -> bool {
+pub fn ScrollState.update_thumb_drag(mut s: ScrollState, viewport: mosaic_core.Rect, pointer_coord: f32) -> bool {
     if !s.dragging_thumb { return false }
     let .Some(thumb) = s.scrollbar_thumb_rect(viewport) else { return false }
     let pad = 4.0
+    if s.horizontal {
+        let track_w = std.f32.max(viewport.width - pad * 2.0, 20.0)
+        let travel = std.f32.max(track_w - thumb.width, 1.0)
+        let next_left = pointer_coord - s.drag_grab_offset - (viewport.x + pad)
+        let frac = std.f32.clamp(next_left / travel, 0.0, 1.0)
+        s.jump_to_x(frac * s.max_scroll_x())
+        return true
+    }
     let track_h = std.f32.max(viewport.height - pad * 2.0, 20.0)
     let travel = std.f32.max(track_h - thumb.height, 1.0)
-    let next_top = pointer_y - s.drag_grab_offset - (viewport.y + pad)
+    let next_top = pointer_coord - s.drag_grab_offset - (viewport.y + pad)
     let frac = std.f32.clamp(next_top / travel, 0.0, 1.0)
     s.jump_to(frac * s.max_scroll())
     true
@@ -243,7 +354,7 @@ pub fn ScrollState.end_thumb_drag(mut s: ScrollState) {
     s.dragging_thumb = false
 }
 
-/// Paints a slim overlay vertical scrollbar thumb along the right edge of `viewport`.
+/// Paints a slim overlay vertical (or bottom horizontal) scrollbar thumb along the edge of `viewport`.
 pub fn ScrollState.paint_scrollbar(
     s: ScrollState,
     viewport: mosaic_core.Rect,
@@ -251,9 +362,10 @@ pub fn ScrollState.paint_scrollbar(
     mut scene: mosaic_render.Scene,
 ) {
     let .Some(thumb) = s.scrollbar_thumb_rect(viewport) else { return }
+    let r = if s.horizontal { thumb.height * 0.5 } else { thumb.width * 0.5 }
     scene.push_shape(mosaic_render.Shape {
         rect: thumb,
-        radii: mosaic_render.CornerRadii.all(thumb.width * 0.5),
+        radii: mosaic_render.CornerRadii.all(r),
         exps: mosaic_render.CORNER_EXPS_CIRCULAR,
         fill: .Some(.Solid(thumb_color)),
     })

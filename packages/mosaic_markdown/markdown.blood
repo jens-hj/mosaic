@@ -91,6 +91,30 @@ priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
 priv fn is_alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
 priv fn is_alnum(b: u8) -> bool { is_alpha(b) || is_digit(b) }
 
+/// Language mode for multi-language syntax highlighting.
+@derive(Copy, Eq)
+pub enum CodeLang {
+    Rust
+    Blood
+    Toml
+    Markdown
+    Plain
+}
+
+pub fn CodeLang.from_path(path: str) -> CodeLang {
+    if path.ends_with(".rs") || path == "rust" || path == "rs" {
+        .Rust
+    } else if path.ends_with(".blood") || path == "blood" {
+        .Blood
+    } else if path.ends_with(".toml") || path == "toml" {
+        .Toml
+    } else if path.ends_with(".md") || path.ends_with(".markdown") || path == "md" || path == "markdown" {
+        .Markdown
+    } else {
+        .Plain
+    }
+}
+
 priv fn is_code_keyword(w: str) -> bool {
     w == "fn" || w == "pub" || w == "priv" || w == "let" || w == "mut" || w == "move"
         || w == "struct" || w == "enum" || w == "match" || w == "if" || w == "else"
@@ -98,6 +122,341 @@ priv fn is_code_keyword(w: str) -> bool {
         || w == "return" || w == "const" || w == "true" || w == "false" || w == "use"
         || w == "impl" || w == "trait" || w == "needs" || w == "fails" || w == "provide"
         || w == "namespace" || w == "linear" || w == "var" || w == "import" || w == "def"
+        || w == "mod" || w == "as" || w == "crate" || w == "ref" || w == "self" || w == "Self"
+        || w == "static" || w == "super" || w == "type" || w == "unsafe" || w == "where"
+        || w == "while" || w == "async" || w == "await" || w == "dyn"
+}
+
+priv fn highlight_rust_or_blood(code: str) -> Vec<CodeToken> {
+    let tokens: Vec<CodeToken> = []
+    let n = code.len()
+    let i: u64 = 0
+    loop () {
+        if i >= n { break }
+        let b = code.byte(i)
+        // Line comment (`//` only — leaves `#[derive]` attributes intact).
+        if b == 47 && i + 1 < n && code.byte(i + 1) == 47 {
+            let start = i
+            loop () {
+                if i >= n || code.byte(i) == 10 { break }
+                i = i + 1
+                continue()
+            }
+            tokens.push(CodeToken { kind: .Comment, text: code[start..i].clone() })
+            continue()
+        }
+        // Double-quoted string literal.
+        if b == 34 {
+            let start = i
+            i = i + 1
+            loop () {
+                if i >= n { break }
+                let c = code.byte(i)
+                if c == 92 && i + 1 < n {
+                    i = i + 2
+                    continue()
+                }
+                i = i + 1
+                if c == 34 { break }
+                continue()
+            }
+            tokens.push(CodeToken { kind: .StringLit, text: code[start..i].clone() })
+            continue()
+        }
+        // Char literal `'x'` or `'\n'` (without mis-tokenizing Rust lifetimes like `'a`).
+        if b == 39 {
+            if i + 2 < n && code.byte(i + 1) != 92 && code.byte(i + 2) == 39 {
+                tokens.push(CodeToken { kind: .StringLit, text: code[i..(i + 3)].clone() })
+                i = i + 3
+                continue()
+            }
+            if i + 3 < n && code.byte(i + 1) == 92 && code.byte(i + 3) == 39 {
+                tokens.push(CodeToken { kind: .StringLit, text: code[i..(i + 4)].clone() })
+                i = i + 4
+                continue()
+            }
+            tokens.push(CodeToken { kind: .Plain, text: "'" })
+            i = i + 1
+            continue()
+        }
+        // Number literal.
+        if is_digit(b) {
+            let start = i
+            loop () {
+                if i >= n { break }
+                let c = code.byte(i)
+                if is_alnum(c) || c == 46 {
+                    i = i + 1
+                    continue()
+                }
+                break
+            }
+            tokens.push(CodeToken { kind: .Number, text: code[start..i].clone() })
+            continue()
+        }
+        // Identifier / keyword / capitalized type.
+        if is_alpha(b) {
+            let start = i
+            loop () {
+                if i >= n || !is_alnum(code.byte(i)) { break }
+                i = i + 1
+                continue()
+            }
+            let word = code[start..i].clone()
+            let kind: CodeTokenKind = if is_code_keyword(word) {
+                .Keyword
+            } else if word.len() > 0 && word.byte(0) >= 65 && word.byte(0) <= 90 {
+                .TypeName
+            } else {
+                .Plain
+            }
+            tokens.push(CodeToken { kind, text: move word })
+            continue()
+        }
+        // Other single-char or punctuation/whitespace run.
+        let start = i
+        i = i + 1
+        loop () {
+            if i >= n { break }
+            let c = code.byte(i)
+            if is_alnum(c) || c == 34 || c == 39 || (c == 47 && i + 1 < n && code.byte(i + 1) == 47) {
+                break
+            }
+            i = i + 1
+            continue()
+        }
+        tokens.push(CodeToken { kind: .Plain, text: code[start..i].clone() })
+        continue()
+    }
+    tokens
+}
+
+priv fn highlight_toml(code: str) -> Vec<CodeToken> {
+    let tokens: Vec<CodeToken> = []
+    let n = code.len()
+    let i: u64 = 0
+    let at_line_start = true
+    loop () {
+        if i >= n { break }
+        let b = code.byte(i)
+        if b == 10 {
+            tokens.push(CodeToken { kind: .Plain, text: "\n" })
+            i = i + 1
+            at_line_start = true
+            continue()
+        }
+        if b == 32 || b == 9 {
+            let start = i
+            loop () {
+                if i >= n || (code.byte(i) != 32 && code.byte(i) != 9) { break }
+                i = i + 1
+                continue()
+            }
+            tokens.push(CodeToken { kind: .Plain, text: code[start..i].clone() })
+            continue()
+        }
+        // `#` comment.
+        if b == 35 {
+            let start = i
+            loop () {
+                if i >= n || code.byte(i) == 10 { break }
+                i = i + 1
+                continue()
+            }
+            tokens.push(CodeToken { kind: .Comment, text: code[start..i].clone() })
+            at_line_start = false
+            continue()
+        }
+        // `[table]` or `[[array]]` header at line start.
+        if at_line_start && b == 91 {
+            let start = i
+            loop () {
+                if i >= n || code.byte(i) == 10 { break }
+                let c = code.byte(i)
+                i = i + 1
+                if c == 93 {
+                    if i < n && code.byte(i) == 93 { i = i + 1 }
+                    break
+                }
+                continue()
+            }
+            tokens.push(CodeToken { kind: .Keyword, text: code[start..i].clone() })
+            at_line_start = false
+            continue()
+        }
+        // String literal.
+        if b == 34 || b == 39 {
+            let quote = b
+            let start = i
+            i = i + 1
+            loop () {
+                if i >= n || code.byte(i) == 10 { break }
+                let c = code.byte(i)
+                if c == 92 && quote == 34 && i + 1 < n {
+                    i = i + 2
+                    continue()
+                }
+                i = i + 1
+                if c == quote { break }
+                continue()
+            }
+            tokens.push(CodeToken { kind: .StringLit, text: code[start..i].clone() })
+            at_line_start = false
+            continue()
+        }
+        // Number literal.
+        if is_digit(b) {
+            let start = i
+            loop () {
+                if i >= n { break }
+                let c = code.byte(i)
+                if is_alnum(c) || c == 46 || c == 45 {
+                    i = i + 1
+                    continue()
+                }
+                break
+            }
+            tokens.push(CodeToken { kind: .Number, text: code[start..i].clone() })
+            at_line_start = false
+            continue()
+        }
+        // Key or boolean identifier.
+        if is_alpha(b) {
+            let start = i
+            loop () {
+                if i >= n { break }
+                let c = code.byte(i)
+                if is_alnum(c) || c == 45 || c == 46 {
+                    i = i + 1
+                    continue()
+                }
+                break
+            }
+            let word = code[start..i].clone()
+            // Look ahead past spaces for `=`.
+            let j = i
+            loop () {
+                if j >= n || (code.byte(j) != 32 && code.byte(j) != 9) { break }
+                j = j + 1
+                continue()
+            }
+            let is_key = j < n && code.byte(j) == 61
+            let kind: CodeTokenKind = if is_key {
+                .TypeName
+            } else if word == "true" || word == "false" {
+                .Keyword
+            } else {
+                .Plain
+            }
+            tokens.push(CodeToken { kind, text: move word })
+            at_line_start = false
+            continue()
+        }
+        tokens.push(CodeToken { kind: .Plain, text: code[i..(i + 1)].clone() })
+        i = i + 1
+        at_line_start = false
+        continue()
+    }
+    tokens
+}
+
+priv fn highlight_markdown_code(code: str) -> Vec<CodeToken> {
+    let tokens: Vec<CodeToken> = []
+    let n = code.len()
+    let i: u64 = 0
+    let at_line_start = true
+    loop () {
+        if i >= n { break }
+        let b = code.byte(i)
+        if b == 10 {
+            tokens.push(CodeToken { kind: .Plain, text: "\n" })
+            i = i + 1
+            at_line_start = true
+            continue()
+        }
+        if at_line_start && (b == 32 || b == 9) {
+            let start = i
+            loop () {
+                if i >= n || (code.byte(i) != 32 && code.byte(i) != 9) { break }
+                i = i + 1
+                continue()
+            }
+            tokens.push(CodeToken { kind: .Plain, text: code[start..i].clone() })
+            continue()
+        }
+        // `#` heading line.
+        if at_line_start && b == 35 {
+            let start = i
+            loop () {
+                if i >= n || code.byte(i) == 10 { break }
+                i = i + 1
+                continue()
+            }
+            tokens.push(CodeToken { kind: .Keyword, text: code[start..i].clone() })
+            at_line_start = false
+            continue()
+        }
+        // Unordered bullet (`- `, `* `, `+ `).
+        if at_line_start && (b == 45 || b == 42 || b == 43) && i + 1 < n && code.byte(i + 1) == 32 {
+            tokens.push(CodeToken { kind: .Number, text: code[i..(i + 2)].clone() })
+            i = i + 2
+            at_line_start = false
+            continue()
+        }
+        // Ordered bullet (`1. `).
+        if at_line_start && is_digit(b) {
+            let j = i
+            loop () {
+                if j >= n || !is_digit(code.byte(j)) { break }
+                j = j + 1
+                continue()
+            }
+            if j + 1 < n && code.byte(j) == 46 && code.byte(j + 1) == 32 {
+                tokens.push(CodeToken { kind: .Number, text: code[i..(j + 2)].clone() })
+                i = j + 2
+                at_line_start = false
+                continue()
+            }
+        }
+        // Inline `` `code` ``.
+        if b == 96 {
+            let start = i
+            i = i + 1
+            loop () {
+                if i >= n || code.byte(i) == 10 { break }
+                let c = code.byte(i)
+                i = i + 1
+                if c == 96 { break }
+                continue()
+            }
+            tokens.push(CodeToken { kind: .StringLit, text: code[start..i].clone() })
+            at_line_start = false
+            continue()
+        }
+        let start = i
+        i = i + 1
+        loop () {
+            if i >= n { break }
+            let c = code.byte(i)
+            if c == 10 || c == 96 { break }
+            i = i + 1
+            continue()
+        }
+        tokens.push(CodeToken { kind: .Plain, text: code[start..i].clone() })
+        at_line_start = false
+        continue()
+    }
+    tokens
+}
+
+/// Language-aware syntax highlighter supporting Rust, Blood, TOML, Markdown, and Plain text.
+pub fn highlight_code_lang(code: str, lang: CodeLang) -> Vec<CodeToken> {
+    match lang {
+        .Rust | .Blood => highlight_rust_or_blood(code),
+        .Toml => highlight_toml(code),
+        .Markdown => highlight_markdown_code(code),
+        .Plain => if code.is_empty() { [] } else { [CodeToken { kind: .Plain, text: code.clone() }] },
+    }
 }
 
 /// Tokenizes a line or block of source code for syntax highlighting.

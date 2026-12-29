@@ -236,6 +236,10 @@ pub struct Style {
     pub translate: mosaic_core.Vec2 = mosaic_core.VEC2_ZERO
     /// Scroll offset subtracted from this container's children during layout.
     pub scroll_offset: mosaic_core.Vec2 = mosaic_core.VEC2_ZERO
+    /// When true, horizontal children do not shrink and flex children measure to min-content.
+    pub scroll_x: bool = false
+    /// When true, vertical children do not shrink and flex children measure to min-content.
+    pub scroll_y: bool = false
     /// Stacking order hint for overlapping siblings.
     pub z_index: i32 = 0
     /// Column track template for `Direction.Grid`.
@@ -410,6 +414,19 @@ pub fn LayoutTree.set_translate(mut t: LayoutTree, id: LayoutNodeId, translate: 
     }
     t.nodes[idx].style.translate = translate
     t.shift_subtree_rect(id, translate.x - prev.x, translate.y - prev.y)
+}
+
+/// Updates only the `scroll_offset` on a scroll container node and marks it dirty.
+pub fn LayoutTree.set_scroll_offset(mut t: LayoutTree, id: LayoutNodeId, offset: mosaic_core.Vec2) {
+    if !t.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    if t.nodes[idx].style.scroll_offset == offset {
+        return
+    }
+    t.nodes[idx].style.scroll_offset = offset
+    t.mark_dirty(id)
 }
 
 pub fn LayoutTree.append_child(mut t: LayoutTree, parent: LayoutNodeId, child: LayoutNodeId) {
@@ -896,6 +913,7 @@ priv fn LayoutTree.arrange_flex_line(
         return
     }
     let main_avail = if is_row { inner.width } else { inner.height }
+    let main_scrolls = (is_row && st.scroll_x) || (!is_row && st.scroll_y)
     let total_gap = if count > 1 { main_gap * (count - 1).to_f32() } else { 0.0 }
 
     let fixed_sum = 0.0
@@ -915,8 +933,20 @@ priv fn LayoutTree.arrange_flex_line(
         let main_dim = if is_row { cst.width } else { cst.height }
         let w = flex_weight(main_dim)
         if w > 0.0 {
-            total_flex = total_flex + w
-            main_sizes.push(0.0)
+            if main_scrolls {
+                let mc = t.measure_min_content(cid)
+                let raw_mc = if is_row { mc.width } else { mc.height }
+                let sz = if is_row {
+                    clamp_axis(raw_mc, cst.min_width, cst.max_width)
+                } else {
+                    clamp_axis(raw_mc, cst.min_height, cst.max_height)
+                }
+                fixed_sum = fixed_sum + sz
+                main_sizes.push(sz)
+            } else {
+                total_flex = total_flex + w
+                main_sizes.push(0.0)
+            }
         } else {
             let sz = t.resolve_axis(cid, main_dim, std.f32.max(main_avail - main_margin, 0.0), is_row)
             fixed_sum = fixed_sum + sz
@@ -926,7 +956,7 @@ priv fn LayoutTree.arrange_flex_line(
     }
 
     let overflow = (fixed_sum + margin_sum + total_gap) - main_avail
-    if overflow > 0.0 && total_shrink_weighted > 0.0 {
+    if !main_scrolls && overflow > 0.0 && total_shrink_weighted > 0.0 {
         for k in 0..count {
             let cid = children[start_idx + k]
             if !t.alive(cid) { continue }
@@ -952,7 +982,7 @@ priv fn LayoutTree.arrange_flex_line(
         let cst = t.nodes[cid.index.to_u64()].style
         let main_dim = if is_row { cst.width } else { cst.height }
         let w = flex_weight(main_dim)
-        if w > 0.0 && total_flex > 0.0 {
+        if !main_scrolls && w > 0.0 && total_flex > 0.0 {
             let raw = remaining * (w / total_flex)
             let clamped = if is_row {
                 clamp_axis(raw, cst.min_width, cst.max_width)

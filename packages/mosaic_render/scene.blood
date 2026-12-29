@@ -176,6 +176,12 @@ pub enum Paint {
         space: InterpSpace = .Oklab
         extend: ExtendMode = .Pad
     }
+    LinearGradientAngle {
+        angle_deg: f32
+        stops: Vec<ColorStop>
+        space: InterpSpace = .Oklab
+        extend: ExtendMode = .Pad
+    }
     RadialGradient {
         center: mosaic_core.Point
         radius: mosaic_core.Vec2
@@ -206,6 +212,102 @@ pub enum Paint {
     }
     Stack {
         layers: Vec<PaintStackLayer>
+    }
+}
+
+/// Resolves angle gradients against `rect` and optionally translates local coordinates by `(rect.x, rect.y)`.
+pub fn Paint.resolve_in_rect(p: Paint, rect: mosaic_core.Rect, translate_local: bool) -> Paint {
+    match p {
+        .Solid(c) => .Solid(c),
+        .LinearGradientAngle { angle_deg, stops, space, extend } => {
+            let cx = rect.x + rect.width * 0.5
+            let cy = rect.y + rect.height * 0.5
+            let rad = angle_deg * (std.f32.PI / 180.0)
+            let (s, c) = std.f32.sin_cos(rad)
+            let half_len = (std.f32.abs(rect.width * c) + std.f32.abs(rect.height * s)) * 0.5
+            .LinearGradient {
+                from: mosaic_core.Point.new(cx - c * half_len, cy - s * half_len),
+                to: mosaic_core.Point.new(cx + c * half_len, cy + s * half_len),
+                stops: stops.clone(),
+                space,
+                extend,
+            }
+        }
+        .LinearGradient { from, to, stops, space, extend } => {
+            if translate_local {
+                .LinearGradient {
+                    from: mosaic_core.Point.new(from.x + rect.x, from.y + rect.y),
+                    to: mosaic_core.Point.new(to.x + rect.x, to.y + rect.y),
+                    stops: stops.clone(),
+                    space,
+                    extend,
+                }
+            } else {
+                .LinearGradient { from, to, stops: stops.clone(), space, extend }
+            }
+        }
+        .RadialGradient { center, radius, stops, space, extend } => {
+            if translate_local {
+                .RadialGradient {
+                    center: mosaic_core.Point.new(center.x + rect.x, center.y + rect.y),
+                    radius,
+                    stops: stops.clone(),
+                    space,
+                    extend,
+                }
+            } else {
+                .RadialGradient { center, radius, stops: stops.clone(), space, extend }
+            }
+        }
+        .AngularGradient { center, from_angle, stops, space } => {
+            if translate_local {
+                .AngularGradient {
+                    center: mosaic_core.Point.new(center.x + rect.x, center.y + rect.y),
+                    from_angle,
+                    stops: stops.clone(),
+                    space,
+                }
+            } else {
+                .AngularGradient { center, from_angle, stops: stops.clone(), space }
+            }
+        }
+        .DiamondGradient { center, half_size, stops, space, extend } => {
+            if translate_local {
+                .DiamondGradient {
+                    center: mosaic_core.Point.new(center.x + rect.x, center.y + rect.y),
+                    half_size,
+                    stops: stops.clone(),
+                    space,
+                    extend,
+                }
+            } else {
+                .DiamondGradient { center, half_size, stops: stops.clone(), space, extend }
+            }
+        }
+        .MeshGradient { origin, size, cols, rows, colors, space } => {
+            if translate_local {
+                .MeshGradient {
+                    origin: mosaic_core.Point.new(origin.x + rect.x, origin.y + rect.y),
+                    size,
+                    cols,
+                    rows,
+                    colors: colors.clone(),
+                    space,
+                }
+            } else {
+                .MeshGradient { origin, size, cols, rows, colors: colors.clone(), space }
+            }
+        }
+        .Stack { layers } => {
+            let out: Vec<PaintStackLayer> = Vec.with_capacity(layers.len())
+            for ly in layers {
+                out.push(PaintStackLayer {
+                    paint: ly.paint.resolve_in_rect(rect, translate_local),
+                    blend: ly.blend,
+                })
+            }
+            .Stack { layers: move out }
+        }
     }
 }
 

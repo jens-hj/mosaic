@@ -78,6 +78,7 @@ pub linear struct Runtime {
     pub theme_blend: mosaic_core.AnimatedF32
     pub needs_redraw: bool
     priv current_cursor: mosaic_platform.CursorKind
+    priv text_input_active: bool
     priv start_ns: u64
     priv prev_ns: u64
 }
@@ -147,6 +148,7 @@ pub fn Runtime.open(
         theme_blend: mosaic_core.AnimatedF32.at(if dark_mode { 0.0 } else { 1.0 }),
         needs_redraw: true,
         current_cursor: .Default,
+        text_input_active: false,
         start_ns: now,
         prev_ns: now,
     }
@@ -173,6 +175,7 @@ pub fn Runtime.close(move r: Runtime) needs {
         theme_blend: _,
         needs_redraw: _,
         current_cursor: _,
+        text_input_active: _,
         start_ns: _,
         prev_ns: _,
     } = r
@@ -219,6 +222,15 @@ pub fn Runtime.sync_cursor_from_ui(mut r: Runtime) needs { mosaic_platform.Platf
         .NotAllowed => .NotAllowed,
     }
     r.set_cursor(mapped)
+}
+
+/// Automatically enables/disables OS SDL text-input events whenever a `TextInput` or `CodeEditor` gains or loses focus.
+priv fn Runtime.sync_text_input_mode(mut r: Runtime) needs { mosaic_platform.PlatformSys } {
+    let want = r.ui.focused_is_text_input()
+    if want != r.text_input_active {
+        r.text_input_active = want
+        r.window.set_text_input(want)
+    }
 }
 
 priv fn font_spec_from_req(req: mosaic_widgets.TextShapeReq) -> mosaic_text.FontSpec {
@@ -279,10 +291,17 @@ pub fn Runtime.layout_and_paint(
     mut r: Runtime,
     root: mosaic_widgets.ElementId,
     mut scene: mosaic_render.Scene,
-) needs { mosaic_text.TextSys } {
+) needs { mosaic_text.TextSys, mosaic_platform.PlatformSys } {
+    r.sync_text_input_mode()
     let vp = r.metrics.logical_size()
     let safe = r.metrics.safe_area()
     let scale = r.metrics.scale
+
+    // Sync exact measured monospace glyph width onto any mounted `CodeEditor`s.
+    let mono_cw = r.text.measure("MMMMMMMMMM", mosaic_text.FontSpec.mono(13.0, 400), scale, 0.0).width / 10.0
+    if mono_cw > 2.0 {
+        r.ui.sync_code_editor_char_width(root, mono_cw)
+    }
 
     // 1. Pre-layout intrinsic text shaping for dirty/unshaped elements.
     let pre_reqs: Vec<mosaic_widgets.TextShapeReq> = []
@@ -308,28 +327,48 @@ pub fn Runtime.layout_and_paint(
     r.ui.collect_widget_text_draws(root, vp, mut wtexts)
     for wt in wtexts {
         if wt.overlay { continue }
-        let spec = mosaic_text.FontSpec.sans(wt.font_size, wt.font_weight)
+        let spec = if wt.monospace {
+            mosaic_text.FontSpec.mono(wt.font_size, wt.font_weight)
+        } else {
+            mosaic_text.FontSpec.sans(wt.font_size, wt.font_weight)
+        }
         let ox = if wt.centered {
             let sz = r.text.measure(wt.text, spec, scale, 0.0)
             wt.origin.x - sz.width * 0.5
         } else {
             wt.origin.x
         }
+        if wt.clip_rect is .Some(cr) {
+            scene.push_clip(mosaic_render.ClipShape { rect: cr })
+        }
         let _ = r.text.draw_text(mut scene, wt.text, mosaic_core.Point.new(ox, wt.origin.y), spec, .Solid(wt.color), scale, wt.max_width)
+        if wt.clip_rect is .Some(_) {
+            scene.pop_clip()
+        }
     }
 
     // 5. Paint floating overlays (`Select` dropdowns, dragged `ReorderList` labels) above everything.
     r.ui.paint_overlays(root, vp, mut scene)
     for wt in wtexts {
         if !wt.overlay { continue }
-        let spec = mosaic_text.FontSpec.sans(wt.font_size, wt.font_weight)
+        let spec = if wt.monospace {
+            mosaic_text.FontSpec.mono(wt.font_size, wt.font_weight)
+        } else {
+            mosaic_text.FontSpec.sans(wt.font_size, wt.font_weight)
+        }
         let ox = if wt.centered {
             let sz = r.text.measure(wt.text, spec, scale, 0.0)
             wt.origin.x - sz.width * 0.5
         } else {
             wt.origin.x
         }
+        if wt.clip_rect is .Some(cr) {
+            scene.push_clip(mosaic_render.ClipShape { rect: cr })
+        }
         let _ = r.text.draw_text(mut scene, wt.text, mosaic_core.Point.new(ox, wt.origin.y), spec, .Solid(wt.color), scale, wt.max_width)
+        if wt.clip_rect is .Some(_) {
+            scene.pop_clip()
+        }
     }
 
     // 6. Paint hover-delay Tooltip bubble on top if active.
@@ -392,17 +431,18 @@ pub fn Runtime.dispatch_ui_event(
             let ctrl = (mods & 2) != 0
             if ctrl && r.ui.focused_is_text_input() {
                 if keycode == 99 || keycode == 67 {
-                    if r.ui.focused_element() is .Some(fid) {
-                        let s = r.ui.text_input_str(fid)
-                        mosaic_platform.set_clipboard(s)
-                    }
+                    let s = r.ui.focused_copy_text()
+                    mosaic_platform.set_clipboard(s)
+                    r.sync_text_input_mode()
                     return []
                 }
                 if keycode == 118 || keycode == 86 {
                     if mosaic_platform.get_clipboard() is .Some(clip) && !clip.is_empty() {
                         let (_, evs) = r.ui.dispatch_input(root, .TextInput(clip), vp)
+                        r.sync_text_input_mode()
                         return evs
                     }
+                    r.sync_text_input_mode()
                     return []
                 }
             }
@@ -428,6 +468,7 @@ pub fn Runtime.dispatch_ui_event(
         .None => [],
     }
     r.sync_cursor_from_ui()
+    r.sync_text_input_mode()
     events
 }
 

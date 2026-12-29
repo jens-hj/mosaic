@@ -79,3 +79,38 @@ pub fn greet(name: str) -> u32 {
     let a11y = ui.build_accessibility_tree(root)
     assert a11y.nodes.len() >= 10
 }
+
+test "CodeLang.from_path and highlight_code_lang highlight Rust, TOML, and Markdown accurately" {
+    assert CodeLang.from_path("src/main.rs") is .Rust
+    assert CodeLang.from_path("app.blood") is .Blood
+    assert CodeLang.from_path("Cargo.toml") is .Toml
+    assert CodeLang.from_path("README.md") is .Markdown
+    assert CodeLang.from_path("notes.txt") is .Plain
+
+    // Rust: `#[derive(Debug)]` must NOT be treated as a comment, and `mod`/`use`/`async` are keywords.
+    let rs_toks = highlight_code_lang("#[derive(Debug)]\nmod engine;\nuse std::io;\n// real comment\n", .Rust)
+    let rs_has_mod = for t in rs_toks { if t.kind is .Keyword && t.text == "mod" { break true } } else { false }
+    let rs_has_use = for t in rs_toks { if t.kind is .Keyword && t.text == "use" { break true } } else { false }
+    let rs_attr_not_comment = for t in rs_toks {
+        if t.kind is .Comment && t.text.contains("derive") { break false }
+    } else {
+        true
+    }
+    let rs_has_comment = for t in rs_toks { if t.kind is .Comment && t.text == "// real comment" { break true } } else { false }
+    assert rs_has_mod && rs_has_use && rs_attr_not_comment && rs_has_comment
+
+    // TOML: `[package]` -> Keyword, `name` -> TypeName, `"mosaic"` -> StringLit, `# note` -> Comment.
+    let toml_toks = highlight_code_lang("[package]\nname = \"mosaic\"\nedition = 2021 # note\n", .Toml)
+    let has_tbl = for t in toml_toks { if t.kind is .Keyword && t.text == "[package]" { break true } } else { false }
+    let has_key = for t in toml_toks { if t.kind is .TypeName && t.text == "name" { break true } } else { false }
+    let has_str = for t in toml_toks { if t.kind is .StringLit && t.text == "\"mosaic\"" { break true } } else { false }
+    let has_cmt = for t in toml_toks { if t.kind is .Comment && t.text == "# note" { break true } } else { false }
+    assert has_tbl && has_key && has_str && has_cmt
+
+    // Markdown: `# Title` -> Keyword, `- ` -> Number, `` `code` `` -> StringLit.
+    let md_toks = highlight_code_lang("# Title\n- item `code`\n", .Markdown)
+    let has_h = for t in md_toks { if t.kind is .Keyword && t.text == "# Title" { break true } } else { false }
+    let has_b = for t in md_toks { if t.kind is .Number && t.text == "- " { break true } } else { false }
+    let has_c = for t in md_toks { if t.kind is .StringLit && t.text == "`code`" { break true } } else { false }
+    assert has_h && has_b && has_c
+}

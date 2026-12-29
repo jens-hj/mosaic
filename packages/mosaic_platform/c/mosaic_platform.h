@@ -99,6 +99,8 @@ void mosaic_window_set_title(uint64_t win, const char *title);
 void mosaic_window_set_text_input(uint64_t win, int32_t enabled);
 void mosaic_window_set_text_input_area(uint64_t win, int32_t x, int32_t y, int32_t w, int32_t h, int32_t cursor);
 void mosaic_window_set_cursor(uint64_t win, uint32_t cursor_kind);
+void mosaic_window_minimize(uint64_t win);
+void mosaic_window_toggle_maximize(uint64_t win);
 int32_t mosaic_window_surface(uint64_t win, MosaicSurfaceHandle *out);
 void mosaic_window_metrics(uint64_t win, MosaicWindowMetrics *out);
 

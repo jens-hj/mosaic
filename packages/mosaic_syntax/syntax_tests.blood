@@ -164,3 +164,49 @@ row pad: 16 gap: 12 bg: #1e1e2e {
     assert out.contains("\"on_pick\"")
     assert out.contains("mosaic_render.Refraction { profile: .Dome, bezel: 36.0, thickness: 60.0, index: 1.52, dispersion: 0.45 }")
 }
+
+test "format_num preserves 4 decimals and codegen supports grad_angle, scroll, stepper, select, radio, icon, and code_editor" {
+    assert format_num(0.005) == "0.005"
+    assert format_num(0.001) == "0.001"
+    assert format_num(1.0) == "1"
+    assert format_f32_blood(1.0) == "1.0"
+    assert format_f32_blood(0.005) == "0.005"
+
+    let dsl = """
+$$state qty = 2.0
+$$state locked = true
+$$state pick = 1
+
+col gap: 8 {
+    el w: 120px h: 60px grad_from: #ff0000 grad_to: #0000ff grad_angle: 45 rotate: 0.25 shrink: 0
+    slider min: 0 max: 1 step: 0.005 value: 0.25 accent: #89b4fa track: #313244 thumb: #ffffff
+    toggle checked: true accent: #89b4fa track_off: #313244 knob: #ffffff border: #585b70
+    stepper min: 0 max: 10 step: 1 value: $$qty bg: #1e1e2e border: #585b70 accent: #89b4fa color: #ffffff
+    select options: ["Alpha", "Beta"] selected: $$pick bg: #1e1e2e border: #585b70 accent: #89b4fa color: #ffffff
+    radio group: 1 index: 0 checked: true accent: #89b4fa border: #585b70
+    icon size: 18 svg: "M0 0 L10 10" color: #cdd6f4
+    scroll axis: horizontal thumb: #6c7086 key: "shelf" {
+        el w: 100px h: 60px bg: #313244
+    }
+    code_editor "fn main() {}" key: "ide" w: fill h: 200px
+    button "Go" disabled: $$locked
+}
+"""
+    let doc = parse(dsl)?
+    assert validate_document(doc).is_empty()
+    let out = codegen_blood(doc, "dsl_ext")
+    assert out.contains(".LinearGradientAngle { angle_deg: 45.0")
+    assert out.contains("rotation: 0.25")
+    assert out.contains("shrink: 0.0")
+    assert out.contains("ui.mount_slider_styled(0.0, 1.0, 0.005, 0.25")
+    assert out.contains("ui.mount_toggle_styled(true")
+    assert out.contains("ui.mount_stepper(0.0, 10.0, 1.0, state.qty")
+    assert out.contains("ui.mount_select([\"Alpha\", \"Beta\"], state.pick.to_u64()")
+    assert out.contains("ui.mount_radio(1u32, 0u64, true")
+    assert out.contains("ui.icon(18.0, mosaic_render.SvgIcon.parse(\"M0 0 L10 10\")")
+    assert out.contains("ui.mount_hscroll_view(")
+    assert out.contains("ui.set_key(")
+    assert out.contains("\"shelf\"")
+    assert out.contains("ui.mount_code_editor(\"fn main() {}\"")
+    assert out.contains("ui.set_disabled(")
+}

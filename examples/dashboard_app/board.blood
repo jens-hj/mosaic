@@ -1,0 +1,778 @@
+/// Integer-grid spatial board geometry, collision/gutter validation, atomic swap drops,
+/// 8-edge resize, and infinite panning mirroring Rust Mosaic's `examples/dashboard-app/src/board.rs`.
+namespace dashboard_app
+
+pub const CELL: f32 = 16.0
+pub const CANVAS_INSET: f32 = 16.0
+pub const DEFAULT_COLS: i32 = 72
+pub const INITIAL_COLS: i32 = 77
+pub const DEFAULT_BOARD_ROWS: i32 = 52
+pub const BOARD_ROWS: i32 = 160
+pub const DRAG_LIFT: f32 = 10.0
+pub const INITIAL_WINDOW_WIDTH: i32 = 1266
+pub const INITIAL_WINDOW_HEIGHT: i32 = 866
+pub const WIDE_BREAKPOINT: f32 = 760.0
+pub const RESIZE_EDGE_MARGIN: f32 = 8.0
+
+pub const RESIZE_NONE: u8 = 0
+pub const RESIZE_LEFT: u8 = 1
+pub const RESIZE_RIGHT: u8 = 2
+pub const RESIZE_TOP: u8 = 4
+pub const RESIZE_BOTTOM: u8 = 8
+
+priv fn max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+priv fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+/// All 12 Relay dashboard widget kinds (2 system + 8 default telemetry + 2 catalog).
+@derive(Copy, Eq)
+pub enum WidgetKind {
+    Command
+    Chrome
+    Health
+    Traffic
+    Latency
+    Budget
+    Services
+    Incidents
+    Regions
+    Deployments
+    Saturation
+    Events
+}
+
+pub fn all_widgets() -> Vec<WidgetKind> {
+    [
+        .Command,
+        .Chrome,
+        .Health,
+        .Traffic,
+        .Latency,
+        .Budget,
+        .Services,
+        .Incidents,
+        .Regions,
+        .Deployments,
+        .Saturation,
+        .Events,
+    ]
+}
+
+pub fn narrow_widgets() -> Vec<WidgetKind> {
+    [
+        .Health,
+        .Incidents,
+        .Traffic,
+        .Latency,
+        .Budget,
+        .Saturation,
+        .Services,
+        .Regions,
+        .Deployments,
+        .Events,
+    ]
+}
+
+pub fn WidgetKind.idx(k: WidgetKind) -> u64 {
+    match k {
+        .Command => 0,
+        .Chrome => 1,
+        .Health => 2,
+        .Traffic => 3,
+        .Latency => 4,
+        .Budget => 5,
+        .Services => 6,
+        .Incidents => 7,
+        .Regions => 8,
+        .Deployments => 9,
+        .Saturation => 10,
+        .Events => 11,
+    }
+}
+
+pub fn WidgetKind.title(k: WidgetKind) -> str {
+    match k {
+        .Command => "Relay controls",
+        .Chrome => "Window controls",
+        .Health => "Overall health",
+        .Traffic => "Request traffic",
+        .Latency => "Latency percentiles",
+        .Budget => "Error budget",
+        .Services => "Service health",
+        .Incidents => "Active incidents",
+        .Regions => "Regional health",
+        .Deployments => "Recent deployments",
+        .Saturation => "Saturation",
+        .Events => "Event stream",
+    }
+}
+
+pub fn WidgetKind.heading(k: WidgetKind) -> str {
+    match k {
+        .Command => "RELAY CONTROLS",
+        .Chrome => "WINDOW CONTROLS",
+        .Health => "OVERALL HEALTH",
+        .Traffic => "REQUEST TRAFFIC",
+        .Latency => "LATENCY PERCENTILES",
+        .Budget => "ERROR BUDGET",
+        .Services => "SERVICE HEALTH",
+        .Incidents => "ACTIVE INCIDENTS",
+        .Regions => "REGIONAL HEALTH",
+        .Deployments => "RECENT DEPLOYMENTS",
+        .Saturation => "SATURATION",
+        .Events => "EVENT STREAM",
+    }
+}
+
+pub fn WidgetKind.is_system(k: WidgetKind) -> bool {
+    match k {
+        .Command | .Chrome => true,
+        _ => false,
+    }
+}
+
+pub fn WidgetKind.min_size(k: WidgetKind) -> (i32, i32) {
+    match k {
+        .Command => (48, 4),
+        .Chrome => (9, 4),
+        .Health => (18, 11),
+        .Incidents => (25, 14),
+        .Services | .Regions => (22, 15),
+        _ => (18, 13),
+    }
+}
+
+pub fn WidgetKind.max_size(k: WidgetKind, columns: i32) -> (i32, i32) {
+    let (min_w, min_h) = k.min_size()
+    let max_w = match k {
+        .Command => columns,
+        .Chrome => max_i32(columns / 3, min_w),
+        _ => max_i32(columns * 2 / 3, min_w),
+    }
+    let max_h = match k {
+        .Command | .Chrome => 8,
+        .Health | .Traffic | .Latency | .Saturation => 40,
+        _ => 64,
+    }
+    (max_w, max_i32(max_h, min_h))
+}
+
+/// Grid cell rectangle in 16px units.
+@derive(Copy, Eq)
+pub struct CellRect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub fn CellRect.new(x: i32, y: i32, w: i32, h: i32) -> CellRect {
+    CellRect { x, y, w, h }
+}
+
+/// Returns true if two cards overlap or violate the mandatory 1-cell gutter between cards.
+pub fn CellRect.overlaps_with_gutter(a: CellRect, b: CellRect) -> bool {
+    a.x < b.x + b.w + 1
+        && a.x + a.w + 1 > b.x
+        && a.y < b.y + b.h + 1
+        && a.y + a.h + 1 > b.y
+}
+
+priv fn overlap_score(a: CellRect, b: CellRect) -> i32 {
+    let width = min_i32(a.x + a.w + 1, b.x + b.w + 1) - max_i32(a.x, b.x)
+    let height = min_i32(a.y + a.h + 1, b.y + b.h + 1) - max_i32(a.y, b.y)
+    max_i32(width, 0) * max_i32(height, 0)
+}
+
+priv fn snap_vec2(v: mosaic_core.Vec2) -> mosaic_core.Vec2 {
+    mosaic_core.Vec2.new(
+        std.f32.round(v.x / CELL) * CELL,
+        std.f32.round(v.y / CELL) * CELL,
+    )
+}
+
+/// Computes the default 12-slot placement vector for `columns` (Saturation & Events start hidden).
+pub fn defaults_for(columns_in: i32) -> Vec<Option<CellRect>> {
+    let columns = max_i32(columns_in, DEFAULT_COLS)
+    let left = max_i32(columns * 28 / 100, 20)
+    let middle = max_i32(columns * 36 / 100, 25)
+    let right = columns - left - middle - 2
+    let middle_x = left + 1
+    let right_x = middle_x + middle + 1
+    let command = columns - 10
+    [
+        .Some(CellRect.new(0, 0, command, 4)),           // 0 Command
+        .Some(CellRect.new(command + 1, 0, 9, 4)),       // 1 Chrome
+        .Some(CellRect.new(0, 5, left, 13)),             // 2 Health
+        .Some(CellRect.new(middle_x, 5, middle, 13)),    // 3 Traffic
+        .Some(CellRect.new(right_x, 5, right, 13)),      // 4 Latency
+        .Some(CellRect.new(0, 19, left, 33)),            // 5 Budget
+        .Some(CellRect.new(middle_x, 19, middle, 16)),   // 6 Services
+        .Some(CellRect.new(right_x, 19, right, 16)),     // 7 Incidents
+        .Some(CellRect.new(middle_x, 36, middle, 16)),   // 8 Regions
+        .Some(CellRect.new(right_x, 36, right, 16)),     // 9 Deployments
+        .None,                                           // 10 Saturation (Catalog)
+        .None,                                           // 11 Events (Catalog)
+    ]
+}
+
+priv fn default_visibility(placements: Vec<Option<CellRect>>) -> Vec<bool> {
+    let vis: Vec<bool> = Vec.with_capacity(placements.len())
+    for p in placements {
+        vis.push(p.is_some())
+    }
+    vis
+}
+
+/// Detects which edges of `rect` the pointer `pos` is within `RESIZE_EDGE_MARGIN` (8px) of.
+pub fn detect_resize_edges(rect: mosaic_core.Rect, pos: mosaic_core.Point) -> u8 {
+    if !rect.contains(pos) {
+        return RESIZE_NONE
+    }
+    let edges: u8 = RESIZE_NONE
+    if pos.x - rect.x <= RESIZE_EDGE_MARGIN {
+        edges = edges | RESIZE_LEFT
+    } else if rect.max_x() - pos.x <= RESIZE_EDGE_MARGIN {
+        edges = edges | RESIZE_RIGHT
+    }
+    if pos.y - rect.y <= RESIZE_EDGE_MARGIN {
+        edges = edges | RESIZE_TOP
+    } else if rect.max_y() - pos.y <= RESIZE_EDGE_MARGIN {
+        edges = edges | RESIZE_BOTTOM
+    }
+    edges
+}
+
+/// Spatial board state managing 12 widgets on the 16px grid, drag/swap, 8-edge resize, and pan.
+pub struct BoardState {
+    pub columns: i32
+    pub rows: i32
+    pub canvas_fitted: bool
+    pub canvas_origin: mosaic_core.Vec2
+    pub pan: mosaic_core.Vec2
+    pub display_pan: mosaic_core.Vec2
+    pub pan_from: mosaic_core.Vec2
+    pub pan_start: mosaic_core.Vec2
+    pub panning: bool
+    pub pan_settling: bool
+    pub pan_elapsed: f32
+    pub dragging: Option<WidgetKind>
+    pub drag_start_mouse: mosaic_core.Point
+    pub drag_delta: mosaic_core.Vec2
+    pub preview_placements: Option<Vec<Option<CellRect>>>
+    pub resizing: Option<WidgetKind>
+    pub resize_edges: u8
+    pub resize_start_rect: CellRect
+    pub resize_start_mouse: mosaic_core.Point
+    pub resize_preview_px: mosaic_core.Rect
+    pub focused_card: Option<WidgetKind>
+    pub placements: Vec<Option<CellRect>>
+    pub visible: Vec<bool>
+}
+
+pub fn BoardState.new() -> BoardState {
+    let placements = defaults_for(DEFAULT_COLS)
+    let visible = default_visibility(placements)
+    BoardState {
+        columns: DEFAULT_COLS,
+        rows: BOARD_ROWS,
+        canvas_fitted: false,
+        canvas_origin: mosaic_core.Vec2.new(CANVAS_INSET, CANVAS_INSET),
+        pan: mosaic_core.VEC2_ZERO,
+        display_pan: mosaic_core.VEC2_ZERO,
+        pan_from: mosaic_core.VEC2_ZERO,
+        pan_start: mosaic_core.VEC2_ZERO,
+        panning: false,
+        pan_settling: false,
+        pan_elapsed: 0.0,
+        dragging: .None,
+        drag_start_mouse: mosaic_core.POINT_ZERO,
+        drag_delta: mosaic_core.VEC2_ZERO,
+        preview_placements: .None,
+        resizing: .None,
+        resize_edges: RESIZE_NONE,
+        resize_start_rect: CellRect.new(0, 0, 18, 13),
+        resize_start_mouse: mosaic_core.POINT_ZERO,
+        resize_preview_px: mosaic_core.RECT_ZERO,
+        focused_card: .None,
+        placements: move placements,
+        visible: move visible,
+    }
+}
+
+pub fn BoardState.is_visible(b: BoardState, kind: WidgetKind) -> bool {
+    b.visible[kind.idx()]
+}
+
+pub fn BoardState.rect(b: BoardState, kind: WidgetKind) -> Option<CellRect> {
+    b.placements[kind.idx()]
+}
+
+pub fn BoardState.display_rect(b: BoardState, kind: WidgetKind) -> Option<CellRect> {
+    if b.preview_placements is .Some(pls) {
+        if pls[kind.idx()] is .Some(r) {
+            return .Some(r)
+        }
+    }
+    b.placements[kind.idx()]
+}
+
+pub fn BoardState.display_position_rect(b: BoardState, kind: WidgetKind) -> Option<CellRect> {
+    if b.dragging == .Some(kind) {
+        b.rect(kind)
+    } else {
+        b.display_rect(kind)
+    }
+}
+
+/// Computes the exact on-screen logical pixel rectangle for a spatial card.
+pub fn BoardState.card_pixel_rect(b: BoardState, kind: WidgetKind) -> Option<mosaic_core.Rect> {
+    if b.resizing == .Some(kind) {
+        return .Some(b.resize_preview_px)
+    }
+    let .Some(size_r) = b.display_rect(kind) else { return .None }
+    let .Some(pos_r) = b.display_position_rect(kind) else { return .None }
+    let is_drag = b.dragging == .Some(kind)
+    let lift = if is_drag { DRAG_LIFT } else { 0.0 }
+    let dx = if is_drag { b.drag_delta.x } else { 0.0 }
+    let dy = if is_drag { b.drag_delta.y } else { 0.0 }
+    let ox = b.canvas_origin.x + b.display_pan.x + pos_r.x.to_f32() * CELL + dx - lift * 0.5
+    let oy = b.canvas_origin.y + b.display_pan.y + pos_r.y.to_f32() * CELL + dy - lift * 0.5
+    let pw = size_r.w.to_f32() * CELL + lift
+    let ph = size_r.h.to_f32() * CELL + lift
+    .Some(mosaic_core.Rect.new(ox, oy, pw, ph))
+}
+
+/// Fits initial board columns to viewport once, and recenters `canvas_origin` on subsequent resizes.
+pub fn BoardState.fit_canvas(mut b: BoardState, width: f32, height: f32) {
+    if width < WIDE_BREAKPOINT {
+        return
+    }
+    if b.canvas_fitted {
+        let cx = std.f32.max((width - b.columns.to_f32() * CELL) * 0.5, CANVAS_INSET)
+        let cy = std.f32.max((height - DEFAULT_BOARD_ROWS.to_f32() * CELL) * 0.5, CANVAS_INSET)
+        b.canvas_origin = mosaic_core.Vec2.new(cx, cy)
+        return
+    }
+    let cols_f = std.f32.floor(std.f32.max(width - CANVAS_INSET * 2.0, 0.0) / CELL)
+    let rows_f = std.f32.ceil(std.f32.max(height - CANVAS_INSET * 2.0, 0.0) / CELL)
+    let cols = max_i32(cols_f.to_i32(), DEFAULT_COLS)
+    let rows = max_i32(rows_f.to_i32(), BOARD_ROWS)
+    let cx = std.f32.max((width - cols.to_f32() * CELL) * 0.5, CANVAS_INSET)
+    let cy = std.f32.max((height - DEFAULT_BOARD_ROWS.to_f32() * CELL) * 0.5, CANVAS_INSET)
+    b.canvas_fitted = true
+    b.columns = cols
+    b.rows = rows
+    b.canvas_origin = mosaic_core.Vec2.new(cx, cy)
+    let pls = defaults_for(cols)
+    let vis = default_visibility(pls)
+    b.placements = move pls
+    b.visible = move vis
+}
+
+priv fn rect_is_valid_in(columns: i32, rows: i32, kind: WidgetKind, c: CellRect) -> bool {
+    let (min_w, min_h) = kind.min_size()
+    let (max_w, max_h) = kind.max_size(columns)
+    c.x >= 0
+        && c.y >= 0
+        && c.w >= min_w
+        && c.h >= min_h
+        && c.w <= max_w
+        && c.h <= max_h
+        && c.x + c.w <= columns
+        && c.y + c.h <= rows
+}
+
+pub fn BoardState.validate(b: BoardState, kind: WidgetKind, candidate: CellRect) -> bool {
+    if !rect_is_valid_in(b.columns, b.rows, kind, candidate) {
+        return false
+    }
+    let self_i = kind.idx()
+    for i in 0u64..12u64 {
+        if i == self_i || !b.visible[i] {
+            continue
+        }
+        if b.placements[i] is .Some(other) {
+            if candidate.overlaps_with_gutter(other) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn placements_are_valid(
+    columns: i32,
+    rows: i32,
+    visible: Vec<bool>,
+    pls: Vec<Option<CellRect>>,
+) -> bool {
+    let kinds = all_widgets()
+    for i in 0u64..12u64 {
+        if !visible[i] { continue }
+        let .Some(ri) = pls[i] else { return false }
+        if !rect_is_valid_in(columns, rows, kinds[i], ri) {
+            return false
+        }
+        for j in (i + 1)..12u64 {
+            if !visible[j] { continue }
+            let .Some(rj) = pls[j] else { return false }
+            if ri.overlaps_with_gutter(rj) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Computes resulting placements for dropping `kind` at `candidate`, performing an atomic
+/// slot swap with the most-overlapped visible card when direct placement collides.
+pub fn BoardState.drop_placements(
+    b: BoardState,
+    kind: WidgetKind,
+    candidate: CellRect,
+) -> Option<Vec<Option<CellRect>>> {
+    let self_i = kind.idx()
+    if b.validate(kind, candidate) {
+        let next = b.placements.clone()
+        next[self_i] = .Some(candidate)
+        return .Some(move next)
+    }
+    if !rect_is_valid_in(b.columns, b.rows, kind, candidate) {
+        return .None
+    }
+    let .Some(original) = b.placements[self_i] else { return .None }
+    let best_target: Option<u64> = .None
+    let best_score: i32 = -1
+    for i in 0u64..12u64 {
+        if i == self_i || !b.visible[i] { continue }
+        if b.placements[i] is .Some(other) {
+            if candidate.overlaps_with_gutter(other) {
+                let sc = overlap_score(candidate, other)
+                if sc > best_score {
+                    best_score = sc
+                    best_target = .Some(i)
+                }
+            }
+        }
+    }
+    let .Some(t_idx) = best_target else { return .None }
+    let .Some(target_rect) = b.placements[t_idx] else { return .None }
+    let swapped = b.placements.clone()
+    swapped[self_i] = .Some(target_rect)
+    swapped[t_idx] = .Some(original)
+    if !placements_are_valid(b.columns, b.rows, b.visible, swapped) {
+        return .None
+    }
+    .Some(move swapped)
+}
+
+pub fn BoardState.place(mut b: BoardState, kind: WidgetKind, candidate: CellRect) -> bool {
+    if !b.validate(kind, candidate) {
+        return false
+    }
+    b.placements[kind.idx()] = .Some(candidate)
+    true
+}
+
+pub fn BoardState.drop_at(mut b: BoardState, kind: WidgetKind, candidate: CellRect) -> bool {
+    let .Some(next) = b.drop_placements(kind, candidate) else { return false }
+    b.placements = move next
+    true
+}
+
+pub fn BoardState.move_by(mut b: BoardState, kind: WidgetKind, dx: i32, dy: i32) -> bool {
+    let .Some(r) = b.rect(kind) else { return false }
+    b.place(kind, CellRect.new(r.x + dx, r.y + dy, r.w, r.h))
+}
+
+pub fn BoardState.cycle_size(mut b: BoardState, kind: WidgetKind) -> bool {
+    let .Some(r) = b.rect(kind) else { return false }
+    let (min_w, min_h) = kind.min_size()
+    let c0 = CellRect.new(r.x, r.y, min_w, min_h)
+    let c1 = CellRect.new(r.x, r.y, min_w + 6, min_h + 4)
+    let c2 = CellRect.new(r.x, r.y, min_w + 12, min_h + 8)
+    let target = if c0.w > r.w || c0.h > r.h {
+        c0
+    } else if c1.w > r.w || c1.h > r.h {
+        c1
+    } else if c2.w > r.w || c2.h > r.h {
+        c2
+    } else {
+        c0
+    }
+    b.place(kind, target)
+}
+
+pub fn BoardState.hide(mut b: BoardState, kind: WidgetKind) {
+    if kind.is_system() {
+        return
+    }
+    b.visible[kind.idx()] = false
+    if b.focused_card == .Some(kind) {
+        b.focused_card = .None
+    }
+}
+
+/// Adds a hidden widget into the first open slot that respects the 1-cell gutter (never overwrites existing cards).
+pub fn BoardState.add(mut b: BoardState, kind: WidgetKind) -> bool {
+    if b.is_visible(kind) {
+        return false
+    }
+    let (w, h) = kind.min_size()
+    let max_y = b.rows - h
+    let max_x = b.columns - w
+    loop (y: i32 = 0) {
+        if y > max_y { break }
+        loop (x: i32 = 0) {
+            if x > max_x { break }
+            let candidate = CellRect.new(x, y, w, h)
+            if b.validate(kind, candidate) {
+                let idx = kind.idx()
+                b.visible[idx] = true
+                b.placements[idx] = .Some(candidate)
+                return true
+            }
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
+    false
+}
+
+pub fn BoardState.reset(mut b: BoardState) {
+    let pls = defaults_for(b.columns)
+    let vis = default_visibility(pls)
+    b.dragging = .None
+    b.drag_delta = mosaic_core.VEC2_ZERO
+    b.preview_placements = .None
+    b.resizing = .None
+    b.resize_edges = RESIZE_NONE
+    b.panning = false
+    b.pan_settling = false
+    b.pan = mosaic_core.VEC2_ZERO
+    b.display_pan = mosaic_core.VEC2_ZERO
+    b.placements = move pls
+    b.visible = move vis
+}
+
+pub fn BoardState.begin_card_drag(mut b: BoardState, kind: WidgetKind, mouse: mosaic_core.Point) {
+    b.pan = b.display_pan
+    b.pan_settling = false
+    b.panning = false
+    b.resizing = .None
+    b.dragging = .Some(kind)
+    b.drag_start_mouse = mouse
+    b.drag_delta = mosaic_core.VEC2_ZERO
+    b.preview_placements = .None
+    b.focused_card = .Some(kind)
+}
+
+pub fn BoardState.preview_drag(mut b: BoardState, mouse: mosaic_core.Point) {
+    let .Some(kind) = b.dragging else { return }
+    let delta = mosaic_core.Vec2.new(mouse.x - b.drag_start_mouse.x, mouse.y - b.drag_start_mouse.y)
+    b.drag_delta = delta
+    if b.rect(kind) is .Some(start) {
+        let dx = std.f32.round(delta.x / CELL).to_i32()
+        let dy = std.f32.round(delta.y / CELL).to_i32()
+        b.preview_placements = b.drop_placements(kind, CellRect.new(start.x + dx, start.y + dy, start.w, start.h))
+    }
+}
+
+pub fn BoardState.finish_drag(mut b: BoardState, mouse: mosaic_core.Point) -> bool {
+    let .Some(kind) = b.dragging else { return false }
+    let delta = mosaic_core.Vec2.new(mouse.x - b.drag_start_mouse.x, mouse.y - b.drag_start_mouse.y)
+    b.dragging = .None
+    b.drag_delta = mosaic_core.VEC2_ZERO
+    b.preview_placements = .None
+    let .Some(start) = b.rect(kind) else { return false }
+    let dx = std.f32.round(delta.x / CELL).to_i32()
+    let dy = std.f32.round(delta.y / CELL).to_i32()
+    b.drop_at(kind, CellRect.new(start.x + dx, start.y + dy, start.w, start.h))
+}
+
+pub fn BoardState.begin_resize(
+    mut b: BoardState,
+    kind: WidgetKind,
+    edges: u8,
+    mouse: mosaic_core.Point,
+) {
+    let .Some(r) = b.rect(kind) else { return }
+    b.pan = b.display_pan
+    b.pan_settling = false
+    b.panning = false
+    b.dragging = .None
+    b.preview_placements = .None
+    b.resizing = .Some(kind)
+    b.resize_edges = edges
+    b.resize_start_rect = r
+    b.resize_start_mouse = mouse
+    b.focused_card = .Some(kind)
+    let ox = b.canvas_origin.x + b.display_pan.x + r.x.to_f32() * CELL
+    let oy = b.canvas_origin.y + b.display_pan.y + r.y.to_f32() * CELL
+    b.resize_preview_px = mosaic_core.Rect.new(ox, oy, r.w.to_f32() * CELL, r.h.to_f32() * CELL)
+}
+
+pub fn BoardState.update_resize(mut b: BoardState, mouse: mosaic_core.Point) {
+    let .Some(kind) = b.resizing else { return }
+    let start = b.resize_start_rect
+    let (min_w, min_h) = kind.min_size()
+    let (max_w, max_h) = kind.max_size(b.columns)
+    let dx = mouse.x - b.resize_start_mouse.x
+    let dy = mouse.y - b.resize_start_mouse.y
+    let base_x = b.canvas_origin.x + b.display_pan.x + start.x.to_f32() * CELL
+    let base_y = b.canvas_origin.y + b.display_pan.y + start.y.to_f32() * CELL
+    let base_w = start.w.to_f32() * CELL
+    let base_h = start.h.to_f32() * CELL
+    let new_x = base_x
+    let new_y = base_y
+    let new_w = base_w
+    let new_h = base_h
+    if (b.resize_edges & RESIZE_RIGHT) != 0 {
+        new_w = std.f32.clamp(base_w + dx, min_w.to_f32() * CELL, max_w.to_f32() * CELL)
+    } else if (b.resize_edges & RESIZE_LEFT) != 0 {
+        new_w = std.f32.clamp(base_w - dx, min_w.to_f32() * CELL, max_w.to_f32() * CELL)
+        new_x = base_x + (base_w - new_w)
+    }
+    if (b.resize_edges & RESIZE_BOTTOM) != 0 {
+        new_h = std.f32.clamp(base_h + dy, min_h.to_f32() * CELL, max_h.to_f32() * CELL)
+    } else if (b.resize_edges & RESIZE_TOP) != 0 {
+        new_h = std.f32.clamp(base_h - dy, min_h.to_f32() * CELL, max_h.to_f32() * CELL)
+        new_y = base_y + (base_h - new_h)
+    }
+    b.resize_preview_px = mosaic_core.Rect.new(new_x, new_y, new_w, new_h)
+}
+
+pub fn BoardState.finish_resize(mut b: BoardState) -> bool {
+    let .Some(kind) = b.resizing else { return false }
+    let start = b.resize_start_rect
+    let edges = b.resize_edges
+    let px = b.resize_preview_px
+    b.resizing = .None
+    b.resize_edges = RESIZE_NONE
+    let w = std.f32.round(px.width / CELL).to_i32()
+    let h = std.f32.round(px.height / CELL).to_i32()
+    let x = start.x + (if (edges & RESIZE_LEFT) != 0 { start.w - w } else { 0 })
+    let y = start.y + (if (edges & RESIZE_TOP) != 0 { start.h - h } else { 0 })
+    b.place(kind, CellRect.new(x, y, w, h))
+}
+
+pub fn BoardState.begin_pan(mut b: BoardState, mouse: mosaic_core.Point) {
+    b.pan = b.display_pan
+    b.pan_settling = false
+    b.dragging = .None
+    b.resizing = .None
+    b.panning = true
+    b.pan_start = b.pan
+    b.drag_start_mouse = mouse
+}
+
+pub fn BoardState.update_pan(mut b: BoardState, mouse: mosaic_core.Point) {
+    if !b.panning { return }
+    let next = mosaic_core.Vec2.new(
+        b.pan_start.x + (mouse.x - b.drag_start_mouse.x),
+        b.pan_start.y + (mouse.y - b.drag_start_mouse.y),
+    )
+    b.pan = next
+    b.display_pan = next
+}
+
+pub fn BoardState.finish_pan(mut b: BoardState) {
+    if !b.panning { return }
+    b.panning = false
+    b.pan_from = b.display_pan
+    b.pan = snap_vec2(b.pan)
+    b.pan_elapsed = 0.0
+    b.pan_settling = b.pan_from != b.pan
+}
+
+pub fn BoardState.cancel_interaction(mut b: BoardState) -> bool {
+    let was = b.dragging.is_some() || b.resizing.is_some() || b.panning
+    b.dragging = .None
+    b.drag_delta = mosaic_core.VEC2_ZERO
+    b.preview_placements = .None
+    b.resizing = .None
+    b.resize_edges = RESIZE_NONE
+    if b.panning {
+        b.finish_pan()
+    }
+    was
+}
+
+/// Steps the 180ms cubic ease-out pan snap animation. Returns `true` while settling.
+pub fn BoardState.step_pan_settle(mut b: BoardState, dt: f32) -> bool {
+    if !b.pan_settling {
+        return false
+    }
+    b.pan_elapsed = b.pan_elapsed + dt
+    let t = std.f32.min(b.pan_elapsed / 0.18, 1.0)
+    let inv = 1.0 - t
+    let eased = 1.0 - inv * inv * inv
+    b.display_pan = mosaic_core.Vec2.new(
+        b.pan_from.x + (b.pan.x - b.pan_from.x) * eased,
+        b.pan_from.y + (b.pan.y - b.pan_from.y) * eased,
+    )
+    if t >= 1.0 {
+        b.display_pan = b.pan
+        b.pan_settling = false
+        false
+    } else {
+        true
+    }
+}
+
+pub fn BoardState.is_interacting(b: BoardState) -> bool {
+    b.dragging.is_some() || b.resizing.is_some() || b.panning || b.pan_settling
+}
+
+test "board enforces gutter collision, atomic swap, first-fit add without overwrite, and reset" {
+    let b = BoardState.new()
+    assert(b.is_visible(.Health))
+    assert(b.is_visible(.Deployments))
+    assert(!b.is_visible(.Saturation))
+    assert(!b.is_visible(.Events))
+
+    let init_pls = defaults_for(INITIAL_COLS)
+    assert(init_pls[WidgetKind.Command.idx()].is_some())
+    assert(init_pls[WidgetKind.Saturation.idx()].is_none())
+
+    assert(b.rect(.Health).is_some())
+    assert(b.rect(.Traffic).is_some())
+    assert(b.rect(.Deployments).is_some())
+    let health = b.rect(.Health) ?? CellRect.new(0, 0, 0, 0)
+    let traffic = b.rect(.Traffic) ?? CellRect.new(0, 0, 0, 0)
+    let dep_before = b.rect(.Deployments) ?? CellRect.new(0, 0, 0, 0)
+
+    // Reject out-of-bounds and too-small rects
+    assert(!b.place(.Health, CellRect.new(-1, 0, 20, 13)))
+    assert(!b.place(.Health, CellRect.new(0, 5, 4, 4)))
+
+    // Atomic swap when dragging Health onto Traffic
+    assert(b.drop_at(.Health, CellRect.new(health.x + 2, health.y, health.w, health.h)))
+    assert(b.rect(.Health) == .Some(traffic))
+    assert(b.rect(.Traffic) == .Some(health))
+
+    // First-fit add places Saturation in an open slot without overwriting Deployments
+    assert(b.add(.Saturation))
+    assert(b.is_visible(.Saturation))
+    assert(b.is_visible(.Deployments))
+    assert(b.rect(.Deployments) == .Some(dep_before))
+    assert(b.rect(.Saturation).is_some())
+    let sat_r = b.rect(.Saturation) ?? CellRect.new(0, 0, 0, 0)
+    assert(!sat_r.overlaps_with_gutter(dep_before))
+
+    // Hide refuses system cards and hides non-system cards
+    b.hide(.Command)
+    assert(b.is_visible(.Command))
+    b.hide(.Health)
+    assert(!b.is_visible(.Health))
+
+    // Reset restores defaults
+    b.reset()
+    assert(b.is_visible(.Health))
+    assert(!b.is_visible(.Saturation))
+}

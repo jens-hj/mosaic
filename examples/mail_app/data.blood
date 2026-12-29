@@ -1,8 +1,89 @@
-/// Procedural 20,000-message Postbox corpus using SplitMix64, 16 senders, 20 subjects,
-/// 6 editorial body paragraphs, and warm Day/Lamp palettes mirroring Rust Mosaic's `mail-app`.
+/// Procedural 20,000-message Postbox corpus using SplitMix64, real custom sent messages,
+/// exact full-corpus visibility & unread count indexing, and warm Day/Lamp palettes
+/// mirroring Rust Mosaic's `mail-app`.
 namespace mail_app
 
 pub const SEEDED_MESSAGES: u64 = 20000
+pub const CUSTOM_ID_BASE: u64 = 1000000000
+
+/// Real user-composed message persisted in `MailStore.custom_messages`.
+pub struct CustomMessage {
+    pub id: u64
+    pub sender: str
+    pub address: str
+    pub initials: str
+    pub subject: str
+    pub snippet: str
+    pub body: str
+    pub folder: u64
+    pub time_label: str
+    pub read: bool
+    pub starred: bool
+}
+
+/// Materialized message metadata for either a procedural or custom sent message.
+pub struct MessageView {
+    pub id: u64
+    pub sender: str
+    pub address: str
+    pub initials: str
+    pub subject: str
+    pub snippet: str
+    pub age: str
+    pub has_attach: bool
+    pub tint_idx: u64
+}
+
+/// Live Postbox mailbox state with cached visible message index and exact per-folder unread counts.
+pub struct MailStore {
+    pub total: u64
+    pub active_folder: u64
+    pub selected: Option<u64>
+    pub custom_folders: Vec<str>
+    pub custom_messages: Vec<CustomMessage>
+    pub folder_override: Map<u64, u64>
+    pub unread_override: Map<u64, bool>
+    pub star_override: Map<u64, bool>
+    pub overrides_rev: u64
+    pub arrival_acc: f32
+    pub creating_folder: bool
+    pub new_folder_name: str
+    pub move_popover_open: bool
+    pub cached_vis: Vec<u64>
+    pub cached_unread: Vec<u64>
+    pub cache_valid: bool
+    pub cache_total: u64
+    pub cache_folder: u64
+    pub cache_query: str
+    pub cache_unread_only: bool
+    pub cache_rev: u64
+}
+
+pub fn MailStore.new() -> MailStore {
+    MailStore {
+        total: SEEDED_MESSAGES,
+        active_folder: 0,
+        selected: .Some(SEEDED_MESSAGES - 1),
+        custom_folders: ["Releases"],
+        custom_messages: [],
+        folder_override: Map.new(),
+        unread_override: Map.new(),
+        star_override: Map.new(),
+        overrides_rev: 0,
+        arrival_acc: 0.0,
+        creating_folder: false,
+        new_folder_name: "",
+        move_popover_open: false,
+        cached_vis: [],
+        cached_unread: [],
+        cache_valid: false,
+        cache_total: 0,
+        cache_folder: 0,
+        cache_query: "",
+        cache_unread_only: false,
+        cache_rev: 0,
+    }
+}
 
 @overflow(wrap)
 pub fn mix64(seed: u64) -> u64 {
@@ -60,29 +141,29 @@ pub fn subject_text(idx: u64) -> str {
 
 pub fn snippet_text(idx: u64) -> str {
     match idx % 12 {
-        0 => "The three-pane layout settles cleanly once the rail and list share a single 1px edge rule.",
-        1 => "All 52 workspace tests and live Vulkan frame audits passed with zero validation warnings.",
-        2 => "Attached the flamegraph from the 20,000-message scroll pass — p99 encode stays below 0.5ms.",
-        3 => "Quick question on whether custom mailboxes should inherit the Day/Lamp accent wash.",
-        4 => "Subpixel 4-bin kerning resolved the letter spacing drift on fractional HiDPI displays.",
-        5 => "Moving the composer into an elevated bottom card keeps the reading context visible.",
-        6 => "Can we lock the theme tokens before cutting the next workspace milestone?",
-        7 => "Looked through the trace and found the extra relayout pass inside the list toolbar.",
-        8 => "The Fenwick tree keeps variable-height scrolling strictly O(log N) even at 100k rows.",
-        9 => "Let me know if Thursday afternoon works to walk through the reader typography.",
-        10 => "Confirmed the warm Lamp palette meets contrast targets across every muted caption.",
-        _ => "Sounds good — I will queue the follow-up right after the lunch sync.",
+        0 => "Pulled it apart this morning and the interesting part is the second pass — everything before it is noise.",
+        1 => "Short version: it works, but only because nothing else touches that state. Longer version below.",
+        2 => "I left comments inline. Nothing blocking, mostly naming.",
+        3 => "Numbers attached. The tail is the part worth arguing about.",
+        4 => "Do you have twenty minutes tomorrow? Easier to draw than to write.",
+        5 => "Confirmed on two machines, so it is not my setup this time.",
+        6 => "The fix is one line and the test that catches it is forty. As usual.",
+        7 => "Reading it again I think we had the invariant backwards from the start.",
+        8 => "No action needed — filing this so it is searchable later.",
+        9 => "Rolled back for now. I would rather be boring than clever this week.",
+        10 => "Sending before I lose the thread: three things stood out.",
+        _ => "This is the version I would ship. Tell me what I am missing.",
     }
 }
 
 pub fn body_paragraph(idx: u64) -> str {
     match idx % 6 {
-        0 => "The three-pane layout settles cleanly once the rail, list, and reader share a single 1px hairline border and balanced editorial margins.",
-        1 => "With deterministic SplitMix64 seeding across 20,000 messages, unread filtering, multi-word search, and folder switching stay instantaneous without allocating the full corpus upfront.",
-        2 => "Subpixel horizontal positioning and linear-space sRGB coverage gamma keep long-form body copy crisp across both Lamp dark mode and warm Day paper mode.",
-        3 => "We checked the composer elevation and keyboard shortcuts: Escape dismisses cleanly while Reply pre-fills the recipient and preserves the active thread context.",
-        4 => "New mail arrives automatically at the top of the Inbox without disturbing your current reading selection or resetting your active search query.",
-        _ => "Let me know if you want to refine any spacing token or folder badge cap before we ship the milestone build on Thursday.",
+        0 => "Following up on the thread from last week — I finally had time to sit with this properly, and the shape of the problem is clearer than it looked from the outside.",
+        1 => "The short version is that we were measuring the wrong thing. Once the measurement moved, the numbers stopped moving with it, which is usually a sign that the instrument was the story.",
+        2 => "There are two ways forward. The first is small and keeps everything where it is; the second is honest and touches four files. I have a mild preference for the honest one, but not a strong one.",
+        3 => "I wrote a test that fails on the old code and passes on the new. It is not fast, but it is deterministic, and that seems like the right trade for something we will only run in CI.",
+        4 => "Happy to walk through any of this. There is a diagram that makes the middle section obvious and I have not found a way to write it down that works as well.",
+        _ => "No rush on a reply — I am heads down until Thursday anyway.",
     }
 }
 
@@ -129,6 +210,416 @@ pub fn age_label(id: u64, total: u64) -> str {
     else { "${mins / 1440}d" }
 }
 
+pub fn folder_of(store: MailStore, id: u64) -> u64 {
+    if !store.folder_override.is_empty() {
+        if store.folder_override.lookup(id) is .Some(f) {
+            return f
+        }
+    }
+    if id >= CUSTOM_ID_BASE {
+        let ci = id - CUSTOM_ID_BASE
+        if ci < store.custom_messages.len() {
+            return store.custom_messages[ci].folder
+        }
+        return 2
+    }
+    default_folder_of(id)
+}
+
+pub fn is_unread(store: MailStore, id: u64) -> bool {
+    if !store.unread_override.is_empty() {
+        if store.unread_override.lookup(id) is .Some(v) {
+            return v
+        }
+    }
+    if id >= CUSTOM_ID_BASE {
+        let ci = id - CUSTOM_ID_BASE
+        if ci < store.custom_messages.len() {
+            return !store.custom_messages[ci].read
+        }
+        return false
+    }
+    default_unread(id)
+}
+
+pub fn is_starred(store: MailStore, id: u64) -> bool {
+    if !store.star_override.is_empty() {
+        if store.star_override.lookup(id) is .Some(v) {
+            return v
+        }
+    }
+    if id >= CUSTOM_ID_BASE {
+        let ci = id - CUSTOM_ID_BASE
+        if ci < store.custom_messages.len() {
+            return store.custom_messages[ci].starred
+        }
+        return false
+    }
+    default_starred(id)
+}
+
+pub fn folder_name(store: MailStore, fid: u64) -> str {
+    match fid {
+        0 => "Inbox",
+        1 => "Starred",
+        2 => "Sent",
+        3 => "Archive",
+        4 => "Trash",
+        _ => {
+            let ci = fid - 5
+            if ci < store.custom_folders.len() { store.custom_folders[ci].clone() } else { "Mailbox" }
+        }
+    }
+}
+
+pub fn message_view(store: MailStore, id: u64) -> MessageView {
+    if id >= CUSTOM_ID_BASE {
+        let ci = id - CUSTOM_ID_BASE
+        if ci < store.custom_messages.len() {
+            return MessageView {
+                id: store.custom_messages[ci].id,
+                sender: store.custom_messages[ci].sender.clone(),
+                address: store.custom_messages[ci].address.clone(),
+                initials: store.custom_messages[ci].initials.clone(),
+                subject: store.custom_messages[ci].subject.clone(),
+                snippet: store.custom_messages[ci].snippet.clone(),
+                age: store.custom_messages[ci].time_label.clone(),
+                has_attach: false,
+                tint_idx: ci % 8,
+            }
+        }
+    }
+    let h = mix64(id)
+    let (sname, saddr, initials) = sender_info(h)
+    MessageView {
+        id,
+        sender: move sname,
+        address: move saddr,
+        initials: move initials,
+        subject: subject_text(h >> 8),
+        snippet: snippet_text(h >> 16),
+        age: age_label(id, store.total),
+        has_attach: has_attachment(id),
+        tint_idx: h % 8,
+    }
+}
+
+pub fn message_paragraphs(store: MailStore, id: u64) -> Vec<str> {
+    if id >= CUSTOM_ID_BASE {
+        let ci = id - CUSTOM_ID_BASE
+        if ci < store.custom_messages.len() {
+            let out: Vec<str> = []
+            for line in store.custom_messages[ci].body.split("\n") {
+                let t = line.trim()
+                if !t.is_empty() {
+                    out.push(move t)
+                }
+            }
+            if out.is_empty() {
+                out.push("(Empty message)")
+            }
+            return out
+        }
+    }
+    let bh = mix64(id ^ 0xb0d1)
+    let p0 = bh % 6
+    let p1 = (p0 + 1 + ((bh >> 8) % 5)) % 6
+    let cand2 = (p0 + 1 + ((bh >> 16) % 5)) % 6
+    let p2 = if cand2 != p1 {
+        cand2
+    } else {
+        let next = (cand2 + 1) % 6
+        if next != p0 { next } else { (next + 1) % 6 }
+    }
+    [
+        body_paragraph(p0),
+        body_paragraph(p1),
+        body_paragraph(p2),
+    ]
+}
+
+priv fn to_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn contains_ascii_ci(hay: str, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if nlen == 0 { return true }
+    let hlen = hay.len()
+    if nlen > hlen { return false }
+    let limit = hlen - nlen + 1
+    for i in 0..limit {
+        let ok = for j in 0..nlen {
+            if to_ascii_lower_byte(hay.byte(i + j)) != needle_lower.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn split_query_words(query: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let trimmed = query.trim().lower()
+    if trimmed.is_empty() { return words }
+    for part in trimmed.split(" ") {
+        let w = part.trim()
+        if !w.is_empty() {
+            words.push(move w)
+        }
+    }
+    words
+}
+
+priv struct SearchFields {
+    sender: str
+    address: str
+    subject: str
+    snippet: str
+}
+
+priv fn matches_fields_words(f: SearchFields, words: Vec<str>) -> bool {
+    for w in words {
+        let hit = contains_ascii_ci(f.sender, w)
+            || contains_ascii_ci(f.address, w)
+            || contains_ascii_ci(f.subject, w)
+            || contains_ascii_ci(f.snippet, w)
+        if !hit { return false }
+    }
+    true
+}
+
+/// Scans the full 20,000-message corpus plus custom sent messages, newest first.
+pub fn build_visible_index(store: MailStore, query: str, unread_only: bool) -> Vec<u64> {
+    let words = split_query_words(query)
+    let has_q = !words.is_empty()
+    let out: Vec<u64> = []
+
+    // 1. Custom sent messages first (newest first).
+    loop (ci: u64 = store.custom_messages.len()) {
+        if ci == 0 { break }
+        let idx = ci - 1
+        let id = store.custom_messages[idx].id
+        let in_f = if store.active_folder == 1 {
+            is_starred(store, id) && folder_of(store, id) != 4
+        } else {
+            folder_of(store, id) == store.active_folder
+        }
+        if in_f && (!unread_only || is_unread(store, id)) {
+            if !has_q || matches_fields_words(
+                SearchFields {
+                    sender: store.custom_messages[idx].sender.clone(),
+                    address: store.custom_messages[idx].address.clone(),
+                    subject: store.custom_messages[idx].subject.clone(),
+                    snippet: store.custom_messages[idx].snippet.clone(),
+                },
+                words,
+            ) {
+                out.push(id)
+            }
+        }
+        continue(idx)
+    }
+
+    // 2. Full procedural corpus (newest first).
+    let total = store.total
+    for off in 0..total {
+        let id = total - 1 - off
+        let in_f = if store.active_folder == 1 {
+            is_starred(store, id) && folder_of(store, id) != 4
+        } else {
+            folder_of(store, id) == store.active_folder
+        }
+        if !in_f { continue }
+        if unread_only && !is_unread(store, id) { continue }
+        if has_q {
+            let h = mix64(id)
+            let (sname, saddr, _) = sender_info(h)
+            let subj = subject_text(h >> 8)
+            let snip = snippet_text(h >> 16)
+            if !matches_fields_words(
+                SearchFields { sender: sname, address: saddr, subject: subj, snippet: snip },
+                words,
+            ) { continue }
+        }
+        out.push(id)
+    }
+    out
+}
+
+/// Computes exact unread counts across all folders (Inbox, Starred, Sent, Archive, Trash, + custom folders).
+pub fn compute_unread_counts(store: MailStore) -> Vec<u64> {
+    let n_folders = 5 + store.custom_folders.len()
+    let counts: Vec<u64> = Vec.filled(n_folders, 0u64)
+
+    for id in 0..store.total {
+        if !is_unread(store, id) { continue }
+        let f = folder_of(store, id)
+        if f < n_folders {
+            counts[f] = counts[f] + 1
+        }
+        if f != 4 && is_starred(store, id) {
+            counts[1] = counts[1] + 1
+        }
+    }
+    for cm in store.custom_messages {
+        if !is_unread(store, cm.id) { continue }
+        let f = folder_of(store, cm.id)
+        if f < n_folders {
+            counts[f] = counts[f] + 1
+        }
+        if f != 4 && is_starred(store, cm.id) {
+            counts[1] = counts[1] + 1
+        }
+    }
+    counts
+}
+
+/// Recomputes cached visible index and unread counts only when inputs change.
+pub fn sync_mail_caches(mut store: MailStore, query: str, unread_only: bool) {
+    let need_counts = !store.cache_valid
+        || store.cache_total != store.total
+        || store.cache_rev != store.overrides_rev
+    let need_vis = need_counts
+        || store.cache_folder != store.active_folder
+        || store.cache_query != query
+        || store.cache_unread_only != unread_only
+    if !need_vis && !need_counts {
+        return
+    }
+    if need_vis {
+        store.cached_vis = build_visible_index(store, query, unread_only)
+    }
+    if need_counts {
+        store.cached_unread = compute_unread_counts(store)
+    }
+    store.cache_valid = true
+    store.cache_total = store.total
+    store.cache_folder = store.active_folder
+    store.cache_query = query.clone()
+    store.cache_unread_only = unread_only
+    store.cache_rev = store.overrides_rev
+}
+
+pub fn format_badge(n: u64) -> str {
+    if n == 0 { "" }
+    else if n > 999 { "999+" }
+    else { "$n" }
+}
+
+pub fn format_commas(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let s = "$n"
+    let len = s.len()
+    let out = ""
+    for i in 0..len {
+        let rem = len - i
+        if i > 0 && rem % 3 == 0 {
+            out.push(",")
+        }
+        std.text.push_scalar(mut out, s.byte(i).to_u32())
+    }
+    out
+}
+
+pub fn count_utf8_chars(s: str) -> u64 {
+    let count: u64 = 0
+    let n = s.len()
+    loop (at: u64 = 0) {
+        if at >= n { break }
+        let d = std.text.decode_char_bounded(s, at, n)
+        if d.len == 0 { break }
+        count = count + 1
+        continue(at + d.len)
+    }
+    count
+}
+
+pub fn make_initials(name: str) -> str {
+    let parts = name.trim().split(" ")
+    let out = ""
+    let taken: u64 = 0
+    for p in parts {
+        let trimmed = p.trim()
+        if trimmed.is_empty() { continue }
+        let d = std.text.decode_char_bounded(trimmed, 0, trimmed.len())
+        if d.len > 0 {
+            let ch = trimmed[0..d.len].clone()
+            out.push(ch.upper())
+            taken = taken + 1
+            if taken >= 2 { break }
+        }
+    }
+    if out.is_empty() { "ME" } else { out }
+}
+
+pub fn make_snippet(body: str) -> str {
+    let trimmed = body.trim()
+    if trimmed.is_empty() { return "(Empty message)" }
+    let single = trimmed.replace("\n", " ")
+    let n = single.len()
+    if n <= 110 { return single }
+    let cut: u64 = 0
+    loop (at: u64 = 0) {
+        if at >= n || at >= 110 { break }
+        let d = std.text.decode_char_bounded(single, at, n)
+        if d.len == 0 || at + d.len > 110 { break }
+        cut = at + d.len
+        continue(cut)
+    }
+    single[0..cut].clone()
+}
+
+/// Validates and adds a custom mailbox; switches active folder to it on success.
+pub fn add_custom_folder(mut store: MailStore, raw_name: str) -> Option<u64> {
+    let name = raw_name.trim()
+    if name.is_empty() { return .None }
+    let lower = name.lower()
+    if lower == "inbox" || lower == "starred" || lower == "sent" || lower == "archive" || lower == "trash" {
+        return .None
+    }
+    for existing in store.custom_folders {
+        if existing.lower() == lower {
+            return .None
+        }
+    }
+    let idx = store.custom_folders.len()
+    store.custom_folders.push(move name)
+    let fid = 5 + idx
+    store.active_folder = fid
+    store.overrides_rev = store.overrides_rev + 1
+    .Some(fid)
+}
+
+/// Persists a real user-composed message into `Sent` (`folder = 2`) and returns its ID.
+pub fn send_custom_message(mut store: MailStore, to: str, subject: str, body: str) -> u64 {
+    let id = CUSTOM_ID_BASE + store.custom_messages.len()
+    let to_clean = to.trim()
+    let sender = if to_clean.is_empty() { "Me" } else { to_clean.clone() }
+    let address = if to_clean.is_empty() { "me@postbox.local" } else { to_clean.clone() }
+    let subj = if subject.trim().is_empty() { "(No subject)" } else { subject.trim() }
+    let snip = make_snippet(body)
+    let initials = make_initials(sender)
+    store.custom_messages.push(CustomMessage {
+        id,
+        sender: move sender,
+        address: move address,
+        initials: move initials,
+        subject: move subj,
+        snippet: move snip,
+        body: body.clone(),
+        folder: 2,
+        time_label: "now",
+        read: true,
+        starred: false,
+    })
+    store.overrides_rev = store.overrides_rev + 1
+    id
+}
+
 pub fn apply_mail_mode(mut st: ViewState, lamp: bool) {
     st.lamp = lamp
     if lamp {
@@ -137,6 +628,9 @@ pub fn apply_mail_mode(mut st: ViewState, lamp: bool) {
         st.bg_list = mosaic_core.Color.from_hex(0x1d1913)
         st.bg_reader = mosaic_core.Color.from_hex(0x171410)
         st.bg_raised = mosaic_core.Color.from_hex(0x262119)
+        st.bg_control = mosaic_core.Color.from_hex(0x221e17)
+        st.bg_hover = mosaic_core.Color.from_hex(0x2c271e)
+        st.bg_press = mosaic_core.Color.from_hex(0x373125)
         st.col_edge = mosaic_core.Color.from_hex(0x322b21)
         st.fg_ink = mosaic_core.Color.from_hex(0xefe6d6)
         st.fg_dim = mosaic_core.Color.from_hex(0xa99c86)
@@ -145,12 +639,16 @@ pub fn apply_mail_mode(mut st: ViewState, lamp: bool) {
         st.col_accent = mosaic_core.Color.from_hex(0xe0813c)
         st.col_accent_to = mosaic_core.Color.from_hex(0xf0a25e)
         st.col_star = mosaic_core.Color.from_hex(0xe8c25b)
+        st.col_focus = mosaic_core.Color.from_hex(0x6fb3a8)
     } else {
         st.bg_base = mosaic_core.Color.from_hex(0xf7f2e8)
         st.bg_rail = mosaic_core.Color.from_hex(0xede4d2)
         st.bg_list = mosaic_core.Color.from_hex(0xf2ebdd)
         st.bg_reader = mosaic_core.Color.from_hex(0xfcf8f1)
         st.bg_raised = mosaic_core.Color.from_hex(0xe7ddc8)
+        st.bg_control = mosaic_core.Color.from_hex(0xeae0cc)
+        st.bg_hover = mosaic_core.Color.from_hex(0xe1d5bd)
+        st.bg_press = mosaic_core.Color.from_hex(0xd6c8ab)
         st.col_edge = mosaic_core.Color.from_hex(0xdcd0b9)
         st.fg_ink = mosaic_core.Color.from_hex(0x2b2620)
         st.fg_dim = mosaic_core.Color.from_hex(0x6c6153)
@@ -159,5 +657,6 @@ pub fn apply_mail_mode(mut st: ViewState, lamp: bool) {
         st.col_accent = mosaic_core.Color.from_hex(0xb4531f)
         st.col_accent_to = mosaic_core.Color.from_hex(0xd1732b)
         st.col_star = mosaic_core.Color.from_hex(0xc1912b)
+        st.col_focus = mosaic_core.Color.from_hex(0x2f6f6a)
     }
 }

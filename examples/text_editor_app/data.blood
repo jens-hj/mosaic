@@ -1,24 +1,169 @@
-/// Nocturne project tree (6 seeded files in `NOCTURNE`), symbol outline extractor
-/// (`fn`, `struct`, `enum`, `trait`, `mod`, `const`), and Dark/Light IDE palettes
+/// Nocturne nested folder/file project model, CRUD operations, symbol outline extractor
+/// with exact char offsets, and Warm Dark & Light IDE + CodeEditor palettes
 /// mirroring Rust Mosaic's `examples/text-editor-app/src/{data.rs,highlight.rs,theme.rs}`.
 namespace text_editor_app
+
+pub struct FolderNode {
+    pub id: u64
+    pub path: str
+    pub expanded: bool
+}
 
 pub struct DocFile {
     pub id: u64
     pub path: str
-    pub name: str
-    pub in_src: bool
     pub saved_text: str
     pub text: str
+}
+
+pub fn DocFile.dirty(f: DocFile) -> bool {
+    f.text != f.saved_text
+}
+
+pub fn DocFile.name(f: DocFile) -> str {
+    file_name(f.path)
+}
+
+@derive(Copy, Eq)
+pub enum SelectedEntry {
+    Root
+    Folder(u64)
+    File(u64)
+}
+
+@derive(Copy, Eq)
+pub enum PendingDiscard {
+    CloseTab(u64)
+    DeleteEntry(SelectedEntry)
+}
+
+pub enum ExplorerNode {
+    Folder {
+        id: u64
+        path: str
+        name: str
+        depth: u64
+        expanded: bool
+    }
+    File {
+        id: u64
+        path: str
+        name: str
+        depth: u64
+        dirty: bool
+    }
 }
 
 pub struct SymbolItem {
     pub name: str
     pub kind: str
     pub line: u64
+    pub offset: u64
 }
 
-pub fn seeded_files() -> Vec<DocFile> {
+pub struct ProjectModel {
+    pub folders: Vec<FolderNode>
+    pub files: Vec<DocFile>
+    pub open_tabs: Vec<u64>
+    pub active_id: Option<u64>
+    pub selected: SelectedEntry
+    pub next_id: u64
+}
+
+// ---------------------------------------------------------------------------
+// Path utilities
+// ---------------------------------------------------------------------------
+
+priv fn last_byte_pos(s: str, needle: u8, start: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in start..s.len() {
+        if s.byte(i) == needle {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+pub fn parent_path(path: str) -> Option<str> {
+    match last_byte_pos(path, '/', 0) {
+        .Some(pos) if pos > 0 => .Some(path[0..pos].clone()),
+        _ => .None,
+    }
+}
+
+pub fn file_name(path: str) -> str {
+    match last_byte_pos(path, '/', 0) {
+        .Some(pos) => path[(pos + 1)..path.len()].clone(),
+        .None => path.clone(),
+    }
+}
+
+priv fn join_rel_path(parent: Option<str>, name: str) -> str {
+    match parent {
+        .Some(p) if !p.is_empty() => "$p/$name",
+        _ => name.clone(),
+    }
+}
+
+priv fn path_is_within(path: str, parent: str) -> bool {
+    path.len() > parent.len() && path.starts_with(parent) && path.byte(parent.len()) == '/'
+}
+
+priv fn replace_path_prefix(path: str, old_prefix: str, new_prefix: str) -> str {
+    let suffix = path[old_prefix.len()..path.len()].clone()
+    "${new_prefix}${suffix}"
+}
+
+priv fn with_filename_suffix(path: str, suffix: str) -> str {
+    let file_start: u64 = match last_byte_pos(path, '/', 0) {
+        .Some(slash) => slash + 1,
+        .None => 0,
+    }
+    match last_byte_pos(path, '.', file_start) {
+        .Some(dot) if dot > file_start => {
+            let head = path[0..dot].clone()
+            let ext = path[dot..path.len()].clone()
+            "${head}${suffix}${ext}"
+        }
+        _ => "${path}${suffix}",
+    }
+}
+
+priv fn str_lt(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn option_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(sa), .Some(sb)) => sa == sb,
+        _ => false,
+    }
+}
+
+priv fn remove_u64(xs: Vec<u64>, target: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in xs {
+        if x != target {
+            out.push(x)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Seeded Nocturne project & CRUD operations
+// ---------------------------------------------------------------------------
+
+pub fn ProjectModel.seeded() -> ProjectModel {
     let f1 = """
 [package]
 name = "night-sky"
@@ -26,7 +171,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-mosaic = "0.20.7"
+mosaic = { git = "https://gitlab.com/unincorporated/mosaic/mosaic", tag = "v0.20.7" }
 """
     let f2 = """
 # Night Sky
@@ -45,7 +190,9 @@ mod ui;
 use mosaic::prelude::*;
 
 fn main() {
-    App::new("Night Sky").run(|_, _| view! { ui::Shell });
+    App::new("Night Sky").run(|_, _| view! {
+        ui::Shell
+    });
 }
 """
     let f4 = """
@@ -55,9 +202,10 @@ use mosaic::prelude::*;
 pub fn Shell() -> Element {
     let count = State::new(3);
     view! {
-        col gap:12px pad:24px {
-            text "Night Sky Observatory"
-            button @click:{ count.update(|n| *n += 1) } "Add Star"
+        col pad:24px gap:12px {
+            text font-weight:600 "Night Sky"
+            button @click:{ count.update(|value| *value += 1) }
+                { format!("{} stars", count.get()) }
         }
     }
 }
@@ -66,7 +214,6 @@ pub fn Shell() -> Element {
 use mosaic::prelude::*;
 
 pub const ACCENT: Color = Color::from_srgb8(111, 88, 255, 255);
-pub const PANEL: Color = Color::from_srgb8(19, 21, 34, 255);
 """
     let f6 = """
 #[derive(Clone, Debug)]
@@ -74,22 +221,556 @@ pub struct Star {
     pub name: &'static str,
     pub magnitude: f32,
 }
-
-pub enum Constellation {
-    Orion,
-    Lyra,
-    Cygnus,
-}
 """
-    [
-        DocFile { id: 1, path: "Cargo.toml", name: "Cargo.toml", in_src: false, saved_text: f1.clone(), text: f1 },
-        DocFile { id: 2, path: "README.md", name: "README.md", in_src: false, saved_text: f2.clone(), text: f2 },
-        DocFile { id: 3, path: "src/main.rs", name: "main.rs", in_src: true, saved_text: f3.clone(), text: f3 },
-        DocFile { id: 4, path: "src/ui.rs", name: "ui.rs", in_src: true, saved_text: f4.clone(), text: f4 },
-        DocFile { id: 5, path: "src/theme.rs", name: "theme.rs", in_src: true, saved_text: f5.clone(), text: f5 },
-        DocFile { id: 6, path: "src/data.rs", name: "data.rs", in_src: true, saved_text: f6.clone(), text: f6 },
-    ]
+    ProjectModel {
+        folders: [
+            FolderNode { id: 7, path: "src", expanded: true },
+        ],
+        files: [
+            DocFile { id: 1, path: "Cargo.toml", saved_text: f1.clone(), text: f1 },
+            DocFile { id: 2, path: "README.md", saved_text: f2.clone(), text: f2 },
+            DocFile { id: 3, path: "src/main.rs", saved_text: f3.clone(), text: f3 },
+            DocFile { id: 4, path: "src/ui.rs", saved_text: f4.clone(), text: f4 },
+            DocFile { id: 5, path: "src/theme.rs", saved_text: f5.clone(), text: f5 },
+            DocFile { id: 6, path: "src/data.rs", saved_text: f6.clone(), text: f6 },
+        ],
+        open_tabs: [3, 4],
+        active_id: .Some(3),
+        selected: .File(3),
+        next_id: 8,
+    }
 }
+
+pub fn ProjectModel.find_file_idx(p: ProjectModel, id: u64) -> Option<u64> {
+    for i in 0..p.files.len() {
+        if p.files[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ProjectModel.find_folder_idx(p: ProjectModel, id: u64) -> Option<u64> {
+    for i in 0..p.folders.len() {
+        if p.folders[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ProjectModel.folder_id_by_path(p: ProjectModel, path: str) -> Option<u64> {
+    for f in p.folders {
+        if f.path == path {
+            return .Some(f.id)
+        }
+    }
+    .None
+}
+
+priv fn ProjectModel.path_exists(p: ProjectModel, path: str) -> bool {
+    for f in p.files {
+        if f.path == path {
+            return true
+        }
+    }
+    for d in p.folders {
+        if d.path == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ProjectModel.expand_ancestors(mut p: ProjectModel, path: str) {
+    for i in 0..p.folders.len() {
+        if p.folders[i].path == path || path_is_within(path, p.folders[i].path) {
+            p.folders[i].expanded = true
+        }
+    }
+}
+
+priv fn ProjectModel.selected_parent_path(p: ProjectModel) -> Option<str> {
+    match p.selected {
+        .Root => .None,
+        .Folder(fid) => match p.find_folder_idx(fid) {
+            .Some(idx) => .Some(p.folders[idx].path.clone()),
+            .None => .None,
+        },
+        .File(fid) => match p.find_file_idx(fid) {
+            .Some(idx) => parent_path(p.files[idx].path),
+            .None => .None,
+        },
+    }
+}
+
+priv fn ProjectModel.unique_child_path(p: ProjectModel, parent: Option<str>, base: str, is_folder: bool) -> str {
+    let first = join_rel_path(parent, base)
+    if !p.path_exists(first) {
+        return first
+    }
+    loop (num: u64 = 2) {
+        let nm = if is_folder {
+            "${base}-${num}"
+        } else {
+            with_filename_suffix(base, "-$num")
+        }
+        let candidate = join_rel_path(parent, nm)
+        if !p.path_exists(candidate) {
+            return candidate
+        }
+        continue(num + 1)
+    }
+}
+
+priv fn ProjectModel.unique_renamed_path(p: ProjectModel, skip_file: Option<u64>, skip_folder: Option<u64>, original: str) -> str {
+    loop (num: u64 = 1) {
+        let suffix = if num == 1 { "-renamed" } else { "-renamed-$num" }
+        let candidate = with_filename_suffix(original, suffix)
+        let taken_by_file = for f in p.files {
+            let skip = match skip_file { .Some(sf) => f.id == sf, .None => false }
+            if !skip && f.path == candidate {
+                break true
+            }
+        } else {
+            false
+        }
+        let taken_by_folder = for d in p.folders {
+            let skip = match skip_folder { .Some(sd) => d.id == sd, .None => false }
+            if !skip && d.path == candidate {
+                break true
+            }
+        } else {
+            false
+        }
+        if !taken_by_file && !taken_by_folder {
+            return candidate
+        }
+        continue(num + 1)
+    }
+}
+
+priv fn ProjectModel.unique_copy_path(p: ProjectModel, original: str) -> str {
+    loop (num: u64 = 1) {
+        let candidate = with_filename_suffix(original, " copy $num")
+        if !p.path_exists(candidate) {
+            return candidate
+        }
+        continue(num + 1)
+    }
+}
+
+priv fn append_explorer_children(
+    mut out: Vec<ExplorerNode>,
+    parent: Option<str>,
+    depth: u64,
+    folders: Vec<FolderNode>,
+    files: Vec<DocFile>,
+) {
+    // 1. Collect & case-insensitively sort child folders.
+    let child_folders: Vec<FolderNode> = []
+    for f in folders {
+        if option_str_eq(parent_path(f.path), parent) {
+            child_folders.push(FolderNode { id: f.id, path: f.path.clone(), expanded: f.expanded })
+        }
+    }
+    let fn_len = child_folders.len()
+    for i in 1..fn_len {
+        let key = FolderNode {
+            id: child_folders[i].id,
+            path: child_folders[i].path.clone(),
+            expanded: child_folders[i].expanded,
+        }
+        let key_lo = key.path.lower()
+        let j = i
+        loop () {
+            if j == 0 { break }
+            if !str_lt(key_lo, child_folders[j - 1].path.lower()) { break }
+            child_folders[j] = FolderNode {
+                id: child_folders[j - 1].id,
+                path: child_folders[j - 1].path.clone(),
+                expanded: child_folders[j - 1].expanded,
+            }
+            j -= 1
+            continue()
+        }
+        child_folders[j] = move key
+    }
+    for f in child_folders {
+        out.push(.Folder {
+            id: f.id,
+            path: f.path.clone(),
+            name: file_name(f.path),
+            depth,
+            expanded: f.expanded,
+        })
+        if f.expanded {
+            append_explorer_children(mut out, .Some(f.path.clone()), depth + 1, folders, files)
+        }
+    }
+
+    // 2. Collect & case-insensitively sort child files.
+    let child_files: Vec<DocFile> = []
+    for d in files {
+        if option_str_eq(parent_path(d.path), parent) {
+            child_files.push(DocFile {
+                id: d.id,
+                path: d.path.clone(),
+                saved_text: d.saved_text.clone(),
+                text: d.text.clone(),
+            })
+        }
+    }
+    let dn_len = child_files.len()
+    for i in 1..dn_len {
+        let key = DocFile {
+            id: child_files[i].id,
+            path: child_files[i].path.clone(),
+            saved_text: child_files[i].saved_text.clone(),
+            text: child_files[i].text.clone(),
+        }
+        let key_lo = key.path.lower()
+        let j = i
+        loop () {
+            if j == 0 { break }
+            if !str_lt(key_lo, child_files[j - 1].path.lower()) { break }
+            child_files[j] = DocFile {
+                id: child_files[j - 1].id,
+                path: child_files[j - 1].path.clone(),
+                saved_text: child_files[j - 1].saved_text.clone(),
+                text: child_files[j - 1].text.clone(),
+            }
+            j -= 1
+            continue()
+        }
+        child_files[j] = move key
+    }
+    for d in child_files {
+        out.push(.File {
+            id: d.id,
+            path: d.path.clone(),
+            name: file_name(d.path),
+            depth,
+            dirty: d.dirty(),
+        })
+    }
+}
+
+/// Emits hierarchically sorted `(depth, entry)` explorer rows respecting ancestor `expanded` state.
+pub fn ProjectModel.explorer_nodes(p: ProjectModel) -> Vec<ExplorerNode> {
+    let out: Vec<ExplorerNode> = []
+    append_explorer_children(mut out, .None, 0, p.folders, p.files)
+    out
+}
+
+pub fn ProjectModel.open_file(mut p: ProjectModel, id: u64) {
+    if p.find_file_idx(id) is .None {
+        return
+    }
+    let already = for t in p.open_tabs {
+        if t == id { break true }
+    } else {
+        false
+    }
+    if !already {
+        p.open_tabs.push(id)
+    }
+    p.active_id = .Some(id)
+    p.selected = .File(id)
+}
+
+pub fn ProjectModel.toggle_folder(mut p: ProjectModel, id: u64) {
+    let .Some(idx) = p.find_folder_idx(id) else { return }
+    p.selected = .Folder(id)
+    p.folders[idx].expanded = !p.folders[idx].expanded
+}
+
+pub fn ProjectModel.select_root(mut p: ProjectModel) {
+    p.selected = .Root
+}
+
+pub fn ProjectModel.create_suggested_file(mut p: ProjectModel) -> u64 {
+    let parent = p.selected_parent_path()
+    let path = p.unique_child_path(parent, "untitled.rs", false)
+    let id = p.next_id
+    p.next_id += 1
+    p.files.push(DocFile { id, path: path.clone(), saved_text: "", text: "" })
+    p.expand_ancestors(path)
+    p.open_file(id)
+    id
+}
+
+pub fn ProjectModel.create_suggested_folder(mut p: ProjectModel) -> u64 {
+    let parent = p.selected_parent_path()
+    let path = p.unique_child_path(parent, "new-folder", true)
+    let id = p.next_id
+    p.next_id += 1
+    p.folders.push(FolderNode { id, path: path.clone(), expanded: true })
+    p.expand_ancestors(path)
+    p.selected = .Folder(id)
+    id
+}
+
+pub fn ProjectModel.rename_selected_suggested(mut p: ProjectModel) -> bool {
+    match p.selected {
+        .Root => false,
+        .File(fid) => {
+            let .Some(idx) = p.find_file_idx(fid) else { return false }
+            let orig = p.files[idx].path.clone()
+            let next_path = p.unique_renamed_path(.Some(fid), .None, orig)
+            p.files[idx].path = move next_path
+            true
+        }
+        .Folder(fid) => {
+            let .Some(idx) = p.find_folder_idx(fid) else { return false }
+            let old_path = p.folders[idx].path.clone()
+            let new_path = p.unique_renamed_path(.None, .Some(fid), old_path)
+            for i in 0..p.folders.len() {
+                if p.folders[i].path == old_path || path_is_within(p.folders[i].path, old_path) {
+                    p.folders[i].path = replace_path_prefix(p.folders[i].path, old_path, new_path)
+                }
+            }
+            for i in 0..p.files.len() {
+                if path_is_within(p.files[i].path, old_path) {
+                    p.files[i].path = replace_path_prefix(p.files[i].path, old_path, new_path)
+                }
+            }
+            p.expand_ancestors(new_path)
+            true
+        }
+    }
+}
+
+pub fn ProjectModel.duplicate_selected(mut p: ProjectModel) -> bool {
+    match p.selected {
+        .Root => false,
+        .File(fid) => {
+            let .Some(idx) = p.find_file_idx(fid) else { return false }
+            let orig_path = p.files[idx].path.clone()
+            let orig_text = p.files[idx].text.clone()
+            let copy_path = p.unique_copy_path(orig_path)
+            let id = p.next_id
+            p.next_id += 1
+            p.files.push(DocFile { id, path: copy_path.clone(), saved_text: orig_text.clone(), text: move orig_text })
+            p.expand_ancestors(copy_path)
+            p.open_file(id)
+            true
+        }
+        .Folder(fid) => {
+            let .Some(idx) = p.find_folder_idx(fid) else { return false }
+            let source_path = p.folders[idx].path.clone()
+            let target_path = p.unique_copy_path(source_path)
+            let next_id = p.next_id
+            let root_id = next_id
+            next_id += 1
+            let new_folders: Vec<FolderNode> = [
+                FolderNode { id: root_id, path: target_path.clone(), expanded: true },
+            ]
+            for d in p.folders {
+                if path_is_within(d.path, source_path) {
+                    let cid = next_id
+                    next_id += 1
+                    new_folders.push(FolderNode {
+                        id: cid,
+                        path: replace_path_prefix(d.path, source_path, target_path),
+                        expanded: true,
+                    })
+                }
+            }
+            let new_files: Vec<DocFile> = []
+            for f in p.files {
+                if path_is_within(f.path, source_path) {
+                    let cid = next_id
+                    next_id += 1
+                    new_files.push(DocFile {
+                        id: cid,
+                        path: replace_path_prefix(f.path, source_path, target_path),
+                        saved_text: f.text.clone(),
+                        text: f.text.clone(),
+                    })
+                }
+            }
+            p.next_id = next_id
+            for nf in new_folders {
+                p.folders.push(FolderNode { id: nf.id, path: nf.path.clone(), expanded: nf.expanded })
+            }
+            for nd in new_files {
+                p.files.push(DocFile {
+                    id: nd.id,
+                    path: nd.path.clone(),
+                    saved_text: nd.saved_text.clone(),
+                    text: nd.text.clone(),
+                })
+            }
+            p.expand_ancestors(target_path)
+            p.selected = .Folder(root_id)
+            true
+        }
+    }
+}
+
+pub fn ProjectModel.entry_has_dirty(p: ProjectModel, entry: SelectedEntry) -> bool {
+    match entry {
+        .Root => false,
+        .File(fid) => match p.find_file_idx(fid) {
+            .Some(idx) => p.files[idx].dirty(),
+            .None => false,
+        },
+        .Folder(fid) => match p.find_folder_idx(fid) {
+            .Some(idx) => {
+                let fpath = p.folders[idx].path.clone()
+                for f in p.files {
+                    if path_is_within(f.path, fpath) && f.dirty() {
+                        return true
+                    }
+                }
+                false
+            }
+            .None => false,
+        },
+    }
+}
+
+/// Deletes `entry` (file or folder subtree). Returns `false` if blocked by dirty state when `!force` or if `.Root`.
+pub fn ProjectModel.delete_entry(mut p: ProjectModel, entry: SelectedEntry, force: bool) -> bool {
+    match entry {
+        .Root => false,
+        .File(fid) => {
+            let .Some(idx) = p.find_file_idx(fid) else { return false }
+            if !force && p.files[idx].dirty() {
+                return false
+            }
+            let removed_path = p.files[idx].path.clone()
+            let kept: Vec<DocFile> = []
+            for f in p.files {
+                if f.id != fid {
+                    kept.push(DocFile {
+                        id: f.id,
+                        path: f.path.clone(),
+                        saved_text: f.saved_text.clone(),
+                        text: f.text.clone(),
+                    })
+                }
+            }
+            p.files = move kept
+            p.open_tabs = remove_u64(p.open_tabs, fid)
+            if p.active_id == .Some(fid) {
+                p.active_id = if p.open_tabs.is_empty() {
+                    .None
+                } else {
+                    .Some(p.open_tabs[p.open_tabs.len() - 1])
+                }
+            }
+            if p.selected == .File(fid) {
+                p.selected = match parent_path(removed_path) {
+                    .Some(pp) => match p.folder_id_by_path(pp) {
+                        .Some(pid) => .Folder(pid),
+                        .None => .Root,
+                    },
+                    .None => .Root,
+                }
+            }
+            true
+        }
+        .Folder(fid) => {
+            let .Some(idx) = p.find_folder_idx(fid) else { return false }
+            if !force && p.entry_has_dirty(entry) {
+                return false
+            }
+            let removed_path = p.folders[idx].path.clone()
+            let removed_file_ids: Vec<u64> = []
+            let kept_files: Vec<DocFile> = []
+            for f in p.files {
+                if path_is_within(f.path, removed_path) {
+                    removed_file_ids.push(f.id)
+                } else {
+                    kept_files.push(DocFile {
+                        id: f.id,
+                        path: f.path.clone(),
+                        saved_text: f.saved_text.clone(),
+                        text: f.text.clone(),
+                    })
+                }
+            }
+            let kept_folders: Vec<FolderNode> = []
+            for d in p.folders {
+                if d.path != removed_path && !path_is_within(d.path, removed_path) {
+                    kept_folders.push(FolderNode { id: d.id, path: d.path.clone(), expanded: d.expanded })
+                }
+            }
+            p.files = move kept_files
+            p.folders = move kept_folders
+            for rid in removed_file_ids {
+                p.open_tabs = remove_u64(p.open_tabs, rid)
+                if p.active_id == .Some(rid) {
+                    p.active_id = .None
+                }
+            }
+            if p.active_id is .None && !p.open_tabs.is_empty() {
+                p.active_id = .Some(p.open_tabs[p.open_tabs.len() - 1])
+            }
+            p.selected = match parent_path(removed_path) {
+                .Some(pp) => match p.folder_id_by_path(pp) {
+                    .Some(pid) => .Folder(pid),
+                    .None => .Root,
+                },
+                .None => .Root,
+            }
+            true
+        }
+    }
+}
+
+/// Closes tab `id`. Returns `false` if file is dirty and `!force`.
+pub fn ProjectModel.close_tab(mut p: ProjectModel, id: u64, force: bool) -> bool {
+    if p.find_file_idx(id) is .Some(idx) {
+        if !force && p.files[idx].dirty() {
+            return false
+        }
+        if force {
+            p.files[idx].text = p.files[idx].saved_text.clone()
+        }
+    }
+    p.open_tabs = remove_u64(p.open_tabs, id)
+    if p.active_id == .Some(id) {
+        p.active_id = if p.open_tabs.is_empty() {
+            .None
+        } else {
+            .Some(p.open_tabs[p.open_tabs.len() - 1])
+        }
+    }
+    true
+}
+
+pub fn ProjectModel.save(mut p: ProjectModel, id: u64) {
+    if p.find_file_idx(id) is .Some(idx) {
+        p.files[idx].saved_text = p.files[idx].text.clone()
+    }
+}
+
+pub fn ProjectModel.revert(mut p: ProjectModel, id: u64) -> Option<str> {
+    let .Some(idx) = p.find_file_idx(id) else { return .None }
+    p.files[idx].text = p.files[idx].saved_text.clone()
+    .Some(p.files[idx].text.clone())
+}
+
+pub fn ProjectModel.entry_display_name(p: ProjectModel, entry: SelectedEntry) -> str {
+    match entry {
+        .Root => "NOCTURNE",
+        .Folder(fid) => match p.find_folder_idx(fid) {
+            .Some(idx) => p.folders[idx].path.clone(),
+            .None => "this folder",
+        },
+        .File(fid) => match p.find_file_idx(fid) {
+            .Some(idx) => p.files[idx].path.clone(),
+            .None => "this file",
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Language & Symbol Extraction (with 1-based line + 0-based char offset)
+// ---------------------------------------------------------------------------
 
 pub fn lang_of(path: str) -> str {
     if path.ends_with(".rs") { "Rust" }
@@ -99,63 +780,156 @@ pub fn lang_of(path: str) -> str {
     else { "Plain Text" }
 }
 
-priv fn extract_ident(s: str) -> str {
-    let n = s.len()
-    let end: u64 = 0
-    loop () {
-        if end >= n { break }
-        let b = s.byte(end)
-        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
-        if !ok { break }
-        end = end + 1
-        continue()
+priv fn count_chars_upto(s: str, end_byte: u64) -> u64 {
+    let limit = std.num.min(end_byte, s.len())
+    let count: u64 = 0
+    loop (at: u64 = 0) {
+        if at >= limit { break }
+        let d = std.text.decode_char_bounded(s, at, limit)
+        let step = if d.len == 0 { 1u64 } else { d.len }
+        count += 1
+        continue(at + step)
     }
-    s[0..end].clone()
+    count
 }
 
-/// Extracts top-level `fn`, `struct`, `enum`, `trait`, `mod`, `const` symbols for the Outline panel.
-pub fn extract_symbols(src: str) -> Vec<SymbolItem> {
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn extract_ident_range(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let end = start
+    loop () {
+        if end >= n || !is_ident_byte(s.byte(end)) { break }
+        end += 1
+        continue()
+    }
+    end
+}
+
+priv fn skip_ws(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    loop () {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' {
+            i += 1
+            continue()
+        }
+        break
+    }
+    i
+}
+
+priv fn starts_at(s: str, pos: u64, lit: str) -> bool {
+    if pos + lit.len() > s.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        if s.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts `fn`, `struct`, `enum`, `trait`, `mod`, `const` symbols with 1-based `line`
+/// and exact 0-based char `offset` pointing to the symbol identifier for direct `CodeEditor` jumps.
+pub fn extract_symbols_with_offset(path: str, src: str) -> Vec<SymbolItem> {
     let out: Vec<SymbolItem> = []
+    if !path.ends_with(".rs") && !path.ends_with(".blood") {
+        return out
+    }
     let line_no: u64 = 1
+    let line_char_start: u64 = 0
     for raw_line in src.lines() {
-        let t = raw_line.trim()
-        let rest = if t.starts_with("pub ") { t[4..t.len()].trim() } else { t }
-        let (kind, after): (str, str) = if rest.starts_with("fn ") { ("fn", rest[3..rest.len()].trim()) }
-            else if rest.starts_with("struct ") { ("struct", rest[7..rest.len()].trim()) }
-            else if rest.starts_with("enum ") { ("enum", rest[5..rest.len()].trim()) }
-            else if rest.starts_with("trait ") { ("trait", rest[6..rest.len()].trim()) }
-            else if rest.starts_with("mod ") { ("mod", rest[4..rest.len()].trim()) }
-            else if rest.starts_with("const ") { ("const", rest[6..rest.len()].trim()) }
-            else { ("", "") }
+        let n = raw_line.len()
+        let pos = skip_ws(raw_line, 0)
+        // Skip optional `pub `, `priv `, or `pub(crate) `.
+        if starts_at(raw_line, pos, "pub ") {
+            pos = skip_ws(raw_line, pos + 4)
+        } else if starts_at(raw_line, pos, "priv ") {
+            pos = skip_ws(raw_line, pos + 5)
+        } else if starts_at(raw_line, pos, "pub(crate) ") {
+            pos = skip_ws(raw_line, pos + 11)
+        }
+        let (kind, kw_len): (str, u64) = if starts_at(raw_line, pos, "fn ") { ("fn", 3) }
+            else if starts_at(raw_line, pos, "struct ") { ("struct", 7) }
+            else if starts_at(raw_line, pos, "enum ") { ("enum", 5) }
+            else if starts_at(raw_line, pos, "trait ") { ("trait", 6) }
+            else if starts_at(raw_line, pos, "mod ") { ("mod", 4) }
+            else if starts_at(raw_line, pos, "const ") { ("const", 6) }
+            else { ("", 0) }
         if !kind.is_empty() {
-            let nm = extract_ident(after)
-            if !nm.is_empty() {
-                out.push(SymbolItem { name: move nm, kind: move kind, line: line_no })
+            let name_start = skip_ws(raw_line, pos + kw_len)
+            let name_end = extract_ident_range(raw_line, name_start)
+            if name_end > name_start {
+                let nm = raw_line[name_start..name_end].clone()
+                let char_off = line_char_start + count_chars_upto(raw_line, name_start)
+                out.push(SymbolItem {
+                    name: move nm,
+                    kind: move kind,
+                    line: line_no,
+                    offset: char_off,
+                })
             }
         }
-        line_no = line_no + 1
+        line_char_start += count_chars_upto(raw_line, n) + 1
+        line_no += 1
     }
     out
 }
 
-pub fn count_matches(haystack: str, needle: str, match_case: bool) -> u64 {
-    if needle.is_empty() { return 0 }
-    let h = if match_case { haystack.clone() } else { haystack.lower() }
-    let n = if match_case { needle.clone() } else { needle.lower() }
-    let cnt: u64 = 0
-    let i: u64 = 0
-    let nl = n.len()
-    loop () {
-        if i + nl > h.len() { break }
-        if h[i..(i + nl)] == n {
-            cnt = cnt + 1
-            i = i + nl
-        } else {
-            i = i + 1
+// ---------------------------------------------------------------------------
+// Exact Nocturne Warm Dark & Light palettes + CodeEditorTheme
+// ---------------------------------------------------------------------------
+
+pub fn nocturne_editor_theme(dark: bool) -> mosaic_widgets.CodeEditorTheme {
+    if dark {
+        mosaic_widgets.CodeEditorTheme {
+            bg: mosaic_core.Color.from_hex(0x131522),
+            gutter_bg: mosaic_core.Color.from_hex(0x181b2a),
+            gutter_border: mosaic_core.Color.from_hex(0x292d42),
+            line_num: mosaic_core.Color.from_hex(0x8790ad),
+            line_num_active: mosaic_core.Color.from_hex(0xdce1f4),
+            current_line_bg: mosaic_core.Color.from_hex(0x20243a).with_alpha(0.72),
+            selection_bg: mosaic_core.Color.from_hex(0x28264a),
+            find_match_bg: mosaic_core.Color.from_hex_alpha(0xf4b27638),
+            find_current_bg: mosaic_core.Color.from_hex_alpha(0x7667ff66),
+            caret: mosaic_core.Color.from_hex(0x7667ff),
+            scrollbar: mosaic_core.Color.from_hex(0x292d42),
+            plain: mosaic_core.Color.from_hex(0xdce1f4),
+            keyword: mosaic_core.Color.from_hex(0xa68bff),
+            type_name: mosaic_core.Color.from_hex(0x73c3ff),
+            string_lit: mosaic_core.Color.from_hex(0x8cdcb4),
+            number: mosaic_core.Color.from_hex(0xf4b276),
+            comment: mosaic_core.Color.from_hex(0x646f8c),
+            punctuation: mosaic_core.Color.from_hex(0x8790ad),
         }
-        continue()
+    } else {
+        mosaic_widgets.CodeEditorTheme {
+            bg: mosaic_core.Color.from_hex(0xfafbfd),
+            gutter_bg: mosaic_core.Color.from_hex(0xeef1f7),
+            gutter_border: mosaic_core.Color.from_hex(0xd3d8e5),
+            line_num: mosaic_core.Color.from_hex(0x687089),
+            line_num_active: mosaic_core.Color.from_hex(0x20243a),
+            current_line_bg: mosaic_core.Color.from_hex(0xe2e6f0).with_alpha(0.72),
+            selection_bg: mosaic_core.Color.from_hex(0xddd9ff),
+            find_match_bg: mosaic_core.Color.from_hex_alpha(0xaf541433),
+            find_current_bg: mosaic_core.Color.from_hex_alpha(0x6655e855),
+            caret: mosaic_core.Color.from_hex(0x6655e8),
+            scrollbar: mosaic_core.Color.from_hex(0xd3d8e5),
+            plain: mosaic_core.Color.from_hex(0x20243a),
+            keyword: mosaic_core.Color.from_hex(0x5a37c8),
+            type_name: mosaic_core.Color.from_hex(0x0f64aa),
+            string_lit: mosaic_core.Color.from_hex(0x167852),
+            number: mosaic_core.Color.from_hex(0xaf5414),
+            comment: mosaic_core.Color.from_hex(0x687187),
+            punctuation: mosaic_core.Color.from_hex(0x687089),
+        }
     }
-    cnt
 }
 
 pub fn apply_nocturne_mode(mut st: ViewState, dark: bool) {

@@ -41,3 +41,50 @@ test "scene records shapes, clips, and liquid glass backdrops in painter order" 
     assert SurfaceProfile.Dome.code() == 4.0
     assert InterpSpace.Oklab.code() == 0
 }
+
+test "Paint.resolve_in_rect resolves angle gradients per rect and translates local gradients" {
+    let stops: Vec<ColorStop> = [
+        ColorStop.new(0.0, mosaic_core.Color.from_hex(0xff0000)),
+        ColorStop.new(1.0, mosaic_core.Color.from_hex(0x0000ff)),
+    ]
+    let ang0 = Paint.LinearGradientAngle { angle_deg: 0.0, stops: stops.clone() }
+    let r = mosaic_core.Rect.new(100.0, 50.0, 200.0, 80.0)
+    let res0 = ang0.resolve_in_rect(r, false)
+    if res0 is .LinearGradient { from, to, stops: _, space: _, extend: _ } {
+        // At 0 deg (horizontal left -> right): from=(100, 90), to=(300, 90).
+        assert std.f32.abs(from.x - 100.0) < 1e-3
+        assert std.f32.abs(from.y - 90.0) < 1e-3
+        assert std.f32.abs(to.x - 300.0) < 1e-3
+        assert std.f32.abs(to.y - 90.0) < 1e-3
+    } else {
+        assert false
+    }
+
+    let ang90 = Paint.LinearGradientAngle { angle_deg: 90.0, stops: stops.clone() }
+    let res90 = ang90.resolve_in_rect(r, false)
+    if res90 is .LinearGradient { from, to, stops: _, space: _, extend: _ } {
+        // At 90 deg (vertical top -> bottom): from=(200, 50), to=(200, 130).
+        assert std.f32.abs(from.x - 200.0) < 1e-3
+        assert std.f32.abs(from.y - 50.0) < 1e-3
+        assert std.f32.abs(to.x - 200.0) < 1e-3
+        assert std.f32.abs(to.y - 130.0) < 1e-3
+    } else {
+        assert false
+    }
+
+    // Element-local LinearGradient translates by (rect.x, rect.y) when translate_local == true.
+    let local_lin = Paint.LinearGradient {
+        from: mosaic_core.Point.new(0.0, 0.0),
+        to: mosaic_core.Point.new(40.0, 20.0),
+        stops: stops.clone(),
+    }
+    let shifted = local_lin.resolve_in_rect(r, true)
+    if shifted is .LinearGradient { from, to, stops: _, space: _, extend: _ } {
+        assert std.f32.abs(from.x - 100.0) < 1e-3
+        assert std.f32.abs(from.y - 50.0) < 1e-3
+        assert std.f32.abs(to.x - 140.0) < 1e-3
+        assert std.f32.abs(to.y - 70.0) < 1e-3
+    } else {
+        assert false
+    }
+}

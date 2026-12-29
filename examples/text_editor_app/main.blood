@@ -1,15 +1,18 @@
-/// Nocturne IDE runner connecting `app.mosaic` (`view_gen.blood`) with the Explorer tree,
-/// multi-tab buffer management, Ctrl+F Find & Replace, syntax-highlighted line-numbered code view,
-/// interactive editor input, Outline symbol jumping, and ConfirmDiscard modal.
+/// Nocturne IDE runner connecting `app.mosaic` (`view_gen.blood`) with the nested Explorer tree,
+/// full CRUD operations, multi-tab buffer management, Ctrl+F Find & Replace, unified full-height
+/// syntax-highlighted `CodeEditor`, live Outline symbol jumping, resizable panels, SVG chrome,
+/// live StatusBar cursor coordinates, and ConfirmDiscard modal.
 namespace text_editor_app
 
 priv struct IdeBindings {
+    folder_rows: Map<u32, u64>
     file_rows: Map<u32, u64>
     save_btns: Map<u32, u64>
+    revert_btns: Map<u32, u64>
     tab_btns: Map<u32, u64>
     close_tab_btns: Map<u32, u64>
-    outline_btns: Map<u32, u64>
-    editor_input: Option<mosaic_widgets.ElementId>
+    outline_btns: Map<u32, (u64, u64)>
+    code_editor: Option<mosaic_widgets.ElementId>
 }
 
 priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
@@ -33,77 +36,483 @@ pub fn main() -> u8 needs { std.sys.Env } {
     }
 }
 
-priv fn remove_u64(xs: Vec<u64>, target: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for x in xs {
-        if x != target { out.push(x) }
-    }
-    out
-}
-
-priv fn remove_file_by_id(xs: Vec<DocFile>, target: u64) -> Vec<DocFile> {
-    let out: Vec<DocFile> = []
-    for f in xs {
-        if f.id != target {
-            out.push(DocFile {
-                id: f.id,
-                path: f.path.clone(),
-                name: f.name.clone(),
-                in_src: f.in_src,
-                saved_text: f.saved_text.clone(),
-                text: f.text.clone(),
-            })
-        }
-    }
-    out
-}
-
-priv fn find_file_idx(files: Vec<DocFile>, id: u64) -> Option<u64> {
-    for i in 0..files.len() {
-        if files[i].id == id { return .Some(i) }
-    }
-    .None
-}
-
-priv fn syn_color(kind: mosaic_markdown.CodeTokenKind, dark: bool) -> mosaic_core.Color {
-    if dark {
-        match kind {
-            .Keyword => mosaic_core.Color.from_hex(0xa68bff),
-            .StringLit => mosaic_core.Color.from_hex(0x8cdcb4),
-            .Comment => mosaic_core.Color.from_hex(0x646f8c),
-            .Number => mosaic_core.Color.from_hex(0xf4b276),
-            .TypeName => mosaic_core.Color.from_hex(0x73c3ff),
-            .Plain => mosaic_core.Color.from_hex(0xdce1f4),
-        }
+priv fn format_match_status(count: u64) -> str {
+    if count == 0 {
+        "No matches"
+    } else if count == 1 {
+        "1 match"
     } else {
-        match kind {
-            .Keyword => mosaic_core.Color.from_hex(0x5a37c8),
-            .StringLit => mosaic_core.Color.from_hex(0x167852),
-            .Comment => mosaic_core.Color.from_hex(0x687187),
-            .Number => mosaic_core.Color.from_hex(0xaf5414),
-            .TypeName => mosaic_core.Color.from_hex(0x0f64aa),
-            .Plain => mosaic_core.Color.from_hex(0x20243a),
-        }
+        "$count matches"
     }
 }
 
-priv fn sync_ide_state(mut st: ViewState, files: Vec<DocFile>, active_id: Option<u64>, active_line: u64) {
-    match active_id {
+priv fn apply_panel_width(mut ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId, width: f32) {
+    ui.set_style(id, mosaic_layout.Style {
+        direction: .Col,
+        width: .Px(width),
+        height: .Fill,
+        shrink: 0.0,
+    })
+}
+
+priv fn sync_ide_state(mut st: ViewState, project: ProjectModel, pending: Option<PendingDiscard>) {
+    match project.active_id {
         .Some(aid) => {
-            if find_file_idx(files, aid) is .Some(idx) {
-                let f = files[idx]
+            if project.find_file_idx(aid) is .Some(idx) {
+                let f = project.files[idx]
                 st.breadcrumb = f.path.replace("/", "  ›  ")
                 st.active_lang = lang_of(f.path)
-                st.cursor_status = "Ln $active_line, Col 1"
-                let m = count_matches(f.text, st.find_query, st.match_case)
-                st.find_status = "$m matches"
             }
         }
         .None => {
             st.breadcrumb = "NOCTURNE"
             st.active_lang = "—"
             st.cursor_status = "Ln 1, Col 1"
-            st.find_status = "0 matches"
+            st.find_status = "No matches"
+        }
+    }
+    match pending {
+        .Some(.CloseTab(tid)) => {
+            st.discard_target_name = project.entry_display_name(.File(tid))
+            st.discard_confirm_label = "Discard"
+            st.show_discard_modal = true
+        }
+        .Some(.DeleteEntry(entry)) => {
+            st.discard_target_name = project.entry_display_name(entry)
+            st.discard_confirm_label = "Delete"
+            st.show_discard_modal = true
+        }
+        .None => {
+            st.show_discard_modal = false
+        }
+    }
+}
+
+priv fn mount_slot_icon(
+    mut ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    slot: str,
+    svg: str,
+    size: f32,
+    color: mosaic_core.Color,
+) {
+    if view.slots.lookup(slot) is .Some(host) {
+        ui.clear_children(host)
+        ui.append_child(host, ui.icon(size, mosaic_render.SvgIcon.parse(svg), color))
+    }
+}
+
+priv fn set_slot_inline_icon(
+    mut ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    slot: str,
+    svg: str,
+    color: mosaic_core.Color,
+) {
+    if view.slots.lookup(slot) is .Some(el) {
+        ui.set_icon(el, mosaic_render.SvgIcon.parse(svg), .Some(color))
+    }
+}
+
+priv fn attach_chrome_icons(
+    mut ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    st: ViewState,
+    project: ProjectModel,
+    explorer_width: f32,
+    outline_width: f32,
+) {
+    set_slot_inline_icon(mut ui, view, "titlebar_folder_icon", ICON_FOLDER, st.fg_ink)
+    mount_slot_icon(mut ui, view, "btn_minimize", ICON_MINIMIZE, 13.0, st.fg_ink)
+    mount_slot_icon(mut ui, view, "btn_maximize", ICON_MAXIMIZE, 13.0, st.fg_ink)
+    mount_slot_icon(mut ui, view, "btn_close", ICON_CLOSE, 13.0, st.fg_ink)
+
+    mount_slot_icon(mut ui, view, "btn_new_file", ICON_PLUS, 13.0, st.fg_ink)
+    mount_slot_icon(mut ui, view, "btn_new_folder", ICON_FOLDER, 13.0, st.fg_ink)
+    mount_slot_icon(mut ui, view, "btn_dup", ICON_DUPLICATE, 13.0, st.fg_ink)
+    mount_slot_icon(mut ui, view, "btn_del", ICON_TRASH, 13.0, st.col_danger)
+    set_slot_inline_icon(mut ui, view, "root_folder_icon", ICON_FOLDER, st.fg_dim)
+
+    if view.slots.lookup("explorer_root_row") is .Some(rrow) {
+        ui.set_fill(rrow, .Some(.Solid(if project.selected == .Root { st.bg_selected } else { mosaic_core.COLOR_TRANSPARENT })))
+    }
+
+    set_slot_inline_icon(mut ui, view, "find_search_icon", ICON_SEARCH, st.fg_dim)
+    mount_slot_icon(mut ui, view, "btn_find_next", ICON_ARROW_DOWN, 13.0, st.fg_ink)
+    mount_slot_icon(mut ui, view, "btn_find_prev", ICON_ARROW_UP, 13.0, st.fg_ink)
+    mount_slot_icon(mut ui, view, "btn_replace_one", ICON_REPLACE, 13.0, st.fg_ink)
+    mount_slot_icon(mut ui, view, "btn_replace_all", ICON_REPLACE_ALL, 13.0, st.fg_ink)
+    mount_slot_icon(mut ui, view, "btn_close_find", ICON_CLOSE, 13.0, st.fg_ink)
+
+    mount_slot_icon(
+        mut ui,
+        view,
+        "btn_toggle_explorer",
+        ICON_SIDEBAR,
+        14.0,
+        if st.explorer_open { st.fg_ink } else { st.fg_dim },
+    )
+    mount_slot_icon(
+        mut ui,
+        view,
+        "btn_toggle_outline",
+        ICON_OUTLINE,
+        14.0,
+        if st.outline_open { st.fg_ink } else { st.fg_dim },
+    )
+
+    if view.slots.lookup("discard_card") is .Some(card) {
+        ui.set_cursor(card, .Default)
+    }
+
+    if view.slots.lookup("explorer_panel") is .Some(ep) {
+        apply_panel_width(mut ui, ep, explorer_width)
+    }
+    if view.slots.lookup("explorer_resize") is .Some(eh) {
+        ui.set_hit_testable(eh, true)
+        ui.set_cursor(eh, .ResizeH)
+    }
+    if view.slots.lookup("outline_panel") is .Some(op) {
+        apply_panel_width(mut ui, op, outline_width)
+    }
+    if view.slots.lookup("outline_resize") is .Some(oh) {
+        ui.set_hit_testable(oh, true)
+        ui.set_cursor(oh, .ResizeH)
+    }
+}
+
+priv fn make_compact_icon_btn(
+    mut ui: mosaic_widgets.UiTree,
+    svg: str,
+    icon_size: f32,
+    box_size: f32,
+    color: mosaic_core.Color,
+    hover_bg: mosaic_core.Color,
+    tip: str,
+) -> mosaic_widgets.ElementId {
+    let btn = ui.add_element(
+        mosaic_layout.Style {
+            direction: .Row,
+            width: .Px(box_size),
+            height: .Px(box_size),
+            shrink: 0.0,
+            align: .Center,
+            justify: .Center,
+        },
+        mosaic_widgets.Visual {
+            fill: .Some(.Solid(mosaic_core.COLOR_TRANSPARENT)),
+            hover_fill: .Some(.Solid(hover_bg)),
+            radii: mosaic_render.CornerRadii.all(3.0),
+        },
+        mosaic_widgets.INTERACTION_BUTTON,
+    )
+    ui.append_child(btn, ui.icon(icon_size, mosaic_render.SvgIcon.parse(svg), color))
+    ui.set_tooltip(btn, .Some(tip.clone()))
+    btn
+}
+
+priv fn refresh_explorer_tree(
+    mut ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    st: ViewState,
+    project: ProjectModel,
+    mut dyn: IdeBindings,
+) {
+    dyn.folder_rows = Map.new()
+    dyn.file_rows = Map.new()
+    dyn.save_btns = Map.new()
+    dyn.revert_btns = Map.new()
+
+    if view.slots.lookup("explorer_root_row") is .Some(rrow) {
+        ui.set_fill(rrow, .Some(.Solid(if project.selected == .Root { st.bg_selected } else { mosaic_core.COLOR_TRANSPARENT })))
+    }
+
+    let .Some(tree) = view.slots.lookup("explorer_tree") else { return }
+    ui.clear_children(tree)
+
+    for node in project.explorer_nodes() {
+        match node {
+            .Folder { id, path: _, name, depth, expanded } => {
+                let is_sel = project.selected == .Folder(id)
+                let indent = 10.0 + depth.to_f32() * 14.0
+                let row = ui.add_element(
+                    mosaic_layout.Style {
+                        direction: .Row,
+                        width: .Fill,
+                        height: .Px(28.0),
+                        shrink: 0.0,
+                        padding: mosaic_core.Edges.new(0.0, 8.0, 0.0, indent),
+                        gap: 5.0,
+                        align: .Center,
+                    },
+                    mosaic_widgets.Visual {
+                        fill: .Some(.Solid(if is_sel { st.bg_selected } else { mosaic_core.COLOR_TRANSPARENT })),
+                        hover_fill: .Some(.Solid(st.bg_hover)),
+                    },
+                    mosaic_widgets.INTERACTION_BUTTON,
+                )
+                let chev = ui.mount_label(
+                    if expanded { "▾" } else { "▸" },
+                    mosaic_layout.Style { width: .Px(10.0), height: .Auto, shrink: 0.0 },
+                    mosaic_widgets.InheritedTextStyle {
+                        font_size: .Some(11.0),
+                        font_color: .Some(st.fg_dim),
+                    },
+                )
+                let ic = ui.icon(14.0, mosaic_render.SvgIcon.parse(ICON_FOLDER), if is_sel { st.fg_ink } else { st.fg_dim })
+                let lbl = ui.mount_label(
+                    name,
+                    mosaic_layout.Style { width: .Fill, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle {
+                        font_family: .Some("monospace"),
+                        font_size: .Some(12.0),
+                        font_weight: .Some(600),
+                        font_color: .Some(st.fg_ink),
+                    },
+                )
+                ui.set_text_options(lbl, mosaic_widgets.TextOptions { wrap: false, ellipsis: true })
+                ui.set_children(row, [chev, ic, lbl])
+                ui.append_child(tree, row)
+                dyn.folder_rows.insert(row.index, id)
+            }
+            .File { id, path: _, name, depth, dirty } => {
+                let is_sel = project.selected == .File(id)
+                let indent = 22.0 + depth.to_f32() * 14.0
+                let row = ui.add_element(
+                    mosaic_layout.Style {
+                        direction: .Row,
+                        width: .Fill,
+                        height: .Px(28.0),
+                        shrink: 0.0,
+                        padding: mosaic_core.Edges.new(0.0, 8.0, 0.0, indent),
+                        gap: 7.0,
+                        align: .Center,
+                    },
+                    mosaic_widgets.Visual {
+                        fill: .Some(.Solid(if is_sel { st.bg_selected } else { mosaic_core.COLOR_TRANSPARENT })),
+                        hover_fill: .Some(.Solid(st.bg_hover)),
+                    },
+                    mosaic_widgets.INTERACTION_BUTTON,
+                )
+                let ic = ui.icon(14.0, mosaic_render.SvgIcon.parse(ICON_FILE), if is_sel { st.fg_ink } else { st.fg_dim })
+                let lbl = ui.mount_label(
+                    name,
+                    mosaic_layout.Style { width: .Fill, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle {
+                        font_family: .Some("monospace"),
+                        font_size: .Some(12.0),
+                        font_color: .Some(if is_sel { st.fg_ink } else { st.fg_dim }),
+                    },
+                )
+                ui.set_text_options(lbl, mosaic_widgets.TextOptions { wrap: false, ellipsis: true })
+                ui.append_child(row, ic)
+                ui.append_child(row, lbl)
+                if dirty {
+                    let sb = make_compact_icon_btn(mut ui, ICON_SAVE, 12.0, 22.0, st.col_accent, st.bg_hover, "Save")
+                    let rb = make_compact_icon_btn(mut ui, ICON_REVERT, 12.0, 22.0, st.fg_dim, st.bg_hover, "Revert")
+                    ui.append_child(row, sb)
+                    ui.append_child(row, rb)
+                    dyn.save_btns.insert(sb.index, id)
+                    dyn.revert_btns.insert(rb.index, id)
+                }
+                ui.append_child(tree, row)
+                dyn.file_rows.insert(row.index, id)
+            }
+        }
+    }
+}
+
+priv fn refresh_tab_bar(
+    mut ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    st: ViewState,
+    project: ProjectModel,
+    mut dyn: IdeBindings,
+) {
+    dyn.tab_btns = Map.new()
+    dyn.close_tab_btns = Map.new()
+    let .Some(tbar) = view.slots.lookup("tab_bar") else { return }
+    ui.clear_children(tbar)
+
+    for tid in project.open_tabs {
+        let .Some(idx) = project.find_file_idx(tid) else { continue }
+        let f = project.files[idx]
+        let is_act = project.active_id == .Some(tid)
+        let is_dirty = f.dirty()
+        let tab = ui.add_element(
+            mosaic_layout.Style {
+                direction: .Row,
+                width: .Auto,
+                height: .Fill,
+                shrink: 0.0,
+                padding: mosaic_core.Edges.xy(10.0, 0.0),
+                gap: 7.0,
+                align: .Center,
+            },
+            mosaic_widgets.Visual {
+                fill: .Some(.Solid(if is_act { st.bg_panel } else { st.bg_chrome })),
+                hover_fill: .Some(.Solid(st.bg_hover)),
+                strokes: [mosaic_render.Stroke { paint: .Solid(st.col_edge), width: 1.0, offset: -0.5, edge_mask: 2 }],
+            },
+            mosaic_widgets.INTERACTION_BUTTON,
+        )
+        let ic = ui.icon(13.0, mosaic_render.SvgIcon.parse(ICON_FILE), if is_act { st.fg_ink } else { st.fg_dim })
+        let tlbl = ui.mount_label(
+            f.name(),
+            mosaic_layout.Style { width: .Auto, height: .Auto },
+            mosaic_widgets.InheritedTextStyle {
+                font_family: .Some("monospace"),
+                font_size: .Some(12.0),
+                font_weight: .Some(if is_act { 600 } else { 400 }),
+                font_color: .Some(if is_act { st.fg_ink } else { st.fg_dim }),
+            },
+        )
+        let xbtn = make_compact_icon_btn(mut ui, ICON_CLOSE, 11.0, 20.0, st.fg_dim, st.bg_hover, "Close tab")
+        ui.append_child(tab, ic)
+        ui.append_child(tab, tlbl)
+        if is_dirty {
+            let dot = ui.mount_label(
+                "●",
+                mosaic_layout.Style { width: .Auto, height: .Auto },
+                mosaic_widgets.InheritedTextStyle {
+                    font_size: .Some(10.0),
+                    font_color: .Some(st.col_accent),
+                },
+            )
+            ui.append_child(tab, dot)
+        }
+        ui.append_child(tab, xbtn)
+        ui.append_child(tbar, tab)
+        dyn.tab_btns.insert(tab.index, tid)
+        dyn.close_tab_btns.insert(xbtn.index, tid)
+    }
+}
+
+priv fn refresh_outline(
+    mut ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    st: ViewState,
+    project: ProjectModel,
+    active_line: u64,
+    mut dyn: IdeBindings,
+) {
+    dyn.outline_btns = Map.new()
+    let .Some(olist) = view.slots.lookup("outline_list") else { return }
+    ui.clear_children(olist)
+
+    let .Some(aid) = project.active_id else { return }
+    let .Some(idx) = project.find_file_idx(aid) else { return }
+    let syms = extract_symbols_with_offset(project.files[idx].path, project.files[idx].text)
+    if syms.is_empty() {
+        ui.append_child(
+            olist,
+            ui.mount_label(
+                "No symbols",
+                mosaic_layout.Style { width: .Fill, height: .Auto, padding: mosaic_core.Edges.all(10.0) },
+                mosaic_widgets.InheritedTextStyle {
+                    font_family: .Some("monospace"),
+                    font_size: .Some(11.5),
+                    font_color: .Some(st.fg_dim),
+                },
+            ),
+        )
+        return
+    }
+    for sym in syms {
+        let srow = ui.add_element(
+            mosaic_layout.Style {
+                direction: .Row,
+                width: .Fill,
+                height: .Px(28.0),
+                shrink: 0.0,
+                padding: mosaic_core.Edges.xy(10.0, 0.0),
+                gap: 7.0,
+                align: .Center,
+            },
+            mosaic_widgets.Visual {
+                fill: if sym.line == active_line { .Some(.Solid(st.bg_selected)) } else { .None },
+                hover_fill: .Some(.Solid(st.bg_hover)),
+            },
+            mosaic_widgets.INTERACTION_BUTTON,
+        )
+        let ic = ui.mount_label(
+            "◇",
+            mosaic_layout.Style { width: .Auto, height: .Auto },
+            mosaic_widgets.InheritedTextStyle { font_size: .Some(12.0), font_color: .Some(st.col_accent) },
+        )
+        let nm = ui.mount_label(
+            sym.name,
+            mosaic_layout.Style { width: .Fill, height: .Auto },
+            mosaic_widgets.InheritedTextStyle {
+                font_family: .Some("monospace"),
+                font_size: .Some(12.0),
+                font_color: .Some(st.fg_ink),
+            },
+        )
+        ui.set_text_options(nm, mosaic_widgets.TextOptions { wrap: false, ellipsis: true })
+        let kd = ui.mount_label(
+            sym.kind,
+            mosaic_layout.Style { width: .Auto, height: .Auto },
+            mosaic_widgets.InheritedTextStyle {
+                font_family: .Some("monospace"),
+                font_size: .Some(10.5),
+                font_color: .Some(st.fg_dim),
+            },
+        )
+        ui.set_children(srow, [ic, nm, kd])
+        ui.append_child(olist, srow)
+        dyn.outline_btns.insert(srow.index, (sym.line, sym.offset))
+    }
+}
+
+priv fn mount_editor_body(
+    mut ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    st: ViewState,
+    project: ProjectModel,
+    mut dyn: IdeBindings,
+) {
+    dyn.code_editor = .None
+    let .Some(ebody) = view.slots.lookup("editor_body") else { return }
+    ui.clear_children(ebody)
+
+    match project.active_id {
+        .Some(aid) => {
+            if project.find_file_idx(aid) is .Some(idx) {
+                let f = project.files[idx]
+                let lang = mosaic_widgets.code_lang_from_path(f.path)
+                let ed = ui.mount_code_editor(
+                    f.text.clone(),
+                    lang,
+                    nocturne_editor_theme(st.dark),
+                    mosaic_layout.Style { width: .Fill, height: .Fill },
+                )
+                ui.set_key(ed, "code_editor_$aid")
+                ui.append_child(ebody, ed)
+                dyn.code_editor = .Some(ed)
+            }
+        }
+        .None => {
+            let empty = ui.container(mosaic_layout.Style {
+                direction: .Col,
+                width: .Fill,
+                height: .Fill,
+                align: .Center,
+                justify: .Center,
+            })
+            ui.append_child(
+                empty,
+                ui.mount_label(
+                    "Open a file to begin",
+                    mosaic_layout.Style { width: .Auto, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle {
+                        font_family: .Some("monospace"),
+                        font_size: .Some(13.0),
+                        font_color: .Some(st.fg_dim),
+                    },
+                ),
+            )
+            ui.append_child(ebody, empty)
         }
     }
 }
@@ -112,234 +521,54 @@ priv fn populate_ide(
     mut ui: mosaic_widgets.UiTree,
     view: ViewBindings,
     st: ViewState,
-    files: Vec<DocFile>,
-    open_tabs: Vec<u64>,
-    active_id: Option<u64>,
+    project: ProjectModel,
     active_line: u64,
-    src_expanded: bool,
 ) -> IdeBindings {
-    let file_rows: Map<u32, u64> = Map.new()
-    let save_btns: Map<u32, u64> = Map.new()
-    let tab_btns: Map<u32, u64> = Map.new()
-    let close_tab_btns: Map<u32, u64> = Map.new()
-    let outline_btns: Map<u32, u64> = Map.new()
-    let editor_input: Option<mosaic_widgets.ElementId> = .None
-
-    // 1. Explorer Tree
-    if view.slots.lookup("explorer_tree") is .Some(tree) {
-        // Top-level files first, then `src/` folder + children
-        for f in files {
-            if f.in_src { continue }
-            let is_act = match active_id { .Some(a) => a == f.id, .None => false }
-            let is_dirty = f.text != f.saved_text
-            let row = ui.add_element(
-                mosaic_layout.Style { direction: .Row, width: .Fill, height: .Px(28.0), padding: mosaic_core.Edges.new(0.0, 8.0, 0.0, 18.0), gap: 6.0, align: .Center },
-                mosaic_widgets.Visual {
-                    fill: .Some(.Solid(if is_act { st.bg_selected } else { mosaic_core.COLOR_TRANSPARENT })),
-                    hover_fill: .Some(.Solid(st.bg_hover)),
-                },
-                mosaic_widgets.INTERACTION_BUTTON,
-            )
-            let lbl = ui.mount_label(
-                if is_dirty { "${f.name} ●" } else { f.name.clone() },
-                mosaic_layout.Style { width: .Fill, height: .Auto },
-                mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(12.0), font_color: .Some(if is_act { st.fg_ink } else { st.fg_dim }) },
-            )
-            ui.append_child(row, lbl)
-            if is_dirty {
-                let sb = ui.mount_button("S", mosaic_layout.Style.fixed(20.0, 20.0), mosaic_widgets.Visual { fill: .Some(.Solid(st.col_accent)), radii: mosaic_render.CornerRadii.all(4.0), text_padding: mosaic_core.Edges.xy(5.0, 2.0) }, mosaic_widgets.InheritedTextStyle { font_size: .Some(10.0), font_weight: .Some(800), font_color: .Some(mosaic_core.COLOR_WHITE) })
-                ui.append_child(row, sb)
-                save_btns.insert(sb.index, f.id)
-            }
-            ui.append_child(tree, row)
-            file_rows.insert(row.index, f.id)
-        }
-
-        let src_row = ui.add_element(
-            mosaic_layout.Style { direction: .Row, width: .Fill, height: .Px(28.0), padding: mosaic_core.Edges.new(0.0, 8.0, 0.0, 16.0), gap: 6.0, align: .Center },
-            mosaic_widgets.Visual { hover_fill: .Some(.Solid(st.bg_hover)) },
-            mosaic_widgets.INTERACTION_BUTTON,
-        )
-        ui.append_child(src_row, ui.mount_label(if src_expanded { "▾ src" } else { "▸ src" }, mosaic_layout.Style { width: .Fill, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(12.0), font_weight: .Some(700), font_color: .Some(st.fg_ink) }))
-        ui.append_child(tree, src_row)
-        file_rows.insert(src_row.index, 9999)
-
-        if src_expanded {
-            for f in files {
-                if !f.in_src { continue }
-                let is_act = match active_id { .Some(a) => a == f.id, .None => false }
-                let is_dirty = f.text != f.saved_text
-                let row = ui.add_element(
-                    mosaic_layout.Style { direction: .Row, width: .Fill, height: .Px(28.0), padding: mosaic_core.Edges.new(0.0, 8.0, 0.0, 32.0), gap: 6.0, align: .Center },
-                    mosaic_widgets.Visual {
-                        fill: .Some(.Solid(if is_act { st.bg_selected } else { mosaic_core.COLOR_TRANSPARENT })),
-                        hover_fill: .Some(.Solid(st.bg_hover)),
-                    },
-                    mosaic_widgets.INTERACTION_BUTTON,
-                )
-                let lbl = ui.mount_label(
-                    if is_dirty { "${f.name} ●" } else { f.name.clone() },
-                    mosaic_layout.Style { width: .Fill, height: .Auto },
-                    mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(12.0), font_color: .Some(if is_act { st.fg_ink } else { st.fg_dim }) },
-                )
-                ui.append_child(row, lbl)
-                if is_dirty {
-                    let sb = ui.mount_button("S", mosaic_layout.Style.fixed(20.0, 20.0), mosaic_widgets.Visual { fill: .Some(.Solid(st.col_accent)), radii: mosaic_render.CornerRadii.all(4.0), text_padding: mosaic_core.Edges.xy(5.0, 2.0) }, mosaic_widgets.InheritedTextStyle { font_size: .Some(10.0), font_weight: .Some(800), font_color: .Some(mosaic_core.COLOR_WHITE) })
-                    ui.append_child(row, sb)
-                    save_btns.insert(sb.index, f.id)
-                }
-                ui.append_child(tree, row)
-                file_rows.insert(row.index, f.id)
-            }
-        }
+    let dyn = IdeBindings {
+        folder_rows: Map.new(),
+        file_rows: Map.new(),
+        save_btns: Map.new(),
+        revert_btns: Map.new(),
+        tab_btns: Map.new(),
+        close_tab_btns: Map.new(),
+        outline_btns: Map.new(),
+        code_editor: .None,
     }
+    refresh_explorer_tree(mut ui, view, st, project, mut dyn)
+    refresh_tab_bar(mut ui, view, st, project, mut dyn)
+    mount_editor_body(mut ui, view, st, project, mut dyn)
+    refresh_outline(mut ui, view, st, project, active_line, mut dyn)
+    dyn
+}
 
-    // 2. Tab Bar
-    if view.slots.lookup("tab_bar") is .Some(tbar) {
-        for tid in open_tabs {
-            let .Some(idx) = find_file_idx(files, tid) else { continue }
-            let f = files[idx]
-            let is_act = match active_id { .Some(a) => a == tid, .None => false }
-            let is_dirty = f.text != f.saved_text
-            let tab = ui.add_element(
-                mosaic_layout.Style { direction: .Row, width: .Auto, height: .Fill, padding: mosaic_core.Edges.xy(12.0, 0.0), gap: 8.0, align: .Center },
-                mosaic_widgets.Visual {
-                    fill: .Some(.Solid(if is_act { st.bg_panel } else { st.bg_chrome })),
-                    hover_fill: .Some(.Solid(st.bg_hover)),
-                    strokes: [mosaic_render.Stroke { paint: .Solid(st.col_edge), width: 1.0, offset: -0.5, edge_mask: 2 }],
-                },
-                mosaic_widgets.INTERACTION_BUTTON,
-            )
-            let tlbl = ui.mount_label(
-                if is_dirty { "${f.name} ●" } else { f.name.clone() },
-                mosaic_layout.Style { width: .Auto, height: .Auto },
-                mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(12.0), font_weight: .Some(if is_act { 700 } else { 500 }), font_color: .Some(if is_act { st.fg_ink } else { st.fg_dim }) },
-            )
-            let xbtn = ui.mount_button("×", mosaic_layout.Style.fixed(18.0, 18.0), mosaic_widgets.Visual { hover_fill: .Some(.Solid(st.bg_hover)), radii: mosaic_render.CornerRadii.all(4.0), text_padding: mosaic_core.Edges.xy(4.0, 0.0) }, mosaic_widgets.InheritedTextStyle { font_size: .Some(11.0), font_color: .Some(st.fg_dim) })
-            ui.set_children(tab, [tlbl, xbtn])
-            ui.append_child(tbar, tab)
-            tab_btns.insert(tab.index, tid)
-            close_tab_btns.insert(xbtn.index, tid)
-        }
+priv fn update_cursor_status_inplace(
+    mut ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    mut st: ViewState,
+    line: u64,
+    col: u64,
+) {
+    let label = "Ln $line, Col $col"
+    st.cursor_status = label.clone()
+    if view.slots.lookup("cursor_status") is .Some(cs_id) {
+        ui.set_text(cs_id, label)
     }
+}
 
-    // 3. Syntax-Highlighted Line-Numbered Editor Body + Live Editable Buffer
-    if view.slots.lookup("editor_body") is .Some(ebody) {
-        match active_id {
-            .Some(aid) => {
-                if find_file_idx(files, aid) is .Some(idx) {
-                    let f = files[idx]
-                    // Top: Syntax-highlighted line-numbered code view
-                    let code_sv = ui.mount_scroll_view(
-                        st.col_edge,
-                        mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill, padding: mosaic_core.Edges.xy(0.0, 10.0) },
-                    )
-                    let ln: u64 = 1
-                    for line_str in f.text.lines() {
-                        let is_cur = ln == active_line
-                        let lrow = ui.add_element(
-                            mosaic_layout.Style { direction: .Row, width: .Fill, height: .Px(22.0), align: .Center },
-                            mosaic_widgets.Visual {
-                                fill: if is_cur { .Some(.Solid(st.bg_hover.with_alpha(0.72))) } else { .None },
-                            },
-                            mosaic_widgets.INTERACTION_NONE,
-                        )
-                        let gutter = ui.add_element(
-                            mosaic_layout.Style { direction: .Row, width: .Px(48.0), height: .Fill, padding: mosaic_core.Edges.new(0.0, 12.0, 0.0, 0.0), justify: .End, align: .Center },
-                            mosaic_widgets.Visual { fill: .Some(.Solid(st.bg_alt)) },
-                            mosaic_widgets.INTERACTION_NONE,
-                        )
-                        ui.append_child(gutter, ui.mount_label("$ln", mosaic_layout.Style { width: .Auto, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(12.0), font_color: .Some(if is_cur { st.col_accent } else { st.fg_dim }) }))
-                        let tokens_row = ui.container(mosaic_layout.Style { direction: .Row, width: .Fill, height: .Fill, padding: mosaic_core.Edges.new(0.0, 12.0, 0.0, 14.0), align: .Center })
-                        let spans = mosaic_markdown.highlight_code(line_str)
-                        if spans.is_empty() {
-                            ui.append_child(tokens_row, ui.mount_label(" ", mosaic_layout.Style { width: .Auto, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(13.0), font_color: .Some(st.fg_ink) }))
-                        } else {
-                            for sp in spans {
-                                let tl = ui.mount_label(
-                                    sp.text,
-                                    mosaic_layout.Style { width: .Auto, height: .Auto },
-                                    mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(13.0), font_color: .Some(syn_color(sp.kind, st.dark)) },
-                                )
-                                ui.append_child(tokens_row, tl)
-                            }
-                        }
-                        ui.set_children(lrow, [gutter, tokens_row])
-                        ui.append_child(code_sv, lrow)
-                        ln = ln + 1
-                    }
-                    ui.append_child(ebody, code_sv)
-
-                    // Bottom live editable scratchpad bound directly to the active file buffer
-                    let edit_bar = ui.add_element(
-                        mosaic_layout.Style { direction: .Col, width: .Fill, height: .Px(130.0), padding: mosaic_core.Edges.all(10.0), gap: 6.0 },
-                        mosaic_widgets.Visual {
-                            fill: .Some(.Solid(st.bg_alt)),
-                            strokes: [mosaic_render.Stroke { paint: .Solid(st.col_edge), width: 1.0, offset: -0.5, edge_mask: 4 }],
-                        },
-                        mosaic_widgets.INTERACTION_NONE,
-                    )
-                    let elbl = ui.mount_label("LIVE BUFFER EDITOR (edits update syntax highlight, Outline & dirty state live)", mosaic_layout.Style { width: .Fill, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_size: .Some(10.0), font_weight: .Some(800), font_color: .Some(st.fg_dim) })
-                    let inp = ui.mount_text_input(
-                        f.text.clone(),
-                        "Type code here...",
-                        true,
-                        st.bg_panel,
-                        st.col_edge,
-                        st.col_accent,
-                        st.fg_ink,
-                        st.fg_dim,
-                        mosaic_layout.Style { width: .Fill, height: .Fill },
-                    )
-                    ui.set_children(edit_bar, [elbl, inp])
-                    ui.append_child(ebody, edit_bar)
-                    editor_input = .Some(inp)
-                }
-            }
-            .None => {
-                let empty = ui.container(mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill, align: .Center, justify: .Center })
-                ui.append_child(empty, ui.mount_label("Open a file to begin", mosaic_layout.Style { width: .Auto, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_size: .Some(14.0), font_color: .Some(st.fg_dim) }))
-                ui.append_child(ebody, empty)
-            }
-        }
+priv fn update_find_status_inplace(
+    mut ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    mut st: ViewState,
+    ed_opt: Option<mosaic_widgets.ElementId>,
+) {
+    let count: u64 = match ed_opt {
+        .Some(ed) => ui.code_editor_match_count(ed),
+        .None => 0,
     }
-
-    // 4. Right Outline Panel
-    if view.slots.lookup("outline_list") is .Some(olist) {
-        if active_id is .Some(aid) {
-            if find_file_idx(files, aid) is .Some(idx) {
-                let syms = extract_symbols(files[idx].text)
-                if syms.is_empty() {
-                    ui.append_child(olist, ui.mount_label("No symbols in buffer", mosaic_layout.Style { width: .Fill, height: .Auto, padding: mosaic_core.Edges.all(12.0) }, mosaic_widgets.InheritedTextStyle { font_size: .Some(11.5), font_color: .Some(st.fg_dim) }))
-                } else {
-                    for sym in syms {
-                        let srow = ui.add_element(
-                            mosaic_layout.Style { direction: .Row, width: .Fill, height: .Px(28.0), padding: mosaic_core.Edges.xy(10.0, 0.0), gap: 7.0, align: .Center },
-                            mosaic_widgets.Visual {
-                                fill: if sym.line == active_line { .Some(.Solid(st.bg_selected)) } else { .None },
-                                hover_fill: .Some(.Solid(st.bg_hover)),
-                            },
-                            mosaic_widgets.INTERACTION_BUTTON,
-                        )
-                        let ic = ui.mount_label("◇", mosaic_layout.Style { width: .Auto, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_size: .Some(12.0), font_color: .Some(st.col_accent) })
-                        let nm = ui.mount_label(sym.name, mosaic_layout.Style { width: .Fill, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(12.0), font_color: .Some(st.fg_ink) })
-                        let kd = ui.mount_label(sym.kind, mosaic_layout.Style { width: .Auto, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(10.5), font_color: .Some(st.fg_dim) })
-                        ui.set_children(srow, [ic, nm, kd])
-                        ui.append_child(olist, srow)
-                        outline_btns.insert(srow.index, sym.line)
-                    }
-                }
-            }
-        }
-    }
-
-    IdeBindings {
-        file_rows: move file_rows,
-        save_btns: move save_btns,
-        tab_btns: move tab_btns,
-        close_tab_btns: move close_tab_btns,
-        outline_btns: move outline_btns,
-        editor_input,
+    let label = format_match_status(count)
+    st.find_status = label.clone()
+    if view.slots.lookup("find_status") is .Some(fs_id) {
+        ui.set_text(fs_id, label)
     }
 }
 
@@ -350,26 +579,37 @@ priv fn run_nocturne() -> u8 needs {
     mosaic_text.TextSys,
 } {
     let max_frames = parse_max_frames()
-    let rt = match try mosaic_runtime.AppConfig.new("Mosaic — Nocturne (.mosaic)").size(1280, 800).open() {
+    let rt = match try mosaic_runtime.AppConfig.new("Mosaic — Nocturne").size(1280, 800).open() {
         .Ok(r) => move r,
         .Err(_) => return 1,
     }
 
-    let files = seeded_files()
-    let next_file_id: u64 = 10
-    let open_tabs: Vec<u64> = [3, 4]
-    let active_id: Option<u64> = .Some(3)
-    let pending_discard: Option<u64> = .None
-    let active_line: u64 = 7
-    let src_expanded = true
+    let project = ProjectModel.seeded()
+    let pending_discard: Option<PendingDiscard> = .None
+    let active_line: u64 = 1
+    let explorer_width: f32 = 236.0
+    let outline_width: f32 = 224.0
+    let dragging_explorer = false
+    let dragging_outline = false
+    let drag_start_x: f32 = 0.0
+    let drag_start_w: f32 = 0.0
 
     let state = ViewState.new()
     apply_nocturne_mode(mut state, true)
-    sync_ide_state(mut state, files, active_id, active_line)
+    sync_ide_state(mut state, project, pending_discard)
 
     let view = build_view_with_state(mut rt.ui, state)
-    let dyn = populate_ide(mut rt.ui, view, state, files, open_tabs, active_id, active_line, src_expanded)
+    attach_chrome_icons(mut rt.ui, view, state, project, explorer_width, outline_width)
+    let dyn = populate_ide(mut rt.ui, view, state, project, active_line)
+    if dyn.code_editor is .Some(ed) {
+        let (ln, col) = rt.ui.code_editor_line_col(ed)
+        active_line = ln
+        update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
+    }
+
     let dirty = false
+    let want_focus_find = false
+    let want_focus_editor = false
     let active = true
 
     loop () {
@@ -379,140 +619,310 @@ priv fn run_nocturne() -> u8 needs {
         let ev_opt = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(active) }
         loop () {
             let .Some(ev) = ev_opt else { break }
+
+            // Handle panel resize divider drags before regular widget dispatch.
+            let handled_resize = false
+            match ev {
+                .PointerDown { pos, button } if button == 1 && !state.show_discard_modal => {
+                    if view.slots.lookup("explorer_resize") is .Some(eh) && rt.ui.layout_rect(eh).contains(pos) {
+                        dragging_explorer = true
+                        drag_start_x = pos.x
+                        drag_start_w = explorer_width
+                        rt.set_cursor(.ResizeEW)
+                        handled_resize = true
+                    } else if view.slots.lookup("outline_resize") is .Some(oh) && rt.ui.layout_rect(oh).contains(pos) {
+                        dragging_outline = true
+                        drag_start_x = pos.x
+                        drag_start_w = outline_width
+                        rt.set_cursor(.ResizeEW)
+                        handled_resize = true
+                    }
+                }
+                .PointerMove { pos } => {
+                    if dragging_explorer {
+                        explorer_width = std.f32.clamp(drag_start_w + (pos.x - drag_start_x), 180.0, 420.0)
+                        if view.slots.lookup("explorer_panel") is .Some(ep) {
+                            apply_panel_width(mut rt.ui, ep, explorer_width)
+                        }
+                        rt.set_cursor(.ResizeEW)
+                        rt.needs_redraw = true
+                        handled_resize = true
+                    } else if dragging_outline {
+                        outline_width = std.f32.clamp(drag_start_w - (pos.x - drag_start_x), 180.0, 360.0)
+                        if view.slots.lookup("outline_panel") is .Some(op) {
+                            apply_panel_width(mut rt.ui, op, outline_width)
+                        }
+                        rt.set_cursor(.ResizeEW)
+                        rt.needs_redraw = true
+                        handled_resize = true
+                    }
+                }
+                .PointerUp { pos: _, button: _ } => {
+                    if dragging_explorer || dragging_outline {
+                        dragging_explorer = false
+                        dragging_outline = false
+                        rt.sync_cursor_from_ui()
+                        handled_resize = true
+                    }
+                }
+                _ => {}
+            }
+            if handled_resize {
+                ev_opt = rt.poll_event()
+                continue()
+            }
+
+            // Global keyboard shortcuts (Escape, Ctrl+F, Ctrl+S).
+            let consumed_shortcut = false
             if ev is .KeyDown { keycode, scancode: _, mods, repeat: _ } {
                 let ctrl = (mods & 2) != 0
                 if keycode == 27 {
-                    if state.show_discard_modal { state.show_discard_modal = false; dirty = true }
-                    else if state.find_open { state.find_open = false; dirty = true }
-                    else { rt.running = false }
+                    if state.show_discard_modal {
+                        pending_discard = .None
+                        state.show_discard_modal = false
+                        dirty = true
+                        consumed_shortcut = true
+                    } else if state.find_open {
+                        state.find_open = false
+                        want_focus_editor = true
+                        dirty = true
+                        consumed_shortcut = true
+                    }
                 } else if ctrl && (keycode == 102 || keycode == 70) {
-                    state.find_open = !state.find_open
-                    dirty = true
+                    if !state.find_open {
+                        state.find_open = true
+                        want_focus_find = true
+                        dirty = true
+                    } else if view.slots.lookup("find_input") is .Some(fid) {
+                        rt.ui.set_focused(.Some(fid))
+                    }
+                    consumed_shortcut = true
+                } else if ctrl && (keycode == 115 || keycode == 83) {
+                    if project.active_id is .Some(aid) {
+                        project.save(aid)
+                        refresh_tab_bar(mut rt.ui, view, state, project, mut dyn)
+                        refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
+                        consumed_shortcut = true
+                    }
                 }
             }
+            if consumed_shortcut {
+                ev_opt = rt.poll_event()
+                continue()
+            }
+
             for uev in rt.dispatch_ui_event(view.root, ev) {
                 match uev {
                     .Click(cid) => {
                         if dyn.save_btns.lookup(cid.index) is .Some(fid) {
-                            if find_file_idx(files, fid) is .Some(idx) {
-                                files[idx].saved_text = files[idx].text.clone()
-                                dirty = true
+                            project.save(fid)
+                            refresh_tab_bar(mut rt.ui, view, state, project, mut dyn)
+                            refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
+                        } else if dyn.revert_btns.lookup(cid.index) is .Some(fid) {
+                            if project.revert(fid) is .Some(rev_text) {
+                                if project.active_id == .Some(fid) {
+                                    if dyn.code_editor is .Some(ed) {
+                                        rt.ui.code_editor_set_text(ed, rev_text)
+                                        rt.ui.code_editor_select(ed, 0, 0)
+                                        let (ln, col) = rt.ui.code_editor_line_col(ed)
+                                        active_line = ln
+                                        update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
+                                        update_find_status_inplace(mut rt.ui, view, mut state, .Some(ed))
+                                        refresh_outline(mut rt.ui, view, state, project, ln, mut dyn)
+                                    }
+                                }
+                                refresh_tab_bar(mut rt.ui, view, state, project, mut dyn)
+                                refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
                             }
                         } else if dyn.close_tab_btns.lookup(cid.index) is .Some(tid) {
-                            let is_d = match find_file_idx(files, tid) {
-                                .Some(idx) => files[idx].text != files[idx].saved_text,
-                                .None => false,
+                            if !project.close_tab(tid, false) {
+                                pending_discard = .Some(.CloseTab(tid))
                             }
-                            if is_d {
-                                pending_discard = .Some(tid)
-                                if find_file_idx(files, tid) is .Some(idx) {
-                                    state.discard_target_name = files[idx].path.clone()
-                                }
-                                state.show_discard_modal = true
-                                dirty = true
-                            } else {
-                                open_tabs = remove_u64(open_tabs, tid)
-                                if active_id is .Some(a) && a == tid {
-                                    active_id = if open_tabs.is_empty() { .None } else { .Some(open_tabs[0]) }
-                                }
-                                dirty = true
-                            }
+                            dirty = true
                         } else if dyn.tab_btns.lookup(cid.index) is .Some(tid) {
-                            active_id = .Some(tid)
+                            project.open_file(tid)
                             active_line = 1
+                            want_focus_editor = true
                             dirty = true
+                        } else if dyn.folder_rows.lookup(cid.index) is .Some(fid) {
+                            project.toggle_folder(fid)
+                            refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
                         } else if dyn.file_rows.lookup(cid.index) is .Some(fid) {
-                            if fid == 9999 {
-                                src_expanded = !src_expanded
-                                dirty = true
-                            } else {
-                                active_id = .Some(fid)
-                                active_line = 1
-                                let already = for t in open_tabs { if t == fid { break true } } else { false }
-                                if !already { open_tabs.push(fid) }
-                                dirty = true
-                            }
-                        } else if dyn.outline_btns.lookup(cid.index) is .Some(ln) {
-                            active_line = ln
+                            project.open_file(fid)
+                            active_line = 1
+                            want_focus_editor = true
                             dirty = true
+                        } else if dyn.outline_btns.lookup(cid.index) is .Some((ln, offset)) {
+                            active_line = ln
+                            if dyn.code_editor is .Some(ed) {
+                                rt.ui.code_editor_scroll_to_line(ed, ln)
+                                rt.ui.code_editor_select(ed, offset, offset)
+                                rt.ui.set_focused(.Some(ed))
+                                let (cl, cc) = rt.ui.code_editor_line_col(ed)
+                                update_cursor_status_inplace(mut rt.ui, view, mut state, cl, cc)
+                            }
+                            refresh_outline(mut rt.ui, view, state, project, ln, mut dyn)
                         } else if view.handlers.lookup(cid.index) is .Some(act) {
-                            if act == "toggle_theme" { apply_nocturne_mode(mut state, !state.dark); dirty = true }
-                            else if act == "toggle_explorer" { state.explorer_open = !state.explorer_open; dirty = true }
-                            else if act == "toggle_outline" { state.outline_open = !state.outline_open; dirty = true }
-                            else if act == "toggle_find" { state.find_open = !state.find_open; dirty = true }
-                            else if act == "close_find" { state.find_open = false; dirty = true }
-                            else if act == "toggle_case" { state.match_case = !state.match_case; dirty = true }
-                            else if act == "replace_all" {
-                                if !state.find_query.is_empty() {
-                                    if active_id is .Some(aid) {
-                                        if find_file_idx(files, aid) is .Some(idx) {
-                                            files[idx].text = files[idx].text.replace(state.find_query, state.replace_text)
-                                            dirty = true
-                                        }
-                                    }
-                                }
-                            } else if act == "new_file" {
-                                let id = next_file_id
-                                next_file_id = next_file_id + 1
-                                let nm = "untitled_${id}.rs"
-                                let body = "pub fn helper_$id() -> i64 {\n    42\n}\n"
-                                files.push(DocFile { id, path: "src/$nm", name: move nm, in_src: true, saved_text: body.clone(), text: move body })
-                                open_tabs.push(id)
-                                active_id = .Some(id)
+                            if act == "toggle_theme" {
+                                apply_nocturne_mode(mut state, !state.dark)
                                 dirty = true
-                            } else if act == "dup_file" {
-                                if active_id is .Some(aid) {
-                                    if find_file_idx(files, aid) is .Some(idx) {
-                                        let id = next_file_id
-                                        next_file_id = next_file_id + 1
-                                        let orig = files[idx]
-                                        let nm = "copy_${id}_${orig.name}"
-                                        files.push(DocFile { id, path: if orig.in_src { "src/$nm" } else { nm.clone() }, name: move nm, in_src: orig.in_src, saved_text: orig.text.clone(), text: orig.text.clone() })
-                                        open_tabs.push(id)
-                                        active_id = .Some(id)
+                            } else if act == "win_minimize" {
+                                rt.window.minimize()
+                            } else if act == "win_maximize" {
+                                rt.window.toggle_maximize()
+                            } else if act == "win_close" {
+                                rt.running = false
+                            } else if act == "toggle_explorer" {
+                                state.explorer_open = !state.explorer_open
+                                dirty = true
+                            } else if act == "toggle_outline" {
+                                state.outline_open = !state.outline_open
+                                dirty = true
+                            } else if act == "select_root" {
+                                project.select_root()
+                                refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
+                            } else if act == "new_file" {
+                                let _ = project.create_suggested_file()
+                                active_line = 1
+                                want_focus_editor = true
+                                dirty = true
+                            } else if act == "new_folder" {
+                                let _ = project.create_suggested_folder()
+                                refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
+                            } else if act == "rename_entry" {
+                                if project.rename_selected_suggested() {
+                                    dirty = true
+                                }
+                            } else if act == "dup_entry" {
+                                if project.duplicate_selected() {
+                                    dirty = true
+                                }
+                            } else if act == "del_entry" {
+                                let sel = project.selected
+                                if sel != .Root {
+                                    if project.delete_entry(sel, false) {
+                                        dirty = true
+                                    } else {
+                                        pending_discard = .Some(.DeleteEntry(sel))
                                         dirty = true
                                     }
                                 }
-                            } else if act == "del_file" {
-                                if active_id is .Some(aid) {
-                                    if find_file_idx(files, aid) is .Some(idx) {
-                                        files = remove_file_by_id(files, aid)
-                                        open_tabs = remove_u64(open_tabs, aid)
-                                        active_id = if open_tabs.is_empty() { .None } else { .Some(open_tabs[0]) }
-                                        dirty = true
+                            } else if act == "find_next" {
+                                if dyn.code_editor is .Some(ed) {
+                                    let _ = rt.ui.code_editor_find_next(ed, false)
+                                    let (ln, col) = rt.ui.code_editor_line_col(ed)
+                                    active_line = ln
+                                    update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
+                                }
+                            } else if act == "find_prev" {
+                                if dyn.code_editor is .Some(ed) {
+                                    let _ = rt.ui.code_editor_find_next(ed, true)
+                                    let (ln, col) = rt.ui.code_editor_line_col(ed)
+                                    active_line = ln
+                                    update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
+                                }
+                            } else if act == "replace_one" {
+                                if dyn.code_editor is .Some(ed) {
+                                    if rt.ui.code_editor_replace_current(ed, state.replace_text) {
+                                        if project.active_id is .Some(aid) {
+                                            if project.find_file_idx(aid) is .Some(idx) {
+                                                project.files[idx].text = rt.ui.code_editor_text(ed)
+                                            }
+                                        }
+                                        let (ln, col) = rt.ui.code_editor_line_col(ed)
+                                        active_line = ln
+                                        update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
+                                        update_find_status_inplace(mut rt.ui, view, mut state, .Some(ed))
+                                        refresh_tab_bar(mut rt.ui, view, state, project, mut dyn)
+                                        refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
+                                        refresh_outline(mut rt.ui, view, state, project, ln, mut dyn)
                                     }
                                 }
+                            } else if act == "replace_all" {
+                                if dyn.code_editor is .Some(ed) {
+                                    let count = rt.ui.code_editor_replace_all(ed, state.replace_text)
+                                    if count > 0 {
+                                        if project.active_id is .Some(aid) {
+                                            if project.find_file_idx(aid) is .Some(idx) {
+                                                project.files[idx].text = rt.ui.code_editor_text(ed)
+                                            }
+                                        }
+                                        let (ln, col) = rt.ui.code_editor_line_col(ed)
+                                        active_line = ln
+                                        update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
+                                        update_find_status_inplace(mut rt.ui, view, mut state, .Some(ed))
+                                        refresh_tab_bar(mut rt.ui, view, state, project, mut dyn)
+                                        refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
+                                        refresh_outline(mut rt.ui, view, state, project, ln, mut dyn)
+                                    }
+                                }
+                            } else if act == "toggle_case" {
+                                state.match_case = !state.match_case
+                                dirty = true
+                            } else if act == "close_find" {
+                                state.find_open = false
+                                want_focus_editor = true
+                                dirty = true
                             } else if act == "cancel_discard" {
-                                state.show_discard_modal = false
                                 pending_discard = .None
+                                state.show_discard_modal = false
                                 dirty = true
                             } else if act == "confirm_discard" {
-                                if pending_discard is .Some(tid) {
-                                    if find_file_idx(files, tid) is .Some(idx) {
-                                        files[idx].text = files[idx].saved_text.clone()
+                                match pending_discard {
+                                    .Some(.CloseTab(tid)) => {
+                                        let _ = project.close_tab(tid, true)
                                     }
-                                    open_tabs = remove_u64(open_tabs, tid)
-                                    if active_id is .Some(a) && a == tid {
-                                        active_id = if open_tabs.is_empty() { .None } else { .Some(open_tabs[0]) }
+                                    .Some(.DeleteEntry(entry)) => {
+                                        let _ = project.delete_entry(entry, true)
                                     }
+                                    .None => {}
                                 }
-                                state.show_discard_modal = false
                                 pending_discard = .None
+                                state.show_discard_modal = false
                                 dirty = true
                             }
                         }
                     }
                     .ChangedText { id, text } => {
-                        if dyn.editor_input is .Some(eid) && eid == id {
-                            if active_id is .Some(aid) {
-                                if find_file_idx(files, aid) is .Some(idx) {
-                                    files[idx].text = text.clone()
-                                    dirty = true
+                        if dyn.code_editor is .Some(ed) && ed == id {
+                            if project.active_id is .Some(aid) {
+                                if project.find_file_idx(aid) is .Some(idx) {
+                                    project.files[idx].text = text.clone()
                                 }
                             }
+                            let (ln, col) = rt.ui.code_editor_line_col(ed)
+                            active_line = ln
+                            update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
+                            update_find_status_inplace(mut rt.ui, view, mut state, .Some(ed))
+                            refresh_tab_bar(mut rt.ui, view, state, project, mut dyn)
+                            refresh_explorer_tree(mut rt.ui, view, state, project, mut dyn)
+                            refresh_outline(mut rt.ui, view, state, project, ln, mut dyn)
                         } else if view.handlers.lookup(id.index) is .Some(act) {
-                            if act == "set_find" { state.find_query = text.clone(); dirty = true }
-                            else if act == "set_replace" { state.replace_text = text.clone() }
+                            if act == "set_find" {
+                                state.find_query = text.clone()
+                                if dyn.code_editor is .Some(ed) {
+                                    rt.ui.code_editor_set_find(ed, state.find_query, state.match_case)
+                                    update_find_status_inplace(mut rt.ui, view, mut state, .Some(ed))
+                                }
+                            } else if act == "set_replace" {
+                                state.replace_text = text.clone()
+                            }
+                        }
+                    }
+                    .Submit { id, text: _ } => {
+                        if view.slots.lookup("find_input") is .Some(fid) && fid == id {
+                            if dyn.code_editor is .Some(ed) {
+                                let _ = rt.ui.code_editor_find_next(ed, false)
+                                let (ln, col) = rt.ui.code_editor_line_col(ed)
+                                active_line = ln
+                                update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
+                            }
+                        }
+                    }
+                    .CursorMoved { id, line, col } => {
+                        if dyn.code_editor is .Some(ed) && ed == id {
+                            active_line = line
+                            update_cursor_status_inplace(mut rt.ui, view, mut state, line, col)
                         }
                     }
                     _ => {}
@@ -528,10 +938,35 @@ priv fn run_nocturne() -> u8 needs {
 
         if dirty {
             dirty = false
-            sync_ide_state(mut state, files, active_id, active_line)
+            let snap = rt.ui.capture_state(view.root)
+            sync_ide_state(mut state, project, pending_discard)
             rt.ui.remove_element(view.root)
             view = build_view_with_state(mut rt.ui, state)
-            dyn = populate_ide(mut rt.ui, view, state, files, open_tabs, active_id, active_line, src_expanded)
+            attach_chrome_icons(mut rt.ui, view, state, project, explorer_width, outline_width)
+            dyn = populate_ide(mut rt.ui, view, state, project, active_line)
+            rt.ui.restore_state(view.root, snap)
+            if dyn.code_editor is .Some(ed) {
+                if state.find_open && !state.find_query.is_empty() {
+                    rt.ui.code_editor_set_find(ed, state.find_query, state.match_case)
+                } else {
+                    rt.ui.code_editor_set_find(ed, "", state.match_case)
+                }
+                let (ln, col) = rt.ui.code_editor_line_col(ed)
+                active_line = ln
+                update_cursor_status_inplace(mut rt.ui, view, mut state, ln, col)
+                update_find_status_inplace(mut rt.ui, view, mut state, .Some(ed))
+            }
+            if want_focus_find {
+                want_focus_find = false
+                if view.slots.lookup("find_input") is .Some(fid) {
+                    rt.ui.set_focused(.Some(fid))
+                }
+            } else if want_focus_editor {
+                want_focus_editor = false
+                if dyn.code_editor is .Some(ed) {
+                    rt.ui.set_focused(.Some(ed))
+                }
+            }
         }
 
         let scene = mosaic_render.Scene.new(state.bg_base)

@@ -487,3 +487,180 @@ test "UAX #29 grapheme clusters keep combining accents, flags, and ZWJ emoji ato
     assert eb3.delete_forward()
     assert eb3.to_str() == "X"
 }
+
+test "capture_state and restore_state preserve focus, scroll, edit buffers, toggles, and code editors" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style { direction: .Col, gap: 8.0 })
+    let inp = ui.mount_text_input(
+        "",
+        "Search",
+        false,
+        mosaic_core.COLOR_BLACK,
+        mosaic_core.COLOR_WHITE,
+        mosaic_core.COLOR_WHITE,
+        mosaic_core.COLOR_WHITE,
+        mosaic_core.COLOR_WHITE,
+        mosaic_layout.Style.fixed(200.0, 34.0),
+    )
+    ui.set_key(inp, "search_input")
+    let sv = ui.mount_scroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(200.0, 80.0))
+    ui.set_key(sv, "main_scroll")
+    let tall = ui.container(mosaic_layout.Style.fixed(180.0, 400.0))
+    ui.set_children(sv, [tall])
+    let ed = ui.mount_code_editor("fn main() {}", CODE_LANG_RUST, CodeEditorTheme.dark(), mosaic_layout.Style.fixed(300.0, 120.0))
+    ui.set_key(ed, "editor_main")
+    ui.set_children(root, [inp, sv, ed])
+    let vp = mosaic_core.Size.new(400.0, 400.0)
+    ui.compute_layout(root, vp)
+
+    // Focus input, type text, scroll sv, edit code editor.
+    ui.set_focused(.Some(inp))
+    let (_, _) = ui.dispatch_input(root, .TextInput("hello"), vp)
+    ui.set_scroll_offset(sv, 0.0, 120.0)
+    ui.code_editor_set_text(ed, "pub fn updated() {}")
+    let snap = ui.capture_state(root)
+
+    // Rebuild fresh elements with same keys and restore.
+    let ui2 = UiTree.new()
+    let root2 = ui2.container(mosaic_layout.Style { direction: .Col, gap: 8.0 })
+    let inp2 = ui2.mount_text_input(
+        "",
+        "Search",
+        false,
+        mosaic_core.COLOR_BLACK,
+        mosaic_core.COLOR_WHITE,
+        mosaic_core.COLOR_WHITE,
+        mosaic_core.COLOR_WHITE,
+        mosaic_core.COLOR_WHITE,
+        mosaic_layout.Style.fixed(200.0, 34.0),
+    )
+    ui2.set_key(inp2, "search_input")
+    let sv2 = ui2.mount_scroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(200.0, 80.0))
+    ui2.set_key(sv2, "main_scroll")
+    let tall2 = ui2.container(mosaic_layout.Style.fixed(180.0, 400.0))
+    ui2.set_children(sv2, [tall2])
+    let ed2 = ui2.mount_code_editor("stale", CODE_LANG_RUST, CodeEditorTheme.dark(), mosaic_layout.Style.fixed(300.0, 120.0))
+    ui2.set_key(ed2, "editor_main")
+    ui2.set_children(root2, [inp2, sv2, ed2])
+
+    ui2.restore_state(root2, snap)
+    assert ui2.focused_element() == .Some(inp2)
+    assert ui2.text_input_str(inp2) == "hello"
+    assert std.f32.abs(ui2.scroll_offset_y(sv2) - 120.0) < 1e-3
+    assert ui2.code_editor_text(ed2) == "pub fn updated() {}"
+}
+
+test "disabled subtrees, slider drag guard, horizontal ScrollView, and Stepper widget" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style { direction: .Col, gap: 8.0 })
+    let dis_btn = ui.button(mosaic_layout.Style.fixed(100.0, 32.0), Visual.none())
+    ui.set_disabled(dis_btn, true)
+    let sl = ui.mount_slider_styled(
+        0.0,
+        100.0,
+        1.0,
+        25.0,
+        mosaic_core.Color.from_hex(0x89b4fa),
+        mosaic_core.Color.from_hex(0x313244),
+        mosaic_core.COLOR_WHITE,
+        6.0,
+        8.5,
+        mosaic_layout.Style.fixed(200.0, 24.0),
+    )
+    let stp = ui.mount_stepper(
+        0.0,
+        10.0,
+        2.0,
+        4.0,
+        mosaic_core.Color.from_hex(0x1e1e2e),
+        mosaic_core.Color.from_hex(0x585b70),
+        mosaic_core.Color.from_hex(0x89b4fa),
+        mosaic_core.COLOR_WHITE,
+        mosaic_layout.Style.fixed(120.0, 32.0),
+    )
+    let hsv = ui.mount_hscroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(150.0, 60.0))
+    let c0 = ui.container(mosaic_layout.Style.fixed(120.0, 50.0))
+    let c1 = ui.container(mosaic_layout.Style.fixed(120.0, 50.0))
+    ui.set_children(hsv, [c0, c1])
+    ui.set_children(root, [dis_btn, sl, stp, hsv])
+    let vp = mosaic_core.Size.new(400.0, 400.0)
+    ui.compute_layout(root, vp)
+
+    // Disabled button skips hit test and focus.
+    assert ui.hit_test(root, ui.layout_rect(dis_btn).center()) is .None
+
+    // Slider dragging guard prevents external set_slider_value from clobbering live drag.
+    let sl_r = ui.layout_rect(sl)
+    let (_, _) = ui.dispatch_input(root, .PointerDown { pos: sl_r.center(), button: 1 }, vp)
+    let dragged_val = ui.slider_value(sl)
+    ui.set_slider_value(sl, 0.0)
+    assert std.f32.abs(ui.slider_value(sl) - dragged_val) < 1e-3
+    let (_, _) = ui.dispatch_input(root, .PointerUp { pos: sl_r.center(), button: 1 }, vp)
+
+    // Stepper left third decrements, right third increments, ArrowRight increments.
+    let sr = ui.layout_rect(stp)
+    let left_pt = mosaic_core.Point.new(sr.x + 10.0, sr.y + 16.0)
+    let (_, _) = ui.dispatch_input(root, .PointerDown { pos: left_pt, button: 1 }, vp)
+    let (_, ev_dec) = ui.dispatch_input(root, .PointerUp { pos: left_pt, button: 1 }, vp)
+    assert ev_dec.len() == 1 && std.f32.abs(ui.stepper_value(stp) - 2.0) < 1e-3
+    let (_, ev_inc) = ui.dispatch_input(root, .KeyDown { keycode: 1073741903, mods: 0, repeat: false }, vp)
+    assert ev_inc.len() == 1 && std.f32.abs(ui.stepper_value(stp) - 4.0) < 1e-3
+
+    // Horizontal ScrollView scrolls along X with mouse wheel.
+    let hsv_r = ui.layout_rect(hsv)
+    let (consumed, _) = ui.dispatch_input(
+        root,
+        .MouseWheel { pos: hsv_r.center(), delta_x: -1.0, delta_y: 0.0 },
+        vp,
+    )
+    assert consumed
+    for _ in 0..60 {
+        let _ = ui.tick(1.0 / 60.0)
+    }
+    assert ui.scroll_offset_x(hsv) > 20.0
+}
+
+test "CodeEditor supports typing, cursor movement, indentation, find/replace, and virtualized painting" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.col())
+    let sample = "#[derive(Clone)]\nmod app;\nuse std::io;\nfn greet() {\n    let msg = \"hi\";\n}"
+    let ed = ui.mount_code_editor(sample, CODE_LANG_RUST, CodeEditorTheme.dark(), mosaic_layout.Style.fixed(500.0, 200.0))
+    ui.set_children(root, [ed])
+    let vp = mosaic_core.Size.new(500.0, 200.0)
+    ui.compute_layout(root, vp)
+
+    // Tokenizer keeps `#[derive(Clone)]` non-comment and highlights `mod`/`use`.
+    let t0 = tokenize_editor_line("#[derive(Clone)]", CODE_LANG_RUST)
+    let has_comment = for tk in t0 { if tk.kind is .Comment { break true } } else { false }
+    assert !has_comment
+    let t1 = tokenize_editor_line("mod app;", CODE_LANG_RUST)
+    assert t1.len() >= 2 && t1[0].kind is .Keyword && t1[0].text == "mod"
+
+    // Focus, type text, and verify line/col.
+    ui.set_focused(.Some(ed))
+    assert ui.focused_is_text_input()
+    let (_, evs) = ui.dispatch_input(root, .TextInput("// "), vp)
+    assert evs.len() == 2
+    assert ui.code_editor_text(ed).starts_with("// #[derive")
+    let (ln, col) = ui.code_editor_line_col(ed)
+    assert ln == 1 && col == 4
+
+    // Find & replace.
+    ui.code_editor_set_find(ed, "hi", false)
+    assert ui.code_editor_match_count(ed) == 1
+    assert ui.code_editor_find_next(ed, false)
+    assert ui.code_editor_replace_current(ed, "hello")
+    assert ui.code_editor_text(ed).contains("\"hello\"")
+    ui.code_editor_set_find(ed, "e", false)
+    let replaced = ui.code_editor_replace_all(ed, "E")
+    assert replaced >= 3
+
+    // Painting + text draws emit gutter & syntax spans cleanly.
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    ui.paint(root, mut scene)
+    let wtexts: Vec<WidgetTextDraw> = []
+    ui.collect_widget_text_draws(root, vp, mut wtexts)
+    assert !wtexts.is_empty()
+    assert wtexts[0].monospace
+    assert wtexts[0].clip_rect is .Some(_)
+}

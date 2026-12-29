@@ -1,7 +1,8 @@
 // Nocturne — Code Editor IDE (1:1 parity with Rust Mosaic's `examples/text-editor-app`).
-// Dark & Light IDE palettes, Explorer sidebar with project tree + CRUD toolbar,
-// Tab bar with dirty dots, Breadcrumb, Ctrl+F Find & Replace bar, line-numbered
-// syntax-highlighted code editor, Right Symbol Outline, StatusBar, and ConfirmDiscard modal.
+// Warm Dark & Light IDE palettes, Titlebar with SVG window chrome, resizable Explorer sidebar
+// with nested folder/file tree & 5 CRUD toolbar buttons, Tab bar with dirty dots & SVG close,
+// Breadcrumb, full Ctrl+F Find & Replace bar, single unified full-height CodeEditor,
+// resizable Right Symbol Outline, StatusBar with live cursor coordinates, and ConfirmDiscard modal.
 
 $state dark = true
 $state explorer_open = true
@@ -10,12 +11,13 @@ $state find_open = false
 $state match_case = false
 $state find_query = ""
 $state replace_text = ""
-$state find_status = "0 matches"
+$state find_status = "No matches"
 $state breadcrumb = "src  ›  main.rs"
 $state cursor_status = "Ln 1, Col 1"
 $state active_lang = "Rust"
 $state show_discard_modal = false
 $state discard_target_name = "src/main.rs"
+$state discard_confirm_label = "Discard"
 $state bg_base = #0a0b12
 $state bg_chrome = #10121c
 $state bg_panel = #131522
@@ -31,39 +33,62 @@ $state col_danger = #ff6b81
 stack w: fill h: fill bg: $bg_base {
     col w: fill h: fill {
         // Titlebar (`38px`)
-        row w: fill h: 38px pad_x: 14 bg: $bg_chrome justify: between align: center border_bottom: $col_edge {
+        row w: fill h: 38px pad_x: 12 bg: $bg_chrome justify: between align: center border_bottom: $col_edge {
             row w: auto h: auto gap: 8 align: center {
-                text "◈" font_size: 14 font_weight: 800 color: $col_accent
-                text "mosaic / nocturne" font_size: 13 font_weight: 700 color: $fg_ink font_family: "monospace"
+                el w: 15px h: 15px slot: "titlebar_folder_icon"
+                text "mosaic / nocturne" font_size: 13 font_weight: 600 color: $fg_ink font_family: "monospace"
             }
             row w: auto h: auto gap: 6 align: center {
-                button "Find (Ctrl+F)" @click: toggle_find bg: $bg_alt color: $fg_dim radius: 6 pad_x: 10 pad_y: 5 font_size: 11.5 font_weight: 600 stroke: $col_edge {
+                button "Theme" @click: toggle_theme bg: $bg_alt color: $fg_dim radius: 4 pad_x: 9 pad_y: 4 font_size: 11 font_weight: 600 stroke: $col_edge {
                     hover { bg: $bg_hover }
                 }
-                button "Theme" @click: toggle_theme bg: $bg_alt color: $fg_dim radius: 6 pad_x: 10 pad_y: 5 font_size: 11.5 font_weight: 600 stroke: $col_edge {
+                row w: 28px h: 26px align: center justify: center bg: $bg_chrome radius: 4 @click: win_minimize slot: "btn_minimize" tooltip: "Minimize" {
                     hover { bg: $bg_hover }
+                }
+                row w: 28px h: 26px align: center justify: center bg: $bg_chrome radius: 4 @click: win_maximize slot: "btn_maximize" tooltip: "Maximize" {
+                    hover { bg: $bg_hover }
+                }
+                row w: 28px h: 26px align: center justify: center bg: $bg_chrome radius: 4 @click: win_close slot: "btn_close" tooltip: "Close" {
+                    hover { bg: $col_danger }
                 }
             }
         }
 
         // Main Workspace (`1fr`)
         row w: fill h: fill {
-            // Left Explorer Sidebar (`240px`)
+            // Left Explorer Sidebar (`236px` default, resizable `180..420px`)
             if $explorer_open {
-                col w: 240px h: fill bg: $bg_alt border_right: $col_edge {
-                    row w: fill h: 34px pad_x: 10 gap: 4 justify: between align: center border_bottom: $col_edge {
-                        text "EXPLORER" font_size: 10.5 font_weight: 800 color: $fg_dim
-                        row w: auto h: auto gap: 4 align: center {
-                            button "+" @click: new_file bg: $bg_panel color: $fg_ink radius: 5 pad_x: 7 pad_y: 2 font_size: 12 font_weight: 800
-                            button "Dup" @click: dup_file bg: $bg_panel color: $fg_dim radius: 5 pad_x: 6 pad_y: 3 font_size: 10 font_weight: 700
-                            button "Del" @click: del_file bg: $bg_panel color: $col_danger radius: 5 pad_x: 6 pad_y: 3 font_size: 10 font_weight: 700
+                row w: auto h: fill shrink: 0 {
+                    col w: 236px h: fill shrink: 0 bg: $bg_alt border_right: $col_edge slot: "explorer_panel" {
+                        row w: fill h: 34px pad_x: 10 gap: 4 justify: between align: center border_bottom: $col_edge {
+                            text "EXPLORER" font_size: 11 font_weight: 600 color: $fg_dim font_family: "monospace"
+                            row w: auto h: auto gap: 3 align: center {
+                                row w: 24px h: 24px align: center justify: center bg: $bg_alt radius: 4 @click: new_file slot: "btn_new_file" tooltip: "New file" {
+                                    hover { bg: $bg_hover }
+                                }
+                                row w: 24px h: 24px align: center justify: center bg: $bg_alt radius: 4 @click: new_folder slot: "btn_new_folder" tooltip: "New folder" {
+                                    hover { bg: $bg_hover }
+                                }
+                                row w: 24px h: 24px align: center justify: center bg: $bg_alt radius: 4 @click: rename_entry tooltip: "Rename" {
+                                    hover { bg: $bg_hover }
+                                    text "R" font_size: 11 font_weight: 600 color: $fg_ink font_family: "monospace"
+                                }
+                                row w: 24px h: 24px align: center justify: center bg: $bg_alt radius: 4 @click: dup_entry slot: "btn_dup" tooltip: "Duplicate" {
+                                    hover { bg: $bg_hover }
+                                }
+                                row w: 24px h: 24px align: center justify: center bg: $bg_alt radius: 4 @click: del_entry slot: "btn_del" tooltip: "Delete" {
+                                    hover { bg: $bg_hover }
+                                }
+                            }
                         }
+                        row w: fill h: 28px pad_x: 10 gap: 7 align: center @click: select_root slot: "explorer_root_row" {
+                            hover { bg: $bg_hover }
+                            el w: 14px h: 14px slot: "root_folder_icon"
+                            text "NOCTURNE" font_size: 12 font_weight: 600 color: $fg_dim font_family: "monospace"
+                        }
+                        scroll w: fill h: fill gap: 1 thumb: $col_edge slot: "explorer_tree" key: "explorer_scroll"
                     }
-                    row w: fill h: 28px pad_x: 10 gap: 6 align: center {
-                        text "▾" font_size: 10 color: $fg_dim
-                        text "NOCTURNE" font_size: 11.5 font_weight: 800 color: $fg_dim
-                    }
-                    col w: fill h: fill gap: 1 slot: "explorer_tree" clip: true
+                    el w: 5px h: fill shrink: 0 slot: "explorer_resize"
                 }
             }
 
@@ -73,63 +98,94 @@ stack w: fill h: fill bg: $bg_base {
                 row w: fill h: 34px bg: $bg_chrome border_bottom: $col_edge slot: "tab_bar" clip: true
 
                 // Breadcrumb Bar (`30px`)
-                row w: fill h: 30px pad_x: 12 bg: $bg_alt justify: between align: center border_bottom: $col_edge {
-                    text $breadcrumb font_size: 11.5 font_weight: 500 color: $fg_dim font_family: "monospace"
-                    text $active_lang font_size: 11 font_weight: 700 color: $col_accent font_family: "monospace"
+                row w: fill h: 30px pad_x: 10 bg: $bg_alt justify: between align: center border_bottom: $col_edge {
+                    text $breadcrumb font_size: 12 font_weight: 500 color: $fg_dim font_family: "monospace" slot: "breadcrumb_text"
+                    text $active_lang font_size: 11 font_weight: 600 color: $col_accent font_family: "monospace" slot: "lang_text"
                 }
 
-                // Optional Find & Replace Bar (`38px`)
+                // Full Find & Replace Bar (`34px`, Ctrl+F / Escape)
                 if $find_open {
-                    row w: fill h: 38px pad_x: 10 gap: 6 bg: $bg_chrome align: center border_bottom: $col_edge {
-                        input $find_query placeholder: "Find..." w: 180px h: 28px bg: $bg_alt color: $fg_ink accent: $col_accent @change: set_find
-                        input $replace_text placeholder: "Replace..." w: 160px h: 28px bg: $bg_alt color: $fg_ink accent: $col_accent @change: set_replace
-                        button "Replace All" @click: replace_all bg: $bg_alt color: $fg_ink radius: 5 pad_x: 8 pad_y: 4 font_size: 11 font_weight: 700 stroke: $col_edge
-                        if $match_case {
-                            button "Aa" @click: toggle_case bg: $bg_selected color: $col_accent radius: 5 pad_x: 7 pad_y: 4 font_size: 11 font_weight: 800
-                        } else {
-                            button "Aa" @click: toggle_case bg: $bg_alt color: $fg_dim radius: 5 pad_x: 7 pad_y: 4 font_size: 11 font_weight: 700
+                    row w: fill h: 34px pad_x: 8 gap: 6 bg: $bg_chrome align: center border_bottom: $col_edge {
+                        el w: 13px h: 13px slot: "find_search_icon"
+                        input $find_query placeholder: "Find..." w: 170px h: 26px bg: $bg_panel border: $col_edge color: $fg_ink placeholder_color: $fg_dim accent: $col_accent key: "find_input" slot: "find_input" @change: set_find
+                        input $replace_text placeholder: "Replace..." w: 150px h: 26px bg: $bg_panel border: $col_edge color: $fg_ink placeholder_color: $fg_dim accent: $col_accent key: "replace_input" slot: "replace_input" @change: set_replace
+                        row w: 28px h: 25px align: center justify: center bg: $bg_alt radius: 4 @click: find_next slot: "btn_find_next" tooltip: "Next match" {
+                            hover { bg: $bg_hover }
                         }
-                        text $find_status font_size: 11 font_weight: 600 color: $fg_dim font_family: "monospace"
-                        button "×" @click: close_find bg: $bg_alt color: $fg_dim radius: 5 pad_x: 7 pad_y: 3 font_size: 12 font_weight: 800
+                        row w: 28px h: 25px align: center justify: center bg: $bg_alt radius: 4 @click: find_prev slot: "btn_find_prev" tooltip: "Previous match" {
+                            hover { bg: $bg_hover }
+                        }
+                        row w: 28px h: 25px align: center justify: center bg: $bg_alt radius: 4 @click: replace_one slot: "btn_replace_one" tooltip: "Replace match" {
+                            hover { bg: $bg_hover }
+                        }
+                        row w: 28px h: 25px align: center justify: center bg: $bg_alt radius: 4 @click: replace_all slot: "btn_replace_all" tooltip: "Replace all" {
+                            hover { bg: $bg_hover }
+                        }
+                        if $match_case {
+                            row w: 28px h: 25px align: center justify: center bg: $bg_selected radius: 4 @click: toggle_case tooltip: "Match case" {
+                                hover { bg: $bg_hover }
+                                text "Aa" font_size: 11 font_weight: 700 color: $col_accent font_family: "monospace"
+                            }
+                        } else {
+                            row w: 28px h: 25px align: center justify: center bg: $bg_alt radius: 4 @click: toggle_case tooltip: "Match case" {
+                                hover { bg: $bg_hover }
+                                text "Aa" font_size: 11 font_weight: 600 color: $fg_dim font_family: "monospace"
+                            }
+                        }
+                        text $find_status font_size: 11 font_weight: 500 color: $fg_dim font_family: "monospace" slot: "find_status"
+                        row w: 28px h: 25px align: center justify: center bg: $bg_alt radius: 4 @click: close_find slot: "btn_close_find" tooltip: "Close find" {
+                            hover { bg: $bg_hover }
+                        }
                     }
                 }
 
-                // Code Editor Split: Syntax-Highlighted Gutter View + Interactive Buffer Input
+                // Unified Full-Height Syntax-Highlighted CodeEditor (`height: Fill`)
                 col w: fill h: fill slot: "editor_body" clip: true
             }
 
-            // Right Symbol Outline Panel (`224px`)
+            // Right Symbol Outline Panel (`224px` default, resizable `180..360px`)
             if $outline_open {
-                col w: 224px h: fill bg: $bg_alt border_left: $col_edge {
-                    row w: fill h: 34px pad_x: 12 align: center border_bottom: $col_edge {
-                        text "OUTLINE" font_size: 10.5 font_weight: 800 color: $fg_dim
+                row w: auto h: fill shrink: 0 {
+                    el w: 5px h: fill shrink: 0 slot: "outline_resize"
+                    col w: 224px h: fill shrink: 0 bg: $bg_alt border_left: $col_edge slot: "outline_panel" {
+                        row w: fill h: 34px pad_x: 10 align: center border_bottom: $col_edge {
+                            text "OUTLINE" font_size: 11 font_weight: 600 color: $fg_dim font_family: "monospace"
+                        }
+                        scroll w: fill h: fill pad_y: 4 gap: 1 thumb: $col_edge slot: "outline_list" key: "outline_scroll"
                     }
-                    col w: fill h: fill pad_y: 4 gap: 1 slot: "outline_list" clip: true
                 }
             }
         }
 
-        // Bottom StatusBar (`32px`)
-        row w: fill h: 32px pad_x: 10 gap: 14 bg: $bg_alt align: center border_top: $col_edge {
-            button "Explorer" @click: toggle_explorer bg: $bg_panel color: $fg_dim radius: 5 pad_x: 8 pad_y: 3 font_size: 11 font_weight: 700
-            text $cursor_status font_size: 11.5 font_weight: 600 color: $fg_ink font_family: "monospace"
-            text "Spaces: 4" font_size: 11.5 font_weight: 500 color: $fg_dim font_family: "monospace"
-            text "UTF-8" font_size: 11.5 font_weight: 500 color: $fg_dim font_family: "monospace"
-            el w: fill h: 1px
-            text "Mosaic" font_size: 11.5 font_weight: 700 color: $col_accent font_family: "monospace"
-            button "Outline" @click: toggle_outline bg: $bg_panel color: $fg_dim radius: 5 pad_x: 8 pad_y: 3 font_size: 11 font_weight: 700
+        // Bottom StatusBar (`34px`)
+        row w: fill h: 34px bg: $bg_alt align: center border_top: $col_edge {
+            row w: 34px h: 34px align: center justify: center bg: $bg_alt @click: toggle_explorer slot: "btn_toggle_explorer" tooltip: "Explorer" {
+                hover { bg: $bg_hover }
+            }
+            row w: fill h: 34px pad_x: 10 gap: 14 align: center {
+                text $cursor_status font_size: 12 font_weight: 500 color: $fg_ink font_family: "monospace" slot: "cursor_status"
+                text "Spaces: 4" font_size: 12 font_weight: 500 color: $fg_dim font_family: "monospace"
+                text "UTF-8" font_size: 12 font_weight: 500 color: $fg_dim font_family: "monospace"
+                el w: fill h: 1px
+                text "Mosaic" font_size: 12 font_weight: 600 color: $col_accent font_family: "monospace"
+            }
+            row w: 34px h: 34px align: center justify: center bg: $bg_alt @click: toggle_outline slot: "btn_toggle_outline" tooltip: "Outline" {
+                hover { bg: $bg_hover }
+            }
         }
     }
 
-    // ConfirmDiscard Modal Overlay
+    // ConfirmDiscard Modal Overlay (scrim click dismisses)
     if $show_discard_modal {
-        col w: fill h: fill bg: #00000088 align: center justify: center {
-            card w: 390px pad: 20 gap: 12 bg: $bg_panel radius: 10 stroke: $col_edge shadow: true {
-                text "Discard unsaved changes?" font_size: 15 font_weight: 800 color: $fg_ink
+        col w: fill h: fill bg: #00000088 align: center justify: center @click: cancel_discard {
+            card w: 390px pad: 18 gap: 12 bg: $bg_panel radius: 8 stroke: $col_edge shadow: true @click: modal_noop slot: "discard_card" {
+                text "Discard unsaved changes?" font_size: 14 font_weight: 700 color: $fg_ink font_family: "monospace"
                 text "Changes to $discard_target_name will be lost." font_size: 12.5 font_weight: 500 color: $fg_dim wrap: true
-                row w: fill h: auto gap: 8 justify: end {
-                    button "Cancel" @click: cancel_discard bg: $bg_alt color: $fg_ink radius: 6 pad_x: 14 pad_y: 7 font_size: 12 font_weight: 700
-                    button "Discard" @click: confirm_discard bg: $col_danger color: #ffffff radius: 6 pad_x: 14 pad_y: 7 font_size: 12 font_weight: 800
+                row w: fill h: 30px gap: 8 justify: end align: center {
+                    button "Cancel" @click: cancel_discard bg: $bg_alt color: $fg_ink radius: 4 pad_x: 12 pad_y: 6 font_size: 12 font_weight: 600 {
+                        hover { bg: $bg_hover }
+                    }
+                    button $discard_confirm_label @click: confirm_discard bg: $col_danger color: #ffffff radius: 4 pad_x: 12 pad_y: 6 font_size: 12 font_weight: 700
                 }
             }
         }

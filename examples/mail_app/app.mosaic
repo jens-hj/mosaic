@@ -1,15 +1,22 @@
 // Postbox — 3-Pane Editorial Mail Client (1:1 parity with Rust Mosaic's `examples/mail-app`).
-// Warm Lamp & Day themes, 216px Mailboxes rail, 372px Message List over 20,000 procedural
-// messages, Reader pane with Star/Reply/Move/Trash, and full Compose modal overlay.
+// Warm Lamp & Day themes, responsive 3 -> 2 -> 1 pane collapse, scrollable Mailboxes rail
+// with inline New mailbox editor, virtualized 20,000-message list, scrolling Reader pane
+// with SVG action cluster + Move popover, and working Compose modal overlay.
 
 $state lamp = true
+$state panes = 3
 $state show_rail = true
+$state show_list = true
+$state list_is_split = true
+$state show_reader = true
+$state show_back_bar = false
 $state unread_only = false
 $state showing_count = "14,039 showing"
 $state active_folder_name = "Inbox"
 $state total_messages_text = "20,000 messages"
 $state query = ""
 $state has_selected = true
+$state move_popover_open = false
 $state sel_subject = "Re: layout pass on the reader pane"
 $state sel_sender = "Ada Lovelace"
 $state sel_address = "ada@analytical.eng"
@@ -17,9 +24,6 @@ $state sel_initials = "AL"
 $state sel_age = "now ago"
 $state sel_starred = false
 $state sel_has_attach = true
-$state sel_body_p1 = "The three-pane layout settles cleanly once the rail and list share a single 1px edge rule."
-$state sel_body_p2 = "Keeping the 20,000-message corpus deterministic means search, unread filtering, and folder moves stay instant."
-$state sel_body_p3 = "Let me know if you want to adjust the composer elevation or Day/Lamp contrast before Friday."
 $state show_composer = false
 $state draft_to = ""
 $state draft_subject = ""
@@ -30,6 +34,9 @@ $state bg_rail = #110f0b
 $state bg_list = #1d1913
 $state bg_reader = #171410
 $state bg_raised = #262119
+$state bg_control = #221e17
+$state bg_hover = #2c271e
+$state bg_press = #373125
 $state col_edge = #322b21
 $state fg_ink = #efe6d6
 $state fg_dim = #a99c86
@@ -38,136 +45,201 @@ $state fg_on_accent = #17130e
 $state col_accent = #e0813c
 $state col_accent_to = #f0a25e
 $state col_star = #e8c25b
+$state col_focus = #6fb3a8
 $state sel_avatar = #d9762f
 
 stack w: fill h: fill bg: $bg_base {
     col w: fill h: fill {
         // Titlebar (`34px`)
-        row w: fill h: 34px pad_x: 14 bg: $bg_rail justify: between align: center border_bottom: $col_edge {
+        row w: fill h: 34px shrink: 0 pad_x: 14 bg: $bg_rail justify: between align: center border_bottom: $col_edge {
             text "Postbox" font_size: 12.5 font_weight: 700 color: $fg_dim
             row w: auto h: auto gap: 8 align: center {
-                button "Day / Lamp" @click: toggle_mode bg: $bg_raised color: $fg_dim radius: 6 pad_x: 10 pad_y: 4 font_size: 11 font_weight: 700 stroke: $col_edge {
-                    hover { bg: #322b21 }
+                button "Day / Lamp" @click: toggle_mode bg: $bg_control color: $fg_dim radius: 4 pad_x: 10 pad_y: 4 font_size: 11 font_weight: 700 stroke: $col_edge {
+                    hover { bg: $bg_hover }
+                    pressed { bg: $bg_press }
                 }
             }
         }
 
-        // Main 3-pane workspace
+        // Main responsive 3 -> 2 -> 1 pane workspace
         row w: fill h: fill {
-            // Left Rail (`216px`)
+            // Left Rail (`216px`, visible when panes == 3)
             if $show_rail {
-                col w: 216px h: fill bg: $bg_rail pad: 10 gap: 10 border_right: $col_edge {
-                    button "Compose" @click: open_compose w: fill h: 38px grad_from: $col_accent grad_to: $col_accent_to color: $fg_on_accent radius: 6 font_size: 13 font_weight: 800 {
-                        hover { bg: #f0a25e }
+                col w: 216px h: fill shrink: 0 bg: $bg_rail pad: 10 gap: 8 border_right: $col_edge {
+                    row @click: open_compose w: fill h: 38px shrink: 0 grad_from: $col_accent grad_to: $col_accent_to grad_angle: 100 radius: 4 align: center justify: center gap: 8 {
+                        hover { bg: $col_accent }
+                        icon size: 16 svg: ICON_COMPOSE color: $fg_on_accent
+                        text "Compose" font_size: 13 font_weight: 700 color: $fg_on_accent
                     }
-                    text "MAILBOXES" font_size: 10.5 font_weight: 700 color: $fg_faint
-                    col w: fill h: fill gap: 2 slot: "folder_rail" clip: true
-                    row w: fill h: auto justify: between align: center {
-                        text $total_messages_text font_size: 11 font_weight: 500 color: $fg_faint
-                        button "+ Folder" @click: add_folder bg: $bg_raised color: $fg_dim radius: 5 pad_x: 8 pad_y: 4 font_size: 10.5 font_weight: 700 stroke: $col_edge {
-                            hover { bg: #322b21 }
-                        }
+                    row w: fill h: auto shrink: 0 pad_x: 8 pad_y: 4 {
+                        text "MAILBOXES" font_size: 10.5 font_weight: 700 color: $fg_faint
+                    }
+                    scroll w: fill h: fill gap: 2 thumb: $fg_faint key: "rail_scroll" slot: "folder_rail"
+                    row w: fill h: auto shrink: 0 pad_x: 8 pad_y: 4 align: center {
+                        text $total_messages_text slot: "total_messages_lbl" font_size: 11 font_weight: 500 color: $fg_faint
                     }
                 }
             }
 
-            // Middle Message List (`372px`)
-            col w: 372px h: fill bg: $bg_list border_right: $col_edge {
-                col w: fill h: auto pad: 10 gap: 8 border_bottom: $col_edge {
-                    row w: fill h: 34px gap: 8 align: center {
-                        input $query placeholder: "Search mail..." w: fill h: 34px bg: $bg_raised color: $fg_ink accent: $col_accent @change: set_query
-                        if $unread_only {
-                            button "Unread" @click: toggle_unread bg: $col_accent color: $fg_on_accent radius: 6 pad_x: 10 pad_y: 6 font_size: 11.5 font_weight: 800
-                        } else {
-                            button "Unread" @click: toggle_unread bg: $bg_raised color: $fg_dim radius: 6 pad_x: 10 pad_y: 6 font_size: 11.5 font_weight: 700 stroke: $col_edge {
-                                hover { bg: #322b21 }
-                            }
-                        }
-                    }
-                    row w: fill h: auto justify: between {
-                        text $showing_count font_size: 11 font_weight: 600 color: $fg_faint
-                        text $active_folder_name font_size: 11 font_weight: 700 color: $fg_dim
-                    }
-                }
-                col w: fill h: fill slot: "message_list" clip: true
-            }
-
-            // Right Reader Pane (`1fr`)
-            col w: fill h: fill bg: $bg_reader clip: true {
-                if $has_selected {
-                    col w: fill h: auto pad_x: 28 pad_y: 20 gap: 14 border_bottom: $col_edge {
-                        row w: fill h: auto justify: between align: center gap: 12 {
-                            text $sel_subject font_size: 20 font_weight: 700 color: $fg_ink wrap: true
-                            row w: auto h: auto gap: 6 align: center {
-                                if $sel_starred {
-                                    button "★ Starred" @click: toggle_star_sel bg: $bg_raised color: $col_star radius: 6 pad_x: 10 pad_y: 6 font_size: 12 font_weight: 700 stroke: $col_edge
-                                } else {
-                                    button "☆ Star" @click: toggle_star_sel bg: $bg_raised color: $fg_dim radius: 6 pad_x: 10 pad_y: 6 font_size: 12 font_weight: 700 stroke: $col_edge
+            // Middle Message List (`372px` when panes >= 2, `fill` when panes == 1)
+            if $show_list {
+                col w: 372px h: fill shrink: 0 bg: $bg_list slot: "list_pane" {
+                    col w: fill h: auto shrink: 0 pad_x: 12 pad_y: 10 gap: 8 border_bottom: $col_edge {
+                        row w: fill h: 34px shrink: 0 gap: 8 align: center {
+                            icon size: 15 svg: ICON_SEARCH color: $fg_faint
+                            input $query placeholder: "Search mail..." key: "search_input" w: fill h: 34px bg: $bg_control border: $col_edge color: $fg_ink placeholder_color: $fg_faint accent: $col_focus @change: set_query
+                            if $unread_only {
+                                row @click: toggle_unread w: 32px h: 32px shrink: 0 radius: 4 align: center justify: center bg: $bg_control stroke: $col_accent tooltip: "Show unread only" {
+                                    hover { bg: $bg_hover }
+                                    pressed { bg: $bg_press }
+                                    icon size: 16 svg: ICON_UNREAD color: $col_star
                                 }
-                                button "Reply" @click: reply_sel bg: $bg_raised color: $fg_ink radius: 6 pad_x: 10 pad_y: 6 font_size: 12 font_weight: 700 stroke: $col_edge
-                                button "Archive" @click: archive_sel bg: $bg_raised color: $fg_dim radius: 6 pad_x: 10 pad_y: 6 font_size: 12 font_weight: 700 stroke: $col_edge
-                                button "Trash" @click: trash_sel bg: $bg_raised color: #e06c75 radius: 6 pad_x: 10 pad_y: 6 font_size: 12 font_weight: 700 stroke: $col_edge
+                            } else {
+                                row @click: toggle_unread w: 32px h: 32px shrink: 0 radius: 4 align: center justify: center tooltip: "Show unread only" {
+                                    hover { bg: $bg_hover }
+                                    pressed { bg: $bg_press }
+                                    icon size: 16 svg: ICON_UNREAD color: $fg_faint
+                                }
                             }
                         }
-                        row w: fill h: auto gap: 12 align: center {
-                            col w: 40px h: 40px radius: 6 bg: $sel_avatar align: center justify: center {
-                                text $sel_initials font_size: 13 font_weight: 800 color: $fg_on_accent
+                        row w: fill h: auto shrink: 0 justify: between align: center {
+                            text $showing_count slot: "showing_count_lbl" font_size: 11 font_weight: 600 color: $fg_faint
+                            text $active_folder_name font_size: 11 font_weight: 600 color: $fg_faint
+                        }
+                    }
+                    col w: fill h: fill slot: "message_list" clip: true
+                }
+                if $list_is_split {
+                    el w: 1px h: fill shrink: 0 bg: $col_edge
+                }
+            }
+
+            // Right Reader Pane (`1fr`, visible when panes >= 2 || has_selected)
+            if $show_reader {
+                stack w: fill h: fill bg: $bg_reader clip: true {
+                    col w: fill h: fill {
+                        if $show_back_bar {
+                            row w: fill h: auto shrink: 0 pad_x: 12 pad_y: 8 gap: 8 align: center bg: $bg_reader border_bottom: $col_edge {
+                                row @click: back_to_list w: auto h: auto shrink: 0 pad_x: 8 pad_y: 5 radius: 4 align: center gap: 6 {
+                                    hover { bg: $bg_hover }
+                                    pressed { bg: $bg_press }
+                                    icon size: 15 svg: ICON_REPLY color: $fg_dim
+                                    text "All messages" font_size: 12 font_weight: 600 color: $fg_dim
+                                }
                             }
-                            col w: fill h: auto gap: 2 {
-                                text $sel_sender font_size: 13.5 font_weight: 700 color: $fg_ink
-                                text $sel_address font_size: 12 font_weight: 500 color: $fg_dim
-                            }
-                            col w: auto h: auto gap: 4 align: end {
-                                text $sel_age font_size: 11.5 font_weight: 500 color: $fg_faint
-                                if $sel_has_attach {
-                                    row w: auto h: auto pad_x: 8 pad_y: 3 bg: $bg_raised radius: 4 stroke: $col_edge {
-                                        text "1 attachment" font_size: 10.5 font_weight: 600 color: $fg_dim
+                        }
+
+                        if $has_selected {
+                            col w: fill h: auto shrink: 0 pad_x: 28 pad_y: 20 gap: 14 border_bottom: $col_edge {
+                                row w: fill h: auto shrink: 0 justify: between align: start gap: 12 {
+                                    text $sel_subject w: fill font_size: 20 font_weight: 600 color: $fg_ink wrap: true
+                                    row w: auto h: auto shrink: 0 gap: 4 align: center {
+                                        if $sel_starred {
+                                            row @click: toggle_star_sel w: 30px h: 30px shrink: 0 radius: 4 align: center justify: center tooltip: "Star this message" {
+                                                hover { bg: $bg_hover }
+                                                pressed { bg: $bg_press }
+                                                icon size: 17 svg: ICON_STARRED color: $col_star
+                                            }
+                                        } else {
+                                            row @click: toggle_star_sel w: 30px h: 30px shrink: 0 radius: 4 align: center justify: center tooltip: "Star this message" {
+                                                hover { bg: $bg_hover }
+                                                pressed { bg: $bg_press }
+                                                icon size: 17 svg: ICON_STARRED color: $fg_faint
+                                            }
+                                        }
+                                        row @click: reply_sel w: 30px h: 30px shrink: 0 radius: 4 align: center justify: center tooltip: "Reply" {
+                                            hover { bg: $bg_hover }
+                                            pressed { bg: $bg_press }
+                                            icon size: 17 svg: ICON_REPLY color: $fg_dim
+                                        }
+                                        row @click: toggle_move_popover w: 30px h: 30px shrink: 0 radius: 4 align: center justify: center tooltip: "Move to a mailbox" {
+                                            hover { bg: $bg_hover }
+                                            pressed { bg: $bg_press }
+                                            icon size: 17 svg: ICON_MOVE color: $fg_dim
+                                        }
+                                        row @click: trash_sel w: 30px h: 30px shrink: 0 radius: 4 align: center justify: center tooltip: "Move to trash" {
+                                            hover { bg: $bg_hover }
+                                            pressed { bg: $bg_press }
+                                            icon size: 17 svg: ICON_TRASH color: $fg_dim
+                                        }
+                                    }
+                                }
+                                row w: fill h: auto shrink: 0 gap: 12 align: center {
+                                    col w: 40px h: 40px shrink: 0 radius: 4 bg: $sel_avatar align: center justify: center {
+                                        text $sel_initials font_size: 14 font_weight: 700 color: $fg_on_accent
+                                    }
+                                    col w: fill h: auto gap: 2 {
+                                        text $sel_sender font_size: 13 font_weight: 600 color: $fg_ink
+                                        text $sel_address font_size: 12 font_weight: 500 color: $fg_dim
+                                    }
+                                    col w: auto h: auto shrink: 0 gap: 4 align: end {
+                                        text $sel_age font_size: 12 font_weight: 500 color: $fg_faint
+                                        if $sel_has_attach {
+                                            row w: auto h: auto shrink: 0 pad_x: 8 pad_y: 3 gap: 5 align: center bg: $bg_raised radius: 4 stroke: $col_edge {
+                                                icon size: 12 svg: ICON_ATTACHMENT color: $fg_dim
+                                                text "1 attachment" font_size: 11 font_weight: 600 color: $fg_dim
+                                            }
+                                        }
                                     }
                                 }
                             }
+
+                            // Scrolling Editorial Reader Column (`prose_scroll`)
+                            scroll w: fill h: fill thumb: $fg_faint key: "prose_scroll" slot: "reader_prose"
+                        } else {
+                            col w: fill h: fill align: center justify: center gap: 8 pad: 32 {
+                                icon size: 34 svg: ICON_INBOX color: $fg_faint
+                                text "No message selected" font_size: 14 font_weight: 600 color: $fg_dim
+                                text "Pick something from the list to read it here." font_size: 12 font_weight: 500 color: $fg_faint
+                            }
                         }
                     }
 
-                    // Editorial reading column (`max_w: 580px`)
-                    col w: fill h: fill pad_x: 28 pad_y: 22 gap: 16 {
-                        col w: fill h: auto max_w: 580px gap: 14 {
-                            text $sel_body_p1 font_size: 14 font_weight: 400 color: $fg_ink wrap: true
-                            text $sel_body_p2 font_size: 14 font_weight: 400 color: $fg_ink wrap: true
-                            text $sel_body_p3 font_size: 14 font_weight: 400 color: $fg_ink wrap: true
-                            el w: 48px h: 1px bg: $col_edge
-                            text $sel_sender font_size: 13 font_weight: 600 color: $fg_dim
-                        }
-                    }
-                } else {
-                    col w: fill h: fill align: center justify: center gap: 8 pad: 32 {
-                        text "No message selected" font_size: 15 font_weight: 700 color: $fg_dim
-                        text "Pick something from the list to read it here." font_size: 12.5 font_weight: 500 color: $fg_faint
+                    // Move-to-mailbox Popover Overlay (`200px`, `z_index: 40` set in slot)
+                    if $move_popover_open && $has_selected {
+                        col w: 200px h: auto inset_right: 28 inset_y: 56 bg: $bg_raised radius: 6 pad: 4 gap: 2 stroke: $col_edge shadow: true slot: "move_menu"
                     }
                 }
             }
         }
     }
 
-    // Composer Modal Overlay
+    // Composer Modal Overlay (scrim dismisses, inner card captures pointer)
     if $show_composer {
-        col w: fill h: fill bg: #00000088 align: center justify: end pad: 28 {
-            card w: 560px pad: 20 gap: 12 bg: $bg_reader radius: 10 stroke: $col_edge shadow: true {
-                row w: fill h: auto justify: between align: center {
-                    text "New message" font_size: 15 font_weight: 800 color: $fg_ink
-                    button "Close" @click: close_compose bg: $bg_raised color: $fg_dim radius: 6 pad_x: 10 pad_y: 4 font_size: 12 font_weight: 700
+        col @click: close_compose w: fill h: fill bg: #00000088 align: center justify: end pad: 28 {
+            card @click: composer_card_noop w: 560px h: auto shrink: 0 pad: 0 gap: 0 bg: $bg_reader radius: 8 stroke: $col_edge shadow: true {
+                row w: fill h: auto shrink: 0 pad_x: 20 pad_y: 14 justify: between align: center border_bottom: $col_edge {
+                    text "New message" font_size: 14 font_weight: 700 color: $fg_ink
+                    row @click: close_compose w: 28px h: 28px shrink: 0 radius: 4 align: center justify: center tooltip: "Close the composer" {
+                        hover { bg: $bg_hover }
+                        pressed { bg: $bg_press }
+                        icon size: 16 svg: ICON_CLOSE color: $fg_dim
+                    }
                 }
-                row w: fill h: 36px gap: 8 align: center {
-                    text "To" w: 60px font_size: 12.5 font_weight: 700 color: $fg_dim
-                    input $draft_to placeholder: "recipient@domain.org" w: fill h: 34px bg: $bg_raised color: $fg_ink accent: $col_accent @change: set_draft_to
+                row w: fill h: auto shrink: 0 pad_x: 20 pad_y: 10 gap: 10 align: center border_bottom: $col_edge {
+                    text "To" w: 60px shrink: 0 font_size: 12 font_weight: 600 color: $fg_faint
+                    input $draft_to placeholder: "recipient@domain.org" key: "draft_to_input" w: fill h: 34px bg: $bg_control border: $col_edge color: $fg_ink placeholder_color: $fg_faint accent: $col_focus @change: set_draft_to
                 }
-                row w: fill h: 36px gap: 8 align: center {
-                    text "Subject" w: 60px font_size: 12.5 font_weight: 700 color: $fg_dim
-                    input $draft_subject placeholder: "Subject..." w: fill h: 34px bg: $bg_raised color: $fg_ink accent: $col_accent @change: set_draft_subject
+                row w: fill h: auto shrink: 0 pad_x: 20 pad_y: 10 gap: 10 align: center border_bottom: $col_edge {
+                    text "Subject" w: 60px shrink: 0 font_size: 12 font_weight: 600 color: $fg_faint
+                    input $draft_subject placeholder: "Subject..." key: "draft_subject_input" w: fill h: 34px bg: $bg_control border: $col_edge color: $fg_ink placeholder_color: $fg_faint accent: $col_focus @change: set_draft_subject
                 }
-                input $draft_body placeholder: "Write your message..." w: fill h: 160px multiline: true bg: $bg_raised color: $fg_ink accent: $col_accent @change: set_draft_body
-                row w: fill h: auto justify: between align: center {
-                    text $draft_chars font_size: 11.5 font_weight: 500 color: $fg_faint
-                    button "Send" @click: send_draft grad_from: $col_accent grad_to: $col_accent_to color: $fg_on_accent radius: 6 pad_x: 18 pad_y: 8 font_size: 13 font_weight: 800
+                col w: fill h: auto shrink: 0 pad_x: 20 pad_y: 14 border_bottom: $col_edge {
+                    input $draft_body placeholder: "Write your message..." key: "draft_body_input" w: fill h: 170px multiline: true bg: $bg_control border: $col_edge color: $fg_ink placeholder_color: $fg_faint accent: $col_focus @change: set_draft_body
+                }
+                row w: fill h: auto shrink: 0 pad_x: 20 pad_y: 14 justify: between align: center {
+                    text $draft_chars slot: "draft_chars_lbl" font_size: 11.5 font_weight: 500 color: $fg_faint
+                    row w: auto h: auto shrink: 0 gap: 8 align: center {
+                        row @click: attach_noop w: 30px h: 30px shrink: 0 radius: 4 align: center justify: center tooltip: "Attach a file" {
+                            hover { bg: $bg_hover }
+                            pressed { bg: $bg_press }
+                            icon size: 16 svg: ICON_ATTACHMENT color: $fg_dim
+                        }
+                        row @click: send_draft w: auto h: 34px shrink: 0 pad_x: 16 pad_y: 8 radius: 4 align: center justify: center grad_from: $col_accent grad_to: $col_accent_to grad_angle: 100 {
+                            hover { bg: $col_accent }
+                            text "Send" font_size: 13 font_weight: 700 color: $fg_on_accent
+                        }
+                    }
                 }
             }
         }

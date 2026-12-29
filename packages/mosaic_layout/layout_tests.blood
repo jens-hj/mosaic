@@ -232,3 +232,35 @@ test "margin, aspect_ratio, align_self, Place 9-point stack, translate, scroll_o
     assert approx(placed.y, 502.0, 1e-3)
     assert approx(placed.x, 70.0, 1e-3)
 }
+
+test "scroll_y and scroll_x prevent flex shrinking and resolve flex children via min_content" {
+    let t = LayoutTree.new()
+    let scroller = t.add_node(Style { direction: .Col, scroll_y: true, gap: 10.0 })
+    let c0 = t.add_node(Style { width: .Fill, height: .Px(80.0), shrink: 1.0 })
+    let c1 = t.add_node(Style { width: .Fill, height: .Px(80.0), shrink: 1.0 })
+    let c2 = t.add_node(Style { width: .Fill, height: .Fill })
+    t.set_intrinsic_size(c2, mosaic_core.Size.new(100.0, 60.0))
+    t.set_children(scroller, [c0, c1, c2])
+
+    // Viewport height is only 100px, but total children are 80 + 10 + 80 + 10 + 60 = 240px!
+    t.compute_layout(scroller, mosaic_core.Size.new(200.0, 100.0))
+    assert approx(t.layout_rect(c0).height, 80.0, 1e-3)
+    assert approx(t.layout_rect(c1).height, 80.0, 1e-3)
+    assert approx(t.layout_rect(c2).height, 60.0, 1e-3)
+    assert approx(t.content_size(scroller).height, 240.0, 1e-3)
+
+    // set_scroll_offset shifts child y coordinates cleanly.
+    t.set_scroll_offset(scroller, mosaic_core.Vec2.new(0.0, 50.0))
+    t.compute_layout(scroller, mosaic_core.Size.new(200.0, 100.0))
+    assert approx(t.layout_rect(c0).y, -50.0, 1e-3)
+
+    // Horizontal scrolling row never shrinks overflowing fixed cards.
+    let hscroll = t.add_node(Style { direction: .Row, scroll_x: true, gap: 8.0 })
+    let h0 = t.add_node(Style.fixed(120.0, 80.0))
+    let h1 = t.add_node(Style.fixed(120.0, 80.0))
+    t.set_children(hscroll, [h0, h1])
+    t.compute_layout(hscroll, mosaic_core.Size.new(150.0, 100.0))
+    assert approx(t.layout_rect(h0).width, 120.0, 1e-3)
+    assert approx(t.layout_rect(h1).width, 120.0, 1e-3)
+    assert approx(t.content_size(hscroll).width, 248.0, 1e-3)
+}

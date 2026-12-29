@@ -1,15 +1,18 @@
 // Vesper — Liquid Glass Music Player (1:1 parity with Rust Mosaic's `examples/music-app`).
-// Midnight & Dawn palettes, frosted glass LibraryHeader & floating Transport bar,
-// horizontal AlbumShelf, All Tracks list, and drag-to-reorder Up Next sidebar queue.
+// Midnight & Dawn palettes, floating refracting Liquid Glass LibraryHeader & Transport dock
+// over a full-bleed scrollable Library (horizontal AlbumShelf + All Tracks), and drag-to-reorder Queue.
 
 $state dark = true
 $state wide = true
+$state full_transport = true
 $state playing = false
+$state maximized = false
 $state current_num = "01"
 $state current_title = "Glass Satellites"
 $state current_artist = "Mira Vale"
 $state elapsed_text = "0:44"
 $state duration_text = "4:04"
+$state theme_label = "Dawn"
 $state progress = 0.18
 $state volume = 0.72
 $state query = ""
@@ -21,10 +24,20 @@ $state bg_edge = #fbf1ff21
 $state fg_ink = #fbf1ff
 $state fg_dim = #b8a8c2
 $state fg_faint = #76687f
+$state fg_inverse = #100c16
 $state col_accent = #b59aff
+$state col_accent_soft = #b59aff2e
 $state col_hot = #ff70ab
-$state art_a = #ff5e7d
-$state art_b = #5328c7
+$state col_control_rest = #b59aff1f
+$state col_control_hover = #b59aff3d
+$state col_control_press = #b59aff5c
+$state col_entry_hover = #b59aff1a
+$state col_entry_press = #b59aff3d
+$state col_search_rest = #b59aff14
+$state col_search_hover = #b59aff21
+$state col_search_edge = #b59aff52
+$state col_glass_stroke = #b59aff1a
+$state col_traffic_idle = #76687f52
 
 @scheme Midnight {
     base: #100c16
@@ -42,103 +55,114 @@ $state art_b = #5328c7
 
 stack w: fill h: fill bg: $bg_base {
     row w: fill h: fill {
-        // Main Library column (scrollable album shelf + all tracks + floating glass header)
+        // Main Library: full-bleed ScrollView underneath floating Liquid Glass LibraryHeader
         stack w: fill h: fill bg: $bg_surface {
-            col w: fill h: fill pad_x: 24 pad_y: 16 gap: 18 clip: true {
-                // Top spacer under floating glass header
-                el w: fill h: 112px
-                // Horizontal Album Shelf slot
-                col w: fill h: 224px gap: 8 {
-                    text "ALBUMS" font_size: 11 font_weight: 700 color: $fg_faint
-                    row w: fill h: 204px gap: 10 slot: "album_shelf" clip: true
+            scroll w: fill h: fill gap: 22 pad_y: 6 thumb: $fg_faint key: "library_scroll" slot: "library_scroll" {
+                // Top scroll-under inset so albums start cleanly below LibraryHeader and glide under glass when scrolled
+                el w: fill h: 156px shrink: 0
+
+                // Horizontal Album Shelf (`248px` unbounded horizontal scroll for ALL visible albums)
+                scroll w: fill h: 248px axis: horizontal shrink: 0 gap: 8 pad_x: 20 pad_y: 4 thumb: $fg_faint key: "album_shelf" slot: "album_shelf"
+
+                // All Tracks section (`54px` rows)
+                col w: fill h: min-content shrink: 0 pad_x: 28 gap: 0 {
+                    text "ALL TRACKS" font_size: 12 font_weight: 700 color: $fg_faint pad_y: 12
+                    col w: fill h: min-content shrink: 0 gap: 0 slot: "track_list"
                 }
-                // All Tracks scrollable list slot
-                col w: fill h: fill gap: 6 {
-                    text "ALL TRACKS" font_size: 11 font_weight: 700 color: $fg_faint
-                    col w: fill h: fill gap: 2 slot: "track_list" clip: true
-                }
-                // Bottom spacer above floating glass transport bar
-                el w: fill h: 98px
+
+                // Bottom scroll-under inset so tracks glide underneath floating glass Transport
+                el w: fill h: 108px shrink: 0
             }
 
-            // Floating Frosted Glass Library Header (`100px`, quartic dome refraction)
-            col w: fill h: auto pad: 16 {
-                row w: fill h: 92px pad_x: 24 pad_y: 14 gap: 18 align: center bg: $bg_glass radius: 34 stroke: $bg_edge shadow: true blur: 6 refract: (profile: dome, bezel: 14, thickness: 18, ior: 1.44, dispersion: 0.16) {
-                    // Window traffic dots
-                    row w: auto h: auto gap: 7 align: center {
-                        el w: 12px h: 12px radius: 6 bg: #ff5f57
-                        el w: 12px h: 12px radius: 6 bg: #febc2e
-                        el w: 12px h: 12px radius: 6 bg: #28c840
+            // Floating Liquid Glass LibraryHeader (`height: 120px`, `margin: 18px`, `radius: 42px`)
+            col w: fill h: auto pad: 18 {
+                row w: fill h: 120px shrink: 0 pad_x: 28 pad_y: 16 gap: 22 align: center bg: $bg_glass radius: 42 stroke: $col_glass_stroke shadow: true blur: 3 gloss: 0.32 refract: (profile: dome, bezel: 16, thickness: 50, ior: 1.48, dispersion: 0.22) {
+                    // Vertical WindowControls (`28px`, 3 traffic light dots with SVG marks on hover)
+                    col w: 28px h: min-content shrink: 0 gap: 10 align: center pad_y: 6 slot: "window_controls"
+
+                    col w: fill h: min-content gap: 3 clip: true {
+                        text "Listen again" w: fill font_size: 30 font_weight: 800 color: $fg_ink ellipsis: true
+                        text "A small library for long evenings" w: fill font_size: 12 font_weight: 500 color: $fg_dim ellipsis: true
                     }
-                    col w: fill h: auto gap: 3 {
-                        text "Listen again" font_size: 26 font_weight: 800 color: $fg_ink
-                        text "A small library for long evenings" font_size: 12 font_weight: 500 color: $fg_dim
+
+                    // 282px Search TextInput + 40x40 circular SVG search button
+                    row w: 282px h: 40px shrink: 0 gap: 7 align: center {
+                        input $query key: "library_search" slot: "library_search" placeholder: "Filter library..." w: fill h: 40px bg: $col_search_rest border: $col_search_edge color: $fg_ink placeholder_color: $fg_faint accent: $col_accent @change: set_query
+                        row w: 40px h: 40px shrink: 0 radius: 20 align: center justify: center bg: $col_search_rest slot: "search_btn" @click: focus_search {
+                            hover { bg: $col_search_hover }
+                            pressed { bg: $col_entry_press }
+                        }
                     }
-                    row w: 240px h: 36px align: center {
-                        input $query placeholder: "Filter library..." w: fill h: 36px bg: $bg_sidebar color: $fg_ink accent: $col_accent @change: set_query
-                    }
-                    button "Dawn / Midnight" @click: toggle_theme bg: $bg_sidebar color: $col_accent radius: 18 pad_x: 14 pad_y: 8 font_size: 12 font_weight: 700 stroke: $bg_edge {
-                        hover { bg: #3a2a4d }
-                        pressed { bg: #4d3766 }
+
+                    // Compact Dawn / Midnight theme toggle
+                    button $theme_label @click: toggle_theme w: auto h: auto shrink: 0 bg: $col_control_rest color: $col_accent radius: 18 pad_x: 14 pad_y: 9 font_size: 12 font_weight: 700 stroke: $bg_edge {
+                        hover { bg: $col_control_hover }
+                        pressed { bg: $col_control_press }
                     }
                 }
             }
         }
 
-        // Right Drag-to-Reorder `Up next` Queue Sidebar (`282px`, folds away on compact width)
+        // Right Drag-to-Reorder `Up next` Queue Sidebar (`282px`, hidden `< 820px`)
         if $wide {
-            col w: 282px h: fill bg: $bg_sidebar border_left: $bg_edge {
-                col w: fill h: auto pad: 20 gap: 4 {
-                    text "Up next" font_size: 18 font_weight: 800 color: $fg_ink
-                    text "DRAG TO REORDER" font_size: 10.5 font_weight: 700 color: $fg_faint
+            col w: 282px h: fill shrink: 0 bg: $bg_sidebar border_left: $bg_edge {
+                col w: fill h: min-content shrink: 0 pad_x: 18 pad_y: 22 gap: 4 {
+                    text "Up next" font_size: 18 font_weight: 700 color: $fg_ink
+                    text "DRAG TO REORDER" font_size: 11 font_weight: 700 color: $fg_faint
                 }
-                col w: fill h: fill pad_x: 10 gap: 4 slot: "queue_list" clip: true
-                el w: fill h: 106px
+                scroll w: fill h: fill pad_x: 10 gap: 2 thumb: $fg_faint key: "queue_scroll" slot: "queue_scroll"
             }
         }
     }
 
-    // Floating Frosted Glass Transport Dock at bottom (`84px`, quartic dome refraction)
-    col w: fill h: fill justify: end pad: 16 {
-        row w: fill h: 82px pad_x: 18 pad_y: 12 gap: 16 align: center bg: $bg_glass radius: 40 stroke: $bg_edge shadow: true blur: 8 refract: (profile: dome, bezel: 16, thickness: 22, ior: 1.46, dispersion: 0.22) {
-            // Current track gradient artwork badge
-            col w: 54px h: 54px radius: 27 grad_from: $art_a grad_to: $art_b align: center justify: center {
-                text $current_num font_size: 12 font_weight: 800 color: #ffffffcc
-            }
-            col w: 180px h: auto gap: 3 {
-                text $current_title font_size: 13.5 font_weight: 800 color: $fg_ink ellipsis: true
-                text $current_artist font_size: 11.5 font_weight: 500 color: $fg_dim ellipsis: true
-            }
-            // Transport controls: Prev / Play-Pause / Next
-            row w: auto h: auto gap: 8 align: center {
-                button "Prev" @click: prev_track bg: $bg_sidebar color: $fg_ink radius: 18 pad_x: 12 pad_y: 8 font_size: 12 font_weight: 700 stroke: $bg_edge {
-                    hover { bg: #3a2a4d }
-                }
-                if $playing {
-                    button "Pause" @click: toggle_play bg: $col_accent color: $bg_base radius: 20 pad_x: 18 pad_y: 10 font_size: 13 font_weight: 900 {
-                        hover { bg: #cbb6ff }
-                    }
-                } else {
-                    button "Play" @click: toggle_play bg: $col_accent color: $bg_base radius: 20 pad_x: 18 pad_y: 10 font_size: 13 font_weight: 900 {
-                        hover { bg: #cbb6ff }
-                    }
-                }
-                button "Next" @click: next_track bg: $bg_sidebar color: $fg_ink radius: 18 pad_x: 12 pad_y: 8 font_size: 12 font_weight: 700 stroke: $bg_edge {
-                    hover { bg: #3a2a4d }
+    // Floating Liquid Glass Transport Dock (`height: 84px`, `margin: 18px`, `radius: 42px`)
+    col w: fill h: fill justify: end pad: 18 {
+        row w: fill h: 84px shrink: 0 pad_x: 18 pad_y: 12 gap: 18 align: center bg: $bg_glass radius: 42 stroke: $col_glass_stroke shadow: true blur: 3 gloss: 0.32 refract: (profile: dome, bezel: 16, thickness: 50, ior: 1.48, dispersion: 0.22) slot: "transport_bar" {
+            // 56x56 circular gradient Cover badge + track index
+            stack w: 56px h: 56px shrink: 0 slot: "transport_cover"
+
+            // Clipped/ellipsized title + artist (full mode >= 700px)
+            if $full_transport {
+                col w: 190px h: min-content shrink: 0 gap: 3 clip: true {
+                    text $current_title w: fill font_size: 13 font_weight: 700 color: $fg_ink ellipsis: true
+                    text $current_artist w: fill font_size: 11 font_weight: 500 color: $fg_dim ellipsis: true
                 }
             }
-            // Live scrubbable progress bar + elapsed/total time
-            col w: fill h: auto gap: 2 {
-                slider min: 0 max: 1 step: 0.005 value: $progress accent: $col_accent @change: seek_progress
+
+            // Round SVG icon transport buttons: Previous / Play-Pause / Next
+            row w: auto h: auto shrink: 0 gap: 6 align: center {
+                row w: 40px h: 40px shrink: 0 radius: 20 align: center justify: center bg: $col_control_rest slot: "prev_btn" @click: prev_track {
+                    hover { bg: $col_control_hover }
+                    pressed { bg: $col_control_press }
+                }
+                row w: 40px h: 40px shrink: 0 radius: 20 align: center justify: center bg: $col_accent slot: "play_btn" @click: toggle_play {
+                    hover { bg: $col_control_hover }
+                    pressed { bg: $col_control_press }
+                }
+                row w: 40px h: 40px shrink: 0 radius: 20 align: center justify: center bg: $col_control_rest slot: "next_btn" @click: next_track {
+                    hover { bg: $col_control_hover }
+                    pressed { bg: $col_control_press }
+                }
+            }
+
+            // Scrubbable themed progress slider + elapsed / duration timestamps
+            col w: fill h: min-content gap: 4 {
+                col w: fill h: 16px slot: "progress_slider"
                 row w: fill h: auto justify: between {
-                    text $elapsed_text font_size: 10 font_weight: 600 color: $fg_faint font_family: "monospace"
-                    text $duration_text font_size: 10 font_weight: 600 color: $fg_faint font_family: "monospace"
+                    text $elapsed_text font_size: 9.5 font_weight: 600 color: $fg_faint font_family: "monospace" slot: "elapsed_lbl"
+                    text $duration_text font_size: 9.5 font_weight: 600 color: $fg_faint font_family: "monospace" slot: "duration_lbl"
                 }
             }
-            // Volume slider
-            row w: 120px h: auto gap: 8 align: center {
-                text "VOL" font_size: 10 font_weight: 700 color: $fg_dim
-                slider min: 0 max: 1 step: 0.02 value: $volume accent: $fg_dim @change: set_volume
+
+            // Dynamic SVG volume mute toggle + 84px themed volume slider (full mode >= 700px)
+            if $full_transport {
+                row w: auto h: auto shrink: 0 gap: 8 align: center {
+                    row w: 28px h: 28px shrink: 0 radius: 14 align: center justify: center slot: "vol_btn" @click: toggle_mute {
+                        hover { bg: $col_control_hover }
+                        pressed { bg: $col_control_press }
+                    }
+                    col w: 84px h: 16px shrink: 0 slot: "volume_slider"
+                }
             }
         }
     }

@@ -166,6 +166,8 @@ priv struct ElementNode {
     text_run: Option<mosaic_render.TextRun>
     decoration_rects: Vec<mosaic_core.Rect>
     widget: WidgetKind
+    key: str
+    disabled: bool
     hit_testable: bool
     focusable: bool
     visible: bool
@@ -309,6 +311,8 @@ pub fn UiTree.add_element(
             text_run: .None,
             decoration_rects: [],
             widget: .None,
+            key: "",
+            disabled: false,
             hit_testable: interaction.hit_testable,
             focusable: interaction.focusable,
             visible: true,
@@ -351,6 +355,8 @@ pub fn UiTree.add_element(
             text_run: .None,
             decoration_rects: [],
             widget: .None,
+            key: "",
+            disabled: false,
             hit_testable: interaction.hit_testable,
             focusable: interaction.focusable,
             visible: true,
@@ -446,6 +452,8 @@ priv fn UiTree.dispose_subtree(mut ui: UiTree, id: ElementId) {
     ui.elements[idx].text_run = .None
     ui.elements[idx].decoration_rects.clear()
     ui.elements[idx].widget = .None
+    ui.elements[idx].key = ""
+    ui.elements[idx].disabled = false
     ui.free_list.push(id.index)
 }
 
@@ -475,6 +483,46 @@ pub fn UiTree.set_children(mut ui: UiTree, parent: ElementId, move children: Vec
     }
     ui.elements[pidx].children = move children
     ui.layout.set_children(ui.elements[pidx].layout_node, move layout_children)
+    ui.dirty = true
+}
+
+/// Removes and disposes all child subtrees of `parent`.
+pub fn UiTree.clear_children(mut ui: UiTree, parent: ElementId) {
+    if !ui.alive(parent) {
+        return
+    }
+    let pidx = parent.index.to_u64()
+    let old_children = std.mem.take(mut ui.elements[pidx].children)
+    ui.layout.set_children(ui.elements[pidx].layout_node, [])
+    for old_c in old_children {
+        ui.dispose_subtree(old_c)
+    }
+    ui.dirty = true
+}
+
+/// Replaces `parent`'s children with `children`, disposing any previous children not retained in `children`.
+pub fn UiTree.replace_children(mut ui: UiTree, parent: ElementId, move children: Vec<ElementId>) {
+    if !ui.alive(parent) {
+        return
+    }
+    let pidx = parent.index.to_u64()
+    let old_children = std.mem.take(mut ui.elements[pidx].children)
+    let layout_children: Vec<mosaic_layout.LayoutNodeId> = Vec.with_capacity(children.len())
+    for c in children {
+        if ui.alive(c) {
+            ui.elements[c.index.to_u64()].parent = .Some(parent)
+            layout_children.push(ui.elements[c.index.to_u64()].layout_node)
+        }
+    }
+    let next_kids = children.clone()
+    ui.elements[pidx].children = move children
+    ui.layout.set_children(ui.elements[pidx].layout_node, move layout_children)
+    for old_c in old_children {
+        let kept = for nc in next_kids { if nc == old_c { break true } } else { false }
+        if !kept {
+            ui.dispose_subtree(old_c)
+        }
+    }
     ui.dirty = true
 }
 
@@ -534,6 +582,96 @@ pub fn UiTree.set_visual(mut ui: UiTree, id: ElementId, move visual: Visual) {
         ui.elements[idx].has_anim_fill = false
     }
     ui.elements[idx].visual = move visual
+    ui.dirty = true
+}
+
+/// Updates only the element's `fill`, honoring any configured `transition.fill`.
+pub fn UiTree.set_fill(mut ui: UiTree, id: ElementId, move fill: Option<mosaic_render.Paint>) {
+    if !ui.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    if fill is .Some(.Solid(c)) {
+        if ui.elements[idx].transition.fill is .Some(tr) && ui.elements[idx].has_anim_fill {
+            ui.elements[idx].anim_fill.set_target(c, tr)
+        } else {
+            ui.elements[idx].anim_fill = mosaic_core.AnimatedColor.at(c)
+            ui.elements[idx].has_anim_fill = true
+        }
+    } else {
+        ui.elements[idx].has_anim_fill = false
+    }
+    ui.elements[idx].visual.fill = move fill
+    ui.dirty = true
+}
+
+/// Updates only the element's inherited text color and marks descendant text dirty.
+pub fn UiTree.set_text_color(mut ui: UiTree, id: ElementId, color: mosaic_core.Color) {
+    if !ui.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].text_style.font_color == .Some(color) {
+        return
+    }
+    ui.elements[idx].text_style.font_color = .Some(color)
+    ui.mark_subtree_text_dirty(id)
+    ui.dirty = true
+}
+
+/// Updates an element's SVG icon and optional tint color in place.
+pub fn UiTree.set_icon(
+    mut ui: UiTree,
+    id: ElementId,
+    move icon: mosaic_render.SvgIcon,
+    color: Option<mosaic_core.Color>,
+) {
+    if !ui.alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    ui.elements[idx].visual.icon = .Some(move icon)
+    ui.elements[idx].visual.icon_color = color
+    ui.dirty = true
+}
+
+/// Assigns a stable reconciliation/state-preservation key to an element.
+pub fn UiTree.set_key(mut ui: UiTree, id: ElementId, key: str) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].key = key.clone()
+}
+
+pub fn UiTree.key_of(ui: UiTree, id: ElementId) -> str {
+    if !ui.alive(id) { return "" }
+    ui.elements[id.index.to_u64()].key.clone()
+}
+
+/// Disables or enables an element subtree (disabled subtrees skip hit-testing/focus and paint at 0.45x opacity).
+pub fn UiTree.set_disabled(mut ui: UiTree, id: ElementId, disabled: bool) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].disabled == disabled { return }
+    ui.elements[idx].disabled = disabled
+    ui.elements[idx].a11y_state.disabled = disabled
+    if disabled {
+        if ui.focused == .Some(id) { ui.focused = .None }
+        if ui.hovered == .Some(id) { ui.hovered = .None }
+        if ui.captured == .Some(id) { ui.captured = .None }
+    }
+    ui.dirty = true
+}
+
+/// Programmatically moves keyboard focus to `id` (or clears focus when `.None`).
+pub fn UiTree.set_focused(mut ui: UiTree, id: Option<ElementId>) {
+    let prev = ui.focused
+    let next: Option<ElementId> = match id {
+        .Some(eid) => if ui.alive(eid) && !ui.elements[eid.index.to_u64()].disabled { .Some(eid) } else { .None },
+        .None => .None,
+    }
+    if prev == next { return }
+    ui.focused = next
+    if prev is .Some(pf) { ui.sync_text_input_display(pf) }
+    if next is .Some(nf) { ui.sync_text_input_display(nf) }
     ui.dirty = true
 }
 
@@ -758,7 +896,7 @@ priv fn UiTree.collect_a11y(ui: UiTree, id: ElementId, mut out: Vec<Accessibilit
         return
     }
     let idx = id.index.to_u64()
-    if !ui.elements[idx].visible {
+    if !ui.elements[idx].visible || ui.elements[idx].disabled {
         return
     }
     let visible_children: Vec<ElementId> = []
@@ -893,7 +1031,7 @@ pub fn UiTree.hit_test(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Opt
         return .None
     }
     let idx = root.index.to_u64()
-    if !ui.elements[idx].visible {
+    if !ui.elements[idx].visible || ui.elements[idx].disabled {
         return .None
     }
     let rect = ui.layout_rect(root)
@@ -976,7 +1114,7 @@ priv fn UiTree.collect_focusable(ui: UiTree, id: ElementId, mut out: Vec<Element
         return
     }
     let idx = id.index.to_u64()
-    if !ui.elements[idx].visible {
+    if !ui.elements[idx].visible || ui.elements[idx].disabled {
         return
     }
     if ui.elements[idx].focusable {
@@ -1084,6 +1222,9 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     } else {
         vis.opacity
     }
+    if ui.elements[idx].disabled {
+        eff_opacity = eff_opacity * 0.45
+    }
     let has_layer = eff_opacity < 0.999 || vis.mask is .Some(_)
     if has_layer {
         scene.push_layer(mosaic_render.LayerDesc {
@@ -1133,17 +1274,24 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
         } else {
             vis.fill.clone()
         }
+        let resolved_fill: Option<mosaic_render.Paint> = match active_fill {
+            .Some(p) => .Some(p.resolve_in_rect(rect, true)),
+            .None => .None,
+        }
         let strokes = vis.strokes.clone()
         if ui.is_focused(root) && vis.focus_stroke is .Some(fs) {
             strokes.push(fs.clone())
         }
-        if active_fill is .Some(_) || !strokes.is_empty() || !vis.shadows.is_empty() {
+        for si in 0..strokes.len() {
+            strokes[si].paint = strokes[si].paint.resolve_in_rect(rect, true)
+        }
+        if resolved_fill is .Some(_) || !strokes.is_empty() || !vis.shadows.is_empty() {
             scene.push_shape(mosaic_render.Shape {
                 rect,
                 radii: vis.radii,
                 exps: vis.exps,
                 rotation: vis.rotation,
-                fill: move active_fill,
+                fill: move resolved_fill,
                 strokes: move strokes,
                 shadows: vis.shadows.clone(),
             })
@@ -1176,6 +1324,12 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
             cs.rect.width,
             cs.rect.height,
         )
+        if shifted.fill is .Some(fp) {
+            shifted.fill = .Some(fp.resolve_in_rect(shifted.rect, false))
+        }
+        for si in 0..shifted.strokes.len() {
+            shifted.strokes[si].paint = shifted.strokes[si].paint.resolve_in_rect(shifted.rect, false)
+        }
         scene.push_shape(move shifted)
     }
 

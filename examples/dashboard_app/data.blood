@@ -1,7 +1,31 @@
-/// Relay Cloud Operations telemetry simulator, 5 services x 4 regions x 3 ranges,
-/// 7 seeded incidents (ACK -> RESOLVE), 4 deployments, and activity stream
-/// mirroring Rust Mosaic's `examples/dashboard-app/src/data.rs`.
+/// Deterministic Relay Cloud Operations telemetry engine and theme palette
+/// mirroring Rust Mosaic's `examples/dashboard-app/src/data.rs` and `src/theme.rs`.
 namespace dashboard_app
+
+pub const HISTORY_SAMPLES: u64 = 1440
+
+/// One deterministic telemetry observation for `(sequence, service, reg)`.
+@derive(Copy, Eq)
+pub struct Sample {
+    pub requests: f32
+    pub latency_ms: f32
+    pub errors: f32
+    pub availability: f32
+    pub saturation: f32
+}
+
+/// Aggregated telemetry metrics across the active service, region, and time window filters.
+@derive(Copy, Eq)
+pub struct Summary {
+    pub requests: f32
+    pub latency_p50: f32
+    pub latency_p95: f32
+    pub latency_p99: f32
+    pub error_rate: f32
+    pub availability: f32
+    pub saturation: f32
+    pub open_incidents: u64
+}
 
 pub struct Incident {
     pub id: u64
@@ -15,7 +39,14 @@ pub struct Incident {
 pub struct Deployment {
     pub service: u64
     pub version: str
+    pub hash: str
+    pub status: str
     pub age: str
+}
+
+pub struct ActivityEvent {
+    pub sequence: u64
+    pub message: str
 }
 
 pub fn service_names() -> Vec<str> {
@@ -28,6 +59,30 @@ pub fn service_codes() -> Vec<str> {
 
 pub fn region_names() -> Vec<str> {
     ["US East", "US West", "EU West", "AP South"]
+}
+
+pub fn region_names_upper() -> Vec<str> {
+    ["US EAST", "US WEST", "EU WEST", "AP SOUTH"]
+}
+
+pub fn range_labels() -> Vec<str> {
+    ["15m", "1h", "24h"]
+}
+
+pub fn range_window_title(range_idx: u64) -> str {
+    match range_idx {
+        0 => "15M WINDOW",
+        1 => "1H WINDOW",
+        _ => "24H WINDOW",
+    }
+}
+
+pub fn range_sample_count(range_idx: u64) -> u64 {
+    match range_idx {
+        0 => 15,
+        1 => 60,
+        _ => HISTORY_SAMPLES,
+    }
 }
 
 pub fn seeded_incidents() -> Vec<Incident> {
@@ -44,26 +99,178 @@ pub fn seeded_incidents() -> Vec<Incident> {
 
 pub fn seeded_deployments() -> Vec<Deployment> {
     [
-        Deployment { service: 0, version: "v2.18.4", age: "8m" },
-        Deployment { service: 1, version: "v4.7.1", age: "31m" },
-        Deployment { service: 3, version: "v3.12.0", age: "2h" },
-        Deployment { service: 4, version: "v1.44.2", age: "5h" },
+        Deployment { service: 0, version: "v2.18.4", hash: "a4f9c2", status: "LIVE", age: "8m" },
+        Deployment { service: 1, version: "v4.7.1", hash: "7d3e1b", status: "LIVE", age: "31m" },
+        Deployment { service: 3, version: "v3.12.0", hash: "c91a40", status: "CANARY", age: "2h" },
+        Deployment { service: 4, version: "v1.44.2", hash: "e508f3", status: "LIVE", age: "5h" },
     ]
 }
 
-pub fn seeded_events() -> Vec<str> {
+pub fn seeded_events() -> Vec<ActivityEvent> {
     [
-        "03 · Search incident acknowledged by on-call",
-        "02 · Gateway v2.18.4 deployed to US East",
-        "01 · Billing alert opened from error-rate policy",
+        ActivityEvent { sequence: 3, message: "Search incident acknowledged by on-call" },
+        ActivityEvent { sequence: 2, message: "Gateway v2.18.4 deployed to US East" },
+        ActivityEvent { sequence: 1, message: "Billing alert opened from error-rate policy" },
     ]
 }
 
-pub fn sample_wave(seq: u64, svc: u64, reg: u64) -> f32 {
-    let x = (seq * 13 + svc * 29 + reg * 17).to_f32() * 0.27
-    0.5 + 0.32 * std.f32.sin(x) + 0.16 * std.f32.cos(x * 0.53)
+@overflow(wrap)
+priv fn mix_u64(seed: u64) -> u64 {
+    let x = seed + 0x9E3779B97F4A7C15u64
+    let a = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9u64
+    let b = (a ^ (a >> 27)) * 0x94D049BB133111EBu64
+    b ^ (b >> 31)
 }
 
+/// Deterministic telemetry sample matching Rust Mosaic's SplitMix64 + harmonic load curves.
+pub fn sample_telemetry(sequence: u64, svc: u64, reg: u64) -> Sample {
+    let h = mix_u64(sequence ^ (svc << 32) ^ (reg << 48))
+    let n0 = ((h & 0xff).to_f32() / 255.0) * 95.0
+    let n1 = (((h >> 8) & 0xff).to_f32() / 255.0) * 32.0
+    let n2 = (((h >> 16) & 0xff).to_f32() / 255.0) * 0.42
+    let n3 = (((h >> 24) & 0xff).to_f32() / 255.0) * 0.028
+    let n4 = (((h >> 32) & 0xff).to_f32() / 255.0) * 8.0
+    let load = 0.82 + std.f32.sin((sequence.to_f32() + svc.to_f32() * 7.0) / 18.0) * 0.13
+    let sb = svc.to_f32()
+    let rb = reg.to_f32()
+    Sample {
+        requests: (820.0 + sb * 155.0 + rb * 42.0) * load + n0,
+        latency_ms: 42.0 + sb * 11.0 + rb * 4.0 + n1,
+        errors: 0.12 + sb * 0.055 + n2,
+        availability: 99.985 - sb * 0.004 - n3,
+        saturation: 38.0 + sb * 6.5 + load * 15.0 + n4,
+    }
+}
+
+/// Computes the exact aggregated `Summary` across active service/region/time-range filters.
+pub fn aggregate_summary(
+    tick: u64,
+    svc_filter: u64,
+    reg_filter: u64,
+    range_idx: u64,
+    incidents: Vec<Incident>,
+) -> Summary {
+    let seq_end = HISTORY_SAMPLES + tick
+    let count = range_sample_count(range_idx)
+    let seq_start = seq_end - (count - 1)
+    let s_lo: u64 = if svc_filter == 0 { 0 } else { svc_filter - 1 }
+    let s_hi: u64 = if svc_filter == 0 { 5 } else { svc_filter }
+    let r_lo: u64 = if reg_filter == 0 { 0 } else { reg_filter - 1 }
+    let r_hi: u64 = if reg_filter == 0 { 4 } else { reg_filter }
+
+    let sum_req = 0.0
+    let sum_lat = 0.0
+    let sum_err = 0.0
+    let sum_avail = 0.0
+    let sum_sat = 0.0
+    let total_samples: u64 = 0
+
+    for moment in seq_start..=seq_end {
+        for si in s_lo..s_hi {
+            for ri in r_lo..r_hi {
+                let s = sample_telemetry(moment, si, ri)
+                sum_req = sum_req + s.requests
+                sum_lat = sum_lat + s.latency_ms
+                sum_err = sum_err + s.errors
+                sum_avail = sum_avail + s.availability
+                sum_sat = sum_sat + s.saturation
+                total_samples = total_samples + 1
+            }
+        }
+    }
+
+    let n = std.f32.max(total_samples.to_f32(), 1.0)
+    let mean_lat = sum_lat / n
+    let open_n: u64 = 0
+    for inc in incidents {
+        if inc.status < 2 {
+            let s_ok = svc_filter == 0 || inc.service + 1 == svc_filter
+            let r_ok = reg_filter == 0 || inc.reg + 1 == reg_filter
+            if s_ok && r_ok {
+                open_n = open_n + 1
+            }
+        }
+    }
+
+    Summary {
+        requests: sum_req / count.to_f32(),
+        latency_p50: mean_lat * 0.72,
+        latency_p95: mean_lat * 1.48,
+        latency_p99: mean_lat * 1.91,
+        error_rate: sum_err / n,
+        availability: sum_avail / n,
+        saturation: sum_sat / n,
+        open_incidents: open_n,
+    }
+}
+
+/// Computes `count` recent history buckets for bar charts (`metric`: 0=requests sum, 1=errors mean, 2=saturation mean).
+pub fn sample_history(
+    tick: u64,
+    svc_filter: u64,
+    reg_filter: u64,
+    count: u64,
+    metric: u8,
+) -> Vec<f32> {
+    let seq_end = HISTORY_SAMPLES + tick
+    let seq_start = seq_end - (count - 1)
+    let s_lo: u64 = if svc_filter == 0 { 0 } else { svc_filter - 1 }
+    let s_hi: u64 = if svc_filter == 0 { 5 } else { svc_filter }
+    let r_lo: u64 = if reg_filter == 0 { 0 } else { reg_filter - 1 }
+    let r_hi: u64 = if reg_filter == 0 { 4 } else { reg_filter }
+    let denom = std.f32.max(((s_hi - s_lo) * (r_hi - r_lo)).to_f32(), 1.0)
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for moment in seq_start..=seq_end {
+        let total = 0.0
+        for si in s_lo..s_hi {
+            for ri in r_lo..r_hi {
+                let s = sample_telemetry(moment, si, ri)
+                let v = match metric {
+                    0 => s.requests,
+                    1 => s.errors,
+                    _ => s.saturation,
+                }
+                total = total + v
+            }
+        }
+        out.push(if metric == 0 { total } else { total / denom })
+    }
+    out
+}
+
+pub fn fmt_int_f32(v: f32) -> str {
+    let n = std.f32.round(std.f32.max(v, 0.0)).to_i64()
+    "$n"
+}
+
+pub fn fmt_fixed1(v: f32) -> str {
+    let t = std.f32.round(std.f32.max(v, 0.0) * 10.0).to_i64()
+    "${t / 10}.${t % 10}"
+}
+
+pub fn fmt_fixed2(v: f32) -> str {
+    let t = std.f32.round(std.f32.max(v, 0.0) * 100.0).to_i64()
+    let rem = t % 100
+    if rem < 10 { "${t / 100}.0${rem}" } else { "${t / 100}.${rem}" }
+}
+
+pub fn fmt_fixed3(v: f32) -> str {
+    let t = std.f32.round(std.f32.max(v, 0.0) * 1000.0).to_i64()
+    let rem = t % 1000
+    if rem < 10 {
+        "${t / 1000}.00${rem}"
+    } else if rem < 100 {
+        "${t / 1000}.0${rem}"
+    } else {
+        "${t / 1000}.${rem}"
+    }
+}
+
+pub fn fmt_seq2(seq: u64) -> str {
+    if seq < 10 { "0${seq}" } else { "$seq" }
+}
+
+/// Applies Relay's mineral dark/light palette (1:1 Rust `examples/dashboard-app/src/theme.rs`).
 pub fn apply_relay_mode(mut st: ViewState, dark: bool) {
     st.dark = dark
     if dark {
@@ -71,22 +278,31 @@ pub fn apply_relay_mode(mut st: ViewState, dark: bool) {
         st.bg_surface = mosaic_core.Color.from_hex(0x1a1d18)
         st.bg_raised = mosaic_core.Color.from_hex(0x22261f)
         st.bg_toolbar = mosaic_core.Color.from_hex(0x171a16)
+        st.drag_glass = mosaic_core.Color.from_hex(0x22261f).with_alpha(0.48)
         st.col_edge = mosaic_core.Color.from_hex(0x343a31)
+        st.col_grid = mosaic_core.Color.from_hex(0x30362d)
+        st.col_grid_edit = mosaic_core.Color.from_hex(0x566050)
         st.fg_ink = mosaic_core.Color.from_hex(0xf2f5ec)
         st.fg_dim = mosaic_core.Color.from_hex(0xaeb7a6)
         st.fg_faint = mosaic_core.Color.from_hex(0x7f8978)
         st.fg_inverse = mosaic_core.Color.from_hex(0x11130f)
         st.col_lime = mosaic_core.Color.from_hex(0xb7eb3a)
-        st.col_lime_soft = mosaic_core.Color.from_hex(0xb7eb3a).with_alpha(0.18)
+        st.col_lime_soft = mosaic_core.Color.from_hex(0xb7eb3a).with_alpha(0.20)
         st.col_coral = mosaic_core.Color.from_hex(0xff7769)
-        st.col_coral_soft = mosaic_core.Color.from_hex(0xff7769).with_alpha(0.18)
+        st.col_coral_soft = mosaic_core.Color.from_hex(0xff7769).with_alpha(0.20)
         st.col_amber = mosaic_core.Color.from_hex(0xf2b84b)
+        st.col_control = mosaic_core.Color.from_hex(0x292e26)
+        st.col_control_hover = mosaic_core.Color.from_hex(0x343b30)
+        st.col_focus = mosaic_core.Color.from_hex(0xd0ff63)
     } else {
         st.bg_base = mosaic_core.Color.from_hex(0xf1f2ec)
         st.bg_surface = mosaic_core.Color.from_hex(0xfafaf6)
-        st.bg_raised = mosaic_core.Color.from_hex(0xe3e6dd)
+        st.bg_raised = mosaic_core.Color.from_hex(0xffffff)
         st.bg_toolbar = mosaic_core.Color.from_hex(0xe8eae2)
+        st.drag_glass = mosaic_core.Color.from_hex(0xffffff).with_alpha(0.64)
         st.col_edge = mosaic_core.Color.from_hex(0xd2d6cc)
+        st.col_grid = mosaic_core.Color.from_hex(0xcbd0c5)
+        st.col_grid_edit = mosaic_core.Color.from_hex(0xa6ae9f)
         st.fg_ink = mosaic_core.Color.from_hex(0x171a16)
         st.fg_dim = mosaic_core.Color.from_hex(0x555c50)
         st.fg_faint = mosaic_core.Color.from_hex(0x7b8375)
@@ -94,7 +310,26 @@ pub fn apply_relay_mode(mut st: ViewState, dark: bool) {
         st.col_lime = mosaic_core.Color.from_hex(0x86b600)
         st.col_lime_soft = mosaic_core.Color.from_hex(0x86b600).with_alpha(0.16)
         st.col_coral = mosaic_core.Color.from_hex(0xdb5a4d)
-        st.col_coral_soft = mosaic_core.Color.from_hex(0xdb5a4d).with_alpha(0.14)
+        st.col_coral_soft = mosaic_core.Color.from_hex(0xdb5a4d).with_alpha(0.13)
         st.col_amber = mosaic_core.Color.from_hex(0xb87900)
+        st.col_control = mosaic_core.Color.from_hex(0xe3e6dd)
+        st.col_control_hover = mosaic_core.Color.from_hex(0xd9ddd2)
+        st.col_focus = mosaic_core.Color.from_hex(0x4a6f00)
     }
+}
+
+test "telemetry is deterministic, varies across ticks and ranges, and formats cleanly" {
+    let a = sample_telemetry(1500, 3, 2)
+    let b = sample_telemetry(1500, 3, 2)
+    let c = sample_telemetry(1501, 3, 2)
+    assert(a == b)
+    assert(a != c)
+
+    let incs = seeded_incidents()
+    let short = aggregate_summary(0, 3, 1, 0, incs)
+    let long = aggregate_summary(0, 3, 1, 2, incs)
+    assert(short.latency_p95 != long.latency_p95)
+    assert(short.open_incidents == 1)
+    assert(fmt_fixed3(99.92) == "99.920")
+    assert(fmt_fixed2(0.08) == "0.08")
 }

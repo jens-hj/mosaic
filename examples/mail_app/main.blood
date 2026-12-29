@@ -1,22 +1,23 @@
-/// Postbox Mail Client runner connecting `app.mosaic` (`view_gen.blood`) with the 20,000-message
-/// procedural corpus, folder overrides, live search/unread filtering, and Compose modal.
+/// Postbox Mail Client runner connecting `app.mosaic` (`view_gen.blood`) with the full
+/// 20,000-message virtualized corpus, real unread counts, inline New mailbox editor,
+/// responsive 3 -> 2 -> 1 panes, Move popover, scrolling Reader, and working Compose modal.
 namespace mail_app
 
-priv struct MailStore {
-    total: u64
-    active_folder: u64
-    selected: Option<u64>
-    custom_folders: Vec<str>
-    folder_override: Map<u64, u64>
-    read_override: Map<u64, bool>
-    star_override: Map<u64, bool>
-    arrival_acc: f32
-}
+priv const ROW_HEIGHT: f32 = 78.0
+priv const VIRT_OVERSCAN: u64 = 3
+priv const VIRT_WINDOW: u64 = 26
 
 priv struct MailBindings {
     folder_btns: Map<u32, u64>
     msg_rows: Map<u32, u64>
     star_btns: Map<u32, u64>
+    move_dest_btns: Map<u32, u64>
+    msg_scroll: Option<mosaic_widgets.ElementId>
+    new_folder_btn: Option<mosaic_widgets.ElementId>
+    new_folder_input: Option<mosaic_widgets.ElementId>
+    new_folder_cancel: Option<mosaic_widgets.ElementId>
+    new_folder_create: Option<mosaic_widgets.ElementId>
+    virt_start: u64
 }
 
 priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
@@ -40,103 +41,326 @@ pub fn main() -> u8 needs { std.sys.Env } {
     }
 }
 
-priv fn folder_of(s: MailStore, id: u64) -> u64 {
-    s.folder_override.lookup(id) ?? default_folder_of(id)
+priv fn panes_for_width(w: f32) -> i64 {
+    if w >= 900.0 { 3 }
+    else if w >= 640.0 { 2 }
+    else { 1 }
 }
 
-priv fn is_unread(s: MailStore, id: u64) -> bool {
-    match s.read_override.lookup(id) {
-        .Some(v) => v,
-        .None => default_unread(id),
-    }
+priv fn sync_pane_flags(mut st: ViewState, panes: i64) {
+    st.panes = panes
+    st.show_rail = panes == 3
+    st.show_list = panes >= 2 || !st.has_selected
+    st.list_is_split = panes >= 2
+    st.show_reader = panes >= 2 || st.has_selected
+    st.show_back_bar = panes == 1 && st.has_selected
 }
 
-priv fn is_starred(s: MailStore, id: u64) -> bool {
-    match s.star_override.lookup(id) {
-        .Some(v) => v,
-        .None => default_starred(id),
-    }
-}
+priv fn sync_view_state(mut st: ViewState, store: MailStore, panes: i64) {
+    let total_all = store.total + store.custom_messages.len()
+    st.active_folder_name = folder_name(store, store.active_folder)
+    st.total_messages_text = "${format_commas(total_all)} messages"
+    st.showing_count = "${format_commas(store.cached_vis.len())} showing"
+    st.move_popover_open = store.move_popover_open
+    let nc = count_utf8_chars(st.draft_body)
+    st.draft_chars = if nc == 1 { "1 character" } else { "$nc characters" }
 
-priv fn matches_query(id: u64, query: str) -> bool {
-    let q = query.trim().lower()
-    if q.is_empty() { return true }
-    let h = mix64(id)
-    let (sname, saddr, _) = sender_info(h)
-    let subj = subject_text(h >> 8)
-    let snip = snippet_text(h >> 16)
-    sname.lower().contains(q)
-        || saddr.lower().contains(q)
-        || subj.lower().contains(q)
-        || snip.lower().contains(q)
-}
-
-priv fn folder_name(s: MailStore, fid: u64) -> str {
-    match fid {
-        0 => "Inbox",
-        1 => "Starred",
-        2 => "Sent",
-        3 => "Archive",
-        4 => "Trash",
-        _ => {
-            let ci = fid - 5
-            if ci < s.custom_folders.len() { s.custom_folders[ci].clone() } else { "Folder" }
-        }
-    }
-}
-
-priv fn collect_visible_ids(s: MailStore, query: str, unread_only: bool, limit: u64) -> (Vec<u64>, u64) {
-    let out: Vec<u64> = []
-    let matched: u64 = 0
-    let scan_cap = std.num.min(s.total, 600u64)
-    for off in 0..scan_cap {
-        let id = s.total - 1 - off
-        let in_f = if s.active_folder == 1 {
-            is_starred(s, id) && folder_of(s, id) != 4
-        } else {
-            folder_of(s, id) == s.active_folder
-        }
-        if !in_f { continue }
-        if unread_only && !is_unread(s, id) { continue }
-        if !matches_query(id, query) { continue }
-        matched = matched + 1
-        if out.len() < limit {
-            out.push(id)
-        }
-    }
-    let approx = if query.trim().is_empty() && !unread_only && s.active_folder == 0 {
-        (s.total * 70) / 100
-    } else {
-        matched
-    }
-    (move out, approx)
-}
-
-priv fn sync_reader_state(mut st: ViewState, s: MailStore) {
-    st.active_folder_name = folder_name(s, s.active_folder)
-    st.total_messages_text = "${s.total} messages"
-    st.draft_chars = "${st.draft_body.len()} characters"
-    match s.selected {
+    match store.selected {
         .Some(id) => {
-            let h = mix64(id)
-            let (sname, saddr, initials) = sender_info(h)
+            let mv = message_view(store, id)
             st.has_selected = true
-            st.sel_subject = subject_text(h >> 8)
-            st.sel_sender = sname.clone()
-            st.sel_address = saddr.clone()
-            st.sel_initials = initials.clone()
-            st.sel_age = "${age_label(id, s.total)} ago"
-            st.sel_starred = is_starred(s, id)
-            st.sel_has_attach = has_attachment(id)
-            let bh = mix64(id ^ 0xb0d1)
-            st.sel_body_p1 = body_paragraph(bh)
-            st.sel_body_p2 = body_paragraph(bh + 1)
-            st.sel_body_p3 = body_paragraph(bh + 2)
-            st.sel_avatar = avatar_color(h, st.lamp)
+            st.sel_subject = mv.subject.clone()
+            st.sel_sender = mv.sender.clone()
+            st.sel_address = mv.address.clone()
+            st.sel_initials = mv.initials.clone()
+            st.sel_age = if mv.age == "now" { "just now" } else { "${mv.age} ago" }
+            st.sel_starred = is_starred(store, id)
+            st.sel_has_attach = mv.has_attach
+            st.sel_avatar = avatar_color(mv.tint_idx, st.lamp)
         }
         .None => {
             st.has_selected = false
+            st.move_popover_open = false
         }
+    }
+    sync_pane_flags(mut st, panes)
+}
+
+priv fn mount_svg_icon(
+    mut ui: mosaic_widgets.UiTree,
+    size: f32,
+    svg: str,
+    color: mosaic_core.Color,
+) -> mosaic_widgets.ElementId {
+    ui.add_element(
+        mosaic_layout.Style { width: .Px(size), height: .Px(size), shrink: 0.0 },
+        mosaic_widgets.Visual {
+            icon: .Some(mosaic_render.SvgIcon.parse(svg)),
+            icon_color: .Some(color),
+        },
+        mosaic_widgets.INTERACTION_NONE,
+    )
+}
+
+priv fn compute_virt_start(scroll_y: f32, total_vis: u64) -> u64 {
+    if total_vis == 0 { return 0 }
+    let raw = std.f32.floor(std.f32.max(scroll_y, 0.0) / ROW_HEIGHT).to_u64()
+    let s = if raw > VIRT_OVERSCAN { raw - VIRT_OVERSCAN } else { 0 }
+    if s >= total_vis { total_vis - 1 } else { s }
+}
+
+/// Renders only the visible virtualized slice (`start..end`) inside `sv` with top/bottom spacers.
+priv fn render_message_window(
+    mut ui: mosaic_widgets.UiTree,
+    sv: mosaic_widgets.ElementId,
+    st: ViewState,
+    store: MailStore,
+    scroll_y: f32,
+    mut bindings: MailBindings,
+) {
+    ui.clear_children(sv)
+    bindings.msg_rows = Map.new()
+    bindings.star_btns = Map.new()
+
+    let total_vis = store.cached_vis.len()
+    if total_vis == 0 {
+        bindings.virt_start = 0
+        let empty = ui.container(mosaic_layout.Style {
+            direction: .Col,
+            width: .Fill,
+            height: .Auto,
+            shrink: 0.0,
+            padding: mosaic_core.Edges.all(24.0),
+            gap: 6.0,
+            align: .Center,
+        })
+        let t1 = ui.mount_label(
+            "Nothing here",
+            mosaic_layout.Style { width: .Auto, height: .Auto },
+            mosaic_widgets.InheritedTextStyle {
+                font_size: .Some(14.0),
+                font_weight: .Some(600),
+                font_color: .Some(st.fg_dim),
+            },
+        )
+        let t2 = ui.mount_label(
+            "No message in this mailbox matches the search.",
+            mosaic_layout.Style { width: .Fill, height: .Auto },
+            mosaic_widgets.InheritedTextStyle {
+                font_size: .Some(12.0),
+                font_color: .Some(st.fg_faint),
+            },
+        )
+        ui.set_text_options(t2, mosaic_widgets.TextOptions { wrap: true, align: 1 })
+        ui.set_children(empty, [t1, t2])
+        ui.append_child(sv, empty)
+        return
+    }
+
+    let start = compute_virt_start(scroll_y, total_vis)
+    let end = std.num.min(total_vis, start + VIRT_WINDOW)
+    bindings.virt_start = start
+
+    let top_h = start.to_f32() * ROW_HEIGHT
+    if top_h > 0.0 {
+        let top_spacer = ui.container(mosaic_layout.Style {
+            width: .Fill,
+            height: .Px(top_h),
+            shrink: 0.0,
+        })
+        ui.append_child(sv, top_spacer)
+    }
+
+    let sel_wash = st.col_accent.with_alpha(if st.lamp { 0.22 } else { 0.15 })
+    let hov_wash = st.fg_ink.with_alpha(0.05)
+
+    for idx in start..end {
+        let id = store.cached_vis[idx]
+        let mv = message_view(store, id)
+        let unread = is_unread(store, id)
+        let starred = is_starred(store, id)
+        let is_sel = store.selected == .Some(id)
+
+        let row = ui.add_element(
+            mosaic_layout.Style {
+                direction: .Row,
+                width: .Fill,
+                height: .Px(ROW_HEIGHT),
+                shrink: 0.0,
+                padding: mosaic_core.Edges.xy(12.0, 8.0),
+                gap: 10.0,
+                align: .Start,
+            },
+            mosaic_widgets.Visual {
+                fill: .Some(.Solid(if is_sel { sel_wash } else { mosaic_core.COLOR_TRANSPARENT })),
+                hover_fill: .Some(.Solid(if is_sel { sel_wash } else { hov_wash })),
+                press_fill: .Some(.Solid(st.bg_press)),
+                clip_children: true,
+                strokes: [mosaic_render.Stroke {
+                    paint: .Solid(st.col_edge.with_alpha(0.65)),
+                    width: 1.0,
+                    offset: -0.5,
+                    edge_mask: 8,
+                }],
+            },
+            mosaic_widgets.INTERACTION_BUTTON,
+        )
+
+        // Left unread indicator dot column
+        let dot_col = ui.container(mosaic_layout.Style {
+            direction: .Col,
+            width: .Px(8.0),
+            height: .Px(20.0),
+            shrink: 0.0,
+            justify: .Center,
+            align: .Center,
+        })
+        if unread {
+            let dot = ui.add_element(
+                mosaic_layout.Style { width: .Px(7.0), height: .Px(7.0), shrink: 0.0 },
+                mosaic_widgets.Visual {
+                    fill: .Some(.Solid(st.col_accent)),
+                    radii: mosaic_render.CornerRadii.all(3.5),
+                },
+                mosaic_widgets.INTERACTION_NONE,
+            )
+            ui.append_child(dot_col, dot)
+        }
+
+        // Sender avatar
+        let av = ui.add_element(
+            mosaic_layout.Style {
+                direction: .Col,
+                width: .Px(34.0),
+                height: .Px(34.0),
+                shrink: 0.0,
+                justify: .Center,
+                align: .Center,
+            },
+            mosaic_widgets.Visual {
+                fill: .Some(.Solid(avatar_color(mv.tint_idx, st.lamp))),
+                radii: mosaic_render.CornerRadii.all(4.0),
+            },
+            mosaic_widgets.INTERACTION_NONE,
+        )
+        let av_lbl = ui.mount_label(
+            mv.initials,
+            mosaic_layout.Style { width: .Auto, height: .Auto },
+            mosaic_widgets.InheritedTextStyle {
+                font_size: .Some(12.0),
+                font_weight: .Some(700),
+                font_color: .Some(st.fg_on_accent),
+            },
+        )
+        ui.set_children(av, [av_lbl])
+
+        // 3-line message summary column
+        let body = ui.container(mosaic_layout.Style {
+            direction: .Col,
+            width: .Fill,
+            height: .Auto,
+            gap: 2.0,
+        })
+
+        // Row 1: sender + optional attachment SVG + timestamp + star SVG toggle
+        let top = ui.container(mosaic_layout.Style {
+            direction: .Row,
+            width: .Fill,
+            height: .Px(18.0),
+            shrink: 0.0,
+            gap: 6.0,
+            align: .Center,
+        })
+        let s_lbl = ui.mount_label(
+            mv.sender,
+            mosaic_layout.Style { width: .Fill, height: .Auto },
+            mosaic_widgets.InheritedTextStyle {
+                font_size: .Some(13.0),
+                font_weight: .Some(if unread { 600 } else { 400 }),
+                font_color: .Some(st.fg_ink),
+            },
+        )
+        ui.set_text_options(s_lbl, mosaic_widgets.TextOptions { ellipsis: true, max_lines: 1 })
+        ui.append_child(top, s_lbl)
+
+        if mv.has_attach {
+            let att_ic = mount_svg_icon(mut ui, 12.0, ICON_ATTACHMENT, st.fg_faint)
+            ui.append_child(top, att_ic)
+        }
+
+        let a_lbl = ui.mount_label(
+            mv.age,
+            mosaic_layout.Style { width: .Auto, height: .Auto, shrink: 0.0 },
+            mosaic_widgets.InheritedTextStyle {
+                font_size: .Some(11.0),
+                font_color: .Some(st.fg_faint),
+            },
+        )
+        ui.append_child(top, a_lbl)
+
+        let star_btn = ui.add_element(
+            mosaic_layout.Style {
+                direction: .Row,
+                width: .Px(20.0),
+                height: .Px(20.0),
+                shrink: 0.0,
+                align: .Center,
+                justify: .Center,
+            },
+            mosaic_widgets.Visual {
+                hover_fill: .Some(.Solid(st.bg_hover)),
+                press_fill: .Some(.Solid(st.bg_press)),
+                radii: mosaic_render.CornerRadii.all(3.0),
+            },
+            mosaic_widgets.INTERACTION_BUTTON,
+        )
+        let star_ic = mount_svg_icon(
+            mut ui,
+            13.0,
+            ICON_STARRED,
+            if starred { st.col_star } else { st.fg_faint },
+        )
+        ui.set_children(star_btn, [star_ic])
+        ui.append_child(top, star_btn)
+
+        // Row 2: subject (ellipsized)
+        let sub_lbl = ui.mount_label(
+            mv.subject,
+            mosaic_layout.Style { width: .Fill, height: .Auto },
+            mosaic_widgets.InheritedTextStyle {
+                font_size: .Some(12.5),
+                font_weight: .Some(if unread { 600 } else { 400 }),
+                font_color: .Some(st.fg_ink),
+            },
+        )
+        ui.set_text_options(sub_lbl, mosaic_widgets.TextOptions { ellipsis: true, max_lines: 1 })
+
+        // Row 3: snippet preview (ellipsized, clearly visible)
+        let snp_lbl = ui.mount_label(
+            mv.snippet,
+            mosaic_layout.Style { width: .Fill, height: .Auto },
+            mosaic_widgets.InheritedTextStyle {
+                font_size: .Some(11.5),
+                font_color: .Some(st.fg_dim),
+            },
+        )
+        ui.set_text_options(snp_lbl, mosaic_widgets.TextOptions { ellipsis: true, max_lines: 1 })
+
+        ui.set_children(body, [top, sub_lbl, snp_lbl])
+        ui.set_children(row, [dot_col, av, body])
+        ui.append_child(sv, row)
+        bindings.msg_rows.insert(row.index, id)
+        bindings.star_btns.insert(star_btn.index, id)
+    }
+
+    let bot_h = (total_vis - end).to_f32() * ROW_HEIGHT
+    if bot_h > 0.0 {
+        let bot_spacer = ui.container(mosaic_layout.Style {
+            width: .Fill,
+            height: .Px(bot_h),
+            shrink: 0.0,
+        })
+        ui.append_child(sv, bot_spacer)
     }
 }
 
@@ -144,153 +368,402 @@ priv fn populate_mail(
     mut ui: mosaic_widgets.UiTree,
     view: ViewBindings,
     st: ViewState,
-    s: MailStore,
-    vis_ids: Vec<u64>,
+    store: MailStore,
+    initial_list_scroll_y: f32,
 ) -> MailBindings {
-    let folder_btns: Map<u32, u64> = Map.new()
-    let msg_rows: Map<u32, u64> = Map.new()
-    let star_btns: Map<u32, u64> = Map.new()
+    let bindings = MailBindings {
+        folder_btns: Map.new(),
+        msg_rows: Map.new(),
+        star_btns: Map.new(),
+        move_dest_btns: Map.new(),
+        msg_scroll: .None,
+        new_folder_btn: .None,
+        new_folder_input: .None,
+        new_folder_cancel: .None,
+        new_folder_create: .None,
+        virt_start: 0,
+    }
 
-    // 1. Folder Rail
-    if view.slots.lookup("folder_rail") is .Some(rail) {
-        let total_folders = 5 + s.custom_folders.len()
-        for fid in 0..total_folders {
-            let active = fid == s.active_folder
-            let row = ui.add_element(
-                mosaic_layout.Style { direction: .Row, width: .Fill, height: .Px(34.0), padding: mosaic_core.Edges.xy(10.0, 6.0), justify: .SpaceBetween, align: .Center },
-                mosaic_widgets.Visual {
-                    fill: .Some(.Solid(if active { st.col_accent.with_alpha(0.18) } else { mosaic_core.COLOR_TRANSPARENT })),
-                    hover_fill: .Some(.Solid(st.fg_ink.with_alpha(0.06))),
-                    radii: mosaic_render.CornerRadii.all(6.0),
-                },
-                mosaic_widgets.INTERACTION_BUTTON,
-            )
-            let nm = ui.mount_label(
-                folder_name(s, fid),
-                mosaic_layout.Style { width: .Fill, height: .Auto },
-                mosaic_widgets.InheritedTextStyle {
-                    font_size: .Some(13.0),
-                    font_weight: .Some(if active { 700 } else { 500 }),
-                    font_color: .Some(if active { st.col_accent } else { st.fg_ink }),
-                },
-            )
-            ui.append_child(row, nm)
-            if fid == 0 {
-                let badge = ui.mount_label(
-                    "999+",
-                    mosaic_layout.Style { width: .Auto, height: .Auto },
-                    mosaic_widgets.InheritedTextStyle { font_size: .Some(10.5), font_weight: .Some(700), font_color: .Some(st.col_accent) },
-                )
-                ui.append_child(row, badge)
-            }
-            ui.append_child(rail, row)
-            folder_btns.insert(row.index, fid)
+    // 0. Responsive list pane width (`fill` when panes == 1, `372px` when panes >= 2)
+    if !st.list_is_split {
+        if view.slots.lookup("list_pane") is .Some(lp) {
+            ui.set_style(lp, mosaic_layout.Style {
+                direction: .Col,
+                width: .Fill,
+                height: .Fill,
+            })
         }
     }
 
-    // 2. Scrollable Message List
+    // 1. Scrollable Folder Rail + real unread badges + inline New mailbox editor
+    if view.slots.lookup("folder_rail") is .Some(rail) {
+        let total_folders = 5 + store.custom_folders.len()
+        let sel_wash = st.col_accent.with_alpha(if st.lamp { 0.22 } else { 0.15 })
+        let hov_wash = st.fg_ink.with_alpha(0.05)
+        let badge_bg = st.col_accent.with_alpha(if st.lamp { 0.20 } else { 0.13 })
+
+        for fid in 0..total_folders {
+            let active = fid == store.active_folder
+            let row = ui.add_element(
+                mosaic_layout.Style {
+                    direction: .Row,
+                    width: .Fill,
+                    height: .Px(34.0),
+                    shrink: 0.0,
+                    padding: mosaic_core.Edges.xy(10.0, 6.0),
+                    gap: 10.0,
+                    align: .Center,
+                },
+                mosaic_widgets.Visual {
+                    fill: .Some(.Solid(if active { sel_wash } else { mosaic_core.COLOR_TRANSPARENT })),
+                    hover_fill: .Some(.Solid(if active { sel_wash } else { hov_wash })),
+                    press_fill: .Some(.Solid(st.bg_press)),
+                    radii: mosaic_render.CornerRadii.all(4.0),
+                },
+                mosaic_widgets.INTERACTION_BUTTON,
+            )
+            let ic = mount_svg_icon(
+                mut ui,
+                16.0,
+                folder_icon_svg(fid),
+                if active { st.fg_ink } else { st.fg_dim },
+            )
+            let nm = ui.mount_label(
+                folder_name(store, fid),
+                mosaic_layout.Style { width: .Fill, height: .Auto },
+                mosaic_widgets.InheritedTextStyle {
+                    font_size: .Some(13.0),
+                    font_weight: .Some(if active { 600 } else { 400 }),
+                    font_color: .Some(if active { st.fg_ink } else { st.fg_dim }),
+                },
+            )
+            ui.set_text_options(nm, mosaic_widgets.TextOptions { ellipsis: true, max_lines: 1 })
+            ui.append_child(row, ic)
+            ui.append_child(row, nm)
+
+            let cnt = if fid < store.cached_unread.len() { store.cached_unread[fid] } else { 0 }
+            if cnt > 0 {
+                let badge = ui.add_element(
+                    mosaic_layout.Style {
+                        direction: .Row,
+                        width: .Auto,
+                        height: .Auto,
+                        shrink: 0.0,
+                        padding: mosaic_core.Edges.xy(6.0, 2.0),
+                        align: .Center,
+                        justify: .Center,
+                    },
+                    mosaic_widgets.Visual {
+                        fill: .Some(.Solid(badge_bg)),
+                        radii: mosaic_render.CornerRadii.all(3.0),
+                    },
+                    mosaic_widgets.INTERACTION_NONE,
+                )
+                let blbl = ui.mount_label(
+                    format_badge(cnt),
+                    mosaic_layout.Style { width: .Auto, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle {
+                        font_size: .Some(11.0),
+                        font_weight: .Some(600),
+                        font_color: .Some(st.fg_ink),
+                    },
+                )
+                ui.set_children(badge, [blbl])
+                ui.append_child(row, badge)
+            }
+
+            ui.append_child(rail, row)
+            bindings.folder_btns.insert(row.index, fid)
+        }
+
+        // Inline New mailbox flow at bottom of folder rail
+        if !store.creating_folder {
+            let add_btn = ui.add_element(
+                mosaic_layout.Style {
+                    direction: .Row,
+                    width: .Fill,
+                    height: .Px(34.0),
+                    shrink: 0.0,
+                    margin: mosaic_core.Edges { top: 4.0, bottom: 0.0, left: 0.0, right: 0.0 },
+                    padding: mosaic_core.Edges.xy(10.0, 6.0),
+                    gap: 10.0,
+                    align: .Center,
+                },
+                mosaic_widgets.Visual {
+                    fill: .Some(.Solid(mosaic_core.COLOR_TRANSPARENT)),
+                    hover_fill: .Some(.Solid(hov_wash)),
+                    press_fill: .Some(.Solid(st.bg_press)),
+                    radii: mosaic_render.CornerRadii.all(4.0),
+                },
+                mosaic_widgets.INTERACTION_BUTTON,
+            )
+            let plus_ic = mount_svg_icon(mut ui, 16.0, ICON_PLUS, st.fg_faint)
+            let add_lbl = ui.mount_label(
+                "New mailbox",
+                mosaic_layout.Style { width: .Fill, height: .Auto },
+                mosaic_widgets.InheritedTextStyle {
+                    font_size: .Some(13.0),
+                    font_color: .Some(st.fg_faint),
+                },
+            )
+            ui.set_children(add_btn, [plus_ic, add_lbl])
+            ui.append_child(rail, add_btn)
+            bindings.new_folder_btn = .Some(add_btn)
+        } else {
+            let editor = ui.container(mosaic_layout.Style {
+                direction: .Col,
+                width: .Fill,
+                height: .Auto,
+                shrink: 0.0,
+                margin: mosaic_core.Edges { top: 4.0, bottom: 0.0, left: 0.0, right: 0.0 },
+                padding: mosaic_core.Edges.xy(2.0, 4.0),
+                gap: 6.0,
+            })
+            let field_row = ui.container(mosaic_layout.Style {
+                direction: .Row,
+                width: .Fill,
+                height: .Auto,
+                shrink: 0.0,
+                gap: 8.0,
+                align: .Center,
+            })
+            let fld_ic = mount_svg_icon(mut ui, 16.0, ICON_FOLDER, st.fg_faint)
+            let nf_input = ui.mount_text_input(
+                store.new_folder_name,
+                "Mailbox name...",
+                false,
+                st.bg_control,
+                st.col_edge,
+                st.col_focus,
+                st.fg_ink,
+                st.fg_faint,
+                mosaic_layout.Style { width: .Fill, height: .Px(32.0) },
+            )
+            ui.set_key(nf_input, "new_folder_input")
+            ui.set_children(field_row, [fld_ic, nf_input])
+
+            let btn_row = ui.container(mosaic_layout.Style {
+                direction: .Row,
+                width: .Fill,
+                height: .Auto,
+                shrink: 0.0,
+                gap: 6.0,
+            })
+            let cancel_btn = ui.add_element(
+                mosaic_layout.Style {
+                    direction: .Row,
+                    width: .Fill,
+                    height: .Px(28.0),
+                    padding: mosaic_core.Edges.xy(6.0, 4.0),
+                    gap: 4.0,
+                    align: .Center,
+                    justify: .Center,
+                },
+                mosaic_widgets.Visual {
+                    fill: .Some(.Solid(st.bg_control)),
+                    hover_fill: .Some(.Solid(st.bg_hover)),
+                    press_fill: .Some(.Solid(st.bg_press)),
+                    radii: mosaic_render.CornerRadii.all(3.0),
+                },
+                mosaic_widgets.INTERACTION_BUTTON,
+            )
+            let c_ic = mount_svg_icon(mut ui, 12.0, ICON_CLOSE, st.fg_dim)
+            let c_lbl = ui.mount_label(
+                "Cancel",
+                mosaic_layout.Style { width: .Auto, height: .Auto },
+                mosaic_widgets.InheritedTextStyle {
+                    font_size: .Some(10.5),
+                    font_weight: .Some(600),
+                    font_color: .Some(st.fg_dim),
+                },
+            )
+            ui.set_children(cancel_btn, [c_ic, c_lbl])
+            ui.set_tooltip(cancel_btn, .Some("Cancel"))
+
+            let create_btn = ui.add_element(
+                mosaic_layout.Style {
+                    direction: .Row,
+                    width: .Fill,
+                    height: .Px(28.0),
+                    padding: mosaic_core.Edges.xy(6.0, 4.0),
+                    gap: 4.0,
+                    align: .Center,
+                    justify: .Center,
+                },
+                mosaic_widgets.Visual {
+                    fill: .Some(.Solid(badge_bg)),
+                    hover_fill: .Some(.Solid(st.col_accent.with_alpha(0.34))),
+                    press_fill: .Some(.Solid(st.col_accent.with_alpha(0.48))),
+                    radii: mosaic_render.CornerRadii.all(3.0),
+                },
+                mosaic_widgets.INTERACTION_BUTTON,
+            )
+            let ok_ic = mount_svg_icon(mut ui, 12.0, ICON_CHECK, st.col_accent)
+            let ok_lbl = ui.mount_label(
+                "Create mailbox",
+                mosaic_layout.Style { width: .Fill, height: .Auto },
+                mosaic_widgets.InheritedTextStyle {
+                    font_size: .Some(10.0),
+                    font_weight: .Some(600),
+                    font_color: .Some(st.col_accent),
+                },
+            )
+            ui.set_text_options(ok_lbl, mosaic_widgets.TextOptions { ellipsis: true, max_lines: 1 })
+            ui.set_children(create_btn, [ok_ic, ok_lbl])
+            ui.set_tooltip(create_btn, .Some("Create mailbox"))
+
+            ui.set_children(btn_row, [cancel_btn, create_btn])
+            ui.set_children(editor, [field_row, btn_row])
+            ui.append_child(rail, editor)
+
+            bindings.new_folder_input = .Some(nf_input)
+            bindings.new_folder_cancel = .Some(cancel_btn)
+            bindings.new_folder_create = .Some(create_btn)
+        }
+    }
+
+    // 2. Virtualized 20,000-message ScrollView
     if view.slots.lookup("message_list") is .Some(mlist) {
         let sv = ui.mount_scroll_view(
             st.fg_faint,
             mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill },
         )
-        if vis_ids.is_empty() {
-            let em = ui.mount_label(
-                "No message in this mailbox matches the search.",
-                mosaic_layout.Style { width: .Fill, height: .Auto, padding: mosaic_core.Edges.all(20.0) },
-                mosaic_widgets.InheritedTextStyle { font_size: .Some(12.5), font_color: .Some(st.fg_dim) },
-            )
-            ui.set_text_options(em, mosaic_widgets.TextOptions { wrap: true })
-            ui.append_child(sv, em)
-        } else {
-            for id in vis_ids {
-                let h = mix64(id)
-                let (sname, _, initials) = sender_info(h)
-                let subj = subject_text(h >> 8)
-                let snip = snippet_text(h >> 16)
-                let unread = is_unread(s, id)
-                let starred = is_starred(s, id)
-                let is_sel = match s.selected { .Some(sid) => sid == id, .None => false }
+        ui.set_key(sv, "message_list_scroll")
+        render_message_window(mut ui, sv, st, store, initial_list_scroll_y, mut bindings)
+        ui.append_child(mlist, sv)
+        bindings.msg_scroll = .Some(sv)
+    }
 
-                let row = ui.add_element(
-                    mosaic_layout.Style { direction: .Row, width: .Fill, height: .Px(78.0), padding: mosaic_core.Edges.xy(12.0, 10.0), gap: 10.0, align: .Start },
+    // 3. Scrolling Reader Prose Column (`max_width: 580px`)
+    if view.slots.lookup("reader_prose") is .Some(prose) {
+        if store.selected is .Some(sel_id) {
+            let outer = ui.container(mosaic_layout.Style {
+                direction: .Col,
+                width: .Fill,
+                height: .Auto,
+                shrink: 0.0,
+                padding: mosaic_core.Edges.xy(28.0, 22.0),
+            })
+            let col = ui.container(mosaic_layout.Style {
+                direction: .Col,
+                width: .Fill,
+                max_width: 580.0,
+                height: .Auto,
+                shrink: 0.0,
+                gap: 14.0,
+            })
+            for para in message_paragraphs(store, sel_id) {
+                let p = ui.mount_label(
+                    para,
+                    mosaic_layout.Style { width: .Fill, height: .Auto, shrink: 0.0 },
+                    mosaic_widgets.InheritedTextStyle {
+                        font_size: .Some(14.0),
+                        font_weight: .Some(400),
+                        font_color: .Some(st.fg_ink),
+                    },
+                )
+                ui.set_text_options(p, mosaic_widgets.TextOptions { wrap: true })
+                ui.append_child(col, p)
+            }
+            let rule = ui.add_element(
+                mosaic_layout.Style {
+                    width: .Px(48.0),
+                    height: .Px(1.0),
+                    shrink: 0.0,
+                    margin: mosaic_core.Edges { top: 8.0, bottom: 2.0, left: 0.0, right: 0.0 },
+                },
+                mosaic_widgets.Visual { fill: .Some(.Solid(st.col_edge)) },
+                mosaic_widgets.INTERACTION_NONE,
+            )
+            let sig = ui.mount_label(
+                st.sel_sender,
+                mosaic_layout.Style { width: .Fill, height: .Auto, shrink: 0.0 },
+                mosaic_widgets.InheritedTextStyle {
+                    font_size: .Some(13.0),
+                    font_weight: .Some(600),
+                    font_color: .Some(st.fg_dim),
+                },
+            )
+            ui.append_child(col, rule)
+            ui.append_child(col, sig)
+            ui.set_children(outer, [col])
+            ui.append_child(prose, outer)
+        }
+    }
+
+    // 4. Move-to-mailbox Popover Overlay (`200px`, `z_index: 40`)
+    if view.slots.lookup("move_menu") is .Some(menu) {
+        if store.selected is .Some(sel_id) {
+            let anchor_y = if st.show_back_bar { 98.0 } else { 56.0 }
+            ui.set_style(menu, mosaic_layout.Style {
+                direction: .Col,
+                width: .Px(200.0),
+                height: .Auto,
+                shrink: 0.0,
+                padding: mosaic_core.Edges.all(4.0),
+                gap: 2.0,
+                inset_right: .Some(28.0),
+                inset_y: .Some(anchor_y),
+                z_index: 40,
+            })
+            let cur_folder = folder_of(store, sel_id)
+            let sel_wash = st.col_accent.with_alpha(if st.lamp { 0.22 } else { 0.15 })
+            let hov_wash = st.fg_ink.with_alpha(0.06)
+
+            // Destinations: Inbox (0), Archive (3), Trash (4), + all custom folders (5..)
+            let dests: Vec<u64> = [0, 3, 4]
+            for ci in 0..store.custom_folders.len() {
+                dests.push(5 + ci)
+            }
+            for fid in dests {
+                let here = fid == cur_folder
+                let opt = ui.add_element(
+                    mosaic_layout.Style {
+                        direction: .Row,
+                        width: .Fill,
+                        height: .Px(30.0),
+                        shrink: 0.0,
+                        padding: mosaic_core.Edges.xy(8.0, 5.0),
+                        gap: 8.0,
+                        align: .Center,
+                    },
                     mosaic_widgets.Visual {
-                        fill: .Some(.Solid(if is_sel { st.col_accent.with_alpha(0.18) } else { mosaic_core.COLOR_TRANSPARENT })),
-                        hover_fill: .Some(.Solid(st.fg_ink.with_alpha(0.05))),
-                        clip_children: true,
-                        strokes: [mosaic_render.Stroke { paint: .Solid(st.col_edge.with_alpha(0.65)), width: 1.0, offset: -0.5, edge_mask: 8 }],
+                        fill: .Some(.Solid(if here { sel_wash } else { mosaic_core.COLOR_TRANSPARENT })),
+                        hover_fill: .Some(.Solid(if here { sel_wash } else { hov_wash })),
+                        press_fill: .Some(.Solid(st.bg_press)),
+                        radii: mosaic_render.CornerRadii.all(4.0),
                     },
                     mosaic_widgets.INTERACTION_BUTTON,
                 )
-
-                let dot_col = ui.container(mosaic_layout.Style { direction: .Col, width: .Px(8.0), height: .Px(34.0), justify: .Center, align: .Center })
-                if unread {
-                    let dot = ui.add_element(
-                        mosaic_layout.Style.fixed(7.0, 7.0),
-                        mosaic_widgets.Visual { fill: .Some(.Solid(st.col_accent)), radii: mosaic_render.CornerRadii.all(3.5) },
-                        mosaic_widgets.INTERACTION_NONE,
-                    )
-                    ui.append_child(dot_col, dot)
+                let fic = mount_svg_icon(
+                    mut ui,
+                    14.0,
+                    ICON_FOLDER,
+                    if here { st.col_accent } else { st.fg_dim },
+                )
+                let flbl = ui.mount_label(
+                    folder_name(store, fid),
+                    mosaic_layout.Style { width: .Fill, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle {
+                        font_size: .Some(12.0),
+                        font_weight: .Some(if here { 600 } else { 400 }),
+                        font_color: .Some(st.fg_ink),
+                    },
+                )
+                ui.set_text_options(flbl, mosaic_widgets.TextOptions { ellipsis: true, max_lines: 1 })
+                ui.append_child(opt, fic)
+                ui.append_child(opt, flbl)
+                if here {
+                    let chk = mount_svg_icon(mut ui, 13.0, ICON_CHECK, st.col_accent)
+                    ui.append_child(opt, chk)
                 }
-
-                let av = ui.add_element(
-                    mosaic_layout.Style { direction: .Col, width: .Px(34.0), height: .Px(34.0), justify: .Center, align: .Center },
-                    mosaic_widgets.Visual { fill: .Some(.Solid(avatar_color(h, st.lamp))), radii: mosaic_render.CornerRadii.all(5.0) },
-                    mosaic_widgets.INTERACTION_NONE,
-                )
-                let av_lbl = ui.mount_label(
-                    initials,
-                    mosaic_layout.Style { width: .Auto, height: .Auto },
-                    mosaic_widgets.InheritedTextStyle { font_size: .Some(12.0), font_weight: .Some(800), font_color: .Some(st.fg_on_accent) },
-                )
-                ui.set_children(av, [av_lbl])
-
-                let body = ui.container(mosaic_layout.Style { direction: .Col, width: .Fill, height: .Auto, gap: 3.0 })
-                let top = ui.container(mosaic_layout.Style { direction: .Row, width: .Fill, height: .Auto, gap: 6.0, align: .Center })
-                let s_lbl = ui.mount_label(
-                    sname,
-                    mosaic_layout.Style { width: .Fill, height: .Auto },
-                    mosaic_widgets.InheritedTextStyle { font_size: .Some(13.0), font_weight: .Some(if unread { 700 } else { 500 }), font_color: .Some(st.fg_ink) },
-                )
-                ui.set_text_options(s_lbl, mosaic_widgets.TextOptions { ellipsis: true, max_lines: 1 })
-                let a_lbl = ui.mount_label(
-                    age_label(id, s.total),
-                    mosaic_layout.Style { width: .Auto, height: .Auto },
-                    mosaic_widgets.InheritedTextStyle { font_size: .Some(11.0), font_color: .Some(st.fg_faint) },
-                )
-                let star_btn = ui.mount_button(
-                    if starred { "★" } else { "☆" },
-                    mosaic_layout.Style.fixed(22.0, 22.0),
-                    mosaic_widgets.Visual { radii: mosaic_render.CornerRadii.all(4.0), text_padding: mosaic_core.Edges.xy(4.0, 1.0) },
-                    mosaic_widgets.InheritedTextStyle { font_size: .Some(13.0), font_color: .Some(if starred { st.col_star } else { st.fg_faint }) },
-                )
-                ui.set_children(top, [s_lbl, a_lbl, star_btn])
-
-                let sub_lbl = ui.mount_label(
-                    subj,
-                    mosaic_layout.Style { width: .Fill, height: .Auto },
-                    mosaic_widgets.InheritedTextStyle { font_size: .Some(12.5), font_weight: .Some(if unread { 600 } else { 400 }), font_color: .Some(st.fg_ink) },
-                )
-                ui.set_text_options(sub_lbl, mosaic_widgets.TextOptions { ellipsis: true, max_lines: 1 })
-
-                let snp_lbl = ui.mount_label(
-                    snip,
-                    mosaic_layout.Style { width: .Fill, height: .Auto },
-                    mosaic_widgets.InheritedTextStyle { font_size: .Some(11.5), font_color: .Some(st.fg_dim) },
-                )
-                ui.set_text_options(snp_lbl, mosaic_widgets.TextOptions { ellipsis: true, max_lines: 1 })
-
-                ui.set_children(body, [top, sub_lbl, snp_lbl])
-                ui.set_children(row, [dot_col, av, body])
-                ui.append_child(sv, row)
-                msg_rows.insert(row.index, id)
-                star_btns.insert(star_btn.index, id)
+                ui.append_child(menu, opt)
+                bindings.move_dest_btns.insert(opt.index, fid)
             }
         }
-        ui.append_child(mlist, sv)
     }
 
-    MailBindings { folder_btns: move folder_btns, msg_rows: move msg_rows, star_btns: move star_btns }
+    bindings
 }
 
 priv fn run_postbox() -> u8 needs {
@@ -305,26 +778,18 @@ priv fn run_postbox() -> u8 needs {
         .Err(_) => return 1,
     }
 
-    let store = MailStore {
-        total: SEEDED_MESSAGES,
-        active_folder: 0,
-        selected: .Some(SEEDED_MESSAGES - 1),
-        custom_folders: ["Releases"],
-        folder_override: Map.new(),
-        read_override: Map.new(),
-        star_override: Map.new(),
-        arrival_acc: 0.0,
-    }
+    let store = MailStore.new()
     let state = ViewState.new()
     apply_mail_mode(mut state, true)
-    state.show_rail = rt.metrics.logical_width >= 900.0
-    let (vis_ids, approx) = collect_visible_ids(store, state.query, state.unread_only, 28)
-    state.showing_count = "$approx showing"
-    sync_reader_state(mut state, store)
+    sync_mail_caches(mut store, state.query, state.unread_only)
+    sync_view_state(mut state, store, panes_for_width(rt.metrics.logical_width))
 
     let view = build_view_with_state(mut rt.ui, state)
-    let dyn = populate_mail(mut rt.ui, view, state, store, vis_ids)
+    let dyn = populate_mail(mut rt.ui, view, state, store, 0.0)
     let dirty = false
+    let reset_list_scroll = false
+    let reset_prose_scroll = false
+    let focus_new_folder = false
     let active = true
 
     loop () {
@@ -335,70 +800,190 @@ priv fn run_postbox() -> u8 needs {
         loop () {
             let .Some(ev) = ev_opt else { break }
             if ev is .KeyDown { keycode: 27, scancode: _, mods: _, repeat: _ } {
-                if state.show_composer { state.show_composer = false; dirty = true }
-                else { rt.running = false }
+                if state.show_composer {
+                    state.show_composer = false
+                    dirty = true
+                } else if store.move_popover_open {
+                    store.move_popover_open = false
+                    dirty = true
+                } else if store.creating_folder {
+                    store.creating_folder = false
+                    store.new_folder_name = ""
+                    dirty = true
+                } else {
+                    rt.running = false
+                }
             }
             for uev in rt.dispatch_ui_event(view.root, ev) {
                 match uev {
                     .Click(cid) => {
+                        let kept_popover = false
                         if dyn.star_btns.lookup(cid.index) is .Some(mid) {
                             store.star_override.insert(mid, !is_starred(store, mid))
+                            store.overrides_rev = store.overrides_rev + 1
                             dirty = true
+                        } else if dyn.move_dest_btns.lookup(cid.index) is .Some(fid) {
+                            if store.selected is .Some(mid) {
+                                store.folder_override.insert(mid, fid)
+                                store.overrides_rev = store.overrides_rev + 1
+                            }
+                            store.move_popover_open = false
+                            dirty = true
+                        } else if dyn.new_folder_btn == .Some(cid) {
+                            store.creating_folder = true
+                            store.new_folder_name = ""
+                            focus_new_folder = true
+                            dirty = true
+                        } else if dyn.new_folder_cancel == .Some(cid) {
+                            store.creating_folder = false
+                            store.new_folder_name = ""
+                            dirty = true
+                        } else if dyn.new_folder_create == .Some(cid) {
+                            if add_custom_folder(mut store, store.new_folder_name) is .Some(_) {
+                                store.creating_folder = false
+                                store.new_folder_name = ""
+                                reset_list_scroll = true
+                                dirty = true
+                            }
                         } else if dyn.msg_rows.lookup(cid.index) is .Some(mid) {
-                            store.selected = .Some(mid)
-                            store.read_override.insert(mid, false)
+                            if store.selected == .Some(mid) {
+                                store.selected = .None
+                            } else {
+                                store.selected = .Some(mid)
+                                reset_prose_scroll = true
+                                if is_unread(store, mid) {
+                                    store.unread_override.insert(mid, false)
+                                    store.overrides_rev = store.overrides_rev + 1
+                                }
+                            }
+                            store.move_popover_open = false
                             dirty = true
                         } else if dyn.folder_btns.lookup(cid.index) is .Some(fid) {
                             store.active_folder = fid
+                            store.move_popover_open = false
+                            reset_list_scroll = true
                             dirty = true
                         } else if view.handlers.lookup(cid.index) is .Some(act) {
-                            if act == "toggle_mode" { apply_mail_mode(mut state, !state.lamp); dirty = true }
-                            else if act == "toggle_unread" { state.unread_only = !state.unread_only; dirty = true }
-                            else if act == "open_compose" {
+                            if act == "toggle_mode" {
+                                apply_mail_mode(mut state, !state.lamp)
+                                dirty = true
+                            } else if act == "toggle_unread" {
+                                state.unread_only = !state.unread_only
+                                reset_list_scroll = true
+                                dirty = true
+                            } else if act == "open_compose" {
                                 state.draft_to = ""
                                 state.draft_subject = ""
                                 state.draft_body = ""
+                                state.draft_chars = "0 characters"
                                 state.show_composer = true
+                                store.move_popover_open = false
                                 dirty = true
                             } else if act == "reply_sel" {
                                 state.draft_to = state.sel_address.clone()
-                                state.draft_subject = "Re: ${state.sel_subject}"
+                                state.draft_subject = if state.sel_subject.starts_with("Re: ") {
+                                    state.sel_subject.clone()
+                                } else {
+                                    "Re: ${state.sel_subject}"
+                                }
                                 state.draft_body = ""
+                                state.draft_chars = "0 characters"
                                 state.show_composer = true
+                                store.move_popover_open = false
                                 dirty = true
-                            } else if act == "close_compose" || act == "send_draft" {
+                            } else if act == "close_compose" {
+                                state.show_composer = false
+                                dirty = true
+                            } else if act == "send_draft" {
+                                let _ = send_custom_message(
+                                    mut store,
+                                    state.draft_to,
+                                    state.draft_subject,
+                                    state.draft_body,
+                                )
+                                state.draft_to = ""
+                                state.draft_subject = ""
+                                state.draft_body = ""
+                                state.draft_chars = "0 characters"
                                 state.show_composer = false
                                 dirty = true
                             } else if act == "toggle_star_sel" {
                                 if store.selected is .Some(mid) {
                                     store.star_override.insert(mid, !is_starred(store, mid))
+                                    store.overrides_rev = store.overrides_rev + 1
                                     dirty = true
                                 }
-                            } else if act == "archive_sel" {
-                                if store.selected is .Some(mid) {
-                                    store.folder_override.insert(mid, 3)
-                                    store.selected = .None
-                                    dirty = true
-                                }
+                            } else if act == "toggle_move_popover" {
+                                store.move_popover_open = !store.move_popover_open
+                                kept_popover = true
+                                dirty = true
                             } else if act == "trash_sel" {
                                 if store.selected is .Some(mid) {
                                     store.folder_override.insert(mid, 4)
+                                    store.overrides_rev = store.overrides_rev + 1
                                     store.selected = .None
+                                    store.move_popover_open = false
                                     dirty = true
                                 }
-                            } else if act == "add_folder" {
-                                let n = store.custom_folders.len() + 1
-                                store.custom_folders.push("Label $n")
+                            } else if act == "back_to_list" {
+                                store.selected = .None
+                                store.move_popover_open = false
+                                dirty = true
+                            }
+                        }
+                        if store.move_popover_open && !kept_popover {
+                            store.move_popover_open = false
+                            dirty = true
+                        }
+                    }
+                    .ChangedText { id, text } => {
+                        if dyn.new_folder_input == .Some(id) {
+                            store.new_folder_name = text.clone()
+                        } else if view.handlers.lookup(id.index) is .Some(act) {
+                            if act == "set_query" {
+                                // Update ONLY the message list & count header in-place so search never loses focus!
+                                state.query = text.clone()
+                                sync_mail_caches(mut store, state.query, state.unread_only)
+                                state.showing_count = "${format_commas(store.cached_vis.len())} showing"
+                                if view.slots.lookup("showing_count_lbl") is .Some(cnt_id) {
+                                    rt.ui.set_text(cnt_id, state.showing_count)
+                                }
+                                if dyn.msg_scroll is .Some(sv_id) {
+                                    rt.ui.set_scroll_offset(sv_id, 0.0, 0.0)
+                                    render_message_window(mut rt.ui, sv_id, state, store, 0.0, mut dyn)
+                                }
+                            } else if act == "set_draft_to" {
+                                state.draft_to = text.clone()
+                            } else if act == "set_draft_subject" {
+                                state.draft_subject = text.clone()
+                            } else if act == "set_draft_body" {
+                                // Update character counter in-place without rebuilding the tree!
+                                state.draft_body = text.clone()
+                                let nc = count_utf8_chars(text)
+                                state.draft_chars = if nc == 1 { "1 character" } else { "$nc characters" }
+                                if view.slots.lookup("draft_chars_lbl") is .Some(lbl_id) {
+                                    rt.ui.set_text(lbl_id, state.draft_chars)
+                                }
+                            }
+                        }
+                    }
+                    .Submit { id, text } => {
+                        if dyn.new_folder_input == .Some(id) {
+                            if add_custom_folder(mut store, text) is .Some(_) {
+                                store.creating_folder = false
+                                store.new_folder_name = ""
+                                reset_list_scroll = true
                                 dirty = true
                             }
                         }
                     }
-                    .ChangedText { id, text } => {
-                        if view.handlers.lookup(id.index) is .Some(act) {
-                            if act == "set_query" { state.query = text.clone(); dirty = true }
-                            else if act == "set_draft_to" { state.draft_to = text.clone() }
-                            else if act == "set_draft_subject" { state.draft_subject = text.clone() }
-                            else if act == "set_draft_body" { state.draft_body = text.clone(); state.draft_chars = "${text.len()} characters" }
+                    .Scrolled { id, offset_y: _ } => {
+                        if !dirty && dyn.msg_scroll == .Some(id) {
+                            let cur_y = rt.ui.scroll_offset_y(id)
+                            let target_start = compute_virt_start(cur_y, store.cached_vis.len())
+                            if target_start != dyn.virt_start {
+                                render_message_window(mut rt.ui, id, state, store, cur_y, mut dyn)
+                            }
                         }
                     }
                     _ => {}
@@ -410,27 +995,70 @@ priv fn run_postbox() -> u8 needs {
         if !rt.running { break }
 
         let (dt, rt_anim) = rt.tick_frame()
+
+        // Keep virtualized message slice synced smoothly while scroll springs animate.
+        if !dirty {
+            if dyn.msg_scroll is .Some(sv_id) {
+                let cur_y = rt.ui.scroll_offset_y(sv_id)
+                let want_start = compute_virt_start(cur_y, store.cached_vis.len())
+                if want_start != dyn.virt_start {
+                    render_message_window(mut rt.ui, sv_id, state, store, cur_y, mut dyn)
+                }
+            }
+        }
+
+        // 6-second incoming mail arrival (preserves focus, active drafts/search, and scroll via capture/restore).
         store.arrival_acc = store.arrival_acc + dt
         if store.arrival_acc >= 6.0 {
             store.arrival_acc = 0.0
             store.total = store.total + 1
+            store.overrides_rev = store.overrides_rev + 1
             dirty = true
         }
-        let next_rail = rt.metrics.logical_width >= 900.0
-        if next_rail != state.show_rail {
-            state.show_rail = next_rail
+
+        let next_panes = panes_for_width(rt.metrics.logical_width)
+        if next_panes != state.panes {
             dirty = true
         }
         active = rt_anim
 
         if dirty {
             dirty = false
-            let (nv, na) = collect_visible_ids(store, state.query, state.unread_only, 28)
-            state.showing_count = "$na showing"
-            sync_reader_state(mut state, store)
+            let snap = rt.ui.capture_state(view.root)
+            let saved_list_y = if reset_list_scroll {
+                0.0
+            } else {
+                match snap.scrolls.lookup("message_list_scroll") {
+                    .Some((_, _, oy, _)) => oy,
+                    .None => 0.0,
+                }
+            }
+            sync_mail_caches(mut store, state.query, state.unread_only)
+            sync_view_state(mut state, store, next_panes)
+
             rt.ui.remove_element(view.root)
             view = build_view_with_state(mut rt.ui, state)
-            dyn = populate_mail(mut rt.ui, view, state, store, nv)
+            dyn = populate_mail(mut rt.ui, view, state, store, saved_list_y)
+            rt.ui.restore_state(view.root, snap)
+
+            if reset_list_scroll {
+                reset_list_scroll = false
+                if dyn.msg_scroll is .Some(sv_id) {
+                    rt.ui.set_scroll_offset(sv_id, 0.0, 0.0)
+                }
+            }
+            if reset_prose_scroll {
+                reset_prose_scroll = false
+                if view.slots.lookup("reader_prose") is .Some(prose_id) {
+                    rt.ui.set_scroll_offset(prose_id, 0.0, 0.0)
+                }
+            }
+            if focus_new_folder {
+                focus_new_folder = false
+                if dyn.new_folder_input is .Some(nf_id) {
+                    rt.ui.set_focused(.Some(nf_id))
+                }
+            }
         }
 
         let scene = mosaic_render.Scene.new(state.bg_base)

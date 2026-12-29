@@ -189,6 +189,30 @@ void mosaic_window_set_cursor(uint64_t handle, uint32_t cursor_kind) {
     }
 }
 
+void mosaic_window_minimize(uint64_t handle) {
+    if (handle == 0) {
+        return;
+    }
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    if (slot->window) {
+        SDL_MinimizeWindow(slot->window);
+    }
+}
+
+void mosaic_window_toggle_maximize(uint64_t handle) {
+    if (handle == 0) {
+        return;
+    }
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    if (slot->window) {
+        if (SDL_GetWindowFlags(slot->window) & SDL_WINDOW_MAXIMIZED) {
+            SDL_RestoreWindow(slot->window);
+        } else {
+            SDL_MaximizeWindow(slot->window);
+        }
+    }
+}
+
 void mosaic_clipboard_set(const char *utf8) {
     SDL_SetClipboardText(utf8 ? utf8 : "");
 }
