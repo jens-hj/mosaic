@@ -37,5 +37,6 @@ fn fs_main(input: Out) -> @location(0) vec4<f32> {
         color = sample_paint(index, input.world, input.pos.xy + u.region.xy * u.scale);
     }
     let coverage = select(color.a, dot(color.rgb, vec3(0.2126, 0.7152, 0.0722)), input.params.y > 0.5);
-    return vec4(clamp(coverage * input.params.z, 0.0, 1.0));
+    let value = clamp(coverage * input.params.z, 0.0, 1.0);
+    return vec4(select(value, 1.0 - value, input.params.w > 0.5));
 }

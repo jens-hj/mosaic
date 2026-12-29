@@ -22,6 +22,9 @@ const PAINT_RADIAL: u32 = 2
 const PAINT_ANGULAR: u32 = 3
 const PAINT_DIAMOND: u32 = 4
 const PAINT_MESH: u32 = 5
+const PAINT_BEGIN: u32 = 7
+const PAINT_END: u32 = 8
+const MAX_PAINT_DEPTH: u32 = 16
 
 /// `DrawBatchGpu.pad` bits on backdrop batches (kind `1`), matching `mosaic_wgpu.c`.
 /// Sample the shared snapshot taken before the current run of `.Behind` siblings.
@@ -45,6 +48,28 @@ priv fn fnv1a_str(s: str) -> u64 {
 pub struct PathPointGpu {
     pub x: f32 = 0.0
     pub y: f32 = 0.0
+    /// Absolute exclusive end and stroke closure, read at each contour's first point.
+    pub contour_end: u32 = 0
+    pub closed: u32 = 0
+}
+
+/// Ancestor of an inline clip, stored once for all draws under the same push.
+@repr(C)
+@derive(Copy, Eq)
+pub struct ClipGpu {
+    pub bounds: [f32; 4]
+    pub radii: [f32; 4]
+    pub exps: [f32; 4]
+    /// (cos, sin, inverted, next index or -1). Inline clips add 1 to z for has_clip.
+    pub rot: [f32; 4]
+}
+
+priv struct ClipState {
+    current: Option<mosaic_render.ClipShape> = .None
+    head: i32 = -1
+    /// Intersection of the non-inverted bounds, or unbounded.
+    bounds: Option<mosaic_core.Rect> = .None
+    empty: bool = false
 }
 
 /// One SDF shape instance matching `shape.wgsl`'s 13 `vec4<f32>` vertex attributes.
@@ -120,7 +145,7 @@ pub struct MaskOpGpu {
     pub uv: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
     /// Image mask clip box `(x, y, w, h)`.
     pub mask_bounds: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
-    /// Paint: `(paint_index, is_luminance, opacity, 0)`. Image: `(is_luminance, opacity, 0, 0)`.
+    /// Paint: `(paint_index, is_luminance, opacity, inverted)`. Image: `(is_luminance, opacity, inverted, 0)`.
     pub params: [f32; 4] = [0.0, 0.0, 1.0, 0.0]
     /// Premultiplied solid color when `paint_index == 0`.
     pub color: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
@@ -128,8 +153,8 @@ pub struct MaskOpGpu {
     pub image_key: u64 = 0
     /// `MaskComposite.code`: `0` = Add, `1` = Subtract, `2` = Intersect, `3` = Exclude.
     pub composite: u32 = 0
-    /// Bit 0 = inverted.
-    pub flags: u32 = 0
+    /// Tail padding to match the C stride. Inversion travels in params.
+    pub pad: u32 = 0
 }
 
 /// Offscreen layer composite parameters matching `layer.wgsl`, `analytic_layer.wgsl`, and `masked_layer.wgsl`.
@@ -238,6 +263,12 @@ pub struct DynamicBackdropReq {
     pub wgsl: str
 }
 
+@derive(Copy, Eq)
+pub enum FlattenDiagnostic {
+    PaintDepthExceeded
+    ClipIndexOverflow
+}
+
 /// Reusable flattened GPU scene buffers.
 pub struct FlattenedScene {
     pub shapes: Vec<ShapeInstanceGpu>
@@ -255,7 +286,9 @@ pub struct FlattenedScene {
     pub backdrops: Vec<BackdropParamsGpu>
     pub dynamic_backdrops: Vec<DynamicBackdropReq>
     pub batches: Vec<DrawBatchGpu>
-    priv clip_stack: Vec<Option<mosaic_render.ClipShape>>
+    pub diagnostics: Vec<FlattenDiagnostic>
+    pub clips: Vec<ClipGpu>
+    priv clip_stack: Vec<ClipState>
     priv groups: Vec<OpenGroup>
     /// Outlines of the `.Behind` siblings sharing the current snapshot; empty when no run is open.
     priv behind_rects: Vec<mosaic_core.Rect>
@@ -282,6 +315,8 @@ pub fn FlattenedScene.new() -> FlattenedScene {
         backdrops: [],
         dynamic_backdrops: [],
         batches: [],
+        diagnostics: [],
+        clips: [],
         clip_stack: [],
         groups: [],
         behind_rects: [],
@@ -310,25 +345,26 @@ priv struct EncodedPaint {
     paint_index: u32
 }
 
-priv fn FlattenedScene.push_single_paint_layer(
+priv fn FlattenedScene.push_paint_layers(
     mut f: FlattenedScene,
     paint: mosaic_render.Paint,
     blend_flag: u32,
-    run_len: u32,
+    opacity: f32,
+    rect: mosaic_core.Rect,
+    depth: u32,
 ) {
     match paint {
         .Solid(c) => {
             f.paint_layers.push(PaintLayerGpu {
                 kind: PAINT_SOLID | blend_flag,
-                layer_count: run_len,
-                geom: [c.r, c.g, c.b, c.a],
+                geom: [c.r, c.g, c.b, c.a * opacity],
             })
         }
         .LinearGradient { from, to, stops, space, extend } => {
             let data_start = f.paint_stops.len().to_u32()
             for s in stops {
                 f.paint_stops.push(PaintStopGpu {
-                    color: [s.color.r, s.color.g, s.color.b, s.color.a],
+                    color: [s.color.r, s.color.g, s.color.b, s.color.a * opacity],
                     offset: s.offset,
                 })
             }
@@ -336,7 +372,6 @@ priv fn FlattenedScene.push_single_paint_layer(
                 kind: PAINT_LINEAR | blend_flag,
                 space: space.code(),
                 extend: extend.code(),
-                layer_count: run_len,
                 geom: [from.x, from.y, to.x, to.y],
                 data_start,
                 data_count: stops.len().to_u32(),
@@ -346,7 +381,7 @@ priv fn FlattenedScene.push_single_paint_layer(
             let data_start = f.paint_stops.len().to_u32()
             for s in stops {
                 f.paint_stops.push(PaintStopGpu {
-                    color: [s.color.r, s.color.g, s.color.b, s.color.a],
+                    color: [s.color.r, s.color.g, s.color.b, s.color.a * opacity],
                     offset: s.offset,
                 })
             }
@@ -354,7 +389,6 @@ priv fn FlattenedScene.push_single_paint_layer(
                 kind: PAINT_RADIAL | blend_flag,
                 space: space.code(),
                 extend: extend.code(),
-                layer_count: run_len,
                 geom: [center.x, center.y, radius.x, radius.y],
                 data_start,
                 data_count: stops.len().to_u32(),
@@ -364,7 +398,7 @@ priv fn FlattenedScene.push_single_paint_layer(
             let data_start = f.paint_stops.len().to_u32()
             for s in stops {
                 f.paint_stops.push(PaintStopGpu {
-                    color: [s.color.r, s.color.g, s.color.b, s.color.a],
+                    color: [s.color.r, s.color.g, s.color.b, s.color.a * opacity],
                     offset: s.offset,
                 })
             }
@@ -372,7 +406,6 @@ priv fn FlattenedScene.push_single_paint_layer(
                 kind: PAINT_ANGULAR | blend_flag,
                 space: space.code(),
                 extend: 0,
-                layer_count: run_len,
                 geom: [center.x, center.y, from_angle, 0.0],
                 data_start,
                 data_count: stops.len().to_u32(),
@@ -382,7 +415,7 @@ priv fn FlattenedScene.push_single_paint_layer(
             let data_start = f.paint_stops.len().to_u32()
             for s in stops {
                 f.paint_stops.push(PaintStopGpu {
-                    color: [s.color.r, s.color.g, s.color.b, s.color.a],
+                    color: [s.color.r, s.color.g, s.color.b, s.color.a * opacity],
                     offset: s.offset,
                 })
             }
@@ -390,7 +423,6 @@ priv fn FlattenedScene.push_single_paint_layer(
                 kind: PAINT_DIAMOND | blend_flag,
                 space: space.code(),
                 extend: extend.code(),
-                layer_count: run_len,
                 geom: [center.x, center.y, half_size.x, half_size.y],
                 data_start,
                 data_count: stops.len().to_u32(),
@@ -400,7 +432,7 @@ priv fn FlattenedScene.push_single_paint_layer(
             let data_start = f.paint_stops.len().to_u32()
             for c in colors {
                 f.paint_stops.push(PaintStopGpu {
-                    color: [c.r, c.g, c.b, c.a],
+                    color: [c.r, c.g, c.b, c.a * opacity],
                     offset: 0.0,
                 })
             }
@@ -408,54 +440,38 @@ priv fn FlattenedScene.push_single_paint_layer(
                 kind: PAINT_MESH | blend_flag,
                 space: space.code(),
                 extend: 0,
-                layer_count: run_len,
                 geom: [origin.x, origin.y, size.width, size.height],
                 aux: [cols.to_f32(), rows.to_f32(), 0.0, 0.0],
                 data_start,
                 data_count: colors.len().to_u32(),
             })
         }
-        .LinearGradientAngle { angle_deg, stops, space, extend } => {
-            let resolved = mosaic_render.Paint.LinearGradientAngle {
-                angle_deg,
-                stops: stops.clone(),
-                space,
-                extend,
-            }.resolve_in_rect(mosaic_core.Rect.new(0.0, 0.0, 100.0, 100.0), false)
-            f.push_single_paint_layer(resolved, blend_flag, run_len)
+        .LinearGradientAngle { .. } => {
+            f.push_paint_layers(paint.resolve_in_rect(rect, false), blend_flag, opacity, rect, depth)
         }
-        .Stack { layers: _ } => {
-            f.paint_layers.push(PaintLayerGpu {
-                kind: PAINT_SOLID | blend_flag,
-                layer_count: run_len,
-                geom: [0.0, 0.0, 0.0, 0.0],
-            })
-        }
-    }
-}
-
-priv fn FlattenedScene.encode_paint(mut f: FlattenedScene, paint: mosaic_render.Paint) -> EncodedPaint {
-    match paint {
-        .Solid(c) => EncodedPaint {
-            color: c.premultiplied(),
-            paint_index: 0,
-        },
         .Stack { layers } => {
-            if layers.is_empty() {
-                return EncodedPaint { color: [0.0, 0.0, 0.0, 0.0], paint_index: 0 }
+            if layers.is_empty() { return }
+            if depth >= MAX_PAINT_DEPTH {
+                if !f.diagnostics.contains(.PaintDepthExceeded) {
+                    f.diagnostics.push(.PaintDepthExceeded)
+                }
+                return
             }
-            let start_idx = f.paint_layers.len().to_u32()
-            let count = layers.len().to_u32()
-            for i in 0..layers.len() {
-                let run_len = if i == 0 { count } else { 1 }
-                f.push_single_paint_layer(layers[i].paint.clone(), layers[i].blend.flag(), run_len)
+            // Source-over stacks splice into the parent. A non-normal outer blend
+            // needs the child's composited colour. Isolate that group in the paint
+            // shader so glyphs, masks and shapes still apply coverage only once.
+            let isolated = blend_flag != 0 && (layers.len() != 1 || layers[0].blend.flag() != 0)
+            if isolated {
+                f.paint_layers.push(PaintLayerGpu { kind: PAINT_BEGIN })
             }
-            EncodedPaint { color: [1.0, 1.0, 1.0, 1.0], paint_index: start_idx }
-        }
-        _ => {
-            let idx = f.paint_layers.len().to_u32()
-            f.push_single_paint_layer(paint, 0, 1)
-            EncodedPaint { color: [1.0, 1.0, 1.0, 1.0], paint_index: idx }
+            for layer in layers {
+                let blend = if isolated || blend_flag == 0 { layer.blend.flag() } else { blend_flag }
+                let alpha = opacity * std.f32.clamp(layer.opacity, 0.0, 1.0)
+                f.push_paint_layers(layer.paint, blend, alpha, rect, depth + 1)
+            }
+            if isolated {
+                f.paint_layers.push(PaintLayerGpu { kind: PAINT_END | blend_flag })
+            }
         }
     }
 }
@@ -465,7 +481,17 @@ priv fn FlattenedScene.encode_paint_in_rect(
     paint: mosaic_render.Paint,
     rect: mosaic_core.Rect,
 ) -> EncodedPaint {
-    f.encode_paint(paint.resolve_in_rect(rect, false))
+    if paint is .Solid(c) {
+        return EncodedPaint { color: c.premultiplied(), paint_index: 0 }
+    }
+    let start = f.paint_layers.len()
+    f.push_paint_layers(paint, 0, 1.0, rect, 0)
+    let count = f.paint_layers.len() - start
+    if count == 0 {
+        return EncodedPaint { color: [0.0, 0.0, 0.0, 0.0], paint_index: 0 }
+    }
+    f.paint_layers[start].layer_count = count.to_u32()
+    EncodedPaint { color: [1.0, 1.0, 1.0, 1.0], paint_index: start.to_u32() }
 }
 
 /// `variant`: `0` = general `fs_main`, `1` = `fs_solid_box`, `2` = `fs_box`.
@@ -484,18 +510,73 @@ priv fn FlattenedScene.push_shape_instance(mut f: FlattenedScene, move inst: Sha
     f.push_shape_instance_with_variant(move inst, 0)
 }
 
-priv fn FlattenedScene.is_clipped_out(f: FlattenedScene) -> bool {
-    let n = f.clip_stack.len()
-    n > 0 && f.clip_stack[n - 1] is .None
+priv fn pack_clip(clip: mosaic_render.ClipShape, head: i32) -> ClipGpu {
+    let center = clip.rect.center()
+    let half = clip.rect.half_size()
+    let (sn, cs) = std.f32.sin_cos(clip.rotation)
+    ClipGpu {
+        bounds: [center.x, center.y, half.x, half.y],
+        radii: [clip.radii.tl, clip.radii.tr, clip.radii.br, clip.radii.bl],
+        exps: [clip.exps.tl, clip.exps.tr, clip.exps.br, clip.exps.bl],
+        rot: [cs, sn, if clip.inverted { 1.0 } else { 0.0 }, head.to_f32()],
+    }
 }
 
-priv fn FlattenedScene.active_clip(f: FlattenedScene) -> Option<mosaic_render.ClipShape> {
+priv fn FlattenedScene.push_clip(mut f: FlattenedScene, inner: mosaic_render.ClipShape) {
     let n = f.clip_stack.len()
-    if n == 0 {
-        .None
-    } else {
-        f.clip_stack[n - 1]
+    let state = if n == 0 { ClipState {} } else { f.clip_stack[n - 1].clone() }
+    if state.empty || inner.rect.is_empty() {
+        state.empty = state.empty || !inner.inverted
+        f.clip_stack.push(move state)
+        return
     }
+    if !inner.inverted {
+        let bounds = inner.paint_bounds()
+        state.bounds = match state.bounds {
+            .None => .Some(bounds),
+            .Some(outer) => bounds.intersect(outer),
+        }
+        if state.bounds is .None {
+            state.empty = true
+            f.clip_stack.push(move state)
+            return
+        }
+    }
+    if state.current is .Some(outer) {
+        match inner.combine(outer) {
+            .Empty => state.empty = true,
+            .One(merged) => state.current = .Some(merged),
+            .Both => {
+                // A shape stores 4 * (head + 1) + kind. Reject an unrepresentable
+                // frame before that integer could round to the wrong node in f32.
+                if f.clips.len() >= 4194303 {
+                    state.empty = true
+                    f.diagnostics.push(.ClipIndexOverflow)
+                } else {
+                    f.clips.push(pack_clip(outer, state.head))
+                    state.head = (f.clips.len() - 1).to_i32()
+                    state.current = .Some(inner)
+                }
+            }
+        }
+    } else {
+        state.current = .Some(inner)
+    }
+    f.clip_stack.push(move state)
+}
+
+priv fn FlattenedScene.is_clipped_out(f: FlattenedScene) -> bool {
+    let n = f.clip_stack.len()
+    n > 0 && f.clip_stack[n - 1].empty
+}
+
+priv fn FlattenedScene.inline_clip(f: FlattenedScene) -> Option<ClipGpu> {
+    let n = f.clip_stack.len()
+    if n == 0 { return .None }
+    let .Some(clip) = f.clip_stack[n - 1].current else { return .None }
+    let packed = pack_clip(clip, f.clip_stack[n - 1].head)
+    packed.rot[2] += 1.0
+    .Some(packed)
 }
 
 priv fn rects_disjoint(a: mosaic_core.Rect, b: mosaic_core.Rect) -> bool {
@@ -514,10 +595,11 @@ priv fn FlattenedScene.is_culled(
             return true
         }
     }
-    match f.active_clip() {
-        .Some(clip) => !clip.inverted && rects_disjoint(bounds, clip.paint_bounds()),
-        .None => false,
+    let n = f.clip_stack.len()
+    if n > 0 && f.clip_stack[n - 1].bounds is .Some(kept) {
+        return rects_disjoint(bounds, kept)
     }
+    false
 }
 
 priv fn FlattenedScene.target_depth(f: FlattenedScene) -> u32 {
@@ -570,17 +652,14 @@ priv fn FlattenedScene.backdrop_source_bits(mut f: FlattenedScene, bd: mosaic_re
     0
 }
 
-priv fn FlattenedScene.has_inverted_clip(f: FlattenedScene) -> bool {
-    match f.active_clip() {
-        .Some(clip) => clip.inverted,
-        .None => false,
-    }
-}
-
-priv fn FlattenedScene.has_rounded_clip(f: FlattenedScene) -> bool {
-    let .Some(clip) = f.active_clip() else { return false }
+/// Both box fast paths evaluate at most one ordinary clip.
+priv fn FlattenedScene.can_use_box_clip(f: FlattenedScene, sharp: bool) -> bool {
+    let n = f.clip_stack.len()
+    if n == 0 { return true }
+    if f.clip_stack[n - 1].head >= 0 { return false }
+    let .Some(clip) = f.clip_stack[n - 1].current else { return true }
     let r = clip.radii
-    r.tl > 0.0 || r.tr > 0.0 || r.br > 0.0 || r.bl > 0.0
+    !clip.inverted && (!sharp || (r.tl <= 0.0 && r.tr <= 0.0 && r.br <= 0.0 && r.bl <= 0.0))
 }
 
 priv fn FlattenedScene.push_glyph_draw(mut f: FlattenedScene, move g: GlyphDrawGpu) {
@@ -601,45 +680,14 @@ priv fn FlattenedScene.push_image_draw(mut f: FlattenedScene, move img: ImageDra
 }
 
 priv fn FlattenedScene.stamp_clip(f: FlattenedScene, mut inst: ShapeInstanceGpu, geom_kind: f32) {
-    let .Some(clip) = f.active_clip() else {
-        inst.clip_rot = [1.0, 0.0, 0.0, geom_kind]
-        return
+    inst.clip_rot[3] = geom_kind
+    if f.inline_clip() is .Some(clip) {
+        inst.clip_bounds = clip.bounds
+        inst.clip_radii = clip.radii
+        inst.clip_exps = clip.exps
+        inst.clip_rot = clip.rot
+        inst.clip_rot[3] = geom_kind + 4.0 * (clip.rot[3] + 1.0)
     }
-    let cc = clip.rect.center()
-    let ch = clip.rect.half_size()
-    let (s, c) = std.f32.sin_cos(clip.rotation)
-    inst.clip_bounds = [cc.x, cc.y, ch.x, ch.y]
-    inst.clip_radii = [clip.radii.tl, clip.radii.tr, clip.radii.br, clip.radii.bl]
-    inst.clip_exps = [clip.exps.tl, clip.exps.tr, clip.exps.br, clip.exps.bl]
-    inst.clip_rot = [c, s, if clip.inverted { 2.0 } else { 1.0 }, geom_kind]
-}
-
-priv fn FlattenedScene.stamp_glyph_clip(f: FlattenedScene, mut g: GlyphDrawGpu) {
-    let .Some(clip) = f.active_clip() else {
-        g.clip_rot = [1.0, 0.0, 0.0, 0.0]
-        return
-    }
-    let cc = clip.rect.center()
-    let ch = clip.rect.half_size()
-    let (s, c) = std.f32.sin_cos(clip.rotation)
-    g.clip_bounds = [cc.x, cc.y, ch.x, ch.y]
-    g.clip_radii = [clip.radii.tl, clip.radii.tr, clip.radii.br, clip.radii.bl]
-    g.clip_exps = [clip.exps.tl, clip.exps.tr, clip.exps.br, clip.exps.bl]
-    g.clip_rot = [c, s, if clip.inverted { 2.0 } else { 1.0 }, 0.0]
-}
-
-priv fn FlattenedScene.stamp_image_clip(f: FlattenedScene, mut img: ImageDrawGpu) {
-    let .Some(clip) = f.active_clip() else {
-        img.clip_rot = [1.0, 0.0, 0.0, 0.0]
-        return
-    }
-    let cc = clip.rect.center()
-    let ch = clip.rect.half_size()
-    let (s, c) = std.f32.sin_cos(clip.rotation)
-    img.clip_bounds = [cc.x, cc.y, ch.x, ch.y]
-    img.clip_radii = [clip.radii.tl, clip.radii.tr, clip.radii.br, clip.radii.bl]
-    img.clip_exps = [clip.exps.tl, clip.exps.tr, clip.exps.br, clip.exps.bl]
-    img.clip_rot = [c, s, if clip.inverted { 2.0 } else { 1.0 }, 0.0]
 }
 
 priv fn pack_light_slots(light: mosaic_render.Light) -> [[f32; 4]; 4] {
@@ -739,6 +787,8 @@ priv fn FlattenedScene.flatten_with_scale(
     f.backdrops.clear()
     f.dynamic_backdrops.clear()
     f.batches.clear()
+    f.diagnostics.clear()
+    f.clips.clear()
     f.clip_stack.clear()
     f.groups.clear()
     f.end_behind_run()
@@ -762,25 +812,9 @@ priv fn FlattenedScene.flatten_with_scale(
 
     for cmd in scene.commands {
         match cmd {
-            .PushClip(clip) => {
-                let n = f.clip_stack.len()
-                if n == 0 {
-                    if clip.rect.is_empty() && !clip.inverted {
-                        f.clip_stack.push(.None)
-                    } else {
-                        f.clip_stack.push(.Some(clip))
-                    }
-                } else {
-                    match f.clip_stack[n - 1] {
-                        .None => f.clip_stack.push(.None),
-                        .Some(outer) => f.clip_stack.push(clip.intersect(outer)),
-                    }
-                }
-            }
+            .PushClip(clip) => f.push_clip(clip),
             .PopClip => {
-                if !f.clip_stack.is_empty() {
-                    let _ = f.clip_stack.pop() ?? .None
-                }
+                let _ = f.clip_stack.pop() ?? ClipState {}
             }
             .PushLayer(layer) => {
                 let lidx = f.layers.len().to_u32()
@@ -815,7 +849,7 @@ priv fn FlattenedScene.flatten_with_scale(
                         let comp_code = m.composite.code()
                         let lum: f32 = if m.mode is .Luminance { 1.0 } else { 0.0 }
                         let opac = std.f32.clamp(m.opacity, 0.0, 1.0)
-                        let flags: u32 = if m.inverted { 1 } else { 0 }
+                        let inverted: f32 = if m.inverted { 1.0 } else { 0.0 }
                         if m.image_key != 0 {
                             let c = m.bounds.center()
                             let h = m.bounds.half_size()
@@ -823,11 +857,10 @@ priv fn FlattenedScene.flatten_with_scale(
                                 bounds: [c.x, c.y, h.x, h.y],
                                 uv: [m.image_uv.x, m.image_uv.y, m.image_uv.max_x(), m.image_uv.max_y()],
                                 mask_bounds: [m.bounds.x, m.bounds.y, m.bounds.width, m.bounds.height],
-                                params: [lum, opac, 0.0, 0.0],
+                                params: [lum, opac, inverted, 0.0],
                                 color: [1.0, 1.0, 1.0, 1.0],
                                 image_key: m.image_key,
                                 composite: comp_code,
-                                flags,
                             })
                         } else {
                             let ep = f.encode_paint_in_rect(m.paint, m.bounds)
@@ -835,11 +868,10 @@ priv fn FlattenedScene.flatten_with_scale(
                                 bounds: [m.bounds.x, m.bounds.y, m.bounds.width, m.bounds.height],
                                 uv: [0.0, 0.0, 1.0, 1.0],
                                 mask_bounds: [m.bounds.x, m.bounds.y, m.bounds.width, m.bounds.height],
-                                params: [ep.paint_index.to_f32(), lum, opac, 0.0],
+                                params: [ep.paint_index.to_f32(), lum, opac, inverted],
                                 color: ep.color,
                                 image_key: 0,
                                 composite: comp_code,
-                                flags,
                             })
                         }
                     }
@@ -913,7 +945,7 @@ priv fn FlattenedScene.flatten_text(
         f.note_culled()
         return
     }
-    let ep = f.encode_paint(run.paint)
+    let ep = f.encode_paint_in_rect(run.paint, bounds)
     let (sin_r, cos_r) = std.f32.sin_cos(run.rotation)
     // Snap unrotated run origin ONCE per run to whole physical pixels so every glyph
     // preserves its exact 0.25px subpixel kerning without per-glyph `.5` rounding flips.
@@ -933,7 +965,12 @@ priv fn FlattenedScene.flatten_text(
             paint: [ep.paint_index.to_f32(), 0.0, 0.0, 0.0],
             quad_rot: [cos_r, sin_r, 0.0, 0.0],
         }
-        f.stamp_glyph_clip(mut g)
+        if f.inline_clip() is .Some(clip) {
+            g.clip_bounds = clip.bounds
+            g.clip_radii = clip.radii
+            g.clip_exps = clip.exps
+            g.clip_rot = clip.rot
+        }
         f.push_glyph_draw(move g)
     }
 }
@@ -959,7 +996,12 @@ priv fn FlattenedScene.flatten_image(
         uv: [img.uv.x, img.uv.y, img.uv.max_x(), img.uv.max_y()],
         quad_rot: [cos_r, sin_r, 0.0, 0.0],
     }
-    f.stamp_image_clip(mut g)
+    if f.inline_clip() is .Some(clip) {
+        g.clip_bounds = clip.bounds
+        g.clip_radii = clip.radii
+        g.clip_exps = clip.exps
+        g.clip_rot = clip.rot
+    }
     f.push_image_draw(move g)
 }
 
@@ -993,17 +1035,28 @@ priv fn FlattenedScene.flatten_shape(
             exps = [cap.code(), 0.0, 0.0, 0.0]
             is_box = false
         }
-        .Path { points, closed, cap, join, miter_limit } => {
+        .Path { points, closed, contours, fill_rule, contour_closed, cap, join, miter_limit } => {
             geom_kind = GEOM_PATH
-            let pt_offset = f.path_points.len().to_u32()
-            for pt in points {
-                f.path_points.push(PathPointGpu { x: pt.x, y: pt.y })
+            let pt_offset = f.path_points.len()
+            let first: u64 = 0
+            for index in 0..=contours.len() {
+                let end = mosaic_render.path_contour_end(contours, index, first, points.len())
+                if end - first >= 2 {
+                    let contour_end = (f.path_points.len() + (end - first)).to_u32()
+                    let close = contour_closed.get_cloned(index) ?? closed
+                    for i in first..end {
+                        f.path_points.push(PathPointGpu {
+                            x: points[i].x, y: points[i].y, contour_end, closed: if close { 1 } else { 0 },
+                        })
+                    }
+                }
+                first = end
             }
             radii = [
                 pt_offset.to_f32(),
-                points.len().to_f32(),
+                (f.path_points.len() - pt_offset).to_f32(),
                 if closed { 1.0 } else { 0.0 },
-                0.0,
+                if fill_rule is .EvenOdd { 1.0 } else { 0.0 },
             ]
             exps = [cap.code(), join.code(), miter_limit, 0.0]
             is_box = false
@@ -1038,10 +1091,10 @@ priv fn FlattenedScene.flatten_shape(
     }
 
     // 2. Shadows.
-    let allow_box_fast = is_box && !f.has_inverted_clip()
+    let allow_box_fast = is_box && f.can_use_box_clip(false)
     let is_sharp_box = allow_box_fast
         && radii[0] <= 0.0 && radii[1] <= 0.0 && radii[2] <= 0.0 && radii[3] <= 0.0
-        && !f.has_rounded_clip()
+        && f.can_use_box_clip(true)
 
     for shadow in sh.shadows {
         let sp = shadow.spread
@@ -1272,14 +1325,11 @@ priv fn FlattenedScene.flatten_backdrop(
         uniform3: u3,
     }
 
-    if f.active_clip() is .Some(clip) {
-        let cc = clip.rect.center()
-        let ch = clip.rect.half_size()
-        let (cs, cco) = std.f32.sin_cos(clip.rotation)
-        p.clip_bounds = [cc.x, cc.y, ch.x, ch.y]
-        p.clip_radii = [clip.radii.tl, clip.radii.tr, clip.radii.br, clip.radii.bl]
-        p.clip_exps = [clip.exps.tl, clip.exps.tr, clip.exps.br, clip.exps.bl]
-        p.clip_rotation = [cco, cs, if clip.inverted { 2.0 } else { 1.0 }, 0.0]
+    if f.inline_clip() is .Some(clip) {
+        p.clip_bounds = clip.bounds
+        p.clip_radii = clip.radii
+        p.clip_exps = clip.exps
+        p.clip_rotation = clip.rot
     }
 
     let dispersion = 0.0

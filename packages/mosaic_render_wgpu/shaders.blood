@@ -29,17 +29,25 @@ pub fn shape_shader_source() -> str {
     combined
 }
 
+/// Use the shape shader's actual SDF and chain walker on every clipped pipeline.
+/// Glyphs and images bind paint at group 2. Backdrops use the same binding in their params group.
+priv fn with_clip_module(source: str) -> str {
+    let start = (try RAW_SHAPE_WGSL.find("// BEGIN CLIP MODULE")).ok() ?? 0
+    let end = (try RAW_SHAPE_WGSL.find("// END CLIP MODULE")).ok() ?? RAW_SHAPE_WGSL.len()
+    source.replace("// CLIP_MODULE", RAW_SHAPE_WGSL[start..end].replace("PAINT_GROUP", "2"))
+}
+
 /// Complete glyph atlas + Oklab paint stack WGSL module (atlas `@group(1)`, paint `@group(2)`).
 pub fn glyph_shader_source() -> str {
     let combined = paint_module_source("2")
     combined.push("\n")
-    combined.push(RAW_GLYPH_WGSL)
+    combined.push(with_clip_module(RAW_GLYPH_WGSL))
     combined
 }
 
 /// Textured sRGB RGBA8 image quad + inline SDF clip WGSL module.
 pub fn image_shader_source() -> str {
-    RAW_IMAGE_WGSL.clone()
+    with_clip_module(RAW_IMAGE_WGSL)
 }
 
 /// Separable variance-preserving Gaussian blur + `fs_downsample` WGSL module.
@@ -54,7 +62,7 @@ pub fn backdrop_shader_source() -> str {
     let cove_expr = "(1.0 - x * x * (3.0 - 2.0 * x) - (6.0 / 34.0) * pow(max(1.0 - x / (12.0 / 44.0), 0.0), 3.0))"
     let dome_expr = "(1.0 - (1.0 - x) * (1.0 - x) * (1.0 - x) * (1.0 - x))"
     let surf_expr = "select($dome_expr, $cove_expr, uniforms[1].x < 1.5)"
-    RAW_BACKDROP_WGSL
+    with_clip_module(RAW_BACKDROP_WGSL)
         .replace("LIGHT_GLOSS_EXP_MIN", "3.0")
         .replace("LIGHT_GLOSS_EXP_MAX", "10.0")
         .replace("LIGHT_SPOT_PENUMBRA", "0.25")

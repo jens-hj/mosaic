@@ -110,7 +110,7 @@ pub extern service WgpuSys {
     fn compile_backdrop(handle: u64, key_hash: u64, wgsl: std.ffi.CStr) -> u32 = "mosaic_wgpu_compile_backdrop"
     fn last_timings(handle: u64, mut out: FrameTimings) = "mosaic_wgpu_last_timings"
     fn now_us() -> u64 = "mosaic_wgpu_now_us"
-    fn note_flatten(handle: u64, start_us: u64, culled_count: u64) = "mosaic_wgpu_note_flatten"
+    fn note_flatten(handle: u64, start_us: u64, culled_count: u64, paint_truncated: u32) = "mosaic_wgpu_note_flatten"
     fn last_flatten_us(handle: u64) -> u64 = "mosaic_wgpu_last_flatten_us"
 
     fn render_surface(
@@ -127,6 +127,8 @@ pub extern service WgpuSys {
         shape_count: u32,
         @ptr path_points: Option<[PathPointGpu]>,
         path_point_count: u32,
+        @ptr clips: Option<[ClipGpu]>,
+        clip_count: u32,
         @ptr glyphs: Option<[GlyphDrawGpu]>,
         glyph_count: u32,
         @ptr glyph_uploads: Option<[TextureUploadHeaderGpu]>,
@@ -170,6 +172,8 @@ pub extern service WgpuSys {
         shape_count: u32,
         @ptr path_points: Option<[PathPointGpu]>,
         path_point_count: u32,
+        @ptr clips: Option<[ClipGpu]>,
+        clip_count: u32,
         @ptr glyphs: Option<[GlyphDrawGpu]>,
         glyph_count: u32,
         @ptr glyph_uploads: Option<[TextureUploadHeaderGpu]>,
@@ -214,6 +218,8 @@ pub extern service WgpuSys {
         shape_count: u32,
         @ptr path_points: Option<[PathPointGpu]>,
         path_point_count: u32,
+        @ptr clips: Option<[ClipGpu]>,
+        clip_count: u32,
         @ptr glyphs: Option<[GlyphDrawGpu]>,
         glyph_count: u32,
         @ptr glyph_uploads: Option<[TextureUploadHeaderGpu]>,
@@ -463,7 +469,8 @@ priv fn WgpuRenderer.prepare_viewport(
 ) -> FrameNeeds needs { WgpuSys } {
     let start_us = WgpuSys.now_us()
     flatten_frame(mut r.scratch, scene, scale, viewport, false)
-    WgpuSys.note_flatten(r.raw, start_us, r.scratch.culled_count())
+    let truncated: u32 = if r.scratch.diagnostics.contains(.PaintDepthExceeded) { 1 } else { 0 }
+    WgpuSys.note_flatten(r.raw, start_us, r.scratch.culled_count(), truncated)
     r.prepared = .Some(PreparedFrame { logical, scale, load: scene.load })
     for up in scene.glyph_uploads {
         r.pending_glyphs.insert(up.key, up.clone())
@@ -586,7 +593,7 @@ priv fn WgpuRenderer.submit(
     mut r: WgpuRenderer, surface: bool, target_view_ptr: u64, source_texture_ptr: u64, phys_w: u32, phys_h: u32,
 ) -> bool needs { WgpuSys } {
     let .Some(frame) = r.prepared else { return false }
-    if !r.scratch.groups.is_empty() || !r.resolve_dynamic_backdrops() {
+    if !r.scratch.groups.is_empty() || r.scratch.diagnostics.contains(.ClipIndexOverflow) || !r.resolve_dynamic_backdrops() {
         return false
     }
     r.scratch.glyph_uploads.clear()
@@ -622,6 +629,8 @@ priv fn WgpuRenderer.submit(
             r.scratch.shapes.len().to_u32(),
             if r.scratch.path_points.is_empty() { .None } else { .Some(r.scratch.path_points.view_of()) },
             r.scratch.path_points.len().to_u32(),
+            if r.scratch.clips.is_empty() { .None } else { .Some(r.scratch.clips.view_of()) },
+            r.scratch.clips.len().to_u32(),
             if r.scratch.glyphs.is_empty() { .None } else { .Some(r.scratch.glyphs.view_of()) },
             r.scratch.glyphs.len().to_u32(),
             if r.scratch.glyph_uploads.is_empty() { .None } else { .Some(r.scratch.glyph_uploads.view_of()) },
@@ -666,6 +675,8 @@ priv fn WgpuRenderer.submit(
             r.scratch.shapes.len().to_u32(),
             if r.scratch.path_points.is_empty() { .None } else { .Some(r.scratch.path_points.view_of()) },
             r.scratch.path_points.len().to_u32(),
+            if r.scratch.clips.is_empty() { .None } else { .Some(r.scratch.clips.view_of()) },
+            r.scratch.clips.len().to_u32(),
             if r.scratch.glyphs.is_empty() { .None } else { .Some(r.scratch.glyphs.view_of()) },
             r.scratch.glyphs.len().to_u32(),
             if r.scratch.glyph_uploads.is_empty() { .None } else { .Some(r.scratch.glyph_uploads.view_of()) },

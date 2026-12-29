@@ -4,9 +4,8 @@ namespace mosaic_render_wgpu
 
 priv const RAW_GRADIENT_WGSL: str = r#"// Paint sampling, shared by the shape and glyph pipelines.
 //
-// WGSL has no `include`, so this file is prepended to `shape.wgsl` and
-// `glyph.wgsl` at module creation (see `paint_source` in lib.rs) rather than
-// duplicated into each the way the clip helpers are. The bind group differs
+// This file is prepended to shapes, glyphs and paint masks at module
+// creation by paint_module_source in shaders.blood. The bind group differs
 // between the two pipelines — the glyph pipeline already uses group 1 for its
 // atlas — so `@group(PAINT_GROUP)` is substituted with the right index there
 // too, alongside the Oklab matrices, which are built from `mosaic_core`'s
@@ -30,6 +29,8 @@ const PAINT_ANGULAR: u32 = 3u;
 const PAINT_DIAMOND: u32 = 4u;
 const PAINT_MESH: u32 = 5u;
 const PAINT_CROSSFADE: u32 = 6u;
+const PAINT_BEGIN: u32 = 7u;
+const PAINT_END: u32 = 8u;
 
 // Bit 8 of `kind`: composite the layer additively — summed rgb, coverage
 // untouched. The low byte stays one of PAINT_*, so every kind read masks.
@@ -367,47 +368,62 @@ fn paint_dither(c: vec4<f32>, screen: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(c.rgb + amp * n, c.a);
 }
 
-// The premultiplied color of the paint stack starting at `index`, sampled at
-// logical-pixel position `p`. `screen` is the fragment's device position, used
-// only for dithering.
-//
-// The caller multiplies the result by coverage — once, here at the end, never
-// per layer.
+// Fold premultiplied layers, including the result of an isolated stack.
+// Additive light contributes energy without coverage. Multiplicative light
+// scales existing energy by mix(white, straight_rgb, alpha).
+fn paint_blend(dst: vec4<f32>, src: vec4<f32>, flags: u32) -> vec4<f32> {
+    if ((flags & PAINT_FLAG_ADD) != 0u) {
+        return vec4<f32>(dst.rgb + src.rgb, dst.a);
+    }
+    if ((flags & PAINT_FLAG_MUL) != 0u) {
+        return vec4<f32>(dst.rgb * (vec3<f32>(1.0 - src.a) + src.rgb), dst.a);
+    }
+    return src + dst * (1.0 - src.a);
+}
+
+// Normal nested stacks arrive flattened. A non-normal outer blend surrounds
+// its children with BEGIN/END, saving the parent accumulator while its child
+// layers composite over transparent black. The encoder caps nesting at 16.
 fn sample_paint(index: u32, p: vec2<f32>, screen: vec2<f32>) -> vec4<f32> {
     let count = max(paint_layers[index].layer_count, 1u);
-    // Bottom layer, premultiplied. An additive bottom layer is emission over
-    // nothing: its energy arrives, but it contributes no coverage.
-    var out = paint_layer(index, p);
-    if ((paint_layers[index].kind & PAINT_FLAG_ADD) != 0u) {
-        out = vec4<f32>(out.rgb * out.a, 0.0);
-    } else if ((paint_layers[index].kind & PAINT_FLAG_MUL) != 0u) {
-        // Illumination with nothing under it: a light needs a surface to fall
-        // on, so it lights nothing rather than painting itself.
-        out = vec4<f32>(0.0);
-    } else {
-        out = vec4<f32>(out.rgb * out.a, out.a);
-    }
-
-    // Composite the rest over it: source-over, or — for additive layers —
-    // summed rgb with the accumulated alpha untouched. Light adds energy,
-    // never coverage; the sum may exceed alpha (legal premultiplied output
-    // for additive light — the sRGB store clamps).
-    for (var i = 1u; i < count; i = i + 1u) {
-        let s = paint_layer(index + i, p);
-        let src = vec4<f32>(s.rgb * s.a, s.a);
-        if ((paint_layers[index + i].kind & PAINT_FLAG_ADD) != 0u) {
-            out = vec4<f32>(out.rgb + src.rgb, out.a);
-        } else if ((paint_layers[index + i].kind & PAINT_FLAG_MUL) != 0u) {
-            // Illumination: the surface reflects the light, tinted by its own
-            // colour. `s.a` is the light's local strength, so the factor runs
-            // from white (unlit — the surface keeps its colour) to the light's
-            // own colour (fully lit). Premultiplication survives: scaling rgb
-            // by a factor leaves `acc.a` the right alpha for it.
-            out = vec4<f32>(out.rgb * mix(vec3<f32>(1.0), s.rgb, s.a), out.a);
+    var out = vec4<f32>(0.0);
+    // Four matrix columns per block. The v29 SPIR-V writer decorates a
+    // function-local array with ArrayStride, invalid for this storage class.
+    var p0: mat4x4<f32>;
+    var p1: mat4x4<f32>;
+    var p2: mat4x4<f32>;
+    var p3: mat4x4<f32>;
+    var depth = 0u;
+    for (var i = 0u; i < count; i++) {
+        let flags = paint_layers[index + i].kind;
+        let kind = flags & PAINT_KIND_MASK;
+        if (kind == PAINT_BEGIN) {
+            let column = depth & 3u;
+            switch (depth >> 2u) {
+                case 0u: { p0[column] = out; }
+                case 1u: { p1[column] = out; }
+                case 2u: { p2[column] = out; }
+                default: { p3[column] = out; }
+            }
+            depth++;
+            out = vec4<f32>(0.0);
+        } else if (kind == PAINT_END) {
+            depth--;
+            let column = depth & 3u;
+            var parent: vec4<f32>;
+            switch (depth >> 2u) {
+                case 0u: { parent = p0[column]; }
+                case 1u: { parent = p1[column]; }
+                case 2u: { parent = p2[column]; }
+                default: { parent = p3[column]; }
+            }
+            out = paint_blend(parent, out, flags);
         } else {
-            out = src + out * (1.0 - src.a);
+            let s = paint_layer(index + i, p);
+            out = paint_blend(out, vec4<f32>(s.rgb * s.a, s.a), flags);
         }
     }
+    // Dither only the result. The caller applies geometry coverage once.
     return paint_dither(out, screen);
 }
 "#
@@ -440,13 +456,17 @@ struct Uniforms {
 // Polyline vertices for `KIND_PATH` instances, in logical pixels relative to
 // the instance's center. Shares the paint bind group — see
 // `paint_bind_group_layout`.
-@group(PAINT_GROUP) @binding(2) var<storage, read> path_points: array<vec2<f32>>;
+struct PathPoint {
+    pos: vec2<f32>,
+    contour_end: u32,
+    closed: u32,
+};
+@group(PAINT_GROUP) @binding(2) var<storage, read> path_points: array<PathPoint>;
 
 const TAU: f32 = 6.28318530718;
 
-// Outline kinds, matching `instance.rs`. Carried in `clip_rot.w`, the lane the
-// clip fields leave as padding, so no geometry costs a vertex attribute or an
-// interstage variable — both scarce budgets on web and mobile.
+// The low two bits of the integer in clip_rot.w carry the outline kind.
+// The remaining bits encode the clip chain head + 1 (zero ends the chain).
 const KIND_BOX: f32 = 0.0;
 const KIND_ELLIPSE: f32 = 1.0;
 const KIND_PATH: f32 = 2.0;
@@ -466,7 +486,7 @@ struct Inst {
     // (center.xy, half_size.xy) in logical pixels.
     @location(0) bounds: vec4<f32>,
     // Box: per-corner radii (tl, tr, br, bl). Ellipse: (rx, ry, arc start, arc
-    // sweep). Path: (point offset, point count, closed, _).
+    // sweep). Path: (point offset, count, closed, even-odd).
     @location(1) radii: vec4<f32>,
     // Box: per-corner superellipse exponents. Arc and path: (cap, _, _, _).
     @location(2) exps: vec4<f32>,
@@ -482,7 +502,7 @@ struct Inst {
     @location(6) clip_bounds: vec4<f32>,
     @location(7) clip_radii: vec4<f32>,
     @location(8) clip_exps: vec4<f32>,
-    // (cos, sin, has_clip, outline kind).
+    // (cos, sin, has_clip + inverted, kind + 4 * (head + 1)).
     @location(9) clip_rot: vec4<f32>,
     @location(10) spill_a: vec4<f32>,
     @location(11) spill_b: vec4<f32>,
@@ -560,6 +580,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
     );
 }
 
+// BEGIN CLIP MODULE
 // Whether a corner exponent is the circular n = 2 — `CornerExponents::CIRCULAR`,
 // the default, and so the case worth not paying `pow` for. Both the p-norm and
 // its gradient branch on this; sharing the test keeps them from disagreeing
@@ -570,7 +591,7 @@ fn is_circular(n: f32) -> bool {
 
 // p-norm of a non-negative vector. n = 2 is Euclidean length (circular corner);
 // larger n flattens toward a squircle.
-fn pnorm(v: vec2<f32>, n: f32) -> f32 {
+fn shape_pnorm(v: vec2<f32>, n: f32) -> f32 {
     if (is_circular(n)) {
         return length(v);
     }
@@ -586,6 +607,8 @@ fn pnorm(v: vec2<f32>, n: f32) -> f32 {
 // Using the *analytic* gradient (rather than screen-space derivatives) keeps that
 // estimate exact and smooth — no finite-difference spikes at concave cusps (which
 // otherwise spawn phantom stroke bands) and no noise at the arc→edge junction.
+// Keep the corner choice, radius clamp and zero of this field in sync with
+// clip_field in mosaic_render/clip.blood (ClipShape.contains for hit-testing).
 fn sd_shape(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, exps: vec4<f32>) -> vec2<f32> {
     var r: f32;
     var n: f32;
@@ -623,7 +646,7 @@ fn sd_shape(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, exps: vec4<f32
             // singularity; for n >= 1 the floored term is ~0 anyway, so it
             // changes nothing.
             let e = select(0.0, 0.5, n < 1.0);
-            let p_norm = pnorm(m, n);
+            let p_norm = shape_pnorm(m, n);
             let inv = pow(max(p_norm, 1e-6), 1.0 - n);
             field = p_norm - r;
             grad = vec2<f32>(inv * pow(max(m.x, e), n - 1.0), inv * pow(max(m.y, e), n - 1.0));
@@ -645,6 +668,41 @@ fn sd_shape(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, exps: vec4<f32
 
     return vec2<f32>(field, length(grad));
 }
+
+fn signed_distance(shape: vec2<f32>) -> f32 {
+    // Field / |gradient| — a first-order distance estimate in logical pixels.
+    return shape.x / max(shape.y, 1e-6);
+}
+
+struct ClipGpu {
+    bounds: vec4<f32>,
+    radii: vec4<f32>,
+    exps: vec4<f32>,
+    rot: vec4<f32>,
+};
+@group(PAINT_GROUP) @binding(3) var<storage, read> clips: array<ClipGpu>;
+
+fn clip_sample(world: vec2<f32>, bounds: vec4<f32>, radii: vec4<f32>, exps: vec4<f32>,
+               rot: vec2<f32>, inverted: bool) -> f32 {
+    let rel = world - bounds.xy;
+    let local = vec2<f32>(dot(rot, rel), dot(vec2<f32>(-rot.y, rot.x), rel));
+    let d = signed_distance(sd_shape(local, bounds.zw, radii, exps));
+    return clamp(0.5 - select(d, -d, inverted) * u.scale, 0.0, 1.0);
+}
+
+fn clip_coverage(world: vec2<f32>, bounds: vec4<f32>, radii: vec4<f32>, exps: vec4<f32>,
+                 rot: vec4<f32>, head: i32) -> f32 {
+    // The inline z includes has_clip. Ancestors only store the inversion bit.
+    var coverage = clip_sample(world, bounds, radii, exps, rot.xy, rot.z > 1.5);
+    var index = head;
+    while (index >= 0 && coverage > 0.0) {
+        let node = clips[u32(index)];
+        coverage *= clip_sample(world, node.bounds, node.radii, node.exps, node.rot.xy, node.rot.z > 0.5);
+        index = i32(node.rot.w);
+    }
+    return coverage;
+}
+// END CLIP MODULE
 
 // Signed distance to the ellipse inscribed in the instance, paired with
 // |∇field| the way `sd_shape` is.
@@ -693,93 +751,90 @@ fn sd_ellipse(p: vec2<f32>, a: vec4<f32>) -> vec2<f32> {
     return vec2<f32>(min(distance(p, e0), distance(p, e1)), 1.0);
 }
 
-// Distance to a polyline read from `path_points`, signed by the crossing rule
-// when the outline is closed.
-//
-// `a` is (point offset, point count, closed, _), `b` is (cap, join, miter
-// limit, _). The loop is over segments, so its cost is the authored point
-// count — icons and diagrams sit in the tens, and the instance quad is the
-// geometry's own bounding box, so the fragments paying for it are only the
-// ones near the line.
-//
-// Taking the nearest segment is exactly a round join, so that one is free; a
-// closed outline also miters on the inside either way, where the crossing sign
-// carries the corner through. `JOIN_MITER` sharpens the outside, and does it
-// here rather than in the stroke's band — the shape of a corner is a fact
-// about the outline, not about how thickly it is drawn, so one join serves the
-// fill, every stroke, and the shadow at once.
-//
-// An authored `corner:` radius is *not* here. It moves the outline rather than
-// shaping a band along it, so it is built into the points before they ever
-// reach the GPU — see `Outline::Cornered`, which is also what lets an exponent
-// below 1 scoop the corner inward without the field having to stay a distance.
-fn sd_path(p: vec2<f32>, a: vec4<f32>, b: vec4<f32>) -> vec2<f32> {
-    let base = u32(a.x);
-    let n = u32(a.y);
-    if (n < 2u) {
-        return vec2<f32>(1e30, 1.0);
-    }
-    let closed = a.z > 0.5;
-    let segments = select(n - 1u, n, closed);
-
-    var d = 1e30;
-    var flip = 1.0;
-    for (var i = 0u; i < segments; i = i + 1u) {
-        let pa = path_points[base + i];
-        let pb = path_points[base + (i + 1u) % n];
-        let e = pb - pa;
-        let w = p - pa;
-        let t = clamp(dot(w, e) / max(dot(e, e), 1e-12), 0.0, 1.0);
-        d = min(d, length(w - e * t));
-        if (closed) {
-            // Crossing count as a running sign: an upward and a downward edge
-            // crossing the horizontal ray each flip it, so an odd number of
-            // crossings ends up negative — inside. Each test is named rather
-            // than packed into a `vec3<bool>`, whose comparison operators read
-            // as a template argument list to the WGSL grammar.
-            let below = p.y >= pa.y;
-            let above = p.y < pb.y;
-            let left = e.x * w.y > e.y * w.x;
-            if ((below && above && left) || (!below && !above && !left)) {
-                flip = -flip;
+// Accumulate directed crossings over the whole path. Never join or cap
+// across a moveto. Fill implicitly closes open contours, stroke honours Z.
+fn sd_path(p: vec2<f32>, a: vec4<f32>, b: vec4<f32>, mode: f32, stroke: vec2<f32>) -> vec2<f32> {
+    let end = u32(a.x) + u32(a.y);
+    let stroking = mode == 1.0;
+    var nearest = 1e30;
+    var winding = 0i;
+    var base = u32(a.x);
+    while (base < end) {
+        let start = path_points[base];
+        if (start.contour_end <= base + 1u || start.contour_end > end) { break; }
+        let n = start.contour_end - base;
+        let closed = start.closed != 0u || mode == 0.0;
+        let segments = select(n - 1u, n, closed);
+        var d = 1e30;
+        var turns = 0i;
+        for (var i = 0u; i < segments; i++) {
+            let pa = path_points[base + i].pos;
+            let pb = path_points[base + (i + 1u) % n].pos;
+            let e = pb - pa;
+            let w = p - pa;
+            let t = clamp(dot(w, e) / max(dot(e, e), 1e-12), 0.0, 1.0);
+            d = min(d, length(w - e * t));
+            if (closed) {
+                // Use a half-open y interval so a vertex counts just once.
+                let side = e.x * w.y - e.y * w.x;
+                if (pa.y <= p.y && pb.y > p.y && side > 0.0) { turns++; }
+                if (pb.y <= p.y && pa.y > p.y && side < 0.0) { turns--; }
             }
         }
-    }
-    if (b.y > 0.5) {
-        // A vertex is the nearest feature exactly where the point lies past
-        // the end of the incoming edge and before the start of the outgoing
-        // one — a wedge that only exists on the outside of the turn, which is
-        // where a join has to be drawn. There the field currently reports the
-        // distance to the vertex, and that circle is the round join.
-        //
-        // Mitering replaces it with the distance to the further of the two
-        // *extended* edges: `max` of two half-planes, whose level set is their
-        // intersection — the sharp corner where the two offsets meet. It is
-        // never larger than the distance to the vertex, so folding it in with
-        // `min` cannot disturb a fragment some other segment was already
-        // closer to.
-        let first = select(1u, 0u, closed);
-        let last = select(n - 1u, n, closed);
-        for (var k = first; k < last; k = k + 1u) {
-            let v = path_points[base + k];
-            let pv = p - v;
-            let into = normalize(v - path_points[base + (k + n - 1u) % n]);
-            let out = normalize(path_points[base + (k + 1u) % n] - v);
-            if (dot(pv, into) > 0.0 && dot(pv, out) < 0.0) {
-                // Half the angle between the edges, as its cosine: the miter
-                // reaches 1/cos of a half-width, so this is also the limit
-                // test — and it needs no stroke width, because the ratio does
-                // not depend on one.
-                let cos_half = sqrt(max(0.5 + 0.5 * dot(into, out), 0.0));
-                if (cos_half * b.z > 1.0) {
-                    let across = abs(dot(pv, vec2<f32>(-into.y, into.x)));
-                    let along = abs(dot(pv, vec2<f32>(-out.y, out.x)));
-                    d = min(d, max(across, along));
+        if (b.y > 0.5) {
+            // A vertex is the nearest feature exactly where the point lies past
+            // the end of the incoming edge and before the start of the outgoing
+            // one — a wedge that only exists on the outside of the turn, which is
+            // where a join has to be drawn. There the field currently reports the
+            // distance to the vertex, and that circle is the round join.
+            //
+            // Mitering replaces it with the distance to the further of the two
+            // *extended* edges: `max` of two half-planes, whose level set is their
+            // intersection — the sharp corner where the two offsets meet. It is
+            // never larger than the distance to the vertex, so folding it in with
+            // `min` cannot disturb a fragment some other segment was already
+            // closer to.
+            let first = select(1u, 0u, closed);
+            let last = select(n - 1u, n, closed);
+            for (var k = first; k < last; k = k + 1u) {
+                let v = path_points[base + k].pos;
+                let pv = p - v;
+                let into = normalize(v - path_points[base + (k + n - 1u) % n].pos);
+                let out = normalize(path_points[base + (k + 1u) % n].pos - v);
+                if (dot(pv, into) > 0.0 && dot(pv, out) < 0.0) {
+                    // Half the angle between the edges, as its cosine: the miter
+                    // reaches 1/cos of a half-width, so this is also the limit
+                    // test — and it needs no stroke width, because the ratio does
+                    // not depend on one.
+                    let cos_half = sqrt(max(0.5 + 0.5 * dot(into, out), 0.0));
+                    if (cos_half * b.z > 1.0) {
+                        let across = abs(dot(pv, vec2<f32>(-into.y, into.x)));
+                        let along = abs(dot(pv, vec2<f32>(-out.y, out.x)));
+                        d = min(d, max(across, along));
+                    }
                 }
             }
         }
+        winding += turns;
+        if (stroking) {
+            // Union the individual stroke bands, including each open contour's caps.
+            let half_width = stroke.y * 0.5;
+            d = abs(select(d, -d, turns != 0i) - stroke.x) - half_width;
+            if (!closed && abs(b.x - CAP_ROUND) > 0.5) {
+                let tail = path_points[base + n - 1u].pos;
+                let head_dir = path_points[base + 1u].pos - start.pos;
+                let tail_dir = tail - path_points[base + n - 2u].pos;
+                let extend = select(0.0, half_width, b.x == CAP_SQUARE);
+                let before = -dot(p - start.pos, head_dir) / max(length(head_dir), 1e-6);
+                let after = dot(p - tail, tail_dir) / max(length(tail_dir), 1e-6);
+                d = max(d, max(before, after) - extend);
+            }
+        }
+        nearest = min(nearest, d);
+        base = start.contour_end;
     }
-    return vec2<f32>(d * select(1.0, flip, closed), 1.0);
+    let inside = select(winding != 0i, (winding & 1i) != 0i, a.w > 0.5);
+    return vec2<f32>(select(nearest, -nearest, inside && !stroking), 1.0);
 }
 
 // The instance's outline, whichever one it is. Every arm returns the same
@@ -790,6 +845,8 @@ fn sd_geometry(
     a: vec4<f32>,
     b: vec4<f32>,
     kind: f32,
+    mode: f32,
+    stroke: vec2<f32>,
 ) -> vec2<f32> {
     if (kind <= KIND_BOX) {
         return sd_shape(p, half_size, a, b);
@@ -797,12 +854,7 @@ fn sd_geometry(
     if (kind <= KIND_ELLIPSE) {
         return sd_ellipse(p, a);
     }
-    return sd_path(p, a, b);
-}
-
-fn signed_distance(shape: vec2<f32>) -> f32 {
-    // Field / |gradient| — a first-order distance estimate in logical pixels.
-    return shape.x / max(shape.y, 1e-6);
+    return sd_path(p, a, b, mode, stroke);
 }
 
 fn spill_profile_slope(preset: f32) -> f32 {
@@ -834,8 +886,10 @@ fn spill_radial_falloff(distance: f32, radius: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let kind = in.clip_rot.w;
-    let d = signed_distance(sd_geometry(in.local, in.half_size, in.radii, in.exps, kind));
+    let packed = u32(in.clip_rot.w);
+    let kind = f32(packed & 3u);
+    let head_index = i32(packed >> 2u) - 1;
+    let d = signed_distance(sd_geometry(in.local, in.half_size, in.radii, in.exps, kind, in.rot_misc.z, in.params.xy));
     // One derivative pair serves both readers: spill fragments use the vector
     // itself to find the edge they emit from, and `aa` is its length — the
     // isotropic one-pixel filter width. Euclidean (L2) rather than `fwidth`'s
@@ -856,52 +910,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         cov = clamp(0.5 - d / aa, 0.0, 1.0);
     } else if (mode < 1.5) {
         // Stroke: a band of uniform width around the `offset` isoline (logical px).
-        let band = abs(d - in.params.x) - in.params.y * 0.5;
+        let band = select(abs(d - in.params.x) - in.params.y * 0.5, d, kind == KIND_PATH);
         cov = clamp(0.5 - band / aa, 0.0, 1.0);
 
-        // End caps. Round is the band's own shape, so only the two flat caps
-        // do anything: cut the band with a half-plane at each end of the
-        // outline, pushed out by half a stroke width for `square`. A closed
-        // outline has no ends, and neither does a box, so both skip this.
-        if (abs(in.exps.x - CAP_ROUND) > 0.5) {
-            var head = vec2<f32>(0.0, 0.0);
-            var tail = vec2<f32>(0.0, 0.0);
-            var head_dir = vec2<f32>(0.0, 0.0);
-            var tail_dir = vec2<f32>(0.0, 0.0);
-            var open = false;
-            if (kind > 1.5) {
-                // A polyline: the ends are its first and last vertices, and
-                // the directions are the segments they belong to.
-                if (in.radii.z < 0.5 && in.radii.y >= 2.0) {
-                    let base = u32(in.radii.x);
-                    let n = u32(in.radii.y);
-                    head = path_points[base];
-                    tail = path_points[base + n - 1u];
-                    head_dir = normalize(path_points[base + 1u] - head);
-                    tail_dir = normalize(tail - path_points[base + n - 2u]);
-                    open = true;
-                }
-            } else if (kind > 0.5 && in.radii.w < TAU - 1e-4) {
-                // An arc: the ends are where the sweep starts and stops, and
-                // the directions are the ellipse's tangent there —
-                // d/dθ (rx·cos θ, ry·sin θ).
-                let r = max(in.radii.xy, vec2<f32>(1e-6, 1e-6));
-                let a0 = in.radii.z;
-                let a1 = in.radii.z + in.radii.w;
-                head = vec2<f32>(r.x * cos(a0), r.y * sin(a0));
-                tail = vec2<f32>(r.x * cos(a1), r.y * sin(a1));
-                head_dir = normalize(vec2<f32>(-r.x * sin(a0), r.y * cos(a0)));
-                tail_dir = normalize(vec2<f32>(-r.x * sin(a1), r.y * cos(a1)));
-                open = true;
-            }
-            if (open) {
-                let extend = select(0.0, in.params.y * 0.5, in.exps.x > 1.5);
-                let before = -dot(in.local - head, head_dir) - extend;
-                let after = dot(in.local - tail, tail_dir) - extend;
-                cov = cov
-                    * clamp(0.5 - before / aa, 0.0, 1.0)
-                    * clamp(0.5 - after / aa, 0.0, 1.0);
-            }
+        // Path caps were evaluated per contour. An open arc has just two.
+        if (kind == KIND_ELLIPSE && in.radii.w < TAU - 1e-4 && abs(in.exps.x - CAP_ROUND) > 0.5) {
+            let r = max(in.radii.xy, vec2<f32>(1e-6));
+            let a0 = in.radii.z;
+            let a1 = in.radii.z + in.radii.w;
+            let head = vec2<f32>(r.x * cos(a0), r.y * sin(a0));
+            let tail = vec2<f32>(r.x * cos(a1), r.y * sin(a1));
+            let head_dir = normalize(vec2<f32>(-r.x * sin(a0), r.y * cos(a0)));
+            let tail_dir = normalize(vec2<f32>(-r.x * sin(a1), r.y * cos(a1)));
+            let extend = select(0.0, in.params.y * 0.5, in.exps.x > 1.5);
+            let before = -dot(in.local - head, head_dir) - extend;
+            let after = dot(in.local - tail, tail_dir) - extend;
+            cov *= clamp(0.5 - before / aa, 0.0, 1.0) * clamp(0.5 - after / aa, 0.0, 1.0);
         }
 
         // The mask is flat per instance, so the common full-outline path
@@ -951,25 +975,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         cov = outward;
     }
 
-    // Clip: multiply by the current clip shape's inside-coverage, where one is
-    // set. The clip's own filter width would need a derivative, which cannot
-    // sit behind a branch — but it does not need its own: `aa` is one screen
-    // pixel measured on a unit-gradient distance field in logical pixels, and
-    // the clip's field is the same kind of field under the same screen
-    // transform, so one screen pixel spans the same logical distance in
-    // either. Reusing it keeps the second `sd_shape` (and its `pow` calls) off
-    // every unclipped fragment.
     if (in.clip_rot.z > 0.5) {
-        let cc = in.clip_bounds.xy;
-        let ch = in.clip_bounds.zw;
-        let cco = in.clip_rot.x;
-        let csi = in.clip_rot.y;
-        let rel = in.world - cc;
-        // Inverse rotation (transpose) into clip-local space.
-        let cl = vec2<f32>(cco * rel.x + csi * rel.y, -csi * rel.x + cco * rel.y);
-        let cd_raw = signed_distance(sd_shape(cl, ch, in.clip_radii, in.clip_exps));
-        let cd = select(cd_raw, -cd_raw, in.clip_rot.z > 1.5);
-        cov = cov * clamp(0.5 - cd / aa, 0.0, 1.0);
+        cov *= clip_coverage(in.world, in.clip_bounds, in.clip_radii, in.clip_exps, in.clip_rot, head_index);
     }
 
     // Resolve the paint: a flat color rides on the instance, anything richer
@@ -1110,8 +1117,7 @@ priv const RAW_GLYPH_WGSL: str = r#"// Mosaic's glyph pipeline: instanced, atlas
 // binds for glyph batches, interleaved with shape batches in painter order.
 // Each instance is one glyph quad; the fragment shader reads coverage from the
 // atlas, tints it with the (premultiplied) run color, and applies the same clip
-// SDF test as shapes so text inside a clip is masked. The clip helpers are
-// duplicated from `shape.wgsl` because WGSL has no include.
+// SDF test as shapes so text inside a clip is masked. The clip module comes from `shape.wgsl`.
 
 struct Uniforms {
     // Logical-pixel viewport size (physical size / DPI scale factor).
@@ -1142,7 +1148,7 @@ struct Inst {
     @location(4) clip_bounds: vec4<f32>,
     @location(5) clip_radii: vec4<f32>,
     @location(6) clip_exps: vec4<f32>,
-    // (cos, sin, has_clip, _).
+    // (cos, sin, has_clip + inverted, head).
     @location(7) clip_rot: vec4<f32>,
     // (cos, sin, _, _) for rotation about the quad center.
     @location(8) quad_rot: vec4<f32>,
@@ -1204,90 +1210,15 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
     );
 }
 
-// --- Clip SDF (duplicated from shape.wgsl; WGSL has no include) -------------
-
-fn is_circular(n: f32) -> bool {
-    return n <= 2.0001 && n >= 1.9999;
-}
-
-fn pnorm(v: vec2<f32>, n: f32) -> f32 {
-    if (is_circular(n)) {
-        return length(v);
-    }
-    return pow(pow(v.x, n) + pow(v.y, n), 1.0 / n);
-}
-
-fn sd_shape(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, exps: vec4<f32>) -> vec2<f32> {
-    var r: f32;
-    var n: f32;
-    if (p.x >= 0.0) {
-        if (p.y >= 0.0) { r = radii.z; n = exps.z; }
-        else { r = radii.y; n = exps.y; }
-    } else {
-        if (p.y >= 0.0) { r = radii.w; n = exps.w; }
-        else { r = radii.x; n = exps.x; }
-    }
-    r = min(r, min(half_size.x, half_size.y));
-
-    let q = abs(p) - half_size + vec2<f32>(r, r);
-    let m = max(q, vec2<f32>(0.0, 0.0));
-
-    var field: f32;
-    var grad: vec2<f32>;
-    if (m.x > 0.0 && m.y > 0.0) {
-        // The circular corner's gradient is already a unit radial vector, so
-        // the general form's three `pow` calls collapse to a normalize.
-        if (is_circular(n)) {
-            let p_norm = length(m);
-            field = p_norm - r;
-            grad = m / max(p_norm, 1e-6);
-        } else {
-            let e = select(0.0, 0.5, n < 1.0);
-            let p_norm = pnorm(m, n);
-            let inv = pow(max(p_norm, 1e-6), 1.0 - n);
-            field = p_norm - r;
-            grad = vec2<f32>(inv * pow(max(m.x, e), n - 1.0), inv * pow(max(m.y, e), n - 1.0));
-        }
-    } else {
-        field = (m.x + m.y) - r + min(max(q.x, q.y), 0.0);
-        if (m.x > 0.0) {
-            grad = vec2<f32>(1.0, 0.0);
-        } else if (m.y > 0.0) {
-            grad = vec2<f32>(0.0, 1.0);
-        } else if (q.x > q.y) {
-            grad = vec2<f32>(1.0, 0.0);
-        } else {
-            grad = vec2<f32>(0.0, 1.0);
-        }
-    }
-    return vec2<f32>(field, length(grad));
-}
-
-fn signed_distance(shape: vec2<f32>) -> f32 {
-    return shape.x / max(shape.y, 1e-6);
-}
+// CLIP_MODULE
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Atlas holds 8-bit coverage in the red channel.
     var cov = textureSample(atlas, atlas_sampler, in.uv).r;
 
-    // Clip coverage, where a clip is set. The filter width comes from the
-    // scale factor rather than a derivative: `cd` is a distance in logical
-    // pixels, so one physical pixel spans exactly `1 / scale` of it. That
-    // removes the derivative builtin — which would have forced this whole
-    // block to run on unclipped fragments too, since derivatives require
-    // uniform control flow.
     if (in.clip_rot.z > 0.5) {
-        let cc = in.clip_bounds.xy;
-        let ch = in.clip_bounds.zw;
-        let cco = in.clip_rot.x;
-        let csi = in.clip_rot.y;
-        let rel = in.world - cc;
-        let cl = vec2<f32>(cco * rel.x + csi * rel.y, -csi * rel.x + cco * rel.y);
-        let cd_raw = signed_distance(sd_shape(cl, ch, in.clip_radii, in.clip_exps));
-        let cd = select(cd_raw, -cd_raw, in.clip_rot.z > 1.5);
-        cov = cov * clamp(0.5 - cd * u.scale, 0.0, 1.0);
+        cov *= clip_coverage(in.world, in.clip_bounds, in.clip_radii, in.clip_exps, in.clip_rot, i32(in.clip_rot.w));
     }
 
     // Resolve the paint. A gradient's geometry is in scene coordinates, so
@@ -1317,8 +1248,7 @@ priv const RAW_IMAGE_WGSL: str = r#"// Mosaic's image pipeline: instanced, textu
 // per-image texture instead of the coverage atlas, so they are a third
 // pipeline the backend binds for image batches, interleaved in painter order.
 // The texture view is sRGB, so the sampled value is already linear; the
-// fragment premultiplies it to match the pipeline's blend state. The clip
-// helpers are duplicated from `shape.wgsl` because WGSL has no include.
+// fragment premultiplies it to match the pipeline's blend state. The clip module comes from `shape.wgsl`.
 
 struct Uniforms {
     // Logical-pixel viewport size (physical size / DPI scale factor).
@@ -1347,7 +1277,7 @@ struct Inst {
     @location(4) clip_bounds: vec4<f32>,
     @location(5) clip_radii: vec4<f32>,
     @location(6) clip_exps: vec4<f32>,
-    // (cos, sin, has_clip, _).
+    // (cos, sin, has_clip + inverted, head).
     @location(7) clip_rot: vec4<f32>,
     // (cos, sin, _, _) for rotation about the quad center.
     @location(8) quad_rot: vec4<f32>,
@@ -1401,68 +1331,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
     );
 }
 
-// --- Clip SDF (duplicated from shape.wgsl; WGSL has no include) -------------
-
-fn is_circular(n: f32) -> bool {
-    return n <= 2.0001 && n >= 1.9999;
-}
-
-fn pnorm(v: vec2<f32>, n: f32) -> f32 {
-    if (is_circular(n)) {
-        return length(v);
-    }
-    return pow(pow(v.x, n) + pow(v.y, n), 1.0 / n);
-}
-
-fn sd_shape(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, exps: vec4<f32>) -> vec2<f32> {
-    var r: f32;
-    var n: f32;
-    if (p.x >= 0.0) {
-        if (p.y >= 0.0) { r = radii.z; n = exps.z; }
-        else { r = radii.y; n = exps.y; }
-    } else {
-        if (p.y >= 0.0) { r = radii.w; n = exps.w; }
-        else { r = radii.x; n = exps.x; }
-    }
-    r = min(r, min(half_size.x, half_size.y));
-
-    let q = abs(p) - half_size + vec2<f32>(r, r);
-    let m = max(q, vec2<f32>(0.0, 0.0));
-
-    var field: f32;
-    var grad: vec2<f32>;
-    if (m.x > 0.0 && m.y > 0.0) {
-        // The circular corner's gradient is already a unit radial vector, so
-        // the general form's three `pow` calls collapse to a normalize.
-        if (is_circular(n)) {
-            let p_norm = length(m);
-            field = p_norm - r;
-            grad = m / max(p_norm, 1e-6);
-        } else {
-            let e = select(0.0, 0.5, n < 1.0);
-            let p_norm = pnorm(m, n);
-            let inv = pow(max(p_norm, 1e-6), 1.0 - n);
-            field = p_norm - r;
-            grad = vec2<f32>(inv * pow(max(m.x, e), n - 1.0), inv * pow(max(m.y, e), n - 1.0));
-        }
-    } else {
-        field = (m.x + m.y) - r + min(max(q.x, q.y), 0.0);
-        if (m.x > 0.0) {
-            grad = vec2<f32>(1.0, 0.0);
-        } else if (m.y > 0.0) {
-            grad = vec2<f32>(0.0, 1.0);
-        } else if (q.x > q.y) {
-            grad = vec2<f32>(1.0, 0.0);
-        } else {
-            grad = vec2<f32>(0.0, 1.0);
-        }
-    }
-    return vec2<f32>(field, length(grad));
-}
-
-fn signed_distance(shape: vec2<f32>) -> f32 {
-    return shape.x / max(shape.y, 1e-6);
-}
+// CLIP_MODULE
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
@@ -1471,22 +1340,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let texel = textureSample(image, image_sampler, in.uv);
     var color = vec4<f32>(texel.rgb * texel.a, texel.a);
 
-    // Clip coverage, where a clip is set. The filter width comes from the
-    // scale factor rather than a derivative: `cd` is a distance in logical
-    // pixels, so one physical pixel spans exactly `1 / scale` of it. That
-    // removes the derivative builtin — which would have forced this whole
-    // block to run on unclipped fragments too, since derivatives require
-    // uniform control flow.
     if (in.clip_rot.z > 0.5) {
-        let cc = in.clip_bounds.xy;
-        let ch = in.clip_bounds.zw;
-        let cco = in.clip_rot.x;
-        let csi = in.clip_rot.y;
-        let rel = in.world - cc;
-        let cl = vec2<f32>(cco * rel.x + csi * rel.y, -csi * rel.x + cco * rel.y);
-        let cd_raw = signed_distance(sd_shape(cl, ch, in.clip_radii, in.clip_exps));
-        let cd = select(cd_raw, -cd_raw, in.clip_rot.z > 1.5);
-        color = color * clamp(0.5 - cd * u.scale, 0.0, 1.0);
+        color *= clip_coverage(in.world, in.clip_bounds, in.clip_radii, in.clip_exps, in.clip_rot, i32(in.clip_rot.w));
     }
 
     return color;
@@ -1674,6 +1529,8 @@ const SPOT_PENUMBRA: f32 = LIGHT_SPOT_PENUMBRA;
 // dispersion; see `mosaic_render::REFRACTION_DISPERSION_SPREAD`.
 const DISPERSION_SPREAD: f32 = REFRACTION_DISPERSION_SPREAD;
 const PI: f32 = 3.14159265;
+
+// CLIP_MODULE
 
 struct Params {
     bounds: vec4<f32>,
@@ -1937,22 +1794,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let aa = 1.0 / max(u.scale, 1e-4);
     if (d > aa) { return vec4<f32>(0.0); }
     var mask = clamp(0.5 - d / aa, 0.0, 1.0);
-    // The clip SDF, only where there is a clip. It used to be evaluated on
-    // every fragment because its filter width came from a derivative, and
-    // Tint rejects a `dpdx` that an earlier non-uniform return can skip — but
-    // it does not need one: both fields are unit-gradient distances in logical
-    // pixels under the same screen transform, so `aa` measures one screen
-    // pixel for either. With the derivative gone the whole block moves behind
-    // the flag, and an unclipped backdrop stops paying for a second `field`.
     if (params.clip_rotation.z > 0.5) {
-        let clip_rel = in.world - params.clip_bounds.xy;
-        let cc = params.clip_rotation.x;
-        let cs = params.clip_rotation.y;
-        let clip_local = vec2<f32>(cc * clip_rel.x + cs * clip_rel.y, -cs * clip_rel.x + cc * clip_rel.y);
-        let clip_d_raw = field(clip_local, params.clip_bounds.zw, params.clip_radii, params.clip_exps);
-        let clip_d = select(clip_d_raw, -clip_d_raw, params.clip_rotation.z > 1.5);
-        if (clip_d > aa) { return vec4<f32>(0.0); }
-        mask *= clamp(0.5 - clip_d / aa, 0.0, 1.0);
+        mask *= clip_coverage(in.world, params.clip_bounds, params.clip_radii, params.clip_exps,
+                              params.clip_rotation, i32(params.clip_rotation.w));
+        if (mask <= 0.0) { return vec4<f32>(0.0); }
     }
 
     let factor = max(params.transform.x, 1e-5);
@@ -2449,7 +2294,8 @@ fn fs_main(input: Out) -> @location(0) vec4<f32> {
         color = sample_paint(index, input.world, input.pos.xy + u.region.xy * u.scale);
     }
     let coverage = select(color.a, dot(color.rgb, vec3(0.2126, 0.7152, 0.0722)), input.params.y > 0.5);
-    return vec4(clamp(coverage * input.params.z, 0.0, 1.0));
+    let value = clamp(coverage * input.params.z, 0.0, 1.0);
+    return vec4(select(value, 1.0 - value, input.params.w > 0.5));
 }
 "#
 
@@ -2501,7 +2347,8 @@ fn fs_main(input: Out) -> @location(0) vec4<f32> {
     if (any(input.world < lo) || any(input.world >= hi)) { discard; }
     let color = textureSample(image_tex, image_sampler, input.uv);
     let coverage = select(color.a, dot(color.rgb, vec3(0.2126, 0.7152, 0.0722)) * color.a, input.params.x > 0.5);
-    return vec4(clamp(coverage * input.params.y, 0.0, 1.0));
+    let value = clamp(coverage * input.params.y, 0.0, 1.0);
+    return vec4(select(value, 1.0 - value, input.params.z > 0.5));
 }
 "#
 

@@ -1,0 +1,391 @@
+namespace mosaic_render_wgpu
+
+priv fn white_image(key: u64) -> mosaic_render.ImageUpload {
+    mosaic_render.ImageUpload { key, width: 1, height: 1, rgba: [255, 255, 255, 255] }
+}
+
+priv fn push_white_box(mut scene: mosaic_render.Scene, rect: mosaic_core.Rect) {
+    scene.push_shape(mosaic_render.Shape.rect_solid(rect, mosaic_core.COLOR_WHITE))
+}
+
+test "R-PIX-02 inset clip cannot cancel an inverted parent or a rounded corner" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(224, 100)?
+        defer WgpuRenderer.close(move r)
+        for offscreen in [false, true] {
+            let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            let rect = mosaic_core.Rect.new(120.0, 0.0, 100.0, 100.0)
+            scene.push_clip(mosaic_render.ClipShape { rect, inverted: true })
+            scene.push_clip(mosaic_render.ClipShape { rect: mosaic_core.Rect.new(130.0, 10.0, 80.0, 80.0) })
+            push_white_box(mut scene, rect)
+            scene.pop_clip()
+            scene.pop_clip()
+            let left = mosaic_core.Rect.new(0.0, 0.0, 100.0, 100.0)
+            scene.push_clip(mosaic_render.ClipShape { rect: left, radii: mosaic_render.CornerRadii.all(50.0) })
+            scene.push_clip(mosaic_render.ClipShape { rect: mosaic_core.Rect.new(1.0, 1.0, 10.0, 10.0) })
+            push_white_box(mut scene, left)
+            scene.pop_clip()
+            push_white_box(mut scene, mosaic_core.Rect.new(40.0, 40.0, 20.0, 20.0))
+            scene.pop_clip()
+            if offscreen { force_offscreen(mut scene, 224) }
+            let pixels = draw_pixels(mut r, scene, 224, 100)?
+            assert rgba_at(pixels, 224, 50, 50) == (255, 255, 255, 255)
+            assert rgba_at(pixels, 224, 170, 50) == (0, 0, 0, 255)
+            assert rgba_at(pixels, 224, 6, 6) == (0, 0, 0, 255)
+        }
+    }
+}
+
+priv fn layered_clips(mut scene: mosaic_render.Scene, rect: mosaic_core.Rect) {
+    scene.push_clip(mosaic_render.ClipShape { rect, rotation: 0.7853982 })
+    scene.push_clip(mosaic_render.ClipShape {
+        rect: mosaic_core.Rect.new(rect.x + 24.0, 0.0, 16.0, 64.0), inverted: true,
+    })
+    scene.push_clip(mosaic_render.ClipShape { rect })
+}
+
+priv fn pop_layered_clips(mut scene: mosaic_render.Scene) {
+    scene.pop_clip()
+    scene.pop_clip()
+    scene.pop_clip()
+}
+
+test "R-PIX-02 all nested clips apply to shapes glyphs and images" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(192, 64)?
+        defer WgpuRenderer.close(move r)
+        for offscreen in [false, true] {
+            let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            scene.push_glyph_upload(glyph_bitmap(41, 64))
+            scene.push_image_upload(white_image(42))
+            for i in 0..3 {
+                let rect = mosaic_core.Rect.new(64.0 * i.to_f32(), 0.0, 64.0, 64.0)
+                layered_clips(mut scene, rect)
+                if i == 0 {
+                    push_white_box(mut scene, rect)
+                } else if i == 1 {
+                    scene.push_text(mosaic_render.TextRun {
+                        glyphs: [mosaic_render.PositionedGlyph { key: 41, rect }],
+                    })
+                } else {
+                    scene.push_image(mosaic_render.ImageDraw { key: 42, rect })
+                }
+                pop_layered_clips(mut scene)
+            }
+            if offscreen { force_offscreen(mut scene, 192) }
+            let pixels = draw_pixels(mut r, scene, 192, 64)?
+            for x in [0u32, 64, 128] {
+                assert rgba_at(pixels, 192, x + 12, 32) == (255, 255, 255, 255)
+                assert rgba_at(pixels, 192, x + 5, 5) == (0, 0, 0, 255)
+                assert rgba_at(pixels, 192, x + 32, 32) == (0, 0, 0, 255)
+            }
+        }
+    }
+}
+
+test "R-PIX-02 a translated backdrop respects the full clip chain" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(128, 64)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        push_white_box(mut scene, mosaic_core.Rect.new(0.0, 0.0, 64.0, 64.0))
+        let rect = mosaic_core.Rect.new(64.0, 0.0, 64.0, 64.0)
+        layered_clips(mut scene, rect)
+        scene.push_backdrop(mosaic_render.BackdropFilter {
+            rect, blur_sigma: 0.0, translate: mosaic_core.Vec2.new(64.0, 0.0),
+        })
+        pop_layered_clips(mut scene)
+        let pixels = draw_pixels(mut r, scene, 128, 64)?
+        assert rgba_at(pixels, 128, 76, 32) == (255, 255, 255, 255)
+        assert rgba_at(pixels, 128, 69, 5) == (0, 0, 0, 255)
+        assert rgba_at(pixels, 128, 96, 32) == (0, 0, 0, 255)
+    }
+}
+
+test "R-PIX-03 inverted white Intersect hides an opaque Add like the analytic control" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(584, 100)?
+        defer WgpuRenderer.close(move r)
+        for offscreen in [false, true] {
+            let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            let bounds = mosaic_core.Rect.new(240.0, 0.0, 100.0, 100.0)
+            scene.push_layer(mosaic_render.LayerDesc { masks: [
+                mosaic_render.MaskSpec { bounds },
+                mosaic_render.MaskSpec { bounds, inverted: true, composite: .Intersect },
+            ] })
+            push_white_box(mut scene, bounds)
+            scene.pop_layer()
+            let control = mosaic_core.Rect.new(360.0, 0.0, 100.0, 100.0)
+            scene.push_layer(mosaic_render.LayerDesc {
+                mask: .Some(mosaic_render.MaskSpec { bounds: control, inverted: true }),
+            })
+            push_white_box(mut scene, control)
+            scene.pop_layer()
+            push_white_box(mut scene, mosaic_core.Rect.new(480.0, 0.0, 100.0, 100.0))
+            if offscreen { force_offscreen(mut scene, 584) }
+            let pixels = draw_pixels(mut r, scene, 584, 100)?
+            assert rgba_at(pixels, 584, 410, 50) == (0, 0, 0, 255)
+            assert rgba_at(pixels, 584, 530, 50) == (255, 255, 255, 255)
+            assert rgba_at(pixels, 584, 290, 50) == (0, 0, 0, 255)
+        }
+    }
+}
+
+test "R-PIX-03 image and paint invert after luminance and opacity only inside bounds" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(96, 32)?
+        defer WgpuRenderer.close(move r)
+        for offscreen in [false, true] {
+            let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            scene.push_image_upload(white_image(1))
+            scene.push_image_upload(red_pixel(2))
+            for i in 0..3 {
+                let bounds = mosaic_core.Rect.new(32.0 * i.to_f32() + 8.0, 0.0, 16.0, 32.0)
+                let masks: Vec<mosaic_render.MaskSpec> = if i < 2 {
+                    [mosaic_render.MaskSpec {
+                        bounds, image_key: i + 1, mode: .Luminance, inverted: true,
+                        opacity: if i == 0 { 1.0 } else { 0.5 },
+                    }]
+                } else {
+                    [
+                        mosaic_render.MaskSpec { bounds },
+                        mosaic_render.MaskSpec {
+                            bounds, paint: .Solid(mosaic_core.Color.rgb(1.0, 0.0, 0.0)),
+                            mode: .Luminance, inverted: true, opacity: 0.5, composite: .Intersect,
+                        },
+                    ]
+                }
+                scene.push_layer(mosaic_render.LayerDesc { masks: move masks })
+                push_white_box(mut scene, mosaic_core.Rect.new(32.0 * i.to_f32(), 0.0, 32.0, 32.0))
+                scene.pop_layer()
+            }
+            if offscreen { force_offscreen(mut scene, 96) }
+            let pixels = draw_pixels(mut r, scene, 96, 32)?
+            assert rgba_at(pixels, 96, 16, 16) == (0, 0, 0, 255)
+            for x in [48u32, 80] {
+                let (red, green, blue, _) = rgba_at(pixels, 96, x, 16)
+                // 1 - 0.2126 * 0.5 in linear light.
+                assert red >= 241 && red <= 244 && red == green && green == blue
+                assert rgba_at(pixels, 96, x - 12, 16) == (0, 0, 0, 255)
+            }
+        }
+    }
+}
+
+priv fn wrapped(move paint: mosaic_render.Paint) -> mosaic_render.Paint {
+    .Stack { layers: [mosaic_render.PaintStackLayer { paint: move paint }] }
+}
+
+test "R-PIX-07 nested solid and normal gradient stacks match their flat layers" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(64, 32)?
+        defer WgpuRenderer.close(move r)
+        for offscreen in [false, true] {
+            let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            let red = mosaic_core.Color.rgb(1.0, 0.0, 0.0)
+            let gradient = mosaic_render.Paint.LinearGradient {
+                from: mosaic_core.POINT_ZERO, to: mosaic_core.Point.new(64.0, 0.0),
+                stops: [mosaic_render.ColorStop.new(0.0, red), mosaic_render.ColorStop.new(1.0, mosaic_core.Color.rgb(0.0, 0.0, 1.0))],
+            }
+            let flat = mosaic_render.Paint.Stack { layers: [
+                mosaic_render.PaintStackLayer { paint: move gradient },
+                mosaic_render.PaintStackLayer { paint: .Solid(red), blend: .Multiply },
+            ] }
+            let rect = mosaic_core.Rect.new(0.0, 0.0, 64.0, 32.0)
+            scene.push_shape(mosaic_render.Shape { rect, fill: .Some(wrapped(wrapped(.Solid(red)))) })
+            if offscreen { force_offscreen(mut scene, 64) }
+            let solid = draw_pixels(mut r, scene, 64, 32)?
+            assert rgba_at(solid, 64, 32, 16) == (255, 0, 0, 255)
+            let reference = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            let nested = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            reference.push_shape(mosaic_render.Shape { rect, fill: .Some(flat.clone()) })
+            nested.push_shape(mosaic_render.Shape { rect, fill: .Some(wrapped(move flat)) })
+            if offscreen {
+                force_offscreen(mut reference, 64)
+                force_offscreen(mut nested, 64)
+            }
+            assert draw_pixels(mut r, reference, 64, 32)? == draw_pixels(mut r, nested, 64, 32)?
+        }
+    }
+}
+
+test "R-PIX-07 multiply applies once to a composited inner stack" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(32, 32)?
+        defer WgpuRenderer.close(move r)
+        let red = mosaic_core.Color.rgb(1.0, 0.0, 0.0)
+        for offscreen in [false, true] {
+            let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            let inner = mosaic_render.Paint.Stack { layers: [
+                mosaic_render.PaintStackLayer { paint: .Solid(red) },
+                mosaic_render.PaintStackLayer { paint: .Solid(mosaic_core.Color.rgba(0.0, 1.0, 0.0, 0.5)) },
+            ] }
+            scene.push_shape(mosaic_render.Shape {
+                rect: mosaic_core.Rect.new(0.0, 0.0, 32.0, 32.0),
+                fill: .Some(.Stack { layers: [
+                    mosaic_render.PaintStackLayer { paint: .Solid(red) },
+                    mosaic_render.PaintStackLayer { paint: move inner, blend: .Multiply },
+                ] }),
+            })
+            if offscreen { force_offscreen(mut scene, 32) }
+            let pixels = draw_pixels(mut r, scene, 32, 32)?
+            let (value, green, blue, _) = rgba_at(pixels, 32, 16, 16)
+            assert value >= 186 && value <= 189 && green == 0 && blue == 0
+        }
+    }
+}
+
+test "R-PIX-08 compound SVG paths share winding and honour fill-rule and inline style" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(160, 40)?
+        defer WgpuRenderer.close(move r)
+        for offscreen in [false, true] {
+            let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            let paths: Vec<str> = [
+                "<path d='M1 1H23V23H1Z M6 6V18H18V6Z'/>",
+                "<path fill-rule='evenodd' d='M1 1H23V23H1Z M6 6H18V18H6Z'/>",
+                "<path fill-rule='nonzero' d='M1 1H23V23H1Z M6 6H18V18H6Z'/>",
+                "<path fill-rule='nonzero' style='fill: white; fill-rule: evenodd' d='M1 1H23V23H1Z M6 6H18V18H6Z'/>",
+            ]
+            for i in 0..paths.len() {
+                let icon = mosaic_render.SvgIcon.parse(paths[i])
+                icon.paint(mosaic_core.Rect.new(40.0 * i.to_f32(), 0.0, 40.0, 40.0), mosaic_core.COLOR_WHITE, mut scene)
+            }
+            if offscreen { force_offscreen(mut scene, 160) }
+            let pixels = draw_pixels(mut r, scene, 160, 40)?
+            for x in [0u32, 40, 80, 120] {
+                assert rgba_at(pixels, 160, x + 5, 20) == (255, 255, 255, 255)
+                let expected: u8 = if x == 80 { 255 } else { 0 }
+                assert rgba_at(pixels, 160, x + 20, 20) == (expected, expected, expected, 255)
+            }
+        }
+    }
+}
+
+test "R-PIX-08 mixed open and closed strokes never connect adjacent contours" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(96, 96)?
+        defer WgpuRenderer.close(move r)
+        for offscreen in [false, true] {
+            let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            let icon = mosaic_render.SvgIcon.parse("<path fill='none' stroke='white' stroke-width='1.5' stroke-linecap='butt' d='M2 2H10V10H2Z M14 14H22V22H14'/>")
+            icon.paint(mosaic_core.Rect.new(0.0, 0.0, 96.0, 96.0), mosaic_core.COLOR_WHITE, mut scene)
+            assert scene.commands.len() == 1
+            if offscreen { force_offscreen(mut scene, 96) }
+            let pixels = draw_pixels(mut r, scene, 96, 96)?
+            assert rgba_at(pixels, 96, 8, 24) == (255, 255, 255, 255)
+            assert rgba_at(pixels, 96, 88, 72) == (255, 255, 255, 255)
+            assert rgba_at(pixels, 96, 56, 72) == (0, 0, 0, 255)
+            assert rgba_at(pixels, 96, 32, 48) == (0, 0, 0, 255)
+            assert rgba_at(pixels, 96, 54, 56) == (0, 0, 0, 255)
+        }
+    }
+}
+
+test "R-PIX-07 opacity multiplies through stacks and the depth limit preserves siblings" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(64, 32)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        let nested = mosaic_render.Paint.Stack { layers: [mosaic_render.PaintStackLayer {
+            paint: .Solid(mosaic_core.COLOR_WHITE), opacity: 0.5,
+        }] }
+        scene.push_shape(mosaic_render.Shape {
+            rect: mosaic_core.Rect.new(0.0, 0.0, 32.0, 32.0),
+            fill: .Some(.Stack { layers: [mosaic_render.PaintStackLayer { paint: move nested, opacity: 0.5 }] }),
+        })
+        let deep = mosaic_render.Paint.Solid(mosaic_core.COLOR_WHITE)
+        for _ in 0..15 { deep = wrapped(move deep) }
+        scene.push_shape(mosaic_render.Shape {
+            rect: mosaic_core.Rect.new(32.0, 0.0, 32.0, 32.0),
+            fill: .Some(.Stack { layers: [
+                mosaic_render.PaintStackLayer { paint: deep.clone() },
+                mosaic_render.PaintStackLayer { paint: wrapped(move deep), blend: .Multiply },
+            ] }),
+        })
+        let f = FlattenedScene.new()
+        f.flatten(scene)
+        assert f.diagnostics.len() == 1 && f.diagnostics[0] is .PaintDepthExceeded
+        let pixels = draw_pixels(mut r, scene, 64, 32)?
+        let (red, green, blue, _) = rgba_at(pixels, 64, 16, 16)
+        assert red >= 136 && red <= 138 && red == green && green == blue
+        assert rgba_at(pixels, 64, 48, 16) == (255, 255, 255, 255)
+    }
+}
+
+test "R-PIX-02 clip reduction keeps ancestors for culling and restores the fast path on pop" {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    let rect = mosaic_core.Rect.new(0.0, 0.0, 64.0, 64.0)
+    layered_clips(mut scene, rect)
+    // This merge changes the inline rectangle only, leaving both ancestors.
+    scene.push_clip(mosaic_render.ClipShape { rect: mosaic_core.Rect.new(2.0, 2.0, 60.0, 60.0) })
+    push_white_box(mut scene, rect)
+    scene.pop_clip()
+    scene.pop_clip()
+    // The top is now inverted. The rotated ancestor still culls far away draws.
+    push_white_box(mut scene, mosaic_core.Rect.new(120.0, 0.0, 10.0, 10.0))
+    scene.pop_clip()
+    scene.pop_clip()
+    push_white_box(mut scene, rect)
+    let f = FlattenedScene.new()
+    f.flatten(scene)
+    assert f.clips.len() == 2 && f.clips[0].rot[3] == -1.0 && f.clips[1].rot[3] == 0.0
+    assert f.shapes.len() == 2 && f.culled_count() == 1
+    assert f.shapes[0].clip_rot[3] == 8.0 && f.shapes[0].clip_bounds[2] == 30.0
+    assert f.batches[0].pad == 0 && f.batches[1].pad == 1
+    f.flatten(mosaic_render.Scene.new(mosaic_core.COLOR_BLACK))
+    assert f.clips.is_empty()
+}
+
+test "R-PIX-02 clip buffer growth refreshes both paint and backdrop bindings" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(192, 64)?
+        defer WgpuRenderer.close(move r)
+        for count in [1u64, 10] {
+            let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            push_white_box(mut scene, mosaic_core.Rect.new(0.0, 0.0, 64.0, 64.0))
+            for i in 0..count {
+                scene.push_clip(mosaic_render.ClipShape {
+                    rect: mosaic_core.Rect.new(68.0 + 5.0 * i.to_f32(), 8.0, 4.0, 48.0), inverted: true,
+                })
+            }
+            scene.push_clip(mosaic_render.ClipShape { rect: mosaic_core.Rect.new(64.0, 0.0, 128.0, 64.0) })
+            scene.push_backdrop(mosaic_render.BackdropFilter {
+                rect: mosaic_core.Rect.new(64.0, 0.0, 64.0, 32.0), blur_sigma: 0.0,
+                translate: mosaic_core.Vec2.new(64.0, 0.0),
+            })
+            scene.push_shape(mosaic_render.Shape.ellipse(
+                mosaic_core.Rect.new(64.0, 32.0, 64.0, 32.0), .Solid(mosaic_core.COLOR_WHITE),
+            ))
+            for _ in 0..=count { scene.pop_clip() }
+            let pixels = draw_pixels(mut r, scene, 192, 64)?
+            for y in [16u32, 48] {
+                assert rgba_at(pixels, 192, 70, y) == (0, 0, 0, 255)
+                assert rgba_at(pixels, 192, 120, y) == (255, 255, 255, 255)
+                let expected: u8 = if count == 1 { 255 } else { 0 }
+                assert rgba_at(pixels, 192, 115, y) == (expected, expected, expected, 255)
+            }
+        }
+    }
+}
+
+test "R-PIX-07 all sixteen paint levels composite in order" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(32, 32)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        let paint = mosaic_render.Paint.Solid(mosaic_core.Color.rgb(0.5, 0.0, 0.0))
+        for _ in 0..16 {
+            paint = .Stack { layers: [
+                mosaic_render.PaintStackLayer { paint: .Solid(mosaic_core.COLOR_WHITE) },
+                mosaic_render.PaintStackLayer { paint: move paint, blend: .Multiply },
+            ] }
+        }
+        scene.push_shape(mosaic_render.Shape {
+            rect: mosaic_core.Rect.new(0.0, 0.0, 32.0, 32.0), fill: .Some(move paint),
+        })
+        let pixels = draw_pixels(mut r, scene, 32, 32)?
+        let (red, green, blue, _) = rgba_at(pixels, 32, 16, 16)
+        assert red >= 186 && red <= 189 && green == 0 && blue == 0
+    }
+}

@@ -11,6 +11,9 @@ pub enum SvgPrimitive {
     Polyline {
         points: Vec<mosaic_core.Point>
         closed: bool
+        contours: Vec<u32> = []
+        fill_rule: FillRule = .NonZero
+        contour_closed: Vec<bool> = []
         filled: bool
         stroked: bool
         stroke_width: f32
@@ -262,11 +265,48 @@ priv fn tessellate_arc(
 
 @derive(Copy, Eq)
 priv struct PathStyle {
+    fill_rule: FillRule = .NonZero
     filled: bool
     stroked: bool
     stroke_width: f32
     cap: LineCap
     join: LineJoin
+}
+
+priv fn fill_rule_value(value: str, fallback: FillRule) -> FillRule {
+    match value.trim() {
+        "evenodd" => .EvenOdd,
+        "nonzero" => .NonZero,
+        _ => fallback,
+    }
+}
+
+priv fn svg_fill_rule(tag: str, inherited: FillRule) -> FillRule {
+    let rule = fill_rule_value(extract_attr(tag, "fill-rule") ?? "", inherited)
+    if extract_attr(tag, "style") is .Some(style) {
+        for declaration in style.split(";") {
+            let pair = declaration.split(":")
+            if pair.len() == 2 && pair[0].trim() == "fill-rule" {
+                rule = fill_rule_value(pair[1], rule)
+            }
+        }
+    }
+    rule
+}
+
+priv struct Subpaths {
+    points: Vec<mosaic_core.Point> = []
+    contours: Vec<u32> = []
+    closed: Vec<bool> = []
+}
+
+priv fn Subpaths.append(mut path: Subpaths, mut pts: Vec<mosaic_core.Point>, closed: bool) {
+    if pts.len() >= 2 {
+        if !path.points.is_empty() { path.contours.push(path.points.len().to_u32()) }
+        path.closed.push(closed)
+        for pt in pts { path.points.push(pt) }
+    }
+    pts.clear()
 }
 
 priv fn parse_path_d(d: str, st: PathStyle, mut out: Vec<SvgPrimitive>) {
@@ -278,6 +318,7 @@ priv fn parse_path_d(d: str, st: PathStyle, mut out: Vec<SvgPrimitive>) {
     let last_ctrl = mosaic_core.POINT_ZERO
     let prev_cmd: u8 = 0
     let pts: Vec<mosaic_core.Point> = []
+    let path = Subpaths {}
 
     loop () {
         pos = skip_sep(d, pos)
@@ -291,19 +332,7 @@ priv fn parse_path_d(d: str, st: PathStyle, mut out: Vec<SvgPrimitive>) {
 
         if cmd == 90 || cmd == 122 {
             // Z / z closepath
-            if pts.len() >= 2 {
-                out.push(.Polyline {
-                    points: std.mem.take(mut pts),
-                    closed: true,
-                    filled: st.filled,
-                    stroked: st.stroked,
-                    stroke_width: st.stroke_width,
-                    cap: st.cap,
-                    join: st.join,
-                })
-            } else {
-                pts.clear()
-            }
+            path.append(mut pts, true)
             cur = start
             prev_cmd = cmd
             cmd = 0
@@ -312,19 +341,7 @@ priv fn parse_path_d(d: str, st: PathStyle, mut out: Vec<SvgPrimitive>) {
 
         if cmd == 77 || cmd == 109 {
             // M / m moveto (subsequent pairs become L / l)
-            if pts.len() >= 2 {
-                out.push(.Polyline {
-                    points: std.mem.take(mut pts),
-                    closed: false,
-                    filled: st.filled,
-                    stroked: st.stroked,
-                    stroke_width: st.stroke_width,
-                    cap: st.cap,
-                    join: st.join,
-                })
-            } else {
-                pts.clear()
-            }
+            path.append(mut pts, false)
             let (x, p1, ok1) = parse_svg_num(d, pos)
             let (y, p2, ok2) = parse_svg_num(d, p1)
             if !ok1 || !ok2 { break }
@@ -337,6 +354,8 @@ priv fn parse_path_d(d: str, st: PathStyle, mut out: Vec<SvgPrimitive>) {
             continue()
         }
 
+        // A drawing command after Z starts a new subpath at the old start.
+        if pts.is_empty() && (prev_cmd == 90 || prev_cmd == 122) { pts.push(cur) }
         if cmd == 76 || cmd == 108 {
             let (x, p1, ok1) = parse_svg_num(d, pos)
             let (y, p2, ok2) = parse_svg_num(d, p1)
@@ -466,10 +485,16 @@ priv fn parse_path_d(d: str, st: PathStyle, mut out: Vec<SvgPrimitive>) {
         break
     }
 
-    if pts.len() >= 2 {
+    path.append(mut pts, false)
+    if !path.points.is_empty() {
+        let closed = !path.closed.contains(false)
+        if closed || !path.closed.contains(true) { path.closed.clear() }
         out.push(.Polyline {
-            points: move pts,
-            closed: false,
+            points: std.mem.take(mut path.points),
+            contours: std.mem.take(mut path.contours),
+            contour_closed: std.mem.take(mut path.closed),
+            fill_rule: st.fill_rule,
+            closed,
             filled: st.filled,
             stroked: st.stroked,
             stroke_width: st.stroke_width,
@@ -508,6 +533,7 @@ pub fn SvgIcon.parse(svg: str) -> SvgIcon {
         i = close + 1
 
         if tag.starts_with("svg") {
+            root_style.fill_rule = svg_fill_rule(tag, root_style.fill_rule)
             if extract_attr(tag, "viewBox") is .Some(vb) {
                 let (vx, p1, ok1) = parse_svg_num(vb, 0)
                 let (vy, p2, ok2) = parse_svg_num(vb, p1)
@@ -531,6 +557,7 @@ pub fn SvgIcon.parse(svg: str) -> SvgIcon {
             if extract_attr(tag, "stroke-linejoin") is .Some(lj) { root_style.join = parse_join(lj) }
         } else {
             let st = PathStyle {
+                fill_rule: svg_fill_rule(tag, root_style.fill_rule),
                 filled: match extract_attr(tag, "fill") {
                     .Some(fl) => fl != "none",
                     .None => root_style.filled,
@@ -623,6 +650,7 @@ pub fn SvgIcon.parse(svg: str) -> SvgIcon {
                         icon.primitives.push(.Polyline {
                             points: move pts,
                             closed: tag.starts_with("polygon"),
+                            fill_rule: st.fill_rule,
                             filled: st.filled,
                             stroked: st.stroked,
                             stroke_width: st.stroke_width,
@@ -714,7 +742,7 @@ pub fn SvgIcon.paint_rotated(
                     strokes: move strokes,
                 })
             }
-            .Polyline { points, closed, filled, stroked, stroke_width, cap, join } => {
+            .Polyline { points, closed, contours, fill_rule, contour_closed, filled, stroked, stroke_width, cap, join } => {
                 let local_pts: Vec<mosaic_core.Point> = Vec.with_capacity(points.len())
                 for pt in points {
                     local_pts.push(mosaic_core.Point.new(ox + pt.x * s - center.x, oy + pt.y * s - center.y))
@@ -728,12 +756,15 @@ pub fn SvgIcon.paint_rotated(
                     rotation,
                     geometry: .Path {
                         points: move local_pts,
+                        contours: contours.clone(),
+                        fill_rule,
+                        contour_closed: contour_closed.clone(),
                         closed,
                         cap,
                         join,
                         miter_limit: 4.0,
                     },
-                    fill: if filled && closed { .Some(.Solid(color)) } else { .None },
+                    fill: if filled { .Some(.Solid(color)) } else { .None },
                     strokes: move strokes,
                 })
             }

@@ -1,8 +1,7 @@
 // Paint sampling, shared by the shape and glyph pipelines.
 //
-// WGSL has no `include`, so this file is prepended to `shape.wgsl` and
-// `glyph.wgsl` at module creation (see `paint_source` in lib.rs) rather than
-// duplicated into each the way the clip helpers are. The bind group differs
+// This file is prepended to shapes, glyphs and paint masks at module
+// creation by paint_module_source in shaders.blood. The bind group differs
 // between the two pipelines — the glyph pipeline already uses group 1 for its
 // atlas — so `@group(PAINT_GROUP)` is substituted with the right index there
 // too, alongside the Oklab matrices, which are built from `mosaic_core`'s
@@ -26,6 +25,8 @@ const PAINT_ANGULAR: u32 = 3u;
 const PAINT_DIAMOND: u32 = 4u;
 const PAINT_MESH: u32 = 5u;
 const PAINT_CROSSFADE: u32 = 6u;
+const PAINT_BEGIN: u32 = 7u;
+const PAINT_END: u32 = 8u;
 
 // Bit 8 of `kind`: composite the layer additively — summed rgb, coverage
 // untouched. The low byte stays one of PAINT_*, so every kind read masks.
@@ -363,46 +364,61 @@ fn paint_dither(c: vec4<f32>, screen: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(c.rgb + amp * n, c.a);
 }
 
-// The premultiplied color of the paint stack starting at `index`, sampled at
-// logical-pixel position `p`. `screen` is the fragment's device position, used
-// only for dithering.
-//
-// The caller multiplies the result by coverage — once, here at the end, never
-// per layer.
+// Fold premultiplied layers, including the result of an isolated stack.
+// Additive light contributes energy without coverage. Multiplicative light
+// scales existing energy by mix(white, straight_rgb, alpha).
+fn paint_blend(dst: vec4<f32>, src: vec4<f32>, flags: u32) -> vec4<f32> {
+    if ((flags & PAINT_FLAG_ADD) != 0u) {
+        return vec4<f32>(dst.rgb + src.rgb, dst.a);
+    }
+    if ((flags & PAINT_FLAG_MUL) != 0u) {
+        return vec4<f32>(dst.rgb * (vec3<f32>(1.0 - src.a) + src.rgb), dst.a);
+    }
+    return src + dst * (1.0 - src.a);
+}
+
+// Normal nested stacks arrive flattened. A non-normal outer blend surrounds
+// its children with BEGIN/END, saving the parent accumulator while its child
+// layers composite over transparent black. The encoder caps nesting at 16.
 fn sample_paint(index: u32, p: vec2<f32>, screen: vec2<f32>) -> vec4<f32> {
     let count = max(paint_layers[index].layer_count, 1u);
-    // Bottom layer, premultiplied. An additive bottom layer is emission over
-    // nothing: its energy arrives, but it contributes no coverage.
-    var out = paint_layer(index, p);
-    if ((paint_layers[index].kind & PAINT_FLAG_ADD) != 0u) {
-        out = vec4<f32>(out.rgb * out.a, 0.0);
-    } else if ((paint_layers[index].kind & PAINT_FLAG_MUL) != 0u) {
-        // Illumination with nothing under it: a light needs a surface to fall
-        // on, so it lights nothing rather than painting itself.
-        out = vec4<f32>(0.0);
-    } else {
-        out = vec4<f32>(out.rgb * out.a, out.a);
-    }
-
-    // Composite the rest over it: source-over, or — for additive layers —
-    // summed rgb with the accumulated alpha untouched. Light adds energy,
-    // never coverage; the sum may exceed alpha (legal premultiplied output
-    // for additive light — the sRGB store clamps).
-    for (var i = 1u; i < count; i = i + 1u) {
-        let s = paint_layer(index + i, p);
-        let src = vec4<f32>(s.rgb * s.a, s.a);
-        if ((paint_layers[index + i].kind & PAINT_FLAG_ADD) != 0u) {
-            out = vec4<f32>(out.rgb + src.rgb, out.a);
-        } else if ((paint_layers[index + i].kind & PAINT_FLAG_MUL) != 0u) {
-            // Illumination: the surface reflects the light, tinted by its own
-            // colour. `s.a` is the light's local strength, so the factor runs
-            // from white (unlit — the surface keeps its colour) to the light's
-            // own colour (fully lit). Premultiplication survives: scaling rgb
-            // by a factor leaves `acc.a` the right alpha for it.
-            out = vec4<f32>(out.rgb * mix(vec3<f32>(1.0), s.rgb, s.a), out.a);
+    var out = vec4<f32>(0.0);
+    // Four matrix columns per block. The v29 SPIR-V writer decorates a
+    // function-local array with ArrayStride, invalid for this storage class.
+    var p0: mat4x4<f32>;
+    var p1: mat4x4<f32>;
+    var p2: mat4x4<f32>;
+    var p3: mat4x4<f32>;
+    var depth = 0u;
+    for (var i = 0u; i < count; i++) {
+        let flags = paint_layers[index + i].kind;
+        let kind = flags & PAINT_KIND_MASK;
+        if (kind == PAINT_BEGIN) {
+            let column = depth & 3u;
+            switch (depth >> 2u) {
+                case 0u: { p0[column] = out; }
+                case 1u: { p1[column] = out; }
+                case 2u: { p2[column] = out; }
+                default: { p3[column] = out; }
+            }
+            depth++;
+            out = vec4<f32>(0.0);
+        } else if (kind == PAINT_END) {
+            depth--;
+            let column = depth & 3u;
+            var parent: vec4<f32>;
+            switch (depth >> 2u) {
+                case 0u: { parent = p0[column]; }
+                case 1u: { parent = p1[column]; }
+                case 2u: { parent = p2[column]; }
+                default: { parent = p3[column]; }
+            }
+            out = paint_blend(parent, out, flags);
         } else {
-            out = src + out * (1.0 - src.a);
+            let s = paint_layer(index + i, p);
+            out = paint_blend(out, vec4<f32>(s.rgb * s.a, s.a), flags);
         }
     }
+    // Dither only the result. The caller applies geometry coverage once.
     return paint_dither(out, screen);
 }

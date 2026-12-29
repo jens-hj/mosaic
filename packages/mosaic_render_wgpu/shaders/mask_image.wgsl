@@ -46,5 +46,6 @@ fn fs_main(input: Out) -> @location(0) vec4<f32> {
     if (any(input.world < lo) || any(input.world >= hi)) { discard; }
     let color = textureSample(image_tex, image_sampler, input.uv);
     let coverage = select(color.a, dot(color.rgb, vec3(0.2126, 0.7152, 0.0722)) * color.a, input.params.x > 0.5);
-    return vec4(clamp(coverage * input.params.y, 0.0, 1.0));
+    let value = clamp(coverage * input.params.y, 0.0, 1.0);
+    return vec4(select(value, 1.0 - value, input.params.z > 0.5));
 }
