@@ -1,6 +1,8 @@
 namespace mosaic_platform
 
 priv extern service SdlTest {
+    fn headless(events: std.ffi.CStr) = "mosaic_platform_test_headless"
+    fn video_initialized() -> i32 = "mosaic_platform_test_video_initialized"
     fn a11y_snapshot(handle: u64, id: u64, label: std.ffi.CStr) -> i32 = "mosaic_platform_test_a11y_snapshot"
     fn a11y_actions(handle: u64) -> i32 = "mosaic_platform_test_a11y_actions"
     fn a11y_reader(handle: u64) -> u64 = "mosaic_platform_test_a11y_reader"
@@ -375,5 +377,54 @@ test "R-A11Y-02 callback thread queues owned values and targets the correct SDL 
         }
         assert event_text(payload) == .Some("新しい値")
         assert poll_window_event_for([b.id()], mut qb).is_none()
+    }
+}
+
+test "virtual windows route input and share an isolated clipboard without SDL video" {
+    provide { PlatformSys, SdlTest } {
+        SdlTest.headless(c"wait:2;move:12,7\nquit")
+        let a = Window.open(c"first", WindowConfig { borderless: true })?
+        defer Window.close(move a)
+        let surface = a.surface()?
+        let b = Window.open(c"other", WindowConfig { width: 42, height: 40 })?
+        assert a.id() != 0 && b.id() != 0 && a.id() != b.id()
+        assert surface.surface_kind() == .Headless
+        assert a.metrics().physical_width == 300 && b.metrics().physical_width == 63
+        assert SdlTest.video_initialized() == 0
+        a.attach_accessibility()
+        assert !a.has_accessibility()
+        a.set_title(c"renamed")
+        a.set_position(-20, 45)
+        assert a.position() == (-20, 45)
+        a.set_cursor(.Pointer)
+        a.minimize()
+        a.focus()
+        a.toggle_maximize()
+        let rect = mosaic_core.Rect.new(0.0, 0.0, 30.0, 20.0)
+        assert a.set_drag_regions([rect], [])
+        a.set_text_input(true)
+        a.set_text_input_area(rect, 1.0)
+        a.set_text_input(false)
+        set_clipboard("virtual ✓")
+        assert get_clipboard() == .Some("virtual ✓")
+        assert !a.headless_event(c"resize:nan,4") && !a.headless_event(c"move:1,inf")
+        assert a.headless_event(c"down:13,20") && a.headless_event(c"up:20,30")
+        assert next_event(a) == .Some(.PointerDown { pos: mosaic_core.Point.new(13.0, 20.0), button: 1 })
+        assert next_event(a) == .Some(.PointerUp { pos: mosaic_core.Point.new(20.0, 30.0), button: 1 })
+        assert b.headless_event(c"text:hello 世界")
+        assert a.frame_presented(1) == .Redraw && next_event(a).is_none()
+        let payload = payload_of(next_event(b))
+        assert event_text(payload) == .Some("hello 世界")
+        assert b.headless_event(c"down:9,8")
+        Window.close(move b)
+        assert event_text(payload).is_none() && next_event(a).is_none()
+        a.set_min_size(100, 60)
+        assert a.headless_event(c"resize:20,80")
+        assert next_event(a) is .Some(.Resized { physical_width: 150, physical_height: 120, .. })
+        assert a.metrics().logical_width == 100.0
+        assert a.frame_presented(2) == .Redraw
+        assert next_event(a) == .Some(.PointerMove { pos: mosaic_core.Point.new(12.0, 7.0) })
+        assert a.frame_presented(3) == .Redraw && next_event(a) == .Some(.Quit)
+        assert SdlTest.video_initialized() == 0
     }
 }

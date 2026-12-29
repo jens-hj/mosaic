@@ -14,7 +14,8 @@ typedef enum MosaicSurfaceKind {
     MOSAIC_SURFACE_XLIB = 2,
     MOSAIC_SURFACE_METAL = 3,
     MOSAIC_SURFACE_WIN32 = 4,
-    MOSAIC_SURFACE_ANDROID = 5
+    MOSAIC_SURFACE_ANDROID = 5,
+    MOSAIC_SURFACE_HEADLESS = 6
 } MosaicSurfaceKind;
 
 typedef enum MosaicSystemTheme {
@@ -150,6 +151,11 @@ uint32_t mosaic_platform_a11y_event_type(void);
 #define MOSAIC_WINDOW_TRANSPARENT (1u << 1)
 #define MOSAIC_WINDOW_BORDERLESS  (1u << 2)
 
+int32_t mosaic_platform_is_headless(void);
+int32_t mosaic_platform_headless_inspect(void);
+int32_t mosaic_window_headless_event(uint64_t win, const char *directive);
+/* Advance the script after a successful frame. Return -1 to stop, 1 to request a redraw, 0 to idle. */
+int32_t mosaic_window_frame_presented(uint64_t win, uint64_t count);
 uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, uint32_t flags);
 /* Both close and destroy consume the handle. Call exactly one of them. */
 void mosaic_window_close(uint64_t win);

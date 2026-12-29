@@ -1,4 +1,5 @@
 #include "mosaic_platform.h"
+#include "mosaic_headless.h"
 
 #include <SDL3/SDL.h>
 #include <stdlib.h>
@@ -24,12 +25,42 @@ typedef struct HitTest {
 typedef struct MosaicWindowSlot {
     SDL_Window *window;
     HitTest hit;
+    MosaicHeadless virtual_window; /* Nonzero id replaces the SDL window. */
 #ifdef __APPLE__
     SDL_MetalView metal_view;
 #endif
 } MosaicWindowSlot;
 
 static int g_sdl_refcount = 0;
+static size_t g_virtual_count;
+static char *g_clipboard;
+
+int32_t mosaic_platform_is_headless(void) {
+    if (g_virtual_count) return 1;
+    if (g_sdl_refcount) return 0;
+    const char *value = getenv("MOSAIC_HEADLESS");
+    return value && (!strcmp(value, "1") || !SDL_strcasecmp(value, "true"));
+}
+
+int32_t mosaic_platform_headless_inspect(void) {
+    if (!g_virtual_count) return 0;
+    const char *value = getenv("MOSAIC_INSPECT");
+    return value && (!strcmp(value, "1") || !strcmp(value, "true"));
+}
+
+int32_t mosaic_window_headless_event(uint64_t handle, const char *directive) {
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    return slot && slot->virtual_window.id && mosaic_headless_event(&slot->virtual_window, directive);
+}
+
+int32_t mosaic_window_frame_presented(uint64_t handle, uint64_t count) {
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    if (!slot || !slot->virtual_window.id) return 0;
+    MosaicHeadless *v = &slot->virtual_window;
+    if (mosaic_headless_presented(v, count)) return -1;
+    return v->limit || v->next;
+}
+
 static SDL_Cursor *g_cursors[MOSAIC_CURSOR_COUNT] = {0};
 static void purge_window_events(SDL_WindowID id, bool last);
 
@@ -118,6 +149,16 @@ static void destroy_cached_cursors(void) {
 }
 
 uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, uint32_t flags) {
+    if (mosaic_platform_is_headless()) {
+        MosaicWindowSlot *slot = calloc(1, sizeof(*slot));
+        if (!slot || !mosaic_headless_open(&slot->virtual_window, title, width, height, !g_virtual_count)) {
+            free(slot);
+            return 0;
+        }
+        slot->virtual_window.metrics.theme = translate_theme(SDL_SYSTEM_THEME_UNKNOWN);
+        ++g_virtual_count;
+        return (uint64_t)(uintptr_t)slot;
+    }
     if (g_sdl_refcount == 0) {
         /* Prefer native Wayland over XWayland when WAYLAND_DISPLAY is active so HiDPI / fractional
          * scaling compositors (Niri, Hyprland, Sway, GNOME, KDE) provide native physical buffers
@@ -186,6 +227,18 @@ void mosaic_window_close(uint64_t handle) {
         return;
     }
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    if (slot->virtual_window.id) {
+        purge_window_events(slot->virtual_window.id, --g_virtual_count == 0);
+        if (!g_virtual_count) {
+            SDL_free(g_clipboard);
+            g_clipboard = NULL;
+        }
+        SDL_free(slot->virtual_window.title);
+        SDL_free(slot->virtual_window.script);
+        free(slot->hit.rects);
+        free(slot);
+        return;
+    }
     SDL_WindowID id = SDL_GetWindowID(slot->window);
     if (hit_enabled(slot->hit)) {
         SDL_SetWindowHitTest(slot->window, NULL, NULL);
@@ -219,19 +272,26 @@ uint32_t mosaic_window_id(uint64_t handle) {
         return 0;
     }
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
-    return slot->window ? (uint32_t)SDL_GetWindowID(slot->window) : 0u;
+    return slot->window ? (uint32_t)SDL_GetWindowID(slot->window) : slot->virtual_window.id;
 }
 
 void mosaic_window_focus(uint64_t handle) {
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
     if (slot && slot->window) {
         SDL_RaiseWindow(slot->window);
+    } else if (slot) {
+        slot->virtual_window.focused = true;
+        slot->virtual_window.minimized = false;
     }
 }
 
 void mosaic_window_position(uint64_t handle, MosaicWindowPosition *out) {
     if (!out) return;
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    if (slot && slot->virtual_window.id) {
+        *out = slot->virtual_window.position;
+        return;
+    }
     int x = 0, y = 0;
     if (slot && slot->window) {
         SDL_GetWindowPosition(slot->window, &x, &y);
@@ -244,6 +304,8 @@ void mosaic_window_set_position(uint64_t handle, int32_t x, int32_t y) {
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
     if (slot && slot->window) {
         SDL_SetWindowPosition(slot->window, x, y);
+    } else if (slot) {
+        slot->virtual_window.position = (MosaicWindowPosition){x, y};
     }
 }
 
@@ -252,7 +314,13 @@ void mosaic_window_set_title(uint64_t handle, const char *title) {
         return;
     }
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
-    if (slot->window) {
+    if (slot->virtual_window.id) {
+        char *copy = SDL_strdup(title);
+        if (copy) {
+            SDL_free(slot->virtual_window.title);
+            slot->virtual_window.title = copy;
+        }
+    } else {
         SDL_SetWindowTitle(slot->window, title);
 #ifdef SDL_PLATFORM_LINUX
         set_legacy_x11_title(slot->window, title);
@@ -309,6 +377,8 @@ void mosaic_window_set_cursor(uint64_t handle, uint32_t cursor_kind) {
     if (slot && slot->window) {
         SDL_SetNumberProperty(SDL_GetWindowProperties(slot->window), MOSAIC_CURSOR_PROPERTY, cursor_kind);
         apply_window_cursor(slot->window);
+    } else if (slot) {
+        slot->virtual_window.cursor = cursor_kind;
     }
 }
 
@@ -344,7 +414,7 @@ static SDL_HitTestResult SDLCALL csd_hit_test(SDL_Window *window, const SDL_Poin
 
 static bool set_csd_hit_test(MosaicWindowSlot *slot, HitTest next) {
     bool enabled = hit_enabled(next);
-    if (enabled != hit_enabled(slot->hit) &&
+    if (slot->window && enabled != hit_enabled(slot->hit) &&
         !SDL_SetWindowHitTest(slot->window, enabled ? csd_hit_test : NULL, enabled ? slot : NULL)) {
         return false;
     }
@@ -384,6 +454,9 @@ void mosaic_window_set_min_size(uint64_t handle, int32_t min_w, int32_t min_h) {
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
     if (slot && slot->window) {
         SDL_SetWindowMinimumSize(slot->window, min_w > 0 ? min_w : 0, min_h > 0 ? min_h : 0);
+    } else if (slot) {
+        slot->virtual_window.min_w = min_w;
+        slot->virtual_window.min_h = min_h;
     }
 }
 
@@ -394,6 +467,9 @@ void mosaic_window_minimize(uint64_t handle) {
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
     if (slot->window) {
         SDL_MinimizeWindow(slot->window);
+    } else {
+        slot->virtual_window.focused = false;
+        slot->virtual_window.minimized = true;
     }
 }
 
@@ -402,7 +478,9 @@ void mosaic_window_toggle_maximize(uint64_t handle) {
         return;
     }
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
-    if (slot->window) {
+    if (slot->virtual_window.id) {
+        slot->virtual_window.maximized = !slot->virtual_window.maximized;
+    } else {
         if (SDL_GetWindowFlags(slot->window) & SDL_WINDOW_MAXIMIZED) {
             SDL_RestoreWindow(slot->window);
         } else {
@@ -412,10 +490,21 @@ void mosaic_window_toggle_maximize(uint64_t handle) {
 }
 
 void mosaic_clipboard_set(const char *utf8) {
+    if (mosaic_platform_is_headless()) {
+        if (!g_virtual_count) return;
+        SDL_free(g_clipboard);
+        g_clipboard = utf8 ? SDL_strdup(utf8) : NULL;
+        return;
+    }
     SDL_SetClipboardText(utf8 ? utf8 : "");
 }
 
 uint32_t mosaic_clipboard_get(uint8_t *buf, uint32_t cap) {
+    if (mosaic_platform_is_headless()) {
+        size_t len = g_clipboard ? strlen(g_clipboard) : 0;
+        if (buf && len) memcpy(buf, g_clipboard, len < cap ? len : cap);
+        return (uint32_t)len;
+    }
     if (!SDL_HasClipboardText()) {
         return 0;
     }
@@ -461,8 +550,9 @@ int32_t mosaic_window_surface(uint64_t handle, MosaicSurfaceHandle *out) {
         return 0;
     }
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
-    if (!slot->window) {
-        return 0;
+    if (slot->virtual_window.id) {
+        out->kind = MOSAIC_SURFACE_HEADLESS;
+        return 1;
     }
 
 #if defined(__APPLE__)
@@ -529,8 +619,8 @@ void mosaic_window_metrics(uint64_t handle, MosaicWindowMetrics *out) {
         return;
     }
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
-    if (!slot->window) {
-        out->scale = 1.0f;
+    if (slot->virtual_window.id) {
+        *out = slot->virtual_window.metrics;
         return;
     }
 
@@ -904,6 +994,11 @@ static void enqueue(PendingEvent p) {
     *pending_at(g_pending_count++) = p;
 }
 
+void mosaic_headless_enqueue(MosaicEvent event, char *text) {
+    if (!event.window_id && event.kind == MOSAIC_EVENT_QUIT) ++g_quits;
+    else enqueue((PendingEvent){event, text, g_quits});
+}
+
 static int32_t deliver(PendingEvent p, MosaicEvent *out) {
     *out = p.event;
     if (p.text) {
@@ -938,6 +1033,12 @@ static int32_t next_event(const uint32_t *ids, uint64_t n, uint64_t *quit_seen,
         ++*quit_seen;
         *out = (MosaicEvent){ .kind = MOSAIC_EVENT_QUIT };
         return 1;
+    }
+
+    if (g_virtual_count) {
+        if (timeout_ms) SDL_Delay(timeout_ms < 0 || timeout_ms > 16 ? 16 : (Uint32)timeout_ms);
+        *out = (MosaicEvent){0};
+        return 0;
     }
 
     Uint64 start = timeout_ms > 0 ? SDL_GetTicks() : 0;

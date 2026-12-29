@@ -20,6 +20,7 @@ Build **Mosaic**, a GPU-accelerated, reactive, multi-platform GUI framework in *
 
 All builds run inside the pinned Nix flake (`flake.nix`, Blood `v0.0.25`, `wgpu-native` `v29.0.1.1`, `clang`, `wasm-ld`, `sdl3`, Wayland/XCB/FreeType/HarfBuzz):
 
+- **Headless-first for agents** — Always run, test and capture Mosaic apps with `MOSAIC_HEADLESS=1` or `just render-headless` unless the user explicitly asks for a visible window. Use `nix develop -c just render-headless music_app /tmp/music.png 5` for a PNG on llvmpipe. For direct runs inside the shell, set `VK_DRIVER_FILES="$MOSAIC_LVP_ICD"` and `MOSAIC_MAX_FRAMES=5`. See README.md for scripted input. Keep window-system regression tests confined to the private Xvfb servers in `just smoke-window`.
 - Fast inner loop runs selected tests with `nix develop -c blood test <target>`.
 - Run the full Linux gate with `nix develop -c taskset -c 2-15 nice -n 19 ionice -c 3 just gate`. It checks shaders, documented facts, types, lint and generated views, runs uncached tests with llvmpipe and separate ASan/UBSan lanes, builds all native binaries and runs the WASM host tests.
 - Run individual lanes with `just check`, `just check-generated`, `just test`, `just test-asan`, `just test-ubsan` or `just test-web` inside the shell. Use a distinct `BLOOD_DB` per concurrent checkout.
@@ -28,7 +29,7 @@ All builds run inside the pinned Nix flake (`flake.nix`, Blood `v0.0.25`, `wgpu-
 - After touching C sources or `flake.nix`, run `just check-portability`. It compiles the C sources for the other targets. That is not proof that a target works, so do not raise its level in the README's support table without running there.
 - `just check` runs `scripts/check-docs.py`, which compares counts, versions, paths and recipes in `README.md` and this file with the source. Correct the text when it fails.
 - Blood does not pass `CPATH` to the C compiler. Name headers the way the Nix packages install them, such as `<harfbuzz/hb-ft.h>`.
-- Run the demo with `nix develop -c just run` or build the WASM module with `nix develop -c just build-wasm`.
+- Capture the demo with `nix develop -c just render-headless glass_demo /tmp/glass.png` or build the WASM module with `nix develop -c just build-wasm`.
 
 ## Workstation Etiquette
 

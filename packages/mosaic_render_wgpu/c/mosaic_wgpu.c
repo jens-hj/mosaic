@@ -1787,7 +1787,7 @@ static int wait_for_callback(WGPUInstance instance, const int *done) {
 }
 
 // Takes ownership of instance and (when present) surface, even on failure.
-static MosaicWgpuCtx *open_device(WGPUInstance instance, WGPUSurface surface, int force_fallback) {
+static MosaicWgpuCtx *open_device(WGPUInstance instance, WGPUSurface surface) {
     MosaicWgpuCtx *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) {
         if (surface) wgpuSurfaceRelease(surface);
@@ -1800,7 +1800,6 @@ static MosaicWgpuCtx *open_device(WGPUInstance instance, WGPUSurface surface, in
 
     WGPURequestAdapterOptions aopt = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
     aopt.compatibleSurface = ctx->surface;
-    aopt.forceFallbackAdapter = force_fallback;
     aopt.powerPreference = WGPUPowerPreference_HighPerformance;
     AdapterResult *ares = calloc(1, sizeof(*ares));
     if (!ares) goto fail;
@@ -1877,7 +1876,7 @@ uint64_t mosaic_wgpu_create_for_surface(
         wgpuInstanceRelease(instance);
         return 0;
     }
-    MosaicWgpuCtx *ctx = open_device(instance, target, 0);
+    MosaicWgpuCtx *ctx = open_device(instance, target);
     if (!ctx) return 0;
     ctx->phys_width = phys_width > 0 ? phys_width : 1;
     ctx->phys_height = phys_height > 0 ? phys_height : 1;
@@ -1930,6 +1929,38 @@ uint64_t mosaic_wgpu_create_for_surface(
     return (uint64_t)(uintptr_t)ctx;
 }
 
+/* Keep the old texture and dimensions together until both replacements exist. */
+static int resize_headless(MosaicWgpuCtx *ctx, uint32_t phys_width, uint32_t phys_height) {
+    if (!phys_width || !phys_height) return 0;
+    if (ctx->phys_width == phys_width && ctx->phys_height == phys_height) return 1;
+    WGPULimits limits = WGPU_LIMITS_INIT;
+    if (wgpuDeviceGetLimits(ctx->device, &limits) != WGPUStatus_Success ||
+        phys_width > limits.maxTextureDimension2D || phys_height > limits.maxTextureDimension2D ||
+        ((4ULL * phys_width + 255) & ~255ULL) * phys_height > limits.maxBufferSize) {
+        return 0;
+    }
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.label = sv("mosaic_headless");
+    td.dimension = WGPUTextureDimension_2D;
+    td.size = (WGPUExtent3D){phys_width, phys_height, 1};
+    td.format = ctx->format;
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
+    WGPUTexture tex = wgpuDeviceCreateTexture(ctx->device, &td);
+    if (!tex) return 0;
+    WGPUTextureView view = wgpuTextureCreateView(tex, NULL);
+    if (!view) {
+        wgpuTextureRelease(tex);
+        return 0;
+    }
+    if (ctx->headless_view) wgpuTextureViewRelease(ctx->headless_view);
+    if (ctx->headless_tex) wgpuTextureRelease(ctx->headless_tex);
+    ctx->headless_tex = tex;
+    ctx->headless_view = view;
+    ctx->phys_width = phys_width;
+    ctx->phys_height = phys_height;
+    return 1;
+}
+
 uint64_t mosaic_wgpu_create_headless(
     uint32_t phys_width,
     uint32_t phys_height,
@@ -1951,29 +1982,19 @@ uint64_t mosaic_wgpu_create_headless(
 ) {
     if (!phys_width || !phys_height) return 0;
     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+    /* Never probe EGL/GL, which can connect to a display even without a surface.
+     * VK_DRIVER_FILES can restrict Vulkan to llvmpipe or a hardware ICD. */
+    WGPUInstanceExtras extras = {0};
+    extras.chain.sType = (WGPUSType)WGPUSType_InstanceExtras;
+    extras.backends = WGPUInstanceBackend_Primary;
+    idesc.nextInChain = &extras.chain;
     WGPUInstance instance = wgpuCreateInstance(&idesc);
     if (!instance) return 0;
-    MosaicWgpuCtx *ctx = open_device(instance, NULL, 1);
+    MosaicWgpuCtx *ctx = open_device(instance, NULL);
     if (!ctx) return 0;
-    WGPULimits limits = WGPU_LIMITS_INIT;
-    if (wgpuDeviceGetLimits(ctx->device, &limits) != WGPUStatus_Success ||
-        phys_width > limits.maxTextureDimension2D || phys_height > limits.maxTextureDimension2D ||
-        ((4ULL * phys_width + 255) & ~255ULL) * phys_height > limits.maxBufferSize) {
-        mosaic_wgpu_destroy((uint64_t)(uintptr_t)ctx);
-        return 0;
-    }
-    ctx->phys_width = phys_width;
-    ctx->phys_height = phys_height;
     ctx->format = WGPUTextureFormat_BGRA8UnormSrgb;
-    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    td.label = sv("mosaic_headless");
-    td.dimension = WGPUTextureDimension_2D;
-    td.size = (WGPUExtent3D){phys_width, phys_height, 1};
-    td.format = ctx->format;
-    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
-    ctx->headless_tex = wgpuDeviceCreateTexture(ctx->device, &td);
-    if (ctx->headless_tex) ctx->headless_view = wgpuTextureCreateView(ctx->headless_tex, NULL);
-    if (!ctx->headless_view || !init_pipelines(ctx, shape_wgsl, glyph_wgsl, image_wgsl, gaussian_wgsl,
+    if (!resize_headless(ctx, phys_width, phys_height) ||
+        !init_pipelines(ctx, shape_wgsl, glyph_wgsl, image_wgsl, gaussian_wgsl,
                         backdrop_wgsl, backdrop_spectral_wgsl,
                         backdrop_contour_wgsl, backdrop_adjacent_wgsl,
                         layer_wgsl, analytic_layer_wgsl,
@@ -1983,6 +2004,12 @@ uint64_t mosaic_wgpu_create_headless(
         return 0;
     }
     return (uint64_t)(uintptr_t)ctx;
+}
+
+void mosaic_wgpu_headless_size(uint64_t handle, uint32_t *width, uint32_t *height) {
+    MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
+    *width = ctx && ctx->headless_tex ? ctx->phys_width : 0;
+    *height = ctx && ctx->headless_tex ? ctx->phys_height : 0;
 }
 
 uint64_t mosaic_wgpu_headless_texture(uint64_t handle) {
@@ -2114,6 +2141,10 @@ void mosaic_wgpu_destroy(uint64_t handle) {
 void mosaic_wgpu_resize(uint64_t handle, uint32_t phys_width, uint32_t phys_height) {
     if (handle == 0) return;
     MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
+    if (ctx->headless_tex) {
+        resize_headless(ctx, phys_width, phys_height);
+        return;
+    }
     if (!ctx->surface) return;
     ctx->phys_width = phys_width > 0 ? phys_width : 1;
     ctx->phys_height = phys_height > 0 ? phys_height : 1;
@@ -2387,7 +2418,7 @@ static int32_t encode_frame_impl(
     uint64_t shapes_ns = 0, glyphs_ns = 0, backdrops_ns = 0, masks_ns = 0;
     uint64_t t_stage = monotonic_ns();
     int has_backdrops = frame->backdrop_count > 0 && frame->backdrops != NULL;
-    int force_offscreen = (getenv("MOSAIC_DUMP_PPM") != NULL);
+    int force_offscreen = ctx->surface && getenv("MOSAIC_DUMP_PPM") != NULL;
     int use_offscreen = has_backdrops || force_offscreen;
     int copy_source = !frame->load_clear && has_backdrops;
     if (copy_source && !source_texture) {
@@ -3016,15 +3047,7 @@ int32_t mosaic_wgpu_headless_read(uint64_t handle, uint8_t *out, uint64_t len) {
     return 1;
 }
 
-static void maybe_dump_ppm(MosaicWgpuCtx *ctx, WGPUTexture src, uint32_t w, uint32_t h) {
-    static int dumped = 0;
-    const char *path = getenv("MOSAIC_DUMP_PPM");
-    if (!path || !path[0] || dumped || !src || w == 0 || h == 0) return;
-    static int frames_seen = 0;
-    frames_seen++;
-    if (frames_seen < 5) return;
-    dumped = 1;
-
+static void dump_ppm(MosaicWgpuCtx *ctx, WGPUTexture src, uint32_t w, uint32_t h, const char *path) {
     uint32_t bpr;
     const uint8_t *ptr;
     WGPUBuffer staging = map_readback(ctx, src, w, h, &bpr, &ptr);
@@ -3056,6 +3079,25 @@ static void maybe_dump_ppm(MosaicWgpuCtx *ctx, WGPUTexture src, uint32_t w, uint
     }
     wgpuBufferUnmap(staging);
     wgpuBufferRelease(staging);
+}
+
+static void maybe_dump_ppm(MosaicWgpuCtx *ctx, WGPUTexture src, uint32_t w, uint32_t h) {
+    static int dumped = 0;
+    const char *path = getenv("MOSAIC_DUMP_PPM");
+    if (!path || !path[0] || dumped || !src || w == 0 || h == 0) return;
+    static int frames_seen = 0;
+    frames_seen++;
+    if (frames_seen < 5) return;
+    dumped = 1;
+
+    dump_ppm(ctx, src, w, h, path);
+}
+
+void mosaic_wgpu_headless_dump(uint64_t handle, int32_t inspector) {
+    MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
+    const char *path = getenv(inspector ? "MOSAIC_DUMP_INSPECTOR_PPM" : "MOSAIC_DUMP_PPM");
+    if (ctx && ctx->headless_tex && path && *path)
+        dump_ppm(ctx, ctx->headless_tex, ctx->phys_width, ctx->phys_height, path);
 }
 
 int32_t mosaic_wgpu_render_surface(

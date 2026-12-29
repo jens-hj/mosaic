@@ -272,7 +272,9 @@ uint64_t mosaic_wgpu_create_headless(
     const char *blit_wgsl
 );
 
-// Borrowed view, valid until the headless renderer is destroyed.
+void mosaic_wgpu_headless_size(uint64_t handle, uint32_t *width, uint32_t *height);
+void mosaic_wgpu_headless_dump(uint64_t handle, int32_t inspector);
+// Borrowed texture and view, valid until resize or destruction.
 uint64_t mosaic_wgpu_headless_texture(uint64_t handle);
 void mosaic_wgpu_test_fail_alloc(int32_t nth);
 uint64_t mosaic_wgpu_headless_view(uint64_t handle);

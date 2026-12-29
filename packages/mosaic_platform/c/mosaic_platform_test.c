@@ -123,3 +123,18 @@ int32_t mosaic_platform_test_a11y_join(uint64_t handle) {
     return status;
 }
 #endif
+
+/* Each native Blood test runs in its own process. */
+void mosaic_platform_test_headless(const char *events) {
+    SDL_setenv_unsafe("WAYLAND_DISPLAY", "", 1);
+    SDL_setenv_unsafe("DISPLAY", "", 1);
+    SDL_setenv_unsafe("MOSAIC_HEADLESS", "1", 1);
+    SDL_setenv_unsafe("MOSAIC_HEADLESS_SIZE", "200x100", 1);
+    SDL_setenv_unsafe("MOSAIC_HEADLESS_SCALE", "1.5", 1);
+    SDL_setenv_unsafe("MOSAIC_MAX_FRAMES", "4", 1);
+    SDL_setenv_unsafe("MOSAIC_HEADLESS_EVENTS", events, 1);
+}
+
+int32_t mosaic_platform_test_video_initialized(void) {
+    return SDL_WasInit(SDL_INIT_VIDEO) != 0;
+}

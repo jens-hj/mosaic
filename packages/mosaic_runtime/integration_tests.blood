@@ -2,6 +2,8 @@ namespace mosaic_runtime
 
 // Use the platform's real SDL queue with a dummy window and a fixed GPU target.
 priv extern service WindowFixture {
+    fn headless(events: std.ffi.CStr) = "mosaic_platform_test_headless"
+    fn video_initialized() -> i32 = "mosaic_platform_test_video_initialized"
     fn dummy() = "mosaic_platform_test_dummy"
     fn flush() = "mosaic_platform_test_flush"
     fn push(id: u32, kind: u32, touch: u64, finger: u64) -> i32 = "mosaic_platform_test_push"
@@ -450,4 +452,44 @@ test "R-A11Y-02 diff encodes physical bounds, generation, range, and masked inpu
     assert batch.nodes[1].number == 3.0 && batch.nodes[1].min == 1.0 && batch.nodes[1].max == 10.0
     assert batch.text.contains("Password") && batch.text.contains("••••••") && !batch.text.contains("secret")
     assert (batch.nodes[2].flags & mosaic_platform.A11Y_PASSWORD) != 0
+}
+
+test "headless runtime resizes, renders inspector separately and stops at four successful frames" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        WindowFixture.headless(c"key:F12;resize:222,120;key:F12")
+        let r = AppConfig.new("virtual").open()?
+        defer Runtime.close(move r)
+        let root = r.ui.container(mosaic_layout.Style.col())
+        let scene = sample_text(mut r)
+        r.layout_and_paint(root, mut scene)
+        mosaic_render_wgpu.WgpuSys.test_fail_alloc(1)
+        let accepted = r.present(mut scene)
+        mosaic_render_wgpu.WgpuSys.test_fail_alloc(0)
+        assert !accepted && r.clock.frame_count == 0 && r.poll_event().is_none()
+        assert r.present(mut scene)
+        assert has_ink(r.renderer.read_pixels(300, 150)?)
+        assert r.poll_event() is .Some(.KeyUp { .. })
+        assert r.poll_event().is_none()
+        assert r.inspector_visible() && !r.inspector_docked()
+        assert !r.tool_windows.is_empty_linear()
+        let other = r.tool_windows[0].window.surface()?
+        assert other.surface_kind() == .Headless
+        let second = sample_text(mut r)
+        r.layout_and_paint(root, mut second)
+        assert r.present(mut second)
+        assert has_ink(r.tool_windows[0].renderer.read_pixels(630, 1080)?)
+        assert r.wait_event_if_idle(false) is .Some(.Resized { .. })
+        assert r.metrics.physical_width == 333 && r.metrics.physical_height == 180
+        let third = sample_text(mut r)
+        assert r.present(mut third) && r.running && r.needs_redraw
+        assert has_ink(r.renderer.read_pixels(333, 180)?)
+        assert (try r.renderer.read_pixels(300, 150)).is_err()
+        let _ = r.poll_event()
+        assert r.poll_event().is_none() && r.tool_windows.is_empty_linear()
+        assert !r.inspector_visible()
+        assert r.wait_event_if_idle(false).is_none()
+        let fourth = sample_text(mut r)
+        assert r.present(mut fourth)
+        assert !r.running && r.clock.frame_count == 4 && WindowFixture.video_initialized() == 0
+    }
 }

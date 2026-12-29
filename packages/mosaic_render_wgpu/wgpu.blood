@@ -80,6 +80,8 @@ pub extern service WgpuSys {
         blit_wgsl: std.ffi.CStr,
     ) -> u64 = "mosaic_wgpu_create_headless"
 
+    fn headless_size(handle: u64, mut w: u32, mut h: u32) = "mosaic_wgpu_headless_size"
+    fn headless_dump(handle: u64, inspector: i32) = "mosaic_wgpu_headless_dump"
     fn headless_texture(handle: u64) -> u64 = "mosaic_wgpu_headless_texture"
     fn headless_view(handle: u64) -> u64 = "mosaic_wgpu_headless_view"
     fn headless_read(handle: u64, @ptr mut out: [u8], len: u64) -> i32 = "mosaic_wgpu_headless_read"
@@ -263,7 +265,6 @@ priv struct PreparedFrame {
 /// Linear GPU renderer handle: must be released via `WgpuRenderer.close(move r)`.
 pub linear struct WgpuRenderer {
     priv raw: u64
-    priv headless_size: (u32, u32)
     priv scratch: FlattenedScene
     priv prepared: Option<PreparedFrame>
     priv draw_keys: FrameNeeds
@@ -283,6 +284,7 @@ pub fn WgpuRenderer.for_surface(
     phys_w: u32,
     phys_h: u32,
 ) -> WgpuRenderer needs { WgpuSys } fails { RenderError } {
+    if surface.surface_kind() == .Headless { return WgpuRenderer.headless(phys_w, phys_h)? }
     open_renderer(.Surface(surface), phys_w, phys_h)?
 }
 
@@ -411,9 +413,8 @@ priv fn open_renderer(
     if raw == 0 {
         fail .InitFailed
     }
-    let headless_size = if target is .Headless { (phys_w, phys_h) } else { (0u32, 0u32) }
     WgpuRenderer {
-        raw, headless_size, scratch: FlattenedScene.new(), prepared: .None,
+        raw, scratch: FlattenedScene.new(), prepared: .None,
         draw_keys: FrameNeeds { glyphs: [], images: [] }, pending_glyphs: Map.new(), pending_images: Map.new(),
     }
 }
@@ -535,14 +536,20 @@ pub fn WgpuRenderer.supply_images(mut r: WgpuRenderer, move uploads: Vec<mosaic_
     }
 }
 
-/// Submit the prepared frame to the surface or the renderer's fixed headless target.
+/// Submit the prepared frame to the surface or the renderer's headless target.
 pub fn WgpuRenderer.present(mut r: WgpuRenderer) -> bool needs { WgpuSys } {
-    let (w, h) = r.headless_size
-    if w > 0 {
-        let view = r.headless_view()
-        return r.submit(false, view, 0, w, h)
-    }
-    r.submit(true, 0, 0, 0, 0)
+    r.present_with_dump(false)
+}
+
+/// Use a separate diagnostic path for each virtual target, including tool windows.
+pub fn WgpuRenderer.present_with_dump(mut r: WgpuRenderer, inspector: bool) -> bool needs { WgpuSys } {
+    let (w, h) = target_dimensions(r)
+    if w == 0 { return r.submit(true, 0, 0, 0, 0) }
+    let view = r.headless_view()
+    let source = r.headless_texture()
+    let ok = r.submit(false, view, source, w, h)
+    if ok { WgpuSys.headless_dump(r.raw, if inspector { 1 } else { 0 }) }
+    ok
 }
 
 pub fn WgpuRenderer.render_surface(
@@ -713,7 +720,7 @@ priv fn WgpuRenderer.submit(
 
 pub fn WgpuRenderer.close(move r: WgpuRenderer) needs { WgpuSys } {
     let WgpuRenderer {
-        raw, headless_size: _, scratch: _, prepared: _, draw_keys: _, pending_glyphs: _, pending_images: _,
+        raw, scratch: _, prepared: _, draw_keys: _, pending_glyphs: _, pending_images: _,
     } = r
     WgpuSys.destroy(raw)
 }

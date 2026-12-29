@@ -3,7 +3,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 c_packages := "packages/mosaic_text packages/mosaic_render_wgpu packages/mosaic_platform packages/mosaic_hot"
 
 # Full deterministic gate. Keep the timing-sensitive Xvfb scenarios separate.
-gate: check check-generated test test-asan test-ubsan build test-web
+gate: check check-generated test test-asan test-ubsan build test-headless test-web
 
 # Run uncached workspace tests, using llvmpipe on Linux
 test:
@@ -22,6 +22,11 @@ check:
     blood check --all-errors
     # Blood returns success for advice, so require a clean summary as well.
     blood --format=compact lint 2>&1 | awk '{ print } /^ok: 0 lint findings$/ { clean=1 } END { if (!clean) exit 1 }'
+
+# Capture the last frame of a package or executable without a display server
+[positional-arguments]
+render-headless app out_png frames="5" *args:
+    python3 scripts/render-headless.py "$@"
 
 # Run the Apple-inspired Liquid Glass mirror of Rust Mosaic's `examples/liquid-glass`
 run-liquid-glass *ARGS:
@@ -115,6 +120,10 @@ build-wasm:
 test-web: build-wasm
     MOSAIC_WASM="$PWD/build/mosaic_web.wasm" node --test --test-reporter=tap web/*.test.mjs | \
         awk '{ print } /^# pass [1-9][0-9]*$/ { passed=1 } /^# skipped 0$/ { complete=1 } END { if (!passed || !complete) exit 1 }'
+
+# Catch display probes from implicit Vulkan layers as well as native window creation
+test-headless: build
+    python3 scripts/test-headless.py
 
 # Native X11 and AT-SPI smoke tests on llvmpipe. They depend on timing, so run them one at a time.
 smoke-window:

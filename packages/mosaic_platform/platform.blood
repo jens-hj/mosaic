@@ -10,6 +10,7 @@ pub enum SurfaceKind {
     Metal
     Win32
     Android
+    Headless
 }
 
 /// System light/dark appearance preference.
@@ -95,6 +96,7 @@ pub fn SurfaceHandle.surface_kind(h: SurfaceHandle) -> SurfaceKind {
         3 => .Metal,
         4 => .Win32,
         5 => .Android,
+        6 => .Headless,
         _ => .None,
     }
 }
@@ -255,6 +257,9 @@ pub extern service PlatformSys {
     fn a11y_set_window_focus(handle: u64, focused: i32) = "mosaic_platform_a11y_set_window_focus"
     fn a11y_set_bounds(handle: u64) = "mosaic_platform_a11y_set_bounds"
     fn a11y_detach(handle: u64) = "mosaic_platform_a11y_detach"
+    fn headless_inspect() -> i32 = "mosaic_platform_headless_inspect"
+    fn window_headless_event(win: u64, directive: std.ffi.CStr) -> i32 = "mosaic_window_headless_event"
+    fn window_frame_presented(win: u64, count: u64) -> i32 = "mosaic_window_frame_presented"
     fn window_create(title: std.ffi.CStr, width: i32, height: i32, flags: u32) -> u64 = "mosaic_window_create"
     fn window_destroy(win: u64) = "mosaic_window_destroy"
     fn window_id(win: u64) -> u32 = "mosaic_window_id"
@@ -330,6 +335,27 @@ pub fn Window.close(move w: Window) needs { PlatformSys } {
 /// Returns the stable OS window identifier for multi-window event routing.
 pub fn Window.id(w: Window) -> u32 needs { PlatformSys } {
     PlatformSys.window_id(w.raw)
+}
+
+/// Queue one directive for a virtual window. Invalid input and native windows return false.
+pub fn Window.headless_event(w: Window, directive: std.ffi.CStr) -> bool needs { PlatformSys } {
+    PlatformSys.window_headless_event(w.raw, directive) != 0
+}
+
+/// Scheduling requested by a virtual window after advancing its input script.
+@derive(Copy, Eq)
+pub enum FrameRequest {
+    Idle
+    Redraw
+    Stop
+}
+
+pub fn Window.frame_presented(w: Window, count: u64) -> FrameRequest needs { PlatformSys } {
+    match PlatformSys.window_frame_presented(w.raw, count) {
+        0 => .Idle,
+        1 => .Redraw,
+        _ => .Stop,
+    }
 }
 
 /// Ask the window manager to raise and focus this window.

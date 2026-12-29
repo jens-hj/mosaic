@@ -2,8 +2,11 @@
 set -euo pipefail
 
 export BLOOD_NO_VERDICT_CACHE=1
-unset MOSAIC_DUMP_PPM  # Would force the direct pixel tests through the offscreen path.
+# SDL dummy-driver and virtual window fixtures select their own mode.
+unset MOSAIC_HEADLESS MOSAIC_INSPECT MOSAIC_DUMP_PPM MOSAIC_DUMP_INSPECTOR_PPM
 if [[ $(uname -s) == Linux ]]; then
+    # Standalone renderer tests have no platform window to configure Mesa.
+    unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY
     export VK_DRIVER_FILES="${MOSAIC_LVP_ICD:?run in nix develop}"
     test -r "$VK_DRIVER_FILES"
     # Blood runs native cases concurrently. Bound each software renderer's

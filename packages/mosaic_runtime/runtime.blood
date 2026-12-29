@@ -188,7 +188,9 @@ pub fn Runtime.open(
             fail .Renderer(e)
         }
     }
-    start_runtime(title, move window, metrics, move renderer)?
+    let r = start_runtime(title, move window, metrics, move renderer)?
+    if mosaic_platform.PlatformSys.headless_inspect() != 0 { r.set_inspector_visible(true) }
+    move r
 }
 
 priv fn start_runtime(
@@ -1169,13 +1171,14 @@ priv fn present_frame(
     mut scene: mosaic_render.Scene,
     logical: mosaic_core.Size,
     scale: f32,
+    inspector: bool,
 ) -> (bool, Vec<u64>) needs { mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
     text.flush_uploads(mut scene)
     let missing = renderer.prepare(scene, logical, scale)
     if !missing.glyphs.is_empty() {
         renderer.supply_glyphs(text.rasterize_keys(missing.glyphs))
     }
-    (renderer.present(), move missing.images)
+    (renderer.present_with_dump(inspector), move missing.images)
 }
 
 @derive(Copy, Eq)
@@ -1198,7 +1201,7 @@ pub fn Runtime.present(mut r: Runtime, mut scene: mosaic_render.Scene) -> bool n
 } {
     let size = r.viewport_size()
     let scale = r.effective_scale()
-    let (ok, images) = present_frame(mut r.renderer, mut r.text, mut scene, size, scale)
+    let (ok, images) = present_frame(mut r.renderer, mut r.text, mut scene, size, scale, false)
     r.missing_images = move images
     if ok { publish_accessibility(mut r) }
     let next = after_present(PresentState {
@@ -1208,6 +1211,12 @@ pub fn Runtime.present(mut r: Runtime, mut scene: mosaic_render.Scene) -> bool n
     r.needs_redraw = next.redraw
     r.retry_ms = next.retry_ms
     if ok {
+        // Demand-driven apps can skip painting entirely when the tree is clean.
+        match r.window.frame_presented(next.count) {
+            .Idle => {}
+            .Redraw => { r.needs_redraw = true }
+            .Stop => { r.running = false }
+        }
         let _ = r.ui.take_dirty()
         if r.hud.visible {
             r.hud.timings = r.renderer.last_timings()

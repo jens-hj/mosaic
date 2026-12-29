@@ -411,6 +411,7 @@ static bool session_available(void) {
 #endif
 
 uint64_t mosaic_platform_a11y_attach(uint64_t win) {
+    if (mosaic_platform_is_headless()) return 0;
     SDL_Window *window = SDL_GetWindowFromID(mosaic_window_id(win));
     if (!window || !wake_event) return 0;
     bool dummy = strcmp(SDL_GetCurrentVideoDriver(), "dummy") == 0;

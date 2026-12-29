@@ -1,13 +1,20 @@
 namespace mosaic_render_wgpu
 
-/// Fixed-size BGRA8 sRGB target on the fallback adapter. No platform window is required.
+/// Resizable BGRA8 sRGB target on the selected adapter. No platform window is required.
 pub fn WgpuRenderer.headless(width: u32, height: u32) -> WgpuRenderer needs { WgpuSys } fails { RenderError } {
     open_renderer(.Headless, width, height)?
 }
 
-/// Borrowed target for encode_into, valid until close. Zero for other renderer kinds.
+/// Borrowed target for encode_into, valid until resize or close. Zero for other renderer kinds.
 pub fn WgpuRenderer.headless_view(r: WgpuRenderer) -> u64 needs { WgpuSys } {
     WgpuSys.headless_view(r.raw)
+}
+
+priv fn target_dimensions(r: WgpuRenderer) -> (u32, u32) needs { WgpuSys } {
+    let w: u32 = 0
+    let h: u32 = 0
+    WgpuSys.headless_size(r.raw, mut w, mut h)
+    (w, h)
 }
 
 /// Read the full headless target as tightly packed RGBA8 rows, starting at the top left.
@@ -16,7 +23,7 @@ pub fn WgpuRenderer.read_pixels(
     width: u32,
     height: u32,
 ) -> Vec<u8> needs { WgpuSys } fails { RenderError } {
-    if width == 0 || height == 0 || r.headless_size != (width, height) {
+    if width == 0 || height == 0 || target_dimensions(r) != (width, height) {
         fail .FrameFailed
     }
     let len = width.to_u64() * height.to_u64() * 4
@@ -27,7 +34,7 @@ pub fn WgpuRenderer.read_pixels(
     pixels
 }
 
-/// Borrowed CopySrc texture for embedded backdrop tests, valid until close. Zero for other targets.
+/// Borrowed CopySrc texture for embedded backdrop tests, valid until resize or close. Zero for other targets.
 pub fn WgpuRenderer.headless_texture(r: WgpuRenderer) -> u64 needs { WgpuSys } {
     WgpuSys.headless_texture(r.raw)
 }

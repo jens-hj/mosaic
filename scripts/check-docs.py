@@ -65,7 +65,7 @@ FACTS = [
     (r"`wgpu-native` `v(\d[\d.]*)`", find("flake.nix", r'wgpuVersion = "([^"]+)"')),
     (r"AccessKit `(\d[\d.]*)`", find("flake.nix", r'accesskitVersion = "([^"]+)"')),
 ]
-recipes = set(re.findall(r"^([a-z][\w-]*)(?: \*\w+)?:(?!=)", read("justfile"), re.M))
+recipes = set(re.findall(r"^([a-z][\w-]*)(?: [^:\n]+)?:(?!=)", read("justfile"), re.M))
 
 for doc in ("README.md", "AGENTS.md"):
     text = read(doc)

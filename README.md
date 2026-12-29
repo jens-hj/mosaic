@@ -110,6 +110,28 @@ Known differences from the native renderer:
 - Light spills are left out, and nothing says so.
 - Tooltips, the find bar and selection of static text are missing, and carets do not follow right-to-left order.
 
+## Headless rendering
+
+Agents should always use `MOSAIC_HEADLESS=1` or `just render-headless` to run, test and capture apps unless the user explicitly asks for a visible window. A virtual window needs no SDL video, Wayland, X11 or accessibility session. Windows share an in-memory clipboard. On Linux, headless startup sets `NODEVICE_SELECT=1` for the process so Mesa cannot probe displays during adapter selection. Unset the flag or use `0` or `false` for normal windows.
+
+```sh
+nix develop -c just render-headless music_app /tmp/music.png
+MOSAIC_HEADLESS_EVENTS='wait:2;key:+;resize:800,600' nix develop -c just render-headless counter_mosaic /tmp/count.png 5
+nix develop -c just render-headless mosaic_preview /tmp/preview.png 3 ./examples/counter_mosaic/counter.mosaic
+```
+
+Pass a package name or executable path, a PNG path, a frame count (default 5), then any app arguments. On Linux the recipe uses llvmpipe. Set `MOSAIC_HEADLESS_GPU=1` to allow the normal Vulkan adapter selection. Direct runs use the normal adapter unless you select an ICD. For example, inside `nix develop` after `just build`:
+
+```sh
+env -u DISPLAY -u WAYLAND_DISPLAY VK_DRIVER_FILES="$MOSAIC_LVP_ICD" \
+  MOSAIC_HEADLESS=1 MOSAIC_MAX_FRAMES=5 MOSAIC_DUMP_PPM=/tmp/app.ppm build/music_app
+```
+
+- `MOSAIC_MAX_FRAMES` stops the runtime after that many successful app frames. Zero or unset leaves it running. `MOSAIC_DUMP_PPM` writes the latest frame as RGB. Use `renderer.read_pixels(width, height)` for RGBA. Use `MOSAIC_INSPECT=1` with `MOSAIC_DUMP_INSPECTOR_PPM` for a separate Inspector capture after the first layout.
+- `MOSAIC_HEADLESS_SIZE=1200x800` overrides the first window's logical size. `MOSAIC_HEADLESS_SCALE=1.5` sets pixel density for all windows (default 1, range 0.125 to 8, up to 8192 physical pixels per axis).
+- `MOSAIC_HEADLESS_EVENTS` targets the first window. Separate actions with semicolons or newlines. One action is queued after each successful frame, starting after frame one. `wait:N` sets the gap in frames from startup or the previous action. Allow one more frame to see the result. For example, `wait:2;move:100,50;down:100,50;move:140,70;up:140,70;text:hello;key:F12;quit` drags, types, toggles the Inspector and exits.
+- Coordinates are logical pixels. Other actions include `scroll:0,-1` and `resize:800,600`. Keys send a press and release for a single ASCII character, Escape, Enter, Tab, Space, Backspace, Delete, F12, Left, Right, Up, Down, Home or End. Text takes the remainder of one directive as UTF-8. Invalid directives and directives over 1024 bytes are ignored, as are scripts over 16384 bytes. Tests can queue a single action immediately with `window.headless_event(c"key:F12")`.
+
 ## Commands
 
 All commands run in the pinned Nix flake. On Linux:
@@ -121,6 +143,7 @@ nix develop -c just test                # all Blood tests, uncached, on llvmpipe
 nix develop -c just test-asan           # packages with C code under AddressSanitizer
 nix develop -c just test-ubsan          # the same under UndefinedBehaviorSanitizer
 nix develop -c just build               # all 15 native binaries
+nix develop -c just test-headless       # scripted capture with a fake display socket on Linux
 nix develop -c just test-web            # the WebAssembly module and its Node tests
 nix develop -c just smoke-window        # windows, preview, AT-SPI and Vulkan validation under Xvfb
 nix develop -c just check-portability   # what Linux can show about other targets
