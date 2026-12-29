@@ -1,0 +1,223 @@
+/// Exact clip geometry shared by the renderer's clip stack and pointer hit-testing.
+namespace mosaic_render
+
+/// Edges closer than this are the same edge: far below a pixel, above f32 noise in layout sums.
+const CLIP_EDGE_EPS: f32 = 1e-3
+
+/// The region kept by two nested clips, as far as a single `ClipShape` can express it.
+@derive(Copy, Eq)
+pub enum ClipCombine {
+    /// Nothing is kept by both clips.
+    Empty
+    /// This one shape keeps exactly the points that both clips keep.
+    One(ClipShape)
+    /// No single shape is provably exact: evaluate both clips and multiply their coverage.
+    Both
+}
+
+/// Whether `p` is kept by the clip, so that pointer input agrees with what is painted.
+///
+/// An empty rectangle keeps nothing, or everything when `inverted`.
+pub fn ClipShape.contains(c: ClipShape, p: mosaic_core.Point) -> bool {
+    let inside = !c.rect.is_empty() && clip_field(c, p) <= 0.0
+    inside != c.inverted
+}
+
+/// The superellipse box field, negative inside, ignoring `inverted`.
+///
+/// This is `sd_shape(..).x` in `shape.wgsl` (copied into `glyph`, `image` and `backdrop.wgsl`),
+/// including its corner selection and radius clamp, evaluated in the clip's own axes:
+/// `q = |local| - half + r`, then `‖max(q, 0)‖_n - r`. Change them together. The shaders go on to
+/// divide by the gradient, which scales the field but never moves its zero.
+priv fn clip_field(c: ClipShape, p: mosaic_core.Point) -> f32 {
+    let half = c.rect.half_size()
+    let rel = p.sub(c.rect.center())
+    let (sn, cs) = std.f32.sin_cos(c.rotation)
+    let x = cs * rel.x + sn * rel.y
+    let y = cs * rel.y - sn * rel.x
+    let (radius, n) = if x >= 0.0 {
+        if y >= 0.0 { (c.radii.br, c.exps.br) } else { (c.radii.tr, c.exps.tr) }
+    } else {
+        if y >= 0.0 { (c.radii.bl, c.exps.bl) } else { (c.radii.tl, c.exps.tl) }
+    }
+    let r = std.f32.min(radius, std.f32.min(half.x, half.y))
+    let qx = std.f32.abs(x) - half.x + r
+    let qy = std.f32.abs(y) - half.y + r
+    if qx > 0.0 && qy > 0.0 {
+        if std.f32.abs(n - 2.0) <= 1e-4 {
+            return std.f32.sqrt(qx * qx + qy * qy) - r
+        }
+        return std.f32.pow(std.f32.pow(qx, n) + std.f32.pow(qy, n), 1.0 / n) - r
+    }
+    std.f32.max(qx, qy) - r
+}
+
+/// Combines a nested `inner` clip with its enclosing `outer` clip.
+///
+/// `One(c)` is returned only when `c` keeps exactly what both keep, so callers may drop both inputs
+/// for it. The argument order does not affect the region.
+pub fn ClipShape.combine(inner: ClipShape, outer: ClipShape) -> ClipCombine {
+    if (!inner.inverted && inner.rect.is_empty()) || (!outer.inverted && outer.rect.is_empty()) {
+        return .Empty
+    }
+    // Only inverted clips are still empty here, and an empty cutout removes nothing.
+    if outer.rect.is_empty() || inner == outer {
+        return .One(inner)
+    }
+    if inner.rect.is_empty() {
+        return .One(outer)
+    }
+    if !clip_is_well_formed(inner) || !clip_is_well_formed(outer) {
+        return .Both
+    }
+    if inner.inverted && outer.inverted {
+        return if clip_encloses(outer, inner) {
+            .One(outer)
+        } else if clip_encloses(inner, outer) {
+            .One(inner)
+        } else {
+            .Both
+        }
+    }
+    let apart = clips_are_apart(inner, outer)
+    if inner.inverted || outer.inverted {
+        let (kept, hole) = if inner.inverted { (outer, inner) } else { (inner, outer) }
+        return if apart {
+            .One(kept)
+        } else if clip_encloses(hole, kept) {
+            .Empty
+        } else {
+            .Both
+        }
+    }
+    if apart {
+        .Empty
+    } else if clip_encloses(outer, inner) {
+        .One(inner)
+    } else if clip_encloses(inner, outer) {
+        .One(outer)
+    } else {
+        merge_aligned_clips(inner, outer)
+    }
+}
+
+/// Finite geometry whose corner curves stay within their corner squares, as the proofs below need.
+priv fn clip_is_well_formed(c: ClipShape) -> bool {
+    let sum = c.rect.x + c.rect.y + c.rect.width + c.rect.height + c.rotation
+        + c.radii.tl + c.radii.tr + c.radii.br + c.radii.bl
+        + c.exps.tl + c.exps.tr + c.exps.br + c.exps.bl
+    std.f32.is_finite(sum) && c.exps.tl > 0.0 && c.exps.tr > 0.0 && c.exps.br > 0.0 && c.exps.bl > 0.0
+}
+
+/// How far the bounding box of `c`'s rectangle, taken in `frame`'s axes, lies inside each edge of
+/// `frame`'s rectangle. Negative where it sticks out.
+priv fn clip_insets(frame: ClipShape, c: ClipShape) -> mosaic_core.Edges {
+    let f = frame.rect
+    let r = c.rect
+    if frame.rotation == 0.0 && c.rotation == 0.0 {
+        return mosaic_core.Edges.new(r.y - f.y, f.max_x() - r.max_x(), f.max_y() - r.max_y(), r.x - f.x)
+    }
+    let half = r.half_size()
+    let rel = r.center().sub(f.center())
+    let (sn, cs) = std.f32.sin_cos(frame.rotation)
+    let center = mosaic_core.Point.new(cs * rel.x + sn * rel.y, cs * rel.y - sn * rel.x)
+    let b = rotated_aabb(center, half.x, half.y, c.rotation - frame.rotation)
+    let room = f.half_size()
+    mosaic_core.Edges.new(b.y + room.y, room.x - b.max_x(), room.y - b.max_y(), b.x + room.x)
+}
+
+/// Whether an edge of either rectangle separates the two (the separating-axis test).
+priv fn clips_are_apart(a: ClipShape, b: ClipShape) -> bool {
+    beyond_an_edge(a, b) || beyond_an_edge(b, a)
+}
+
+priv fn beyond_an_edge(frame: ClipShape, c: ClipShape) -> bool {
+    let e = clip_insets(frame, c)
+    let w = frame.rect.width - CLIP_EDGE_EPS
+    let h = frame.rect.height - CLIP_EDGE_EPS
+    e.left >= w || e.right >= w || e.top >= h || e.bottom >= h
+}
+
+/// Whether `c` lies in the part of `frame`'s rectangle that no corner curve can touch.
+priv fn clip_encloses(frame: ClipShape, c: ClipShape) -> bool {
+    let e = clip_insets(frame, c)
+    let r = effective_radii(frame)
+    std.f32.min(std.f32.min(e.left, e.right), std.f32.min(e.top, e.bottom)) >= -CLIP_EDGE_EPS
+        && clears_corner(r.tl, e.left, e.top)
+        && clears_corner(r.tr, e.right, e.top)
+        && clears_corner(r.br, e.right, e.bottom)
+        && clears_corner(r.bl, e.left, e.bottom)
+}
+
+priv fn clears_corner(radius: f32, dx: f32, dy: f32) -> bool {
+    radius <= 0.0 || dx >= radius || dy >= radius
+}
+
+/// The radii the field really uses.
+priv fn effective_radii(c: ClipShape) -> CornerRadii {
+    let limit = std.f32.min(c.rect.width, c.rect.height) * 0.5
+    CornerRadii.new(
+        std.f32.clamp(c.radii.tl, 0.0, limit),
+        std.f32.clamp(c.radii.tr, 0.0, limit),
+        std.f32.clamp(c.radii.br, 0.0, limit),
+        std.f32.clamp(c.radii.bl, 0.0, limit),
+    )
+}
+
+/// The curve that shapes one corner of an overlap. A zero radius is a sharp corner.
+@derive(Copy)
+priv struct CornerCut {
+    radius: f32 = 0.0
+    exp: f32 = 2.0
+}
+
+/// Intersects two regular, unrotated clips when each corner of the overlap is one input's corner.
+priv fn merge_aligned_clips(inner: ClipShape, outer: ClipShape) -> ClipCombine {
+    if inner.rotation != 0.0 || outer.rotation != 0.0 {
+        return .Both
+    }
+    let .Some(rect) = inner.rect.intersect(outer.rect) else { return .Empty }
+    let overlap = ClipShape { rect }
+    let i = clip_insets(inner, overlap)
+    let o = clip_insets(outer, overlap)
+    let ir = effective_radii(inner)
+    let or = effective_radii(outer)
+    let limit = std.f32.min(rect.width, rect.height) * 0.5 + CLIP_EDGE_EPS
+    let tl = merge_corner(corner_cut(ir.tl, inner.exps.tl, i.left, i.top), corner_cut(or.tl, outer.exps.tl, o.left, o.top), limit)
+    let tr = merge_corner(corner_cut(ir.tr, inner.exps.tr, i.right, i.top), corner_cut(or.tr, outer.exps.tr, o.right, o.top), limit)
+    let br = merge_corner(corner_cut(ir.br, inner.exps.br, i.right, i.bottom), corner_cut(or.br, outer.exps.br, o.right, o.bottom), limit)
+    let bl = merge_corner(corner_cut(ir.bl, inner.exps.bl, i.left, i.bottom), corner_cut(or.bl, outer.exps.bl, o.left, o.bottom), limit)
+    if tl is .Some(a) && tr is .Some(b) && br is .Some(c) && bl is .Some(d) {
+        return .One(ClipShape {
+            rect,
+            radii: CornerRadii.new(a.radius, b.radius, c.radius, d.radius),
+            exps: CornerExponents { tl: a.exp, tr: b.exp, br: c.exp, bl: d.exp },
+        })
+    }
+    .Both
+}
+
+/// What an input's corner, `dx` and `dy` outside the overlap's corner, removes from the overlap:
+/// nothing, its whole curve, or (`.None`) a slice of the curve that no corner radius describes.
+priv fn corner_cut(radius: f32, exp: f32, dx: f32, dy: f32) -> Option<CornerCut> {
+    if clears_corner(radius, dx, dy) {
+        .Some(CornerCut {})
+    } else if dx <= CLIP_EDGE_EPS && dy <= CLIP_EDGE_EPS {
+        .Some(CornerCut { radius, exp })
+    } else {
+        .None
+    }
+}
+
+/// The curve left where both inputs shape the same corner. Of two curves with one exponent, the
+/// larger radius removes everything the smaller does. Curves with different exponents may cross.
+priv fn merge_corner(a: Option<CornerCut>, b: Option<CornerCut>, limit: f32) -> Option<CornerCut> {
+    let .Some(x) = a else { return .None }
+    let .Some(y) = b else { return .None }
+    if x.radius > 0.0 && y.radius > 0.0 && x.exp != y.exp {
+        return .None
+    }
+    let cut = if x.radius >= y.radius { x } else { y }
+    // Past half the overlap the shader would shrink the radius.
+    if cut.radius <= limit { .Some(cut) } else { .None }
+}

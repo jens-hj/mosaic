@@ -1,0 +1,239 @@
+/// Tests for `ClipShape.contains` and `ClipShape.combine`.
+namespace mosaic_render
+
+priv fn clip_at(x: f32, y: f32, w: f32, h: f32) -> ClipShape {
+    ClipShape { rect: mosaic_core.Rect.new(x, y, w, h) }
+}
+
+priv fn clip_rounded(x: f32, y: f32, w: f32, h: f32, r: f32, n: f32) -> ClipShape {
+    ClipShape { rect: mosaic_core.Rect.new(x, y, w, h), radii: CornerRadii.all(r), exps: CornerExponents.all(n) }
+}
+
+priv fn clip_has(c: ClipShape, x: f32, y: f32) -> bool {
+    c.contains(mosaic_core.Point.new(x, y))
+}
+
+test "ClipShape.contains follows circular, squircle and chamfer corners" {
+    // With radius 40 the corner is ‖(40 - x, 40 - y)‖_n <= 40, so on the diagonal it starts at
+    // x = 40 - 40 / 2^(1/n): 20 for a chamfer, 11.716 for a circle, 6.364 for a squircle.
+    let chamfer = clip_rounded(0.0, 0.0, 200.0, 100.0, 40.0, 1.0)
+    assert !clip_has(chamfer, 19.9, 19.9)
+    assert clip_has(chamfer, 20.1, 20.1)
+    let circle = clip_rounded(0.0, 0.0, 200.0, 100.0, 40.0, 2.0)
+    assert !clip_has(circle, 11.6, 11.6)
+    assert clip_has(circle, 11.8, 11.8)
+    let squircle = clip_rounded(0.0, 0.0, 200.0, 100.0, 40.0, 4.0)
+    assert !clip_has(squircle, 6.3, 6.3)
+    assert clip_has(squircle, 6.5, 6.5)
+
+    // Straight edges are those of the rectangle, edge included.
+    for c in [chamfer, circle, squircle] {
+        assert clip_has(c, 100.0, 0.0) && clip_has(c, 0.0, 50.0) && clip_has(c, 200.0, 50.0)
+        assert !clip_has(c, 100.0, -0.1) && !clip_has(c, 200.1, 50.0) && !clip_has(c, 100.0, 100.1)
+    }
+}
+
+test "ClipShape.contains uses each corner's own radius and exponent" {
+    let c = ClipShape {
+        rect: mosaic_core.Rect.new(10.0, 20.0, 100.0, 100.0),
+        radii: CornerRadii.new(0.0, 40.0, 40.0, 20.0),
+        exps: CornerExponents { tl: 2.0, tr: 1.0, br: 4.0, bl: 2.0 },
+    }
+    assert clip_has(c, 10.0, 20.0)
+    assert !clip_has(c, 91.0, 39.0) && clip_has(c, 89.0, 41.0)
+    assert !clip_has(c, 103.8, 113.8) && clip_has(c, 103.5, 113.5)
+    assert !clip_has(c, 15.7, 114.3) && clip_has(c, 16.0, 114.0)
+}
+
+test "ClipShape.contains clamps radii to the shorter half side like the shader" {
+    // Radius 500 on a 100x40 box is a pill whose end circle has radius 20.
+    let pill = clip_rounded(0.0, 0.0, 100.0, 40.0, 500.0, 2.0)
+    assert !clip_has(pill, 5.8, 5.8) && clip_has(pill, 5.9, 5.9)
+    assert clip_has(pill, 0.0, 20.0) && clip_has(pill, 50.0, 0.0)
+}
+
+test "ClipShape.contains rotates about the clip center" {
+    // A 100x20 bar turned a quarter turn covers x 40..60, y -40..60 around (50, 10).
+    let bar = clip_at(0.0, 0.0, 100.0, 20.0)
+    bar.rotation = std.f32.HALF_PI
+    assert clip_has(bar, 50.0, 59.0) && clip_has(bar, 41.0, -39.0)
+    assert !clip_has(bar, 90.0, 10.0) && !clip_has(bar, 50.0, 61.0)
+
+    // The direction matters: positive angles turn +x toward +y (screen down).
+    let tilted = clip_at(0.0, 0.0, 100.0, 20.0)
+    tilted.rotation = std.f32.PI / 6.0
+    assert clip_has(tilted, 50.0 + 45.0 * 0.866, 10.0 + 45.0 * 0.5)
+    assert !clip_has(tilted, 50.0 + 45.0 * 0.866, 10.0 - 45.0 * 0.5)
+
+    // Corner radii travel with the box: the rounded top-left ends up at the top right.
+    let corner = clip_at(0.0, 0.0, 100.0, 100.0)
+    corner.radii.tl = 40.0
+    corner.rotation = std.f32.HALF_PI
+    assert !clip_has(corner, 95.0, 5.0)
+    assert clip_has(corner, 5.0, 5.0) && clip_has(corner, 5.0, 95.0) && clip_has(corner, 95.0, 95.0)
+}
+
+test "ClipShape.contains inverts the shape and handles empty rectangles" {
+    let hole = clip_rounded(0.0, 0.0, 100.0, 100.0, 40.0, 2.0)
+    hole.inverted = true
+    assert !clip_has(hole, 50.0, 50.0) && !clip_has(hole, 12.0, 12.0)
+    assert clip_has(hole, 5.0, 5.0) && clip_has(hole, -10.0, 50.0)
+
+    let nothing = clip_at(10.0, 10.0, 0.0, 50.0)
+    assert !clip_has(nothing, 10.0, 20.0)
+    nothing.inverted = true
+    assert clip_has(nothing, 10.0, 20.0)
+}
+
+test "ClipShape.combine keeps inverted and rotated parents in force" {
+    // The audit's pixel probe: an ordinary clip wholly inside an inverted cutout shows nothing.
+    let hole = clip_at(120.0, 0.0, 100.0, 100.0)
+    hole.inverted = true
+    assert clip_at(130.0, 10.0, 80.0, 80.0).combine(hole) == .Empty
+    // Crossing the cutout needs both; clear of it, the cutout is irrelevant.
+    assert clip_at(100.0, 10.0, 80.0, 80.0).combine(hole) == .Both
+    let clear = clip_rounded(0.0, 0.0, 120.0, 100.0, 9.0, 2.0)
+    assert clear.combine(hole) == .One(clear)
+    assert hole.combine(clear) == .One(clear)
+    // Inside the cutout's box but reaching its rounded corner, some of the clip still shows.
+    let round_hole = clip_rounded(120.0, 0.0, 100.0, 100.0, 40.0, 2.0)
+    round_hole.inverted = true
+    assert clip_at(121.0, 1.0, 80.0, 80.0).combine(round_hole) == .Both
+
+    let turned = clip_at(0.0, 0.0, 100.0, 100.0)
+    turned.rotation = std.f32.PI / 4.0
+    let small = clip_rounded(40.0, 40.0, 20.0, 20.0, 5.0, 2.0)
+    assert small.combine(turned) == .One(small)
+    assert clip_at(0.0, 0.0, 20.0, 20.0).combine(turned) == .Both
+    // The boxes around these two overlap, but the diamond's side separates them.
+    assert clip_at(-20.0, -20.0, 25.0, 25.0).combine(turned) == .Empty
+}
+
+test "ClipShape.combine reports a clip in a parent's discarded corner as Both" {
+    let parent = clip_rounded(0.0, 0.0, 100.0, 100.0, 50.0, 2.0)
+    assert clip_at(1.0, 1.0, 8.0, 8.0).combine(parent) == .Both
+    // The same clip along an edge, clear of every corner square, is exact on its own.
+    let parent8 = clip_rounded(0.0, 0.0, 100.0, 100.0, 8.0, 2.0)
+    let row = clip_at(0.0, 8.0, 100.0, 40.0)
+    assert row.combine(parent8) == .One(row)
+    assert parent8.combine(row) == .One(row)
+    assert clip_at(0.0, 7.0, 100.0, 40.0).combine(parent8) == .Both
+}
+
+test "ClipShape.combine merges axis-aligned overlaps only where corners stay exact" {
+    let outer = clip_rounded(0.0, 0.0, 200.0, 100.0, 12.0, 4.0)
+    // Overhangs the right side: left corners are the inner clip's, right corners the outer's.
+    let inner = clip_rounded(50.0, 0.0, 300.0, 100.0, 6.0, 2.0)
+    let merged = clip_at(50.0, 0.0, 150.0, 100.0)
+    merged.radii = CornerRadii.new(6.0, 12.0, 12.0, 6.0)
+    merged.exps = CornerExponents { tl: 2.0, tr: 4.0, br: 4.0, bl: 2.0 }
+    assert inner.combine(outer) == .One(merged)
+
+    // The outer edge slices through the inner clip's curve, which no corner radius describes.
+    assert clip_rounded(-3.0, 20.0, 60.0, 60.0, 20.0, 2.0).combine(outer) == .Both
+    // Sliced past the whole curve, the corner is sharp.
+    let cut = clip_at(0.0, 20.0, 57.0, 60.0)
+    cut.radii = CornerRadii.new(0.0, 20.0, 20.0, 0.0)
+    assert clip_rounded(-23.0, 20.0, 80.0, 60.0, 20.0, 2.0).combine(outer) == .One(cut)
+
+    // A shared corner is exact when one curve encloses the other, and otherwise needs both.
+    let tighter = clip_rounded(0.0, 0.0, 200.0, 100.0, 20.0, 4.0)
+    assert tighter.combine(outer) == .One(tighter)
+    assert outer.combine(tighter) == .One(tighter)
+    assert clip_rounded(0.0, 0.0, 200.0, 100.0, 16.0, 1.0).combine(clip_rounded(0.0, 0.0, 200.0, 100.0, 12.0, 0.5)) == .Both
+
+    // The overlap is too thin to hold the radius it would inherit.
+    let strip = clip_at(0.0, 0.0, 200.0, 20.0)
+    assert strip.combine(clip_rounded(0.0, 0.0, 200.0, 100.0, 15.0, 2.0)) == .Both
+
+    assert clip_at(200.0, 0.0, 50.0, 50.0).combine(outer) == .Empty
+    assert clip_at(10.0, 10.0, 0.0, 50.0).combine(outer) == .Empty
+}
+
+test "ClipShape.combine unions nested cutouts and ignores empty ones" {
+    let big = clip_rounded(0.0, 0.0, 100.0, 100.0, 10.0, 2.0)
+    big.inverted = true
+    let small = clip_at(20.0, 20.0, 30.0, 30.0)
+    small.inverted = true
+    assert small.combine(big) == .One(big)
+    assert big.combine(small) == .One(big)
+    let apart = clip_at(200.0, 0.0, 10.0, 10.0)
+    apart.inverted = true
+    assert apart.combine(big) == .Both
+
+    let no_hole = clip_at(5.0, 5.0, 0.0, 0.0)
+    no_hole.inverted = true
+    let view_clip = clip_rounded(0.0, 0.0, 50.0, 50.0, 9.0, 4.0)
+    assert view_clip.combine(no_hole) == .One(view_clip)
+    assert no_hole.combine(view_clip) == .One(view_clip)
+}
+
+test "ClipShape.combine never approximates malformed clips" {
+    let ok = clip_at(0.0, 0.0, 50.0, 50.0)
+    let bad = clip_at(0.0, 0.0, 100.0, 100.0)
+    bad.rotation = std.f32.NAN
+    assert ok.combine(bad) == .Both && bad.combine(ok) == .Both
+    assert ok.combine(clip_rounded(0.0, 0.0, 100.0, 100.0, 8.0, 0.0)) == .Both
+}
+
+/// Coarse lengths make shared edges and coincident corners common.
+priv fn draw_length(mut t: std.Tape) -> f32 {
+    t.pick(7).to_f32() * 20.0
+}
+
+priv fn draw_clip(mut t: std.Tape) -> ClipShape {
+    let radii: [f32; 6] = [0.0, 0.0, 5.0, 10.0, 20.0, 80.0]
+    let exps: [f32; 5] = [2.0, 2.0, 4.0, 1.0, 0.6]
+    let c = clip_at(draw_length(mut t), draw_length(mut t), draw_length(mut t), draw_length(mut t))
+    let n = exps[t.pick(5)]
+    if t.pick(2) == 0 {
+        c.radii = CornerRadii.all(radii[t.pick(6)])
+        c.exps = CornerExponents.all(n)
+    } else {
+        c.radii = CornerRadii.new(radii[t.pick(6)], radii[t.pick(6)], radii[t.pick(6)], radii[t.pick(6)])
+        c.exps = CornerExponents { tl: n, tr: exps[t.pick(5)], br: exps[t.pick(5)], bl: n }
+    }
+    if t.pick(4) == 0 {
+        c.rotation = t.pick(64).to_f32() * 0.1
+    }
+    c.inverted = t.pick(4) == 0
+    c
+}
+
+/// Corners are where the regions differ. Points stay off the grid so few land on an edge.
+priv fn draw_point_near_corner(mut t: std.Tape, r: mosaic_core.Rect) -> mosaic_core.Point {
+    let x = if t.pick(2) == 0 { r.x } else { r.max_x() }
+    let y = if t.pick(2) == 0 { r.y } else { r.max_y() }
+    mosaic_core.Point.new(x + t.pick(60).to_f32() * 0.5 - 14.87, y + t.pick(60).to_f32() * 0.5 - 14.91)
+}
+
+test "ClipShape.combine agrees with membership in both clips" (seed: u64, mut t: std.Tape) {
+    let exact: u64 = 0
+    for _ in 0u64..60 {
+        let inner = draw_clip(mut t)
+        let outer = draw_clip(mut t)
+        // Unrelated rectangles seldom share a corner, so half the pairs nearly coincide.
+        if t.pick(2) == 0 {
+            outer.rect = inner.rect
+            outer.rect.x -= t.pick(3).to_f32() * 4.0
+            outer.rect.height += t.pick(3).to_f32() * 4.0
+        }
+        let combined = inner.combine(outer)
+        if combined is .Both {
+            continue
+        }
+        exact += 1
+        for _ in 0u64..24 {
+            let p = draw_point_near_corner(mut t, if t.pick(2) == 0 { inner.rect } else { outer.rect })
+            let near_edge = std.f32.abs(clip_field(inner, p)) < 0.02 || std.f32.abs(clip_field(outer, p)) < 0.02
+            if !near_edge {
+                let kept = match combined {
+                    .One(c) => c.contains(p),
+                    _ => false,
+                }
+                assert kept == (inner.contains(p) && outer.contains(p))
+            }
+        }
+    }
+    assert exact > 0
+}
