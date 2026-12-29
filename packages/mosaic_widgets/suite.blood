@@ -75,15 +75,22 @@ pub fn Reconciler.reconcile(
     ordered
 }
 
-/// High-scale virtualized list (`O(log N)` prefix queries & `O(visible)` rendering for 100,000+ rows).
-/// Uses a sparse Binary Indexed Tree (Fenwick tree) over per-row height deltas.
+/// Rows the Fenwick tree of a `VirtualList` can span. Fixed, so that every measurement reaches the
+/// same ancestors whatever the row count is and growing the list has nothing to repair.
+const FENWICK_CAP: u64 = 1_099_511_627_776  // 2^40
+
+/// High-scale virtualized list for 100,000+ rows that mostly share one height.
+/// Only measured rows take memory: a sparse Fenwick tree holds how far each one deviates from
+/// `default_row_height`.
 pub struct VirtualList {
+    /// Resize with `set_count`, which also drops the measurements of removed rows.
     pub item_count: u64 = 0
     pub default_row_height: f32 = 44.0
     pub gap: f32 = 0.0
     priv overrides: Map<u64, f32>
-    priv fenwick: Map<u64, f32>
-    priv override_delta_sum: f32 = 0.0
+    /// `f64` because pixel offsets of long lists exceed what `f32` can add up exactly.
+    priv fenwick: Map<u64, f64>
+    priv override_delta_sum: f64 = 0.0
 }
 
 pub fn VirtualList.new(item_count: u64, default_row_height: f32, gap: f32) -> VirtualList {
@@ -97,8 +104,20 @@ pub fn VirtualList.new(item_count: u64, default_row_height: f32, gap: f32) -> Vi
     }
 }
 
+/// Adds unmeasured rows at the end, or removes rows from the end along with their measurements.
 pub fn VirtualList.set_count(mut vl: VirtualList, count: u64) {
+    let shrinking = count < vl.item_count
     vl.item_count = count
+    if !shrinking { return }
+    let removed: Vec<u64> = []
+    for row in vl.overrides.keys_view() {
+        if row >= count { removed.push(row) }
+    }
+    for row in removed {
+        let delta = vl.default_row_height.to_f64() - vl.row_height(row).to_f64()
+        let _ = vl.overrides.remove(row)
+        vl.add_delta(row, delta)
+    }
 }
 
 pub fn VirtualList.row_height(vl: VirtualList, index: u64) -> f32 {
@@ -112,94 +131,85 @@ priv fn lowbit(x: u64) -> u64 {
     x & (0u64.wrapping_sub(x))
 }
 
-priv fn VirtualList.fenwick_add(mut vl: VirtualList, idx_zero: u64, delta: f32) {
-    let limit = std.num.max(vl.item_count, idx_zero + 1)
-    let i = idx_zero + 1
-    loop () {
-        if i > limit { break }
-        let prev = vl.fenwick.lookup(i) ?? 0.0
-        vl.fenwick.insert(i, prev + delta)
-        i = i + lowbit(i)
-        continue()
+/// First index in `lo..hi` for which `past` holds, or `hi`. Once `past` holds it must keep
+/// holding for every later index.
+priv fn first_index(lo: u64, hi: u64, past: (u64) -> bool) -> u64 {
+    let from = lo
+    let to = hi
+    while from < to {
+        let mid = from + (to - from) / 2
+        if past(mid) { to = mid } else { from = mid + 1 }
+    }
+    from
+}
+
+priv fn VirtualList.add_delta(mut vl: VirtualList, row: u64, delta: f64) {
+    vl.override_delta_sum += delta
+    let i = row + 1
+    while i <= FENWICK_CAP {
+        vl.fenwick.insert(i, (vl.fenwick.lookup(i) ?? 0.0) + delta)
+        i += lowbit(i)
     }
 }
 
-priv fn VirtualList.fenwick_prefix(vl: VirtualList, count: u64) -> f32 {
-    let sum: f32 = 0.0
+priv fn VirtualList.fenwick_prefix(vl: VirtualList, count: u64) -> f64 {
+    let sum: f64 = 0.0
     let i = count
-    loop () {
-        if i == 0 { break }
-        sum = sum + (vl.fenwick.lookup(i) ?? 0.0)
-        i = i - lowbit(i)
-        continue()
+    while i > 0 {
+        sum += vl.fenwick.lookup(i) ?? 0.0
+        i -= lowbit(i)
     }
     sum
 }
 
+/// Records the measured height of row `index`. Rows the list does not have are ignored.
 pub fn VirtualList.set_measured_height(mut vl: VirtualList, index: u64, height: f32) {
+    if index >= std.num.min(vl.item_count, FENWICK_CAP) { return }
     let clamped = std.f32.max(height, 1.0)
     let prev = vl.row_height(index)
-    let diff = clamped - prev
-    if std.f32.abs(diff) <= 0.1 {
+    if std.f32.abs(clamped - prev) <= 0.1 {
         return
     }
-    vl.override_delta_sum = vl.override_delta_sum + diff
     vl.overrides.insert(index, clamped)
-    vl.fenwick_add(index, diff)
+    vl.add_delta(index, clamped.to_f64() - prev.to_f64())
 }
 
 pub fn VirtualList.total_height(vl: VirtualList) -> f32 {
     if vl.item_count == 0 {
         return 0.0
     }
-    let gaps = (vl.item_count - 1).to_f32() * vl.gap
-    let base = vl.item_count.to_f32() * vl.default_row_height + gaps
-    std.f32.max(base + vl.override_delta_sum, 0.0)
+    let gaps = (vl.item_count - 1).to_f64() * vl.gap.to_f64()
+    let base = vl.item_count.to_f64() * vl.default_row_height.to_f64() + gaps
+    (base + vl.override_delta_sum).to_f32()
+}
+
+priv fn VirtualList.row_top(vl: VirtualList, index: u64) -> f64 {
+    let base = index.to_f64() * (vl.default_row_height.to_f64() + vl.gap.to_f64())
+    if vl.overrides.len() == 0 { base } else { base + vl.fenwick_prefix(index) }
 }
 
 /// Returns the y-offset of row `index` in `O(1)` when uniform or `O(log N)` via Fenwick prefix sum.
 pub fn VirtualList.row_y(vl: VirtualList, index: u64) -> f32 {
-    let stride = vl.default_row_height + vl.gap
-    let base = index.to_f32() * stride
-    if vl.overrides.len() == 0 {
-        return base
-    }
-    let delta = vl.fenwick_prefix(index)
-    std.f32.max(base + delta, 0.0)
+    vl.row_top(index).to_f32()
 }
 
-/// Computes the half-open `[start, end)` row range visible inside `[scroll_y, scroll_y + viewport_h]`,
-/// padded by `overscan` rows on each side. Runs in `O(1)` for uniform lists and `O(visible)` overall.
+/// Half-open `[start, end)` range of rows intersecting the viewport, plus `overscan` rows on
+/// each side. Searches the actual row edges, so its cost does not depend on how many rows show.
 pub fn VirtualList.visible_range(
     vl: VirtualList,
     scroll_y: f32,
     viewport_h: f32,
     overscan: u64,
 ) -> (u64, u64) {
-    if vl.item_count == 0 || viewport_h <= 0.0 {
+    let n = vl.item_count
+    if n == 0 || viewport_h <= 0.0 {
         return (0, 0)
     }
-    let stride = std.f32.max(vl.default_row_height + vl.gap, 1.0)
-    let est_start = std.f32.floor(std.f32.max(scroll_y, 0.0) / stride).to_u64()
-    let clamped_start = std.num.min(est_start, vl.item_count - 1)
-    let start = if clamped_start > overscan { clamped_start - overscan } else { 0 }
-
-    let end_y = scroll_y + viewport_h
-    let y = vl.row_y(start)
-    let idx = start
-    loop () {
-        if idx >= vl.item_count {
-            break
-        }
-        if y > end_y {
-            break
-        }
-        y = y + vl.row_height(idx) + vl.gap
-        idx = idx + 1
-        continue()
-    }
-    let end = std.num.min(idx + overscan, vl.item_count)
-    (start, end)
+    let top = scroll_y.to_f64()
+    let bottom = top + viewport_h.to_f64()
+    let first = first_index(0, n) { i => vl.row_top(i) + vl.row_height(i).to_f64() > top }
+    let end = first_index(first, n) { i => vl.row_top(i) >= bottom }
+    (first - std.num.min(overscan, first), end + std.num.min(overscan, n - end))
 }
 
 /// Checkbox widget model & painter.
