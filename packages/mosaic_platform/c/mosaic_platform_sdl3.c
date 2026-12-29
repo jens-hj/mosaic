@@ -11,10 +11,16 @@
 #define MOSAIC_CURSOR_COUNT (MOSAIC_CURSOR_RESIZE_NESW + 1)
 #define MOSAIC_CURSOR_PROPERTY "mosaic.cursor_kind"
 
+typedef struct HitTest {
+    int32_t border;
+    bool draggable;
+    MosaicDragRect *rects;
+    size_t drag_count, total;
+} HitTest;
+
 typedef struct MosaicWindowSlot {
     SDL_Window *window;
-    int32_t csd_resize_border_px;
-    int csd_cursor_draggable;
+    HitTest hit;
 #ifdef __APPLE__
     SDL_MetalView metal_view;
 #endif
@@ -22,13 +28,11 @@ typedef struct MosaicWindowSlot {
 
 static int g_sdl_refcount = 0;
 static SDL_Cursor *g_cursors[MOSAIC_CURSOR_COUNT] = {0};
-static char g_last_preedit[512] = {0};
-static uint32_t g_last_preedit_len = 0;
-static SDL_WindowID g_preedit_window = 0;
-static char g_last_text_input[512] = {0};
-static size_t g_last_text_input_len = 0;
-static char *g_long_text_input = NULL;
-static SDL_WindowID g_text_input_window = 0;
+static void purge_window_events(SDL_WindowID id, bool last);
+
+static bool hit_enabled(HitTest hit) {
+    return hit.border > 0 || hit.draggable || hit.drag_count > 0;
+}
 
 static uint32_t translate_theme(SDL_SystemTheme t) {
     const char *override = getenv("MOSAIC_THEME");
@@ -121,13 +125,17 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
     return (uint64_t)(uintptr_t)slot;
 }
 
+static bool SDLCALL keep_other_windows(void *window, SDL_Event *event) {
+    return SDL_GetWindowFromEvent(event) != window;
+}
+
 void mosaic_window_close(uint64_t handle) {
     if (handle == 0) {
         return;
     }
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
     SDL_WindowID id = SDL_GetWindowID(slot->window);
-    if (slot->csd_resize_border_px > 0 || slot->csd_cursor_draggable) {
+    if (hit_enabled(slot->hit)) {
         SDL_SetWindowHitTest(slot->window, NULL, NULL);
     }
 #ifdef __APPLE__
@@ -136,21 +144,14 @@ void mosaic_window_close(uint64_t handle) {
         slot->metal_view = NULL;
     }
 #endif
-    /* SDL owns the title and window properties. The callback data lives until
-     * destruction completes. Only invalidate text owned by this window. */
+    /* Filter while SDL can still resolve the ID. Keep callback data alive
+     * until destruction completes. */
+    SDL_FilterEvents(keep_other_windows, slot->window);
     SDL_DestroyWindow(slot->window);
+    free(slot->hit.rects);
     free(slot);
     g_sdl_refcount--;
-    if (g_preedit_window == id || g_sdl_refcount == 0) {
-        g_last_preedit_len = 0;
-        g_preedit_window = 0;
-    }
-    if (g_text_input_window == id || g_sdl_refcount == 0) {
-        SDL_free(g_long_text_input);
-        g_long_text_input = NULL;
-        g_last_text_input_len = 0;
-        g_text_input_window = 0;
-    }
+    purge_window_events(id, g_sdl_refcount == 0);
     if (g_sdl_refcount == 0) {
         destroy_cached_cursors();
         SDL_Quit();
@@ -258,7 +259,8 @@ void mosaic_window_set_cursor(uint64_t handle, uint32_t cursor_kind) {
 
 static SDL_HitTestResult SDLCALL csd_hit_test(SDL_Window *window, const SDL_Point *point, void *data) {
     const MosaicWindowSlot *slot = data;
-    const int border = slot->csd_resize_border_px;
+    const HitTest *hit = &slot->hit;
+    const int border = hit->border;
     int width, height;
     if (border > 0 && SDL_GetWindowSize(window, &width, &height)) {
         const bool left = point->x < border;
@@ -274,32 +276,60 @@ static SDL_HitTestResult SDLCALL csd_hit_test(SDL_Window *window, const SDL_Poin
         if (left) return SDL_HITTEST_RESIZE_LEFT;
         if (right) return SDL_HITTEST_RESIZE_RIGHT;
     }
-    return slot->csd_cursor_draggable ? SDL_HITTEST_DRAGGABLE : SDL_HITTEST_NORMAL;
-}
-
-static void set_csd_hit_test(MosaicWindowSlot *slot, int32_t border, int draggable) {
-    const bool was_enabled = slot->csd_resize_border_px > 0 || slot->csd_cursor_draggable;
-    const bool enabled = border > 0 || draggable;
-    slot->csd_resize_border_px = border;
-    slot->csd_cursor_draggable = draggable;
-    /* A pointer move only changes the callback data while a border is active. */
-    if (enabled != was_enabled) {
-        SDL_SetWindowHitTest(slot->window, enabled ? csd_hit_test : NULL, enabled ? slot : NULL);
+    /* Walk exclusions first. A resize edge takes precedence over all regions. */
+    for (size_t i = hit->total; i > 0; --i) {
+        const MosaicDragRect *r = &hit->rects[i - 1];
+        if (point->x >= r->x && point->x < r->x + r->width &&
+            point->y >= r->y && point->y < r->y + r->height) {
+            return i <= hit->drag_count ? SDL_HITTEST_DRAGGABLE : SDL_HITTEST_NORMAL;
+        }
     }
+    return hit->draggable ? SDL_HITTEST_DRAGGABLE : SDL_HITTEST_NORMAL;
 }
 
-void mosaic_window_set_csd_resize_border(uint64_t handle, int32_t border_px) {
+static bool set_csd_hit_test(MosaicWindowSlot *slot, HitTest next) {
+    bool enabled = hit_enabled(next);
+    if (enabled != hit_enabled(slot->hit) &&
+        !SDL_SetWindowHitTest(slot->window, enabled ? csd_hit_test : NULL, enabled ? slot : NULL)) {
+        return false;
+    }
+    if (next.rects != slot->hit.rects) free(slot->hit.rects);
+    slot->hit = next;
+    return true;
+}
+
+int32_t mosaic_window_set_csd_resize_border(uint64_t handle, int32_t border_px) {
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
-    if (slot && slot->window) {
-        set_csd_hit_test(slot, border_px > 0 ? border_px : 0, slot->csd_cursor_draggable);
-    }
+    if (!slot) return 0;
+    HitTest next = slot->hit;
+    next.border = border_px > 0 ? border_px : 0;
+    return set_csd_hit_test(slot, next);
 }
 
-void mosaic_window_set_cursor_draggable(uint64_t handle, uint32_t draggable) {
+int32_t mosaic_window_set_cursor_draggable(uint64_t handle, uint32_t draggable) {
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
-    if (slot && slot->window) {
-        set_csd_hit_test(slot, slot->csd_resize_border_px, draggable != 0);
+    if (!slot) return 0;
+    HitTest next = { .border = slot->hit.border, .draggable = draggable != 0 };
+    return set_csd_hit_test(slot, next);
+}
+
+int32_t mosaic_window_set_drag_regions(uint64_t handle, const MosaicDragRect *drag, uint64_t n,
+                                       const MosaicDragRect *exclude, uint64_t m) {
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    const size_t limit = SIZE_MAX / sizeof(MosaicDragRect);
+    if (!slot || n > limit || m > limit - n || (n && !drag) || (m && !exclude)) return 0;
+    HitTest next = { .border = slot->hit.border };
+    if (n) {
+        next.drag_count = (size_t)n;
+        next.total = (size_t)(n + m);
+        next.rects = malloc(next.total * sizeof(*drag));
+        if (!next.rects) return 0;
+        memcpy(next.rects, drag, n * sizeof(*drag));
+        if (m) memcpy(next.rects + n, exclude, m * sizeof(*exclude));
     }
+    if (set_csd_hit_test(slot, next)) return 1;
+    free(next.rects);
+    return 0;
 }
 
 void mosaic_window_set_min_size(uint64_t handle, int32_t min_w, int32_t min_h) {
@@ -354,45 +384,46 @@ uint32_t mosaic_clipboard_get(uint8_t *buf, uint32_t cap) {
     return (uint32_t)len;
 }
 
-uint32_t mosaic_platform_last_preedit(uint8_t *buf, uint32_t cap) {
-    if (buf && cap > 0 && g_last_preedit_len > 0) {
-        uint32_t n = g_last_preedit_len < cap ? g_last_preedit_len : cap;
-        memcpy(buf, g_last_preedit, n);
-    }
-    return g_last_preedit_len;
+/* SDL owns event text only until the next pump. Deferred events keep their
+ * own copy and enter the payload ring only on delivery to the consumer. */
+#define TEXT_CAP 256
+typedef struct TextPayload {
+    uint32_t serial;
+    SDL_WindowID window_id;
+    char *text;
+} TextPayload;
+
+static TextPayload g_text[TEXT_CAP];
+static uint32_t g_serial, g_commit, g_preedit;
+
+uint64_t mosaic_platform_event_text(uint32_t serial, uint8_t *buf, uint64_t cap) {
+    const TextPayload *p = &g_text[serial % TEXT_CAP];
+    if (!serial || serial != p->serial) return UINT64_MAX;
+    size_t len = strlen(p->text);
+    if (buf && cap) memcpy(buf, p->text, cap < len ? (size_t)cap : len);
+    return len;
 }
 
-/* The event owns its text. Keep short commits inline and preserve longer ones
- * intact, including scalars that straddle the inline buffer boundary. */
-static void remember_text_input(const char *text) {
-    SDL_free(g_long_text_input);
-    g_long_text_input = NULL;
-    g_last_text_input_len = strlen(text);
-    if (g_last_text_input_len < sizeof(g_last_text_input)) {
-        memcpy(g_last_text_input, text, g_last_text_input_len + 1);
-    } else {
-        g_long_text_input = SDL_strdup(text);
-        if (!g_long_text_input) {
-            g_last_text_input_len = SDL_utf8strlcpy(g_last_text_input, text, sizeof(g_last_text_input));
-        }
-    }
+uint32_t mosaic_platform_last_preedit(uint8_t *buf, uint32_t cap) {
+    uint64_t len = mosaic_platform_event_text(g_preedit, buf, cap);
+    return len == UINT64_MAX ? 0 : (uint32_t)len;
 }
 
 size_t mosaic_text_input_len(void) {
-    return g_last_text_input_len;
+    uint64_t len = mosaic_platform_event_text(g_commit, NULL, 0);
+    return len == UINT64_MAX ? 0 : (size_t)len;
 }
 
 size_t mosaic_text_input_copy(uint8_t *buf, size_t cap) {
     if (!buf || !cap) return 0;
-    size_t n = g_last_text_input_len < cap ? g_last_text_input_len : cap;
-    memcpy(buf, g_long_text_input ? g_long_text_input : g_last_text_input, n);
-    return n;
+    uint64_t len = mosaic_platform_event_text(g_commit, buf, cap);
+    if (len == UINT64_MAX) return 0;
+    return len < cap ? (size_t)len : cap;
 }
 
 uint64_t mosaic_platform_last_text_input(uint8_t *buf, uint64_t cap) {
-    size_t len = mosaic_text_input_len();
-    if (!cap) return len;
-    return mosaic_text_input_copy(buf, cap < len ? (size_t)cap : len);
+    if (!cap) return mosaic_text_input_len();
+    return mosaic_text_input_copy(buf, cap > SIZE_MAX ? SIZE_MAX : (size_t)cap);
 }
 
 int32_t mosaic_window_surface(uint64_t handle, MosaicSurfaceHandle *out) {
@@ -418,6 +449,13 @@ int32_t mosaic_window_surface(uint64_t handle, MosaicSurfaceHandle *out) {
         }
     }
     return 0;
+#elif defined(__ANDROID__)
+    SDL_PropertiesID props = SDL_GetWindowProperties(slot->window);
+    void *native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+    if (!native) return 0;
+    out->kind = MOSAIC_SURFACE_ANDROID;
+    out->handle_a = (uint64_t)(uintptr_t)native;
+    return 1;
 #elif defined(_WIN32)
     SDL_PropertiesID props = SDL_GetWindowProperties(slot->window);
     void *hwnd = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
@@ -513,7 +551,45 @@ static bool has_keyboard_focus(SDL_WindowID id) {
     return focused && SDL_GetWindowID(focused) == id;
 }
 
-static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
+/* Slots are one-based. A device and finger pair stays in its slot until
+ * up/cancel, including when several devices reuse the same finger ID. */
+typedef struct Contact {
+    SDL_TouchID device;
+    SDL_FingerID finger;
+    SDL_WindowID window_id;
+} Contact;
+
+static Contact *g_contacts;
+static size_t g_contact_count;
+
+static uint32_t touch_slot(const SDL_TouchFingerEvent *f, SDL_WindowID *owner) {
+    size_t vacant = g_contact_count;
+    for (size_t i = 0; i < g_contact_count; ++i) {
+        Contact *c = &g_contacts[i];
+        if (!c->window_id) {
+            if (vacant == g_contact_count) vacant = i;
+        } else if (c->device == f->touchID && c->finger == f->fingerID) {
+            *owner = c->window_id;
+            if (f->type == SDL_EVENT_FINGER_UP || f->type == SDL_EVENT_FINGER_CANCELED) {
+                c->window_id = 0;
+            }
+            return (uint32_t)i + 1;
+        }
+    }
+    if (f->type != SDL_EVENT_FINGER_DOWN || !f->windowID) return 0;
+    *owner = f->windowID;
+    if (vacant == g_contact_count) {
+        if (vacant >= UINT32_MAX || vacant >= SIZE_MAX / sizeof(Contact)) return 0;
+        Contact *slots = realloc(g_contacts, (vacant + 1) * sizeof(Contact));
+        if (!slots) return 0;
+        g_contacts = slots;
+        ++g_contact_count;
+    }
+    g_contacts[vacant] = (Contact){ f->touchID, f->fingerID, f->windowID };
+    return (uint32_t)vacant + 1;
+}
+
+static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out, char **text_copy) {
     memset(out, 0, sizeof(*out));
     switch (ev->type) {
         case SDL_EVENT_QUIT:
@@ -532,6 +608,11 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
         case SDL_EVENT_WINDOW_MOUSE_LEAVE:
             out->kind = MOSAIC_EV_POINTER_LEAVE;
             out->window_id = (uint32_t)ev->window.windowID;
+            return 1;
+
+        case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED:
+            out->kind = MOSAIC_EVENT_SAFE_AREA_CHANGED;
+            out->window_id = ev->window.windowID;
             return 1;
 
         case SDL_EVENT_WINDOW_RESIZED:
@@ -653,8 +734,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
         case SDL_EVENT_TEXT_INPUT:
             if (ev->text.text && ev->text.text[0] != '\0') {
                 const char *text = ev->text.text;
-                remember_text_input(text);
-                g_text_input_window = ev->text.windowID;
+                *text_copy = SDL_strdup(text);
                 out->kind = MOSAIC_EVENT_TEXT_CHAR;
                 out->window_id = (uint32_t)ev->text.windowID;
                 out->u0 = SDL_StepUTF8(&text, NULL);
@@ -664,27 +744,40 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
 
         case SDL_EVENT_TEXT_EDITING: {
             const char *txt = ev->edit.text ? ev->edit.text : "";
-            size_t len = strlen(txt);
-            if (len >= sizeof(g_last_preedit)) len = sizeof(g_last_preedit) - 1;
-            memcpy(g_last_preedit, txt, len);
-            g_last_preedit[len] = '\0';
-            g_last_preedit_len = (uint32_t)len;
-            g_preedit_window = ev->edit.windowID;
+            *text_copy = SDL_strdup(txt);
+            size_t count = SDL_utf8strlen(txt);
+            uint32_t cursor = ev->edit.start > 0 ? (uint32_t)ev->edit.start : 0;
+            uint32_t length = ev->edit.length > 0 ? (uint32_t)ev->edit.length : 0;
+            if (cursor > count) cursor = (uint32_t)count;
+            if (length > count - cursor) length = (uint32_t)(count - cursor);
             out->kind = MOSAIC_EVENT_TEXT_EDITING;
-            out->window_id = (uint32_t)ev->edit.windowID;
-            out->u0 = (uint32_t)(ev->edit.start >= 0 ? ev->edit.start : 0);
-            out->u1 = (uint32_t)(ev->edit.length >= 0 ? ev->edit.length : 0);
+            out->window_id = ev->edit.windowID;
+            out->u0 = cursor;
+            out->u1 = length;
             return 1;
         }
 
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+        case SDL_EVENT_PINCH_BEGIN:
+        case SDL_EVENT_PINCH_UPDATE:
+        case SDL_EVENT_PINCH_END:
+            out->kind = MOSAIC_EVENT_PINCH;
+            out->window_id = ev->pinch.windowID;
+            out->a = ev->pinch.scale;
+            out->u0 = ev->type - SDL_EVENT_PINCH_BEGIN;
+            return 1;
+#endif
+
         case SDL_EVENT_FINGER_DOWN:
         case SDL_EVENT_FINGER_MOTION:
+        case SDL_EVENT_FINGER_CANCELED:
         case SDL_EVENT_FINGER_UP: {
+            out->u0 = touch_slot(&ev->tfinger, &out->window_id);
+            if (!out->u0) return 0;
             out->kind = (ev->type == SDL_EVENT_FINGER_DOWN) ? MOSAIC_EVENT_TOUCH_DOWN
                       : (ev->type == SDL_EVENT_FINGER_MOTION) ? MOSAIC_EVENT_TOUCH_MOVE
-                      : MOSAIC_EVENT_TOUCH_UP;
-            out->window_id = (uint32_t)ev->tfinger.windowID;
-            out->u0 = (uint32_t)(ev->tfinger.fingerID & 0xFFFFFFFFu);
+                      : (ev->type == SDL_EVENT_FINGER_UP) ? MOSAIC_EVENT_TOUCH_UP
+                      : MOSAIC_EVENT_TOUCH_CANCEL;
             out->a = ev->tfinger.x;
             out->b = ev->tfinger.y;
             out->c = ev->tfinger.pressure;
@@ -696,42 +789,164 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
     }
 }
 
-int32_t mosaic_platform_poll_event(MosaicEvent *out) {
-    if (!out) {
-        return 0;
+#define QUEUE_CAP 4096
+typedef struct PendingEvent {
+    MosaicEvent event;
+    char *text;
+    uint64_t quit_generation;
+} PendingEvent;
+
+static PendingEvent g_pending[QUEUE_CAP];
+static size_t g_head, g_pending_count;
+static uint64_t g_quits;
+
+static PendingEvent *pending_at(size_t offset) {
+    return &g_pending[(g_head + offset) % QUEUE_CAP];
+}
+
+static void purge_window_events(SDL_WindowID id, bool last) {
+    size_t kept = 0;
+    for (size_t i = 0; i < g_pending_count; ++i) {
+        PendingEvent *p = pending_at(i);
+        if (last || p->event.window_id == id) SDL_free(p->text);
+        else *pending_at(kept++) = *p;
     }
-    SDL_Event ev;
-    while (SDL_PollEvent(&ev)) {
-        if (translate_sdl_event(&ev, out)) {
-            return 1;
+    g_pending_count = kept;
+    for (size_t i = 0; i < TEXT_CAP; ++i) {
+        if (last || g_text[i].window_id == id) {
+            SDL_free(g_text[i].text);
+            g_text[i] = (TextPayload){0};
         }
     }
-    memset(out, 0, sizeof(*out));
+    for (size_t i = 0; i < g_contact_count; ++i) {
+        if (g_contacts[i].window_id == id) g_contacts[i].window_id = 0;
+    }
+    if (last) {
+        free(g_contacts);
+        g_contacts = NULL;
+        g_contact_count = 0;
+        g_quits = 0;
+    }
+}
+
+static PendingEvent take_pending(size_t index) {
+    PendingEvent p = *pending_at(index);
+    /* Shift the shorter side. Normal FIFO delivery needs no copies. */
+    if (index < g_pending_count / 2) {
+        for (size_t i = index; i > 0; --i) *pending_at(i) = *pending_at(i - 1);
+        g_head = (g_head + 1) % QUEUE_CAP;
+    } else {
+        for (size_t i = index; i + 1 < g_pending_count; ++i) *pending_at(i) = *pending_at(i + 1);
+    }
+    --g_pending_count;
+    return p;
+}
+
+static void enqueue(PendingEvent p) {
+    bool move = p.event.kind == MOSAIC_EVENT_POINTER_MOVE;
+    if (move && g_pending_count) {
+        PendingEvent *tail = pending_at(g_pending_count - 1);
+        if (tail->event.kind == p.event.kind && tail->event.window_id == p.event.window_id &&
+            tail->quit_generation == p.quit_generation) {
+            *tail = p;
+            return;
+        }
+    }
+    if (g_pending_count == QUEUE_CAP) {
+        size_t i = 0;
+        while (i < QUEUE_CAP && pending_at(i)->event.kind != MOSAIC_EVENT_POINTER_MOVE) ++i;
+        if (i == QUEUE_CAP && move) return;
+        PendingEvent old = take_pending(i == QUEUE_CAP ? 0 : i);
+        SDL_free(old.text);
+    }
+    *pending_at(g_pending_count++) = p;
+}
+
+static int32_t deliver(PendingEvent p, MosaicEvent *out) {
+    *out = p.event;
+    if (out->kind == MOSAIC_EVENT_TEXT_CHAR || out->kind == MOSAIC_EVENT_TEXT_EDITING) {
+        if (p.text) {
+            if (++g_serial == 0) ++g_serial;
+            TextPayload *entry = &g_text[g_serial % TEXT_CAP];
+            SDL_free(entry->text);
+            *entry = (TextPayload){ g_serial, out->window_id, p.text };
+            out->u2 = g_serial;
+        }
+        if (out->kind == MOSAIC_EVENT_TEXT_CHAR) g_commit = out->u2;
+        else g_preedit = out->u2;
+    }
+    return 1;
+}
+
+static bool accepts(const uint32_t *ids, uint64_t n, uint32_t id) {
+    if (!id) return true;
+    for (uint64_t i = 0; i < n; ++i) {
+        if (ids[i] == id) return true;
+    }
+    return false;
+}
+
+/* A NULL counter is the compatibility consumer, which accepts every window.
+ * Keep quit in order relative to deferred events without knowing all consumers. */
+static int32_t next_event(const uint32_t *ids, uint64_t n, uint64_t *quit_seen,
+                          int32_t timeout_ms, MosaicEvent *out) {
+    if (!out) return 0;
+    if (quit_seen && *quit_seen > g_quits) *quit_seen = 0;
+    for (size_t i = 0; i < g_pending_count; ++i) {
+        const PendingEvent *p = pending_at(i);
+        if (quit_seen && *quit_seen < p->quit_generation) break;
+        if (!quit_seen || accepts(ids, n, p->event.window_id)) {
+            return deliver(take_pending(i), out);
+        }
+    }
+    if (quit_seen && *quit_seen < g_quits) {
+        ++*quit_seen;
+        *out = (MosaicEvent){ .kind = MOSAIC_EVENT_QUIT };
+        return 1;
+    }
+
+    Uint64 start = timeout_ms > 0 ? SDL_GetTicks() : 0;
+    SDL_Event ev;
+    for (;;) {
+        if (timeout_ms == 0) {
+            if (!SDL_PollEvent(&ev)) break;
+        } else if (timeout_ms < 0) {
+            if (!SDL_WaitEvent(&ev)) break;
+        } else {
+            Uint64 elapsed = SDL_GetTicks() - start;
+            if (elapsed >= (Uint64)timeout_ms ||
+                !SDL_WaitEventTimeout(&ev, timeout_ms - (int32_t)elapsed)) break;
+        }
+        PendingEvent p = { .quit_generation = g_quits };
+        if (!translate_sdl_event(&ev, &p.event, &p.text)) continue;
+        if (ev.type == SDL_EVENT_QUIT) {
+            ++g_quits;
+            if (quit_seen) *quit_seen = g_quits;
+        }
+        if (!quit_seen || accepts(ids, n, p.event.window_id)) return deliver(p, out);
+        enqueue(p);
+    }
+    *out = (MosaicEvent){0};
     return 0;
 }
 
+int32_t mosaic_platform_poll_event_for(const uint32_t *ids, uint64_t n, uint64_t *quit_seen, MosaicEvent *out) {
+    if (!quit_seen || (n && !ids)) return 0;
+    return next_event(ids, n, quit_seen, 0, out);
+}
+
+int32_t mosaic_platform_wait_event_for(const uint32_t *ids, uint64_t n, uint64_t *quit_seen,
+                                       int32_t timeout_ms, MosaicEvent *out) {
+    if (!quit_seen || (n && !ids)) return 0;
+    return next_event(ids, n, quit_seen, timeout_ms, out);
+}
+
+int32_t mosaic_platform_poll_event(MosaicEvent *out) {
+    return next_event(NULL, 0, NULL, 0, out);
+}
+
 int32_t mosaic_platform_wait_event(int32_t timeout_ms, MosaicEvent *out) {
-    if (!out) {
-        return 0;
-    }
-    SDL_Event ev;
-    if (timeout_ms < 0) {
-        while (SDL_WaitEvent(&ev)) {
-            if (translate_sdl_event(&ev, out)) {
-                return 1;
-            }
-        }
-        memset(out, 0, sizeof(*out));
-        return 0;
-    }
-    if (SDL_WaitEventTimeout(&ev, timeout_ms)) {
-        if (translate_sdl_event(&ev, out)) {
-            return 1;
-        }
-        return mosaic_platform_poll_event(out);
-    }
-    memset(out, 0, sizeof(*out));
-    return 0;
+    return next_event(NULL, 0, NULL, timeout_ms, out);
 }
 
 uint64_t mosaic_platform_now_ns(void) {
