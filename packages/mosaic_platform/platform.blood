@@ -212,6 +212,8 @@ pub enum Event {
     Pinch { scale: f32, phase: PinchPhase }
     /// Refresh the insets via Window.metrics().
     SafeAreaChanged
+    /// Window-owned AccessKit request. SetValue carries UTF-8 in event_text(payload).
+    AccessibilityAction { index: u32, gen: u32, action: u32, payload: u32 = 0 }
 }
 
 /// Errors returned by window/surface creation.
@@ -245,6 +247,14 @@ priv struct DragRect {
 }
 
 pub extern service PlatformSys {
+    fn a11y_attach(win: u64) -> u64 = "mosaic_platform_a11y_attach"
+    fn a11y_update(
+        handle: u64, @ptr nodes: [A11yNode], n: u64, @ptr removed: [u32], m: u64,
+        focus: u64, root: u64, full: u32, @ptr text: [u8], text_len: u64, @ptr children: [u64], child_count: u64,
+    ) -> i32 = "mosaic_platform_a11y_update"
+    fn a11y_set_window_focus(handle: u64, focused: i32) = "mosaic_platform_a11y_set_window_focus"
+    fn a11y_set_bounds(handle: u64) = "mosaic_platform_a11y_set_bounds"
+    fn a11y_detach(handle: u64) = "mosaic_platform_a11y_detach"
     fn window_create(title: std.ffi.CStr, width: i32, height: i32, flags: u32) -> u64 = "mosaic_window_create"
     fn window_destroy(win: u64) = "mosaic_window_destroy"
     fn window_id(win: u64) -> u32 = "mosaic_window_id"
@@ -291,6 +301,7 @@ pub extern service PlatformSys {
 /// Linear native window handle: must be closed via `Window.close(move w)`.
 pub linear struct Window {
     priv raw: u64
+    priv a11y: u64
 }
 
 pub fn Window.open(
@@ -312,11 +323,12 @@ pub fn Window.open(
         PlatformSys.window_destroy(raw)
         fail .HitTestUnavailable
     }
-    Window { raw }
+    Window { raw, a11y: 0 }
 }
 
 pub fn Window.close(move w: Window) needs { PlatformSys } {
-    let Window { raw } = w
+    let Window { raw, a11y } = w
+    PlatformSys.a11y_detach(a11y)
     PlatformSys.window_destroy(raw)
 }
 
@@ -537,6 +549,7 @@ priv fn decode_event(raw: RawEvent) -> Option<Event> {
             },
         }),
         20 => .Some(.SafeAreaChanged),
+        21 => .Some(.AccessibilityAction { index: raw.u1, gen: raw.u32_3, action: raw.u0, payload: raw.u2 }),
         _ => .None,
     }
 }

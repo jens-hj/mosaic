@@ -84,6 +84,7 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
         if (!SDL_Init(SDL_INIT_VIDEO)) {
             return 0;
         }
+        mosaic_platform_a11y_init();
     }
 
     SDL_WindowFlags sdl_flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
@@ -591,6 +592,21 @@ static uint32_t touch_slot(const SDL_TouchFingerEvent *f, SDL_WindowID *owner) {
 
 static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out, char **text_copy) {
     memset(out, 0, sizeof(*out));
+    if (ev->type >= SDL_EVENT_USER && ev->type == mosaic_platform_a11y_event_type()) {
+        out->window_id = ev->user.windowID;
+        if (!ev->user.code) {
+            out->kind = MOSAIC_EVENT_REDRAW_REQUESTED;
+            return 1;
+        }
+        MosaicA11yAction action;
+        if (!mosaic_platform_a11y_next_action((uintptr_t)ev->user.data1, &action)) return 0;
+        out->kind = MOSAIC_EVENT_A11Y_ACTION;
+        out->u0 = action.kind;
+        out->u1 = (uint32_t)action.target;
+        out->u3 = (uint32_t)(action.target >> 32);
+        *text_copy = action.value;
+        return 1;
+    }
     switch (ev->type) {
         case SDL_EVENT_QUIT:
             out->kind = MOSAIC_EV_CLOSE_REQUESTED;
@@ -645,6 +661,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out, char *
             return 1;
         }
 
+        case SDL_EVENT_WINDOW_MOVED:
         case SDL_EVENT_WINDOW_EXPOSED:
             out->kind = MOSAIC_EVENT_REDRAW_REQUESTED;
             out->window_id = (uint32_t)ev->window.windowID;
@@ -864,7 +881,8 @@ static void enqueue(PendingEvent p) {
 
 static int32_t deliver(PendingEvent p, MosaicEvent *out) {
     *out = p.event;
-    if (out->kind == MOSAIC_EVENT_TEXT_CHAR || out->kind == MOSAIC_EVENT_TEXT_EDITING) {
+    if (out->kind == MOSAIC_EVENT_TEXT_CHAR || out->kind == MOSAIC_EVENT_TEXT_EDITING ||
+        out->kind == MOSAIC_EVENT_A11Y_ACTION) {
         if (p.text) {
             if (++g_serial == 0) ++g_serial;
             TextPayload *entry = &g_text[g_serial % TEXT_CAP];
@@ -873,7 +891,7 @@ static int32_t deliver(PendingEvent p, MosaicEvent *out) {
             out->u2 = g_serial;
         }
         if (out->kind == MOSAIC_EVENT_TEXT_CHAR) g_commit = out->u2;
-        else g_preedit = out->u2;
+        else if (out->kind == MOSAIC_EVENT_TEXT_EDITING) g_preedit = out->u2;
     }
     return 1;
 }

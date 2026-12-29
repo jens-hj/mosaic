@@ -66,3 +66,60 @@ int32_t mosaic_platform_test_take_error(void) {
     SDL_ClearError();
     return failed;
 }
+
+#if defined(SDL_PLATFORM_LINUX) || defined(SDL_PLATFORM_MACOS)
+#include <stdlib.h>
+
+int32_t mosaic_platform_test_a11y_snapshot(uint64_t handle, uint64_t id, const char *label);
+int SDLCALL mosaic_platform_test_a11y_inject(void *token);
+
+int32_t mosaic_platform_test_a11y_actions(uint64_t handle) {
+    SDL_Thread *thread = SDL_CreateThread(mosaic_platform_test_a11y_inject, "a11y-test", (void *)(uintptr_t)handle);
+    if (!thread) return 0;
+    int status;
+    SDL_WaitThread(thread, &status);
+    return status == 0;
+}
+
+typedef struct Reader {
+    void *token;
+    SDL_Semaphore *ready;
+    SDL_Thread *thread;
+} Reader;
+
+static int SDLCALL read_until_detach(void *data) {
+    Reader *reader = data;
+    Uint64 deadline = SDL_GetTicks() + 5000;
+    bool started = false;
+    do {
+        if (!mosaic_platform_test_a11y_snapshot((uintptr_t)reader->token, 0, NULL)) return started;
+        if (!started) SDL_SignalSemaphore(reader->ready);
+        started = true;
+    } while (SDL_GetTicks() < deadline);
+    return 0;
+}
+
+uint64_t mosaic_platform_test_a11y_reader(uint64_t handle) {
+    Reader *reader = calloc(1, sizeof(*reader));
+    if (!reader) return 0;
+    reader->token = (void *)(uintptr_t)handle;
+    reader->ready = SDL_CreateSemaphore(0);
+    if (reader->ready) reader->thread = SDL_CreateThread(read_until_detach, "a11y-reader", reader);
+    if (!reader->thread || !SDL_WaitSemaphoreTimeout(reader->ready, 5000)) {
+        if (reader->thread) SDL_WaitThread(reader->thread, NULL);
+        SDL_DestroySemaphore(reader->ready);
+        free(reader);
+        return 0;
+    }
+    return (uintptr_t)reader;
+}
+
+int32_t mosaic_platform_test_a11y_join(uint64_t handle) {
+    Reader *reader = (Reader *)(uintptr_t)handle;
+    int status;
+    SDL_WaitThread(reader->thread, &status);
+    SDL_DestroySemaphore(reader->ready);
+    free(reader);
+    return status;
+}
+#endif

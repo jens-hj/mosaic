@@ -72,7 +72,8 @@ typedef enum MosaicEventKind {
     MOSAIC_EVENT_POINTER_LEAVE = MOSAIC_EV_POINTER_LEAVE,
     MOSAIC_EVENT_TOUCH_CANCEL = 18,
     MOSAIC_EVENT_PINCH = 19,
-    MOSAIC_EVENT_SAFE_AREA_CHANGED = 20
+    MOSAIC_EVENT_SAFE_AREA_CHANGED = 20,
+    MOSAIC_EVENT_A11Y_ACTION = 21
 } MosaicEventKind;
 
 typedef struct MosaicSurfaceHandle {
@@ -118,6 +119,31 @@ typedef struct MosaicEvent {
     float c;
     float d;
 } MosaicEvent;
+
+/* The labels and values (UTF-8 bytes) and child IDs are packed in node order
+ * in two parallel buffers. The caller owns all input memory until return. */
+typedef struct MosaicA11yNode {
+    uint64_t id, label_len, value_len, child_count;
+    uint32_t role, flags;
+    float x, y, width, height, number, min, max;
+} MosaicA11yNode;
+
+typedef struct MosaicA11yAction {
+    uint64_t target;
+    uint32_t kind;
+    char *value; /* SDL_free after delivery */
+} MosaicA11yAction;
+
+uint64_t mosaic_platform_a11y_attach(uint64_t win);
+int32_t mosaic_platform_a11y_update(uint64_t handle, const MosaicA11yNode *nodes, uint64_t n,
+    const uint32_t *removed, uint64_t m, uint64_t focus, uint64_t root, uint32_t full,
+    const uint8_t *text, uint64_t text_len, const uint64_t *children, uint64_t child_count);
+void mosaic_platform_a11y_set_window_focus(uint64_t handle, int32_t focused);
+void mosaic_platform_a11y_set_bounds(uint64_t handle);
+int32_t mosaic_platform_a11y_next_action(uint64_t handle, MosaicA11yAction *out);
+void mosaic_platform_a11y_detach(uint64_t handle);
+void mosaic_platform_a11y_init(void);
+uint32_t mosaic_platform_a11y_event_type(void);
 
 /* Window creation flags. */
 #define MOSAIC_WINDOW_RESIZABLE   (1u << 0)

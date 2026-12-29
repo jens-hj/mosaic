@@ -140,6 +140,8 @@ pub linear struct Runtime {
     priv window_ids: Vec<u32>
     /// Snapshot that the next `sync_accessibility` is compared with.
     priv prev_a11y: mosaic_widgets.AccessibilityTree
+    priv a11y_root: Option<mosaic_widgets.ElementId>
+    priv a11y_sent_scale: Option<f32>
     /// `theme_blend` value that `design` was last filled from.
     priv design_blend: f32
     priv current_cursor: mosaic_platform.CursorKind
@@ -219,6 +221,7 @@ priv fn start_runtime(
     let blend: f32 = if dark_mode { 0.0 } else { 1.0 }
     let base_theme = if dark_mode { mosaic_core.Theme.dark() } else { mosaic_core.Theme.light() }
     let now = mosaic_platform.now_ns()
+    window.attach_accessibility()
     Runtime {
         window: move window,
         window_id,
@@ -245,6 +248,8 @@ priv fn start_runtime(
         tool_text_stale: false,
         window_ids: [window_id],
         prev_a11y: mosaic_widgets.AccessibilityTree.empty(),
+        a11y_root: .None,
+        a11y_sent_scale: .None,
         design_blend: blend,
         current_cursor: .Default,
         text_input_active: false,
@@ -295,6 +300,8 @@ pub fn Runtime.close(move r: Runtime) needs {
         tool_text_stale: _,
         window_ids: _,
         prev_a11y: _,
+        a11y_root: _,
+        a11y_sent_scale: _,
         design_blend: _,
         current_cursor: _,
         text_input_active: _,
@@ -808,6 +815,7 @@ pub fn Runtime.paint_dev_tools(
     root: mosaic_widgets.ElementId,
     mut scene: mosaic_render.Scene,
 ) needs { mosaic_text.TextSys, mosaic_platform.PlatformSys } {
+    r.set_accessibility_root(root)
     paint_inspector(mut r, root, mut scene)
     paint_hud(mut r, mut scene)
 }
@@ -846,6 +854,13 @@ pub fn Runtime.dispatch_ui_event(
 ) -> Vec<mosaic_widgets.UiEvent> needs { mosaic_platform.PlatformSys, mosaic_text.TextSys } {
     let vp = r.viewport_size()
     r.inspector.now = r.monotonic_secs()
+    if ev is .AccessibilityAction { index, gen, action, payload } {
+        let .Some(request) = access_action(index, gen, action, payload) else { return [] }
+        let events = r.ui.dispatch_a11y_action(root, request)
+        r.sync_cursor_from_ui()
+        r.sync_text_input_mode(r.ui.text_owner(root, r.ui.find))
+        return move events
+    }
     if ev is .KeyDown { mods, .. } | .KeyUp { mods, .. } { r.inspector.mods = widget_modifiers(mods) }
     if ev is .PointerLeave {
         leave_app_window(mut r.inspector)
@@ -989,8 +1004,21 @@ pub fn Runtime.sync_accessibility(
     root: mosaic_widgets.ElementId,
 ) -> mosaic_widgets.AccessibilityDiff {
     let next = r.ui.build_accessibility_tree(root)
+    // Declarative text and buttons may only have display text. Resolve their
+    // names before diffing, so in-place patches reach assistive technologies.
+    for node in mut next.nodes {
+        if node.label.is_empty() && node.role is .Button | .Group | .Text {
+            if r.ui.element_info(node.id) is .Some(info) && !info.text.is_empty() {
+                node.label = info.text.clone()
+                if node.role == .Group && node.children.is_empty() { node.role = .Text }
+            }
+        }
+    }
     let diff = mosaic_widgets.diff_accessibility_trees(r.prev_a11y, next)
     r.prev_a11y = move next
+    // A caller can consume a diff without publishing it. Until the adapter
+    // acknowledges this snapshot, its next update must include the full tree.
+    r.a11y_sent_scale = .None
     diff
 }
 
@@ -1014,6 +1042,7 @@ priv fn handle_system_event(mut r: Runtime, e: mosaic_platform.Event) needs {
     mosaic_platform.PlatformSys,
 } {
     r.needs_redraw = true
+    r.window.sync_accessibility_event(e)
     match e {
         .Quit => { r.running = false }
         .Resized { .. } | .SafeAreaChanged => {
@@ -1165,12 +1194,13 @@ priv fn after_present(state: PresentState, ok: bool) -> PresentState {
 /// Presents the application and any inspector frame. Only a successful app submission
 /// advances the frame clock and acknowledges dirty state. Failed frames retry on the next wake.
 pub fn Runtime.present(mut r: Runtime, mut scene: mosaic_render.Scene) -> bool needs {
-    mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys,
+    mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys, mosaic_platform.PlatformSys,
 } {
     let size = r.viewport_size()
     let scale = r.effective_scale()
     let (ok, images) = present_frame(mut r.renderer, mut r.text, mut scene, size, scale)
     r.missing_images = move images
+    if ok { publish_accessibility(mut r) }
     let next = after_present(PresentState {
         count: r.clock.frame_count, redraw: r.needs_redraw, retry_ms: r.retry_ms,
     }, ok)

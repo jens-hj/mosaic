@@ -1,0 +1,152 @@
+/// Bridge between the widget snapshot and the native, per-window adapter.
+namespace mosaic_runtime
+
+priv fn access_id(id: mosaic_widgets.ElementId) -> u64 {
+    (id.gen.to_u64() << 32) | id.index.to_u64()
+}
+
+// Index into the platform's AccessKit role table.
+priv fn access_role(role: mosaic_widgets.AccessibilityRole) -> u32 {
+    match role {
+        .None => 0,
+        .Window => 1,
+        .Group => 2,
+        .Button => 3,
+        .Text => 4,
+        .TextInput => 5,
+        .Checkbox => 6,
+        .RadioButton => 7,
+        .Slider => 8,
+        .Switch => 9,
+        .List => 10,
+        .ListItem => 11,
+        .Tab => 12,
+        .Dialog => 13,
+        .Image => 14,
+        .ColorWell => 15,
+    }
+}
+
+priv fn access_flags(n: mosaic_widgets.AccessibilityNode) -> u32 {
+    let flags: u32 = 0
+    if n.disabled { flags = flags | mosaic_platform.A11Y_DISABLED }
+    if n.selected { flags = flags | mosaic_platform.A11Y_SELECTED }
+    if n.toggled is .Some(on) {
+        flags = flags | mosaic_platform.A11Y_TOGGLED
+        if on { flags = flags | mosaic_platform.A11Y_ON }
+    }
+    if n.expanded is .Some(open) {
+        flags = flags | mosaic_platform.A11Y_EXPANDABLE
+        if open { flags = flags | mosaic_platform.A11Y_EXPANDED }
+    }
+    if n.value_num.is_some() { flags = flags | mosaic_platform.A11Y_NUMBER }
+    if n.min_num.is_some() { flags = flags | mosaic_platform.A11Y_MIN }
+    if n.max_num.is_some() { flags = flags | mosaic_platform.A11Y_MAX }
+    flags
+}
+
+priv fn append_access_node(
+    mut batch: mosaic_platform.A11yBatch, ui: mosaic_widgets.UiTree,
+    n: mosaic_widgets.AccessibilityNode, scale: f32,
+) {
+    let flags = access_flags(n)
+    let value = ""
+    if ui.element_info(n.id) is .Some(info) {
+        if info.focusable { flags = flags | mosaic_platform.A11Y_FOCUS }
+        if (info.hit_testable || info.focusable) && !(n.role is .Slider | .Tab | .ColorWell) {
+            flags = flags | mosaic_platform.A11Y_CLICK
+        }
+        if n.role == .TextInput {
+            // element_info supplies the masked display value without placeholder text.
+            if ui.text_input_is_password(n.id) { flags = flags | mosaic_platform.A11Y_PASSWORD }
+            value = if info.kind_label == "CodeEditor" { ui.code_editor_text(n.id) } else { info.text.clone() }
+        } else if info.kind_label == "Select" {
+            value = info.text.clone()
+            flags = flags | mosaic_platform.A11Y_SET_VALUE
+        } else if n.role == .ColorWell {
+            value = mosaic_widgets.ColorPickerState.from_color(ui.color_picker_color(n.id)).hex_string()
+        } else if n.role == .Tab {
+            value = "${ui.tabs_active(n.id)}"
+        }
+    }
+    if n.role is .Slider | .Tab { flags = flags | mosaic_platform.A11Y_ADJUST }
+    if n.role is .Slider | .Tab | .Checkbox | .Switch | .TextInput | .ColorWell {
+        flags = flags | mosaic_platform.A11Y_SET_VALUE
+    }
+    batch.nodes.push(mosaic_platform.A11yNode {
+        id: access_id(n.id), role: access_role(n.role), flags,
+        label_len: n.label.len(), value_len: value.len(), child_count: n.children.len(),
+        x: n.bounds.x * scale, y: n.bounds.y * scale,
+        width: n.bounds.width * scale, height: n.bounds.height * scale,
+        number: n.value_num ?? 0.0, min: n.min_num ?? 0.0, max: n.max_num ?? 0.0,
+    })
+    batch.text.push(n.label)
+    batch.text.push(value)
+    for child in n.children { batch.children.push(access_id(child)) }
+}
+
+priv fn accessibility_batch(
+    ui: mosaic_widgets.UiTree, added: [mosaic_widgets.AccessibilityNode],
+    updated: [mosaic_widgets.AccessibilityNode], scale: f32,
+) -> mosaic_platform.A11yBatch {
+    let batch = mosaic_platform.A11yBatch {}
+    for n in added { append_access_node(mut batch, ui, n, scale) }
+    for n in updated { append_access_node(mut batch, ui, n, scale) }
+    move batch
+}
+
+/// Hosts painting their own retained tree can supply the root directly.
+/// The standard layout and developer tools passes do this automatically.
+pub fn Runtime.set_accessibility_root(mut r: Runtime, root: mosaic_widgets.ElementId) {
+    r.a11y_root = .Some(root)
+}
+
+priv fn publish_accessibility(mut r: Runtime) needs { mosaic_platform.PlatformSys } {
+    let .Some(root) = r.a11y_root else { return }
+    if !r.window.has_accessibility() { return }
+    let scale = r.effective_scale()
+    let full = r.a11y_sent_scale != .Some(scale)
+    if !full && !r.ui.is_dirty() && !r.needs_redraw && r.prev_a11y.root == root { return }
+    let diff = r.sync_accessibility(root)
+    let batch = if full {
+        accessibility_batch(r.ui, r.prev_a11y.nodes, [], scale)
+    } else {
+        accessibility_batch(r.ui, diff.added, diff.updated, scale)
+    }
+    // Editable and selected string values live outside AccessibilityNode.
+    // Refresh those controls on dirty frames even when their labels didn't change.
+    if !full {
+        let sent: Set<u64> = Set.new()
+        for n in batch.nodes { let _ = sent.insert(n.id) }
+        for n in r.prev_a11y.nodes {
+            if sent.contains(access_id(n.id)) { continue }
+            if n.role is .TextInput | .Tab | .ColorWell ||
+                (n.role == .Button && !r.ui.select_selected_label(n.id).is_empty()) {
+                append_access_node(mut batch, r.ui, n, scale)
+            }
+        }
+    }
+    let root_id: u64 = if r.prev_a11y.nodes.is_empty() { 0 } else { access_id(root) }
+    let focus: u64 = if r.prev_a11y.focused is .Some(f) { access_id(f) } else { 0 }
+    if r.window.update_accessibility(batch, diff.removed, root_id, focus, full) {
+        r.a11y_sent_scale = .Some(scale)
+    }
+}
+
+priv fn access_action(
+    index: u32, gen: u32, action: u32, payload: u32,
+) -> Option<mosaic_widgets.AccessibilityAction> needs { mosaic_platform.PlatformSys } {
+    let id = mosaic_widgets.ElementId { index, gen }
+    match action {
+        1 => .Some(.Click(id)),
+        2 => .Some(.Focus(id)),
+        3 => {
+            let .Some(value) = mosaic_platform.event_text(payload) else { return .None }
+            .Some(.SetValue { id, value: move value })
+        }
+        4 => .Some(.Increment(id)),
+        5 => .Some(.Decrement(id)),
+        6 => .Some(.ScrollIntoView(id)),
+        _ => .None,
+    }
+}
