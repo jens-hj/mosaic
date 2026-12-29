@@ -82,3 +82,259 @@ test "A2UI function engine, validators, 18-icon catalog, and 2-way interactive U
     assert host.resolve_text("form", "greeting") == "Hello Blood (85%)"
     assert ui.text_of(greet_el) == .Some("Hello Blood (85%)")
 }
+
+// ---------------------------------------------------------------------------
+// JSON pointer writes
+// ---------------------------------------------------------------------------
+
+priv fn json(src: str) -> JsonVal {
+    parse_json(src) ?? .Str("unparsable: $src")
+}
+
+test "R-A2-01 indexed pointer writes keep array siblings" {
+    let doc = json(r#"{"a":[1,2],"keep":{"x":true}}"#)
+    let next = json_pointer_set(doc, "/a/0", .Num(9.0))
+    assert json_pointer_get(next, "/a/1") == .Some(.Num(2.0))
+    assert next == json(r#"{"a":[9,2],"keep":{"x":true}}"#)
+
+    // Appending by length and by `-`.
+    assert json_pointer_set(doc, "/a/2", .Num(3.0)) == json(r#"{"a":[1,2,3],"keep":{"x":true}}"#)
+    assert json_pointer_set(doc, "/a/-", .Num(3.0)) == json(r#"{"a":[1,2,3],"keep":{"x":true}}"#)
+
+    // Writes below an array element, including one that is created or was a scalar.
+    let rows = json(r#"{"rows":[{"n":1,"m":2},{"n":3}]}"#)
+    assert json_pointer_set(rows, "/rows/0/n", .Num(7.0)) == json(r#"{"rows":[{"n":7,"m":2},{"n":3}]}"#)
+    assert json_pointer_set(rows, "/rows/2/n", .Num(5.0)) == json(r#"{"rows":[{"n":1,"m":2},{"n":3},{"n":5}]}"#)
+    assert json_pointer_set(doc, "/a/1/z", .Num(5.0)) == json(r#"{"a":[1,{"z":5}],"keep":{"x":true}}"#)
+}
+
+test "rejected pointer writes leave the document unchanged" {
+    let doc = json(r#"{"a":[1,2]}"#)
+    for p in ["/a/3", "/a/01", "/a/+1", "/a/x", "/a/", "/a/99999999999999999999999", "/a/-/x", "/a/7/new/deep", "/a~2"] {
+        assert json_pointer_set(doc, p, .Num(9.0)) == doc
+    }
+    assert json_pointer_get(doc, "/a/01") is .None
+    assert json_pointer_get(doc, "/a/-") is .None
+
+    let host = A2uiHost.new()
+    assert host.ingest_line(r#"{"dataModelUpdate":{"surfaceId":"s","path":"/","value":{"a":[1,2]}}}"#)
+    for line in [
+        r#"{"dataModelUpdate":{"surfaceId":"s","path":"/a/9","value":0}}"#,
+        r#"{"dataModelUpdate":{"surfaceId":"s","path":7,"value":0}}"#,
+        r#"{"dataModelUpdate":{"surfaceId":"s","path":"/a/0","value":0}} junk"#,
+        r#"{"dataModelUpdate":{"surfaceId":"s","path":"/a/0","value":"\x"}}"#,
+        r#"{"dataModelUpdate":{"surfaceId":"other","path":"/a~2","value":0}}"#,
+    ] {
+        assert !host.ingest_line(line)
+    }
+    let .Some(surf) = host.surfaces.get_view("s") else { assert false; return }
+    assert surf.data_model == doc
+    assert !host.surfaces.contains("other")
+}
+
+test "pointers follow RFC 6901 and only dataModelUpdate reads a slash as the root" {
+    let doc = json(r#"{"":1,"a/b":2,"m~n":3,"~1":4}"#)
+    assert json_pointer_get(doc, "") == .Some(doc.clone())
+    assert json_pointer_get(doc, "/") == .Some(.Num(1.0))
+    assert json_pointer_get(doc, "/a~1b") == .Some(.Num(2.0))
+    assert json_pointer_get(doc, "/m~0n") == .Some(.Num(3.0))
+    assert json_pointer_get(doc, "/~01") == .Some(.Num(4.0))
+    assert json_pointer_set(doc, "", .Bool(true)) == .Bool(true)
+    assert json_pointer_get(json_pointer_set(doc, "/~01", .Num(9.0)), "/~01") == .Some(.Num(9.0))
+
+    let host = A2uiHost.new()
+    assert host.ingest_line(r#"{"dataModelUpdate":{"surfaceId":"s","path":"/","value":{"k":1}}}"#)
+    let .Some(surf) = host.surfaces.get_view("s") else { assert false; return }
+    assert surf.data_model == json(r#"{"k":1}"#)
+}
+
+priv fn draw_key(mut t: std.Tape) -> str {
+    let keys = ["a", "b", "a/b", "m~n", "~1", "", "0", "01", "é"]
+    keys[t.pick(keys.len())].clone()
+}
+
+priv fn draw_json(mut t: std.Tape, depth: u64) -> JsonVal {
+    match t.pick(if depth == 0 { 4 } else { 6 }) {
+        0 => .Num(t.int_span(-50, 50).to_f64()),
+        1 => .Null,
+        2 => .Bool(t.bool()),
+        3 => .Str(draw_key(mut t)),
+        4 => {
+            let items: Vec<JsonVal> = []
+            for _ in 0..t.pick(4) { items.push(draw_json(mut t, depth - 1)) }
+            .Array(move items)
+        }
+        _ => {
+            let pairs: Vec<(str, JsonVal)> = []
+            for _ in 0..t.pick(4) {
+                let k = draw_key(mut t)
+                let v = draw_json(mut t, depth - 1)
+                if !pairs.any({ p => p.0 == k }) { pairs.push((move k, move v)) }
+            }
+            .Object(move pairs)
+        }
+    }
+}
+
+/// Every pointer that resolves in `v`, the root included.
+priv fn collect_pointers(v: JsonVal, at: str, mut out: Vec<str>) {
+    out.push(at.clone())
+    match v {
+        .Array(items) => {
+            for i in 0..items.len() { collect_pointers(items[i], "$at/$i", mut out) }
+        }
+        .Object(pairs) => {
+            for pair in pairs {
+                let token = pair.0.replace("~", "~0").replace("/", "~1")
+                collect_pointers(pair.1, "$at/$token", mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+test "a pointer write reads back and leaves every sibling pointer unchanged" (seed: u64, mut t: std.Tape) {
+    let doc = draw_json(mut t, 3)
+    let value = draw_json(mut t, 1)
+    let known: Vec<str> = []
+    collect_pointers(doc, "", mut known)
+    let target = known[t.pick(known.len())].clone()
+    let .Some(node) = json_pointer_get(doc, target) else { assert false; return }
+    // Either overwrite the node or add a member to it when it is a container.
+    if t.bool() {
+        match node {
+            .Array(items) => target.push("/${items.len()}"),
+            .Object(_) => target.push("/new"),
+            _ => {}
+        }
+    }
+    let next = json_pointer_set(doc, target, value)
+    assert json_pointer_get(next, target) == .Some(value.clone())
+    for p in known {
+        let above = target == p || target.starts_with("$p/")
+        let below = p.starts_with("$target/")
+        if above || below { continue }
+        assert json_pointer_get(next, p) == json_pointer_get(doc, p)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON parsing and display
+// ---------------------------------------------------------------------------
+
+test "R-A2-02 JSON strings decode Unicode escapes and trailing text is rejected" {
+    assert parse_json(r#""\u00e9""#) == .Some(.Str("é"))
+    assert parse_json(r#""\ud83d\ude00""#) == .Some(.Str("😀"))
+    assert parse_json(r#"{"\u00e9":"\b\f\/"}"#) == .Some(.Object([("é", .Str("\u{8}\u{c}/"))]))
+    for bad in ["true XXX", "", "{} {}", "[1,]", "01", "1.", "1e999", "tru", r#""\x""#, r#""\u12""#, r#"{"a":1,}"#] {
+        assert parse_json(bad) is .None
+    }
+    // std replaces a lone surrogate instead of rejecting it.
+    assert parse_json(r#""\ud800""#) == .Some(.Str("\u{fffd}"))
+    assert parse_json(" [null, -1.5e2] ") == .Some(.Array([.Null, .Num(-150.0)]))
+    assert parse_json(r#"{"a":1,"b":2,"a":3}"#) == .Some(.Object([("a", .Num(3.0)), ("b", .Num(2.0))]))
+}
+
+test "R-A2-03 numbers display their sign and full precision" {
+    let cases: Vec<(f64, str)> = [
+        (-0.5, "-0.5"),
+        (0.125, "0.125"),
+        (-0.0, "0"),
+        (0.0, "0"),
+        (42.0, "42"),
+        (-7.0, "-7"),
+        (0.1, "0.1"),
+        (-12.75, "-12.75"),
+        (99.9999999, "99.9999999"),
+        (1e-7, "0.0000001"),
+        (-1.25e-9, "-0.00000000125"),
+        (9007199254740991.0, "9007199254740991"),
+        (1e21, "1000000000000000000000"),
+        (-1.5e22, "-15000000000000000000000"),
+    ]
+    for c in cases {
+        assert JsonVal.Num(c.0).to_display_str() == c.1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Refreshing mounted bindings
+// ---------------------------------------------------------------------------
+
+test "R-A2-04 fields sharing a path stay in step and the edited one keeps its cursor" {
+    let host = A2uiHost.new()
+    assert host.ingest_jsonl("""
+{"surfaceUpdate":{"surfaceId":"s","components":[{"id":"root","component":{"Column":{"children":["one","two","free"]}}},{"id":"one","component":{"TextField":{"value":{"path":"/name"}}}},{"id":"two","component":{"TextField":{"value":{"path":"/name"}}}},{"id":"free","component":{"TextField":{"text":"draft"}}}]}}
+{"dataModelUpdate":{"surfaceId":"s","path":"/name","value":"abcd"}}
+{"beginRendering":{"surfaceId":"s","root":"root"}}
+""") == 3
+    let ui = mosaic_widgets.UiTree.new()
+    let .Some(mounted) = host.mount_surface_tracked("s", mut ui, mosaic_core.Palette.mocha()) else { assert false; return }
+    let .Some(one) = mounted.element_id("one") else { assert false; return }
+    let .Some(two) = mounted.element_id("two") else { assert false; return }
+    let .Some(free) = mounted.element_id("free") else { assert false; return }
+    let viewport = mosaic_core.Size.new(400.0, 300.0)
+
+    ui.set_focused(.Some(one))
+    ui.set_text_input_cursor_from_click(one, 2)
+    for typed in ["X", "Y"] {
+        let (_, events) = ui.dispatch_input(mounted.root, .TextInput(typed.clone()), viewport)
+        for ev in events { let _ = host.apply_ui_event(mounted, ev, mut ui) }
+    }
+    // The second character lands after the first one only when the cursor survived the refresh.
+    assert ui.text_input_str(one) == "abXYcd"
+    assert ui.text_input_str(two) == "abXYcd"
+
+    // Server updates reach every bound field, and local text of an unbound one is not reset.
+    ui.set_text_input_str(free, "typed")
+    assert host.ingest_line(r#"{"dataModelUpdate":{"surfaceId":"s","path":"/name","value":"server"}}"#)
+    host.sync_mounted(mounted, mut ui)
+    assert ui.text_input_str(one) == "server" && ui.text_input_str(two) == "server"
+    assert ui.text_input_str(free) == "typed"
+
+    // An update that changes nothing here keeps the cursor of a focused field.
+    ui.set_text_input_cursor_from_click(one, 3)
+    host.sync_mounted(mounted, mut ui)
+    let _ = ui.dispatch_input(mounted.root, .TextInput("-"), viewport)
+    assert ui.text_input_str(one) == "ser-ver"
+}
+
+test "bound icons, images and visibility refresh like text" {
+    let host = A2uiHost.new()
+    assert host.ingest_jsonl("""
+{"surfaceUpdate":{"surfaceId":"s","components":[{"id":"root","component":{"Column":{"children":["ico","img","note"]}}},{"id":"ico","component":{"Icon":{"name":{"path":"/icon"}}}},{"id":"img","component":{"Image":{"text":{"path":"/alt"}}}},{"id":"note","component":{"Text":{"text":"Note","visible":{"path":"/show"}}}}]}}
+{"dataModelUpdate":{"surfaceId":"s","value":{"icon":"check","alt":"Cat","show":false}}}
+{"beginRendering":{"surfaceId":"s","root":"root"}}
+""") == 3
+    let ui = mosaic_widgets.UiTree.new()
+    let .Some(mounted) = host.mount_surface_tracked("s", mut ui, mosaic_core.Palette.mocha()) else { assert false; return }
+    let .Some(ico) = mounted.element_id("ico") else { assert false; return }
+    let .Some(img) = mounted.element_id("img") else { assert false; return }
+    let shown = ui.build_accessibility_tree(mounted.root).nodes.len()
+    assert ui.text_of(img) == .Some("Cat")
+    assert ui.text_of(ico) == .Some("")
+
+    assert host.ingest_line(r#"{"dataModelUpdate":{"surfaceId":"s","value":{"icon":"no_such_icon","alt":"Dog","show":true}}}"#)
+    host.sync_mounted(mounted, mut ui)
+    assert ui.text_of(img) == .Some("Dog")
+    assert ui.text_of(ico) == .Some("no_such_icon")
+    assert ui.build_accessibility_tree(mounted.root).nodes.len() == shown + 1
+
+    assert host.ingest_line(r#"{"dataModelUpdate":{"surfaceId":"s","path":"/icon","value":"heart"}}"#)
+    host.sync_mounted(mounted, mut ui)
+    assert ui.text_of(ico) == .Some("")
+}
+
+test "a slider edit stores the number as it was shown" {
+    let host = A2uiHost.new()
+    assert host.ingest_jsonl("""
+{"surfaceUpdate":{"surfaceId":"s","components":[{"id":"root","component":{"Column":{"children":["vol","out"]}}},{"id":"vol","component":{"Slider":{"max":1,"value":{"path":"/vol"}}}},{"id":"out","component":{"Text":{"text":{"path":"/vol"}}}}]}}
+{"beginRendering":{"surfaceId":"s","root":"root"}}
+""") == 2
+    let ui = mosaic_widgets.UiTree.new()
+    let .Some(mounted) = host.mount_surface_tracked("s", mut ui, mosaic_core.Palette.mocha()) else { assert false; return }
+    let .Some(vol) = mounted.element_id("vol") else { assert false; return }
+    let .Some(out) = mounted.element_id("out") else { assert false; return }
+    assert host.apply_ui_event(mounted, .ChangedF32 { id: vol, value: 0.1 }, mut ui)
+    assert ui.text_of(out) == .Some("0.1")
+}
