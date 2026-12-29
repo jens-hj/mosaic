@@ -162,6 +162,111 @@ test "R-UI-04 a click in the transparent corner of a rounded clip misses the chi
     assert click_at(mut ui, root, inside) == [.Click(child)]
 }
 
+/// Two panels, each with a field of the same key.
+priv fn titled_panels(mut ui: UiTree, first: str, second: str) -> (ElementId, ElementId, ElementId) {
+    let root = ui.container(mosaic_layout.Style.col())
+    let left = ui.container(mosaic_layout.Style.col())
+    let right = ui.container(mosaic_layout.Style.col())
+    let a = mount_field(mut ui, first, false)
+    let b = mount_field(mut ui, second, false)
+    ui.set_key(left, "left")
+    ui.set_key(right, "right")
+    ui.set_key(a, "title")
+    ui.set_key(b, "title")
+    ui.set_children(left, [a])
+    ui.set_children(right, [b])
+    ui.set_children(root, [left, right])
+    ui.compute_layout(root, OPS_VP)
+    (root, a, b)
+}
+
+test "R-UI-05 fields sharing a key restore their own text" {
+    let ui = UiTree.new()
+    let (root, a, b) = titled_panels(mut ui, "", "")
+    ui.set_focused(.Some(a))
+    let _ = send(mut ui, root, .TextInput("first"))
+    ui.set_focused(.Some(b))
+    let _ = send(mut ui, root, .TextInput("second"))
+    let snap = ui.capture_state(root)
+    let next = UiTree.new()
+    let (root2, a2, b2) = titled_panels(mut next, "", "")
+    next.restore_state(root2, snap)
+    assert next.text_input_str(a2) == "first" && next.text_input_str(b2) == "second"
+    assert next.focused_element() == .Some(b2)
+
+    // Siblings without keyed parents are told apart by their order.
+    let flat = UiTree.new()
+    let col = flat.container(mosaic_layout.Style.col())
+    let one = mount_field(mut flat, "one", false)
+    let two = mount_field(mut flat, "two", false)
+    flat.set_key(one, "title")
+    flat.set_key(two, "title")
+    flat.set_children(col, [one, two])
+    flat.compute_layout(col, OPS_VP)
+    let kept = flat.capture_state(col)
+    flat.set_text_input_str(one, "")
+    flat.set_text_input_str(two, "")
+    flat.restore_state(col, kept)
+    assert flat.text_input_str(one) == "one" && flat.text_input_str(two) == "two"
+}
+
+test "R-UI-05 a changed initial value wins over the saved text" {
+    let ui = UiTree.new()
+    let (root, a, _) = titled_panels(mut ui, "draft", "same")
+    ui.set_focused(.Some(a))
+    let _ = send(mut ui, root, .TextInput("!"))
+    let snap = ui.capture_state(root)
+
+    let same = UiTree.new()
+    let (r1, a1, _) = titled_panels(mut same, "draft", "same")
+    same.restore_state(r1, snap)
+    assert same.text_input_str(a1) == "draft!"
+
+    let changed = UiTree.new()
+    let (r2, a2, b2) = titled_panels(mut changed, "other document", "same")
+    changed.restore_state(r2, snap)
+    assert changed.text_input_str(a2) == "other document" && changed.text_input_str(b2) == "same"
+
+    // An app that feeds typed text back into the view keeps the caret and the undo history.
+    let echoed = UiTree.new()
+    let (r3, a3, _) = titled_panels(mut echoed, "draft!", "same")
+    echoed.restore_state(r3, snap)
+    let _ = send(mut echoed, r3, .KeyDown { keycode: 122, mods: 2, repeat: false })
+    assert echoed.text_input_str(a3) == "draft"
+}
+
+test "R-UI-05 state is only restored onto the same kind of widget" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.col())
+    let field = mount_field(mut ui, "text", false)
+    ui.set_key(field, "slot")
+    ui.set_children(root, [field])
+    ui.compute_layout(root, OPS_VP)
+    ui.set_focused(.Some(field))
+    let snap = ui.capture_state(root)
+    let next = UiTree.new()
+    let root2 = next.container(mosaic_layout.Style.col())
+    let button = next.button(mosaic_layout.Style.fixed(50.0, 20.0), Visual.none())
+    next.set_key(button, "slot")
+    next.set_children(root2, [button])
+    next.restore_state(root2, snap)
+    assert next.focused_element() is .None
+}
+
+test "R-UI-05 a snapshot names the keys it cannot tell apart" {
+    let ui = UiTree.new()
+    let (root, _, _) = titled_panels(mut ui, "", "")
+    assert ui.capture_state(root).duplicate_keys.is_empty()
+    let extra: Vec<ElementId> = []
+    for _ in 0..3 {
+        let row = ui.container(mosaic_layout.Style.row())
+        ui.set_key(row, "row")
+        extra.push(row)
+    }
+    for row in extra { ui.append_child(root, row) }
+    assert ui.capture_state(root).duplicate_keys == ["row"]
+}
+
 /// How often `child` appears as a child in the retained tree and whether `parent` is its only one.
 priv fn only_parent(ui: UiTree, child: ElementId, parent: ElementId) -> bool {
     let edges: u64 = 0

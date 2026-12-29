@@ -119,23 +119,44 @@ pub enum PinchPhase {
     Cancel
 }
 
-/// Snapshot of live focus, edit buffers, scroll offsets, animations, and drags for state preservation across view rebuilds.
+/// State of keyed elements, carried across view rebuilds. An element is identified by the keys of
+/// its ancestors below the captured root, its own key, and its position among elements that share
+/// both, so equal keys in different panels stay apart.
+///
+/// Except for `scrolls`, the maps are keyed by that identity, not by the plain key.
 pub struct UiTreeSnapshot {
     pub focused_key: Option<str>
     pub text_inputs: Map<str, EditBuffer>
+    /// `(offset_x, target_x, offset_y, target_y)` by plain key, for reading. The first element with
+    /// a key counts.
     pub scrolls: Map<str, (f32, f32, f32, f32)>
-    /// Scrollbar idle time, so a rebuild does not flash faded thumbs.
-    priv scroll_idle: Map<str, f32>
-    /// Vertical scroll of multiline inputs.
-    priv input_scrolls: Map<str, f32>
     pub toggles: Map<str, f32>
     pub code_editors: Map<str, (EditBuffer, f32, f32)>
-    /// Displayed values and in-flight transitions of keyed elements.
+    /// Displayed values and in-flight transitions of keyed elements. Clear it to restart them.
     pub anims: Map<str, ElementAnimState>
     pub hovered_key: Option<str>
+    /// Keys that several elements with the same keyed ancestors share. Their state follows their
+    /// order, so it moves to the wrong element when one is inserted or removed.
+    pub duplicate_keys: Vec<str>
+    priv nodes: Map<str, NodeSnapshot>
     /// Drag or resize in progress on a keyed element.
     priv gesture: Option<(str, Gesture)>
-    priv pinch_key: Option<str>
+}
+
+/// What `UiTreeSnapshot` keeps about every keyed element.
+@derive(Copy)
+priv struct NodeSnapshot {
+    /// State is only restored onto the same kind of widget.
+    kind: u8
+    focused: bool
+    hovered: bool
+    pinching: bool
+    initial_hash: u64
+    /// Vertical scroll of a multiline input.
+    input_scroll: f32
+    scroll: (f32, f32, f32, f32)
+    /// Scrollbar idle time, so a rebuild does not flash faded thumbs.
+    scroll_idle: f32
 }
 
 /// Platform-agnostic input event routed into `UiTree.dispatch_input`.
@@ -409,6 +430,7 @@ pub fn UiTree.mount_code_editor(
     }
     ui.set_cursor(id, .Text)
     ui.set_accessibility(id, .TextInput, "Code Editor")
+    note_initial_text(mut ui, id, initial)
     tag_widget(mut ui, id, "CodeEditor")
     id
 }
@@ -553,6 +575,7 @@ pub fn UiTree.mount_text_input(
     ui.set_text_options(id, TextOptions { wrap: multiline })
     ui.set_cursor(id, .Text)
     ui.set_accessibility(id, .TextInput, placeholder)
+    note_initial_text(mut ui, id, initial)
     ui.sync_text_input_display(id)
     tag_widget(mut ui, id, "TextInput")
     id
@@ -813,6 +836,7 @@ pub fn UiTree.text_input_str(ui: UiTree, id: ElementId) -> str {
 
 pub fn UiTree.set_text_input_str(mut ui: UiTree, id: ElementId, text: str) {
     if !ui.alive(id) { return }
+    note_initial_text(mut ui, id, text)
     let idx = id.index.to_u64()
     if ui.elements[idx].widget is .TextInput {
         buffer: _, placeholder, multiline, accent, border, bg, text_color, muted_color,
@@ -884,6 +908,8 @@ pub fn UiTree.code_editor_text(ui: UiTree, id: ElementId) -> str {
 }
 
 pub fn UiTree.code_editor_set_text(mut ui: UiTree, id: ElementId, text: str) {
+    if !ui.alive(id) { return }
+    note_initial_text(mut ui, id, text)
     let replaced = edit_code_editor(mut ui, id) { state =>
         state.buffer = EditBuffer.from_str(text)
         state.buffer.set_cursor(0, false)
@@ -1035,167 +1061,235 @@ pub fn UiTree.sync_code_editor_char_width(mut ui: UiTree, root: ElementId, char_
 // State capture & restore across view rebuilds
 // ---------------------------------------------------------------------------
 
-priv fn UiTree.capture_node_state(ui: UiTree, id: ElementId, mut snap: UiTreeSnapshot) {
-    if !ui.alive(id) { return }
+/// Remembers the text of `id` as its initial value while the view is still being built.
+priv fn note_initial_text(mut ui: UiTree, id: ElementId, text: str) {
     let idx = id.index.to_u64()
-    if ui.elements[idx].exiting { return }
-    let k = ui.elements[idx].key.clone()
-    if !k.is_empty() {
-        if ui.is_focused(id) {
-            snap.focused_key = .Some(k.clone())
-        }
-        if ui.is_hovered(id) {
-            snap.hovered_key = .Some(k.clone())
-        }
-        // A reorder is tied to its sibling list, which the rebuild replaces.
-        if ui.gesture is .Some(g) && g.id == id && g.kind != .Reorder {
-            snap.gesture = .Some((k.clone(), g))
-        }
-        if ui.elements[idx].interactions.pinching { snap.pinch_key = .Some(k.clone()) }
-        snap.anims.insert(k.clone(), ui.elements[idx].anim.clone())
-        match ui.elements[idx].widget {
-            .TextInput { buffer, .. } => {
-                snap.text_inputs.insert(k.clone(), buffer.clone())
-                snap.input_scrolls.insert(k.clone(), ui.elements[idx].input.scroll_y)
-            }
-            .ScrollView { state, idle_timer, .. } => {
-                snap.scrolls.insert(k.clone(), (state.offset_x, state.target_x, state.offset_y, state.target_y))
-                snap.scroll_idle.insert(k.clone(), idle_timer)
-            }
-            .Toggle { state, .. } => {
-                snap.toggles.insert(k.clone(), state.motion.value)
-            }
-            .CodeEditor { state, .. } => {
-                snap.code_editors.insert(k.clone(), (state.buffer.clone(), state.scroll.offset_x, state.scroll.offset_y))
-            }
-            _ => {}
-        }
-    }
-    for c in ui.elements[idx].children {
-        ui.capture_node_state(c, mut snap)
+    if ui.elements[idx].born_frame == ui.frame { ui.elements[idx].input.initial_hash = text.hash() }
+}
+
+priv fn snapshot_kind(widget: WidgetKind) -> u8 {
+    match widget {
+        .None => 0,
+        .Slider { .. } => 1,
+        .Toggle { .. } => 2,
+        .Checkbox { .. } => 3,
+        .Radio { .. } => 4,
+        .Stepper { .. } => 5,
+        .Progress { .. } => 6,
+        .Tabs { .. } => 7,
+        .Select { .. } => 8,
+        .TextInput { multiline, .. } => if multiline { 9 } else { 10 },
+        .CodeEditor { .. } => 11,
+        .ScrollView { state, .. } => if state.horizontal { 12 } else { 13 },
+        .SplitPane { .. } => 14,
+        .ReorderList { .. } => 15,
+        .Modal { .. } => 16,
+        .Popover { .. } => 17,
+        .ColorPicker { .. } => 18,
+        .Image { .. } => 19,
     }
 }
 
+/// Hands out element identities during one walk over a tree.
+priv struct SnapshotPaths {
+    /// How often each scope and key has come up.
+    seen: Map<str, u64>
+    duplicates: Vec<str>
+}
+
+priv fn SnapshotPaths.new() -> SnapshotPaths {
+    SnapshotPaths { seen: Map.new(), duplicates: [] }
+}
+
+/// Identity of the next element with `key` in `scope`, the identity of its closest keyed ancestor.
+priv fn SnapshotPaths.next(mut paths: SnapshotPaths, scope: str, key: str) -> str {
+    // The length keeps separators inside keys from imitating a nested path.
+    let base = "$scope${key.len()}:$key"
+    let nth = paths.seen.lookup(base) ?? 0
+    if nth == 1 { paths.duplicates.push(key.clone()) }
+    paths.seen.insert(base.clone(), nth + 1)
+    "$base#$nth/"
+}
+
+/// Scope of the captured root's own state. Its key does not take part in the identity of its
+/// descendants.
+priv const SNAPSHOT_ROOT: str = "^"
+
+priv fn capture_node(ui: UiTree, id: ElementId, scope: str, mut paths: SnapshotPaths, mut snap: UiTreeSnapshot) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].exiting { return }
+    let inner = if scope == SNAPSHOT_ROOT { "" } else { scope.clone() }
+    if !ui.elements[idx].key.is_empty() {
+        let path = paths.next(scope, ui.elements[idx].key)
+        capture_keyed_node(ui, id, path, mut snap)
+        if scope != SNAPSHOT_ROOT { inner = move path }
+    }
+    for c in ui.elements[idx].children {
+        capture_node(ui, c, inner, mut paths, mut snap)
+    }
+}
+
+priv fn capture_keyed_node(ui: UiTree, id: ElementId, path: str, mut snap: UiTreeSnapshot) {
+    let idx = id.index.to_u64()
+    let node = NodeSnapshot {
+        kind: snapshot_kind(ui.elements[idx].widget),
+        focused: ui.is_focused(id),
+        hovered: ui.is_hovered(id),
+        pinching: ui.elements[idx].interactions.pinching,
+        initial_hash: ui.elements[idx].input.initial_hash,
+        input_scroll: ui.elements[idx].input.scroll_y,
+        scroll: (0.0, 0.0, 0.0, 0.0),
+        scroll_idle: 0.0,
+    }
+    if node.focused { snap.focused_key = .Some(ui.elements[idx].key.clone()) }
+    if node.hovered { snap.hovered_key = .Some(ui.elements[idx].key.clone()) }
+    // A reorder is tied to its sibling list, which the rebuild replaces.
+    if ui.gesture is .Some(g) && g.id == id && g.kind != .Reorder {
+        snap.gesture = .Some((path.clone(), g))
+    }
+    snap.anims.insert(path.clone(), ui.elements[idx].anim.clone())
+    match ui.elements[idx].widget {
+        .TextInput { buffer, .. } => {
+            snap.text_inputs.insert(path.clone(), buffer.clone())
+        }
+        .ScrollView { state, idle_timer, .. } => {
+            node.scroll = (state.offset_x, state.target_x, state.offset_y, state.target_y)
+            node.scroll_idle = idle_timer
+            if !snap.scrolls.contains(ui.elements[idx].key) {
+                snap.scrolls.insert(ui.elements[idx].key.clone(), node.scroll)
+            }
+        }
+        .Toggle { state, .. } => {
+            snap.toggles.insert(path.clone(), state.motion.value)
+        }
+        .CodeEditor { state, .. } => {
+            snap.code_editors.insert(path.clone(), (state.buffer.clone(), state.scroll.offset_x, state.scroll.offset_y))
+        }
+        _ => {}
+    }
+    snap.nodes.insert(path.clone(), node)
+}
+
 /// Captures focus, hover, text input buffers, scroll offsets, toggle animations, code editor buffers,
-/// property transitions, and any drag in progress for keyed elements.
+/// property transitions, and any drag or pinch in progress for keyed elements.
 pub fn UiTree.capture_state(ui: UiTree, root: ElementId) -> UiTreeSnapshot {
     let snap = UiTreeSnapshot {
         focused_key: .None,
         text_inputs: Map.new(),
         scrolls: Map.new(),
-        scroll_idle: Map.new(),
-        input_scrolls: Map.new(),
         toggles: Map.new(),
         code_editors: Map.new(),
         anims: Map.new(),
         hovered_key: .None,
+        duplicate_keys: [],
+        nodes: Map.new(),
         gesture: .None,
-        pinch_key: .None,
     }
-    ui.capture_node_state(root, mut snap)
+    let paths = SnapshotPaths.new()
+    capture_node(ui, root, SNAPSHOT_ROOT, mut paths, mut snap)
+    snap.duplicate_keys = move paths.duplicates
     snap
 }
 
-priv fn UiTree.restore_node_state(mut ui: UiTree, id: ElementId, snap: UiTreeSnapshot) {
+priv fn restore_node(mut ui: UiTree, id: ElementId, scope: str, mut paths: SnapshotPaths, snap: UiTreeSnapshot) {
     if !ui.alive(id) { return }
     let idx = id.index.to_u64()
-    let k = ui.elements[idx].key.clone()
-    if !k.is_empty() {
-        let operable = is_operable(ui, tree_root(ui, id), id)
-        if snap.focused_key is .Some(fk) && fk == k && operable {
-            ui.focused = .Some(id)
+    if ui.elements[idx].exiting { return }
+    let inner = if scope == SNAPSHOT_ROOT { "" } else { scope.clone() }
+    if !ui.elements[idx].key.is_empty() {
+        let path = paths.next(scope, ui.elements[idx].key)
+        if snap.nodes.lookup(path) is .Some(node) && node.kind == snapshot_kind(ui.elements[idx].widget) {
+            restore_keyed_node(mut ui, id, path, node, snap)
         }
-        if snap.hovered_key is .Some(hk) && hk == k && operable {
-            change_hovered(mut ui, .Some(id))
-        }
-        if snap.gesture is .Some((gk, old)) && gk == k && operable {
-            let resumed = old
-            resumed.id = id
-            resumed.container = id
-            ui.gesture = .Some(resumed)
-            if resumed.active {
-                change_captured(mut ui, .Some(id))
-                ui.elements[idx].lifted = resumed.kind == .Drag && ui.elements[idx].interactions.drag_mode == .Overlay
-            }
-        }
-        if snap.pinch_key is .Some(pk) && pk == k {
-            ui.elements[idx].interactions.pinching = ui.elements[idx].interactions.pinchable
-        }
-        if snap.anims.get_view(k) is .Some(anim) {
-            restore_anim_state(mut ui, id, anim)
-        }
-        match ui.elements[idx].widget {
-            .TextInput {
-                buffer: _, placeholder, multiline, accent, border, bg, text_color, muted_color,
-                caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
-            } => {
-                ui.elements[idx].input.scroll_y = snap.input_scrolls.lookup(k) ?? 0.0
-                if snap.text_inputs.lookup(k) is .Some(buf) {
-                    ui.elements[idx].widget = .TextInput {
-                        buffer: move buf,
-                        placeholder: placeholder.clone(),
-                        multiline,
-                        accent,
-                        border,
-                        bg,
-                        text_color,
-                        muted_color,
-                        caret_x,
-                        sel_start_x,
-                        sel_end_x,
-                        scroll_x,
-                        line_height,
-                    }
-                    ui.sync_text_input_display(id)
-                } else if ui.is_focused(id) {
-                    ui.sync_text_input_display(id)
-                }
-            }
-            .ScrollView { state, .. } => {
-                if snap.scrolls.lookup(k) is .Some((ox, tx, oy, ty)) {
-                    let next = state
-                    next.offset_x = ox
-                    next.target_x = tx
-                    next.motion_x = mosaic_core.SpringMotion.at(ox)
-                    next.offset_y = oy
-                    next.target_y = ty
-                    next.motion = mosaic_core.SpringMotion.at(oy)
-                    let idle = snap.scroll_idle.lookup(k) ?? 0.0
-                    put_scroll(mut ui, id, next, idle)
-                }
-            }
-            .Toggle { state, accent, track_off, knob, border } => {
-                if snap.toggles.lookup(k) is .Some(mv) {
-                    let next = state
-                    next.motion = mosaic_core.SpringMotion.at(mv)
-                    ui.elements[idx].widget = .Toggle { state: next, accent, track_off, knob, border }
-                }
-            }
-            .CodeEditor { state, theme } => {
-                if snap.code_editors.lookup(k) is .Some((buf, ox, oy)) {
-                    let next = state.clone()
-                    next.buffer = move buf
-                    next.scroll.offset_x = ox
-                    next.scroll.target_x = ox
-                    next.scroll.motion_x = mosaic_core.SpringMotion.at(ox)
-                    next.scroll.offset_y = oy
-                    next.scroll.target_y = oy
-                    next.scroll.motion = mosaic_core.SpringMotion.at(oy)
-                    ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-                }
-            }
-            _ => {}
-        }
+        if scope != SNAPSHOT_ROOT { inner = move path }
     }
-    let kids = ui.elements[idx].children.clone()
-    for c in kids {
-        ui.restore_node_state(c, snap)
+    for i in 0..ui.elements[idx].children.len() {
+        restore_node(mut ui, ui.elements[idx].children[i], inner, mut paths, snap)
     }
 }
 
-/// Restores a previously captured `UiTreeSnapshot` onto matching keyed elements under `root`.
+priv fn restore_keyed_node(mut ui: UiTree, id: ElementId, path: str, node: NodeSnapshot, snap: UiTreeSnapshot) {
+    let idx = id.index.to_u64()
+    let operable = is_operable(ui, tree_root(ui, id), id)
+    if operable && node.focused { ui.focused = .Some(id) }
+    if operable && node.hovered { change_hovered(mut ui, .Some(id)) }
+    if operable && snap.gesture is .Some((held, old)) && held == path {
+        let resumed = old
+        resumed.id = id
+        resumed.container = id
+        ui.gesture = .Some(resumed)
+        if resumed.active {
+            change_captured(mut ui, .Some(id))
+            ui.elements[idx].lifted = resumed.kind == .Drag && ui.elements[idx].interactions.drag_mode == .Overlay
+        }
+    }
+    if node.pinching { ui.elements[idx].interactions.pinching = ui.elements[idx].interactions.pinchable }
+    if snap.anims.get_view(path) is .Some(anim) {
+        restore_anim_state(mut ui, id, anim)
+    }
+    match ui.elements[idx].widget {
+        .TextInput { buffer, .. } => {
+            if snap.text_inputs.get_view(path) is .Some(old) && keeps_edits(ui, idx, node, old, buffer) {
+                put_input_buffer(mut ui, id, old)
+                ui.elements[idx].input.scroll_y = node.input_scroll
+            }
+            ui.sync_text_input_display(id)
+        }
+        .ScrollView { state, .. } => {
+            let (ox, tx, oy, ty) = node.scroll
+            let next = state
+            next.offset_x = ox
+            next.target_x = tx
+            next.motion_x = mosaic_core.SpringMotion.at(ox)
+            next.offset_y = oy
+            next.target_y = ty
+            next.motion = mosaic_core.SpringMotion.at(oy)
+            put_scroll(mut ui, id, next, node.scroll_idle)
+        }
+        .Toggle { state, accent, track_off, knob, border } => {
+            if snap.toggles.lookup(path) is .Some(mv) {
+                let next = state
+                next.motion = mosaic_core.SpringMotion.at(mv)
+                ui.elements[idx].widget = .Toggle { state: next, accent, track_off, knob, border }
+            }
+        }
+        .CodeEditor { state, .. } => {
+            if snap.code_editors.get_view(path) is .Some(old) && keeps_edits(ui, idx, node, old.0, state.buffer) {
+                put_editor_buffer(mut ui, id, old.0, old.1, old.2)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the edited text of the previous view replaces `fresh`. It does not when the view was
+/// built with another initial value than before, unless that is just the edited text itself.
+priv fn keeps_edits(ui: UiTree, idx: u64, node: NodeSnapshot, old: EditBuffer, fresh: EditBuffer) -> bool {
+    node.initial_hash == ui.elements[idx].input.initial_hash || old.to_str() == fresh.to_str()
+}
+
+priv fn put_input_buffer(mut ui: UiTree, id: ElementId, old: EditBuffer) {
+    let _ = edit_input(mut ui, id) { buffer => buffer = old.clone() }
+}
+
+priv fn put_editor_buffer(mut ui: UiTree, id: ElementId, old: EditBuffer, x: f32, y: f32) {
+    let _ = edit_code_editor(mut ui, id) { state =>
+        state.buffer = old.clone()
+        state.scroll.offset_x = x
+        state.scroll.target_x = x
+        state.scroll.motion_x = mosaic_core.SpringMotion.at(x)
+        state.scroll.offset_y = y
+        state.scroll.target_y = y
+        state.scroll.motion = mosaic_core.SpringMotion.at(y)
+    }
+}
+
+/// Restores a previously captured `UiTreeSnapshot` onto matching keyed elements under `root`. Text
+/// that was built from a new initial value is kept.
 pub fn UiTree.restore_state(mut ui: UiTree, root: ElementId, snap: UiTreeSnapshot) {
-    ui.restore_node_state(root, snap)
+    let paths = SnapshotPaths.new()
+    restore_node(mut ui, root, SNAPSHOT_ROOT, mut paths, snap)
     ui.dirty = true
 }
 
