@@ -17,7 +17,8 @@ pub struct FindMatch {
 /// State of the built-in find bar.
 pub struct FindOverlayState {
     pub open: bool
-    pub query: str
+    /// The query field, with its caret, selection, undo history, and IME composition.
+    pub input: EditBuffer
     pub match_case: bool
     /// Matches in document order.
     pub matches: Vec<FindMatch>
@@ -33,7 +34,12 @@ pub enum FindDirection {
 }
 
 pub fn FindOverlayState.closed() -> FindOverlayState {
-    FindOverlayState { open: false, query: "", match_case: false, matches: [], active_idx: 0, reveal: false }
+    FindOverlayState { open: false, input: EditBuffer.from_str(""), match_case: false, matches: [], active_idx: 0, reveal: false }
+}
+
+/// The committed query, without any IME composition.
+pub fn FindOverlayState.query(f: FindOverlayState) -> str {
+    f.input.to_str()
 }
 
 pub fn FindOverlayState.active_match(f: FindOverlayState) -> Option<FindMatch> {
@@ -75,12 +81,13 @@ pub fn UiTree.close_find(mut ui: UiTree) {
 /// while it still exists.
 pub fn UiTree.refresh_find(mut ui: UiTree, root: ElementId) {
     let previous = ui.find.active_match()
+    let query = ui.find.query()
     let elements: Vec<ElementId> = []
-    if ui.find.open && !ui.find.query.is_empty() { collect_static_text(ui, root, mut elements) }
+    if ui.find.open && !query.is_empty() { collect_static_text(ui, root, mut elements) }
     let matches: Vec<FindMatch> = []
     let active: Option<u64> = .None
     for element in elements {
-        for (start_char, end_char) in find_matches(ui.text_of(element) ?? "", ui.find.query, ui.find.match_case) {
+        for (start_char, end_char) in find_matches(ui.text_of(element) ?? "", query, ui.find.match_case) {
             let found = FindMatch { element, start_char, end_char }
             if previous == .Some(found) { active = .Some(matches.len()) }
             matches.push(found)
@@ -98,13 +105,18 @@ priv fn reveal_active_match(mut ui: UiTree) {
     ui.reveal_element(found.element)
 }
 
-/// Searches for `query` and scrolls to the first match.
-pub fn UiTree.set_find_query(mut ui: UiTree, root: ElementId, query: str) {
-    ui.find.query = query.clone()
+/// Searches for the current query again and scrolls to the first match.
+priv fn search_edited_query(mut ui: UiTree, root: ElementId) {
     ui.find.matches.clear()
     ui.find.active_idx = 0
     ui.refresh_find(root)
     reveal_active_match(mut ui)
+}
+
+/// Searches for `query` and scrolls to the first match.
+pub fn UiTree.set_find_query(mut ui: UiTree, root: ElementId, query: str) {
+    ui.find.input = EditBuffer.from_str(query)
+    search_edited_query(mut ui, root)
 }
 
 /// Moves to the next or previous match, wrapping around, and scrolls to it.
@@ -123,41 +135,101 @@ pub fn UiTree.take_find_reveal(mut ui: UiTree) -> Option<FindMatch> {
     ui.find.active_match()
 }
 
-/// Handles input for the find bar. Returns `true` when the event must not reach the tree.
-/// Ctrl+F toggles the bar while `text_searchable` is set. When open, typing edits the query,
-/// Enter and Shift+Enter move between matches, and Escape closes it.
-pub fn UiTree.dispatch_find_input(mut ui: UiTree, root: ElementId, input: UiInput, viewport: mosaic_core.Size) -> bool {
-    if !ui.text_searchable { return false }
+/// What the find bar did with an input.
+@derive(Eq)
+pub enum FindResponse {
+    /// The input belongs to the tree or the app.
+    Ignored
+    Consumed
+    /// Put this text on the clipboard. Cut text is already removed from the query.
+    Copied(str)
+    /// Read the clipboard and send its text back as `UiInput.TextInput`.
+    WantsPaste
+}
+
+/// Shortcuts of the host that work while the find bar is open: quit (Ctrl+Q), zoom (Ctrl with
+/// `+`, `=`, `-`, or `0`), the inspector (F12, Ctrl+Shift+I), and the HUD (Ctrl+Shift+P).
+priv fn passes_find_bar(keycode: u32, mods: u32) -> bool {
+    let shift = (mods & 1) != 0
+    let ctrl = (mods & 2) != 0
+    match keycode {
+        1073741893 => true,
+        113 | 81 | 61 | 43 | 45 | 48 => ctrl,
+        105 | 73 | 112 | 80 => ctrl && shift,
+        _ => false,
+    }
+}
+
+priv fn find_key(mut ui: UiTree, root: ElementId, keycode: u32, mods: u32) -> FindResponse {
+    if passes_find_bar(keycode, mods) { return .Ignored }
+    let ctrl = (mods & 2) != 0
+    ui.dirty = true
+    match keycode {
+        27 => ui.close_find(),
+        13 | 1073741912 => ui.step_find(if (mods & 1) != 0 { .Previous } else { .Next }),
+        118 | 86 if ctrl => {
+            ui.find.input.seal_undo()
+            return .WantsPaste
+        }
+        99 | 67 | 120 | 88 if ctrl => {
+            if !ui.find.input.has_selection() { return .Consumed }
+            let text = ui.find.input.selected_str()
+            if (keycode == 120 || keycode == 88) && ui.find.input.delete_selection() {
+                search_edited_query(mut ui, root)
+            }
+            return .Copied(move text)
+        }
+        _ => if apply_edit_key(mut ui.find.input, keycode, mods) == .Changed { search_edited_query(mut ui, root) },
+    }
+    .Consumed
+}
+
+/// Handles input for the find bar. Ctrl+F toggles the bar while `text_searchable` is set.
+///
+/// While open, the bar owns the keyboard. Typing and the usual editing keys change the query,
+/// Enter and Shift+Enter move between matches, and Escape closes it. Every other key is consumed,
+/// so it cannot edit the field underneath, except the host shortcuts in `passes_find_bar`.
+pub fn UiTree.find_dispatch(mut ui: UiTree, root: ElementId, input: UiInput, viewport: mosaic_core.Size) -> FindResponse {
+    if !ui.text_searchable { return .Ignored }
     let open = ui.find.open
     match input {
         .KeyDown { keycode, mods, .. } => {
-            let ctrl = (mods & 2) != 0
-            if ctrl && (keycode == 102 || keycode == 70) {
+            if (mods & 2) != 0 && (keycode == 102 || keycode == 70) {
                 if open { ui.close_find() } else { ui.open_find() }
-                return true
+                return .Consumed
             }
-            if !open || ctrl { return false }
-            match keycode {
-                27 => ui.close_find(),
-                13 => ui.step_find(if (mods & 1) != 0 { .Previous } else { .Next }),
-                8 => {
-                    let query = EditBuffer.from_str(ui.find.query)
-                    if query.backspace() { ui.set_find_query(root, query.to_str()) }
-                }
-                _ => {}
-            }
-            true
+            if open { find_key(mut ui, root, keycode, mods) } else { .Ignored }
         }
         .TextInput(text) => {
-            if !open { return false }
-            // Matches never span elements, so a pasted line break could not match.
-            let query = ui.find.query.clone()
-            query.push(split_editor_lines(text)[0])
-            ui.set_find_query(root, query)
-            true
+            if !open { return .Ignored }
+            ui.find.input.clear_preedit()
+            ui.dirty = true
+            // Matches never span elements, so text behind a line break could not match.
+            let line = split_editor_lines(text.replace("\r", "\n"))[0].clone()
+            if ui.find.input.insert_with(line, INSERT_SINGLE_LINE) { search_edited_query(mut ui, root) }
+            .Consumed
         }
-        .ImePreedit(_) => open,
-        .PointerDown { pos, .. } => open && ui.find.bar_rect(viewport).contains(pos),
-        _ => false,
+        .ImePreedit(text) => {
+            if !open { return .Ignored }
+            ui.find.input.set_preedit(text)
+            ui.dirty = true
+            .Consumed
+        }
+        .PointerDown { pos, .. } => if open && ui.find.bar_rect(viewport).contains(pos) { .Consumed } else { .Ignored },
+        _ => .Ignored,
     }
+}
+
+/// `find_dispatch` for hosts that handle the clipboard themselves. Returns `true` when the event
+/// must not reach the tree. Ctrl+C and Ctrl+V return `false` for the host to act on. Ctrl+X is
+/// consumed without cutting, because the removed text could not be handed over.
+pub fn UiTree.dispatch_find_input(mut ui: UiTree, root: ElementId, input: UiInput, viewport: mosaic_core.Size) -> bool {
+    if ui.text_searchable && ui.find.open && input is .KeyDown { keycode, mods, .. } && (mods & 2) != 0 {
+        match keycode {
+            99 | 67 | 118 | 86 => return false,
+            120 | 88 => return true,
+            _ => {}
+        }
+    }
+    ui.find_dispatch(root, input, viewport) != .Ignored
 }

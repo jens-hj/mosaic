@@ -102,6 +102,21 @@ test "R-ED-08 history costs as much as the edits" {
     assert b.to_str() == text
 }
 
+test "Find consumes editing chords while it is open" {
+    let ui = UiTree.new()
+    let vp = mosaic_core.Size.new(200.0, 60.0)
+    let ink = mosaic_core.COLOR_WHITE
+    let id = ui.mount_text_input("document", "", false, ink, ink, ink, ink, ink, mosaic_layout.Style.fixed(200.0, 60.0))
+    ui.compute_layout(id, vp)
+    ui.set_text_searchable(true)
+    ui.open_find()
+    let _ = ui.dispatch_find_input(id, .TextInput("abc"), vp)
+    for keycode in [97u32, 120, 122, 121, 115] {
+        assert ui.dispatch_find_input(id, .KeyDown { keycode, mods: 2, repeat: false }, vp)
+    }
+    assert ui.text_input_str(id) == "document"
+}
+
 test "R-ED-04 the single-line policy turns line breaks and tabs into spaces" {
     let b = EditBuffer.from_str("")
     assert b.insert_with("one\ntwo\r\nthree\rfour\tfive\u{2028}six", INSERT_SINGLE_LINE)
@@ -340,4 +355,94 @@ test "editor lines show the composition at the caret and drop it when cancelled"
     let plain = st.display_line(1)
     assert plain.text == "cd" && plain.composition is .None && plain.caret == .Some(1)
     assert st.display_cursor() == (1, 1)
+}
+
+priv fn find_fixture(mut ui: UiTree) -> ElementId {
+    let root = ui.container(mosaic_layout.Style.col())
+    let label = ui.mount_label("alpha beta", mosaic_layout.Style.fixed(200.0, 20.0), InheritedTextStyle {})
+    ui.set_children(root, [label])
+    ui.compute_layout(root, find_viewport())
+    ui.set_text_searchable(true)
+    ui.open_find()
+    root
+}
+
+priv fn find_viewport() -> mosaic_core.Size {
+    mosaic_core.Size.new(600.0, 200.0)
+}
+
+priv fn find_press(mut ui: UiTree, root: ElementId, keycode: u32, mods: u32) -> FindResponse {
+    ui.find_dispatch(root, .KeyDown { keycode, mods, repeat: false }, find_viewport())
+}
+
+test "R-ED-07 the find bar edits its query like a text field" {
+    let ui = UiTree.new()
+    let root = find_fixture(mut ui)
+    assert ui.find_dispatch(root, .TextInput("alpa"), find_viewport()) == .Consumed
+    assert ui.find.matches.is_empty()
+    // Left, type, and the search follows.
+    assert find_press(mut ui, root, 1073741904, 0) == .Consumed
+    let _ = ui.find_dispatch(root, .TextInput("h"), find_viewport())
+    assert ui.find.query() == "alpha" && ui.find.counter() == "1 / 1"
+    // Home, Delete, undo, redo.
+    let _ = find_press(mut ui, root, 1073741898, 0)
+    let _ = find_press(mut ui, root, 127, 0)
+    assert ui.find.query() == "lpha"
+    let _ = find_press(mut ui, root, 122, 2)
+    assert ui.find.query() == "alpha"
+    let _ = find_press(mut ui, root, 121, 2)
+    assert ui.find.query() == "lpha"
+    // Shift+End selects, Ctrl+C copies, Ctrl+X cuts.
+    let _ = find_press(mut ui, root, 1073741901, 1)
+    assert find_press(mut ui, root, 99, 2) == .Copied("lpha")
+    assert ui.find.query() == "lpha"
+    assert find_press(mut ui, root, 120, 2) == .Copied("lpha")
+    assert ui.find.query().is_empty() && ui.find.matches.is_empty()
+    assert find_press(mut ui, root, 120, 2) == .Consumed
+    // Paste keeps only the first line.
+    assert find_press(mut ui, root, 118, 2) == .WantsPaste
+    let _ = ui.find_dispatch(root, .TextInput("beta\r\ngamma"), find_viewport())
+    assert ui.find.query() == "beta" && ui.find.counter() == "1 / 1"
+    let _ = find_press(mut ui, root, 97, 2)
+    assert ui.find.input.selected_str() == "beta"
+}
+
+test "the find bar passes on only the host shortcuts" {
+    let ui = UiTree.new()
+    let root = find_fixture(mut ui)
+    for keycode in [9u32, 32, 115, 1073741906, 1073741899, 1073741882] {
+        assert find_press(mut ui, root, keycode, 0) == .Consumed
+        assert find_press(mut ui, root, keycode, 2) == .Consumed
+    }
+    for keycode in [113u32, 61, 45, 48, 1073741893] {
+        assert find_press(mut ui, root, keycode, 2) == .Ignored
+    }
+    assert find_press(mut ui, root, 105, 3) == .Ignored && find_press(mut ui, root, 105, 2) == .Consumed
+    assert find_press(mut ui, root, 27, 0) == .Consumed && !ui.find.open
+    assert find_press(mut ui, root, 115, 2) == .Ignored
+}
+
+test "the find bar keeps a composition apart from its query" {
+    let ui = UiTree.new()
+    let root = find_fixture(mut ui)
+    let _ = ui.find_dispatch(root, .TextInput("beta"), find_viewport())
+    assert ui.find_dispatch(root, .ImePreedit("に"), find_viewport()) == .Consumed
+    let shown = ui.find.input.composed()
+    assert shown.text == "betaに" && shown.composition == .Some((4, 5)) && shown.caret == .Some(5)
+    assert ui.find.query() == "beta" && ui.find.counter() == "1 / 1"
+    let _ = ui.find_dispatch(root, .ImePreedit(""), find_viewport())
+    assert ui.find.input.composed().text == "beta"
+    let _ = ui.find_dispatch(root, .ImePreedit("に"), find_viewport())
+    let _ = ui.find_dispatch(root, .TextInput("日"), find_viewport())
+    assert ui.find.input.composed().text == "beta日"
+}
+
+test "hosts with their own clipboard never lose cut text" {
+    let ui = UiTree.new()
+    let root = find_fixture(mut ui)
+    let _ = ui.dispatch_find_input(root, .TextInput("beta"), find_viewport())
+    ui.find.input.select_all()
+    assert ui.dispatch_find_input(root, .KeyDown { keycode: 120, mods: 2, repeat: false }, find_viewport())
+    assert ui.find.query() == "beta"
+    assert !ui.dispatch_find_input(root, .KeyDown { keycode: 118, mods: 2, repeat: false }, find_viewport())
 }

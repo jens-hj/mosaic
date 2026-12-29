@@ -655,3 +655,56 @@ pub fn EditBuffer.composed_lines(b: EditBuffer, first: u64, count: u64) -> Vec<C
     }
     out
 }
+
+/// What an editing key did to a buffer.
+@derive(Copy, Eq)
+priv enum KeyEdit {
+    Ignored
+    Moved
+    Changed
+}
+
+/// Editing keys of single-line fields: deletion, caret movement, select all, undo, and redo.
+/// `mods` is that of `UiInput.KeyDown`.
+priv fn apply_edit_key(mut b: EditBuffer, keycode: u32, mods: u32) -> KeyEdit {
+    let shift = (mods & 1) != 0
+    let ctrl = (mods & 2) != 0
+    let changed = match keycode {
+        8 => b.backspace(),
+        127 => b.delete_forward(),
+        122 | 90 if ctrl => if shift { b.redo() } else { b.undo() },
+        121 | 89 if ctrl => b.redo(),
+        97 | 65 if ctrl => {
+            b.select_all()
+            false
+        }
+        1073741898 => {
+            b.set_cursor(0, shift)
+            false
+        }
+        1073741901 => {
+            b.set_cursor(b.len_chars(), shift)
+            false
+        }
+        1073741904 if ctrl => {
+            let to = word_left(b)
+            place_caret(mut b, to, shift)
+            false
+        }
+        1073741903 if ctrl => {
+            let to = word_right(b)
+            place_caret(mut b, to, shift)
+            false
+        }
+        1073741904 => {
+            if shift { b.select_left() } else { b.move_left() }
+            false
+        }
+        1073741903 => {
+            if shift { b.select_right() } else { b.move_right() }
+            false
+        }
+        _ => return .Ignored,
+    }
+    if changed { .Changed } else { .Moved }
+}
