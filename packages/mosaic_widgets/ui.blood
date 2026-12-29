@@ -550,29 +550,49 @@ pub fn UiTree.scope_of(ui: UiTree, id: ElementId) -> Option<mosaic_core.ScopeId>
     .Some(ui.elements[id.index.to_u64()].scope)
 }
 
-/// Replaces the child list. Children left out stay alive but detached, except those playing an
-/// exit effect, which stay in place until it finishes.
-pub fn UiTree.set_children(mut ui: UiTree, parent: ElementId, move children: Vec<ElementId>) {
-    if !ui.alive(parent) {
-        return
+/// Makes `child` the last child of `parent`, taking it from its previous parent. Refuses a dead
+/// element, `parent` itself, one of its ancestors, and a child `parent` already has, as
+/// `LayoutTree` does for the layout node.
+priv fn adopt_child(mut ui: UiTree, parent: ElementId, child: ElementId) -> bool {
+    if !ui.alive(child) { return false }
+    let cidx = child.index.to_u64()
+    let previous = ui.elements[cidx].parent
+    if previous == .Some(parent) || in_subtree(ui, parent, child) { return false }
+    if previous is .Some(old) {
+        ui.elements[old.index.to_u64()].children.retain { c => c != child }
     }
+    ui.elements[cidx].parent = .Some(parent)
+    ui.elements[parent.index.to_u64()].children.push(child)
+    true
+}
+
+/// Gives `parent` exactly the adoptable `children` and those still playing an exit effect.
+/// Returns the previous children that were left out, which no longer have a parent.
+priv fn adopt_children(mut ui: UiTree, parent: ElementId, children: Vec<ElementId>) -> Vec<ElementId> {
     let pidx = parent.index.to_u64()
-    let merged = keep_exiting_children(ui, ui.elements[pidx].children, children)
-    for old_c in ui.elements[pidx].children {
-        if ui.alive(old_c) {
-            ui.elements[old_c.index.to_u64()].parent = .None
-        }
+    let old = std.mem.take(mut ui.elements[pidx].children)
+    for c in old {
+        ui.elements[c.index.to_u64()].parent = .None
     }
-    let layout_children: Vec<mosaic_layout.LayoutNodeId> = Vec.with_capacity(merged.len())
-    for c in merged {
-        if ui.alive(c) {
-            ui.elements[c.index.to_u64()].parent = .Some(parent)
-            layout_children.push(ui.elements[c.index.to_u64()].layout_node)
-        }
+    for c in keep_exiting_children(ui, old, children) {
+        let _ = adopt_child(mut ui, parent, c)
     }
-    ui.elements[pidx].children = move merged
-    ui.layout.set_children(ui.elements[pidx].layout_node, move layout_children)
+    let nodes: Vec<mosaic_layout.LayoutNodeId> = Vec.with_capacity(ui.elements[pidx].children.len())
+    for c in ui.elements[pidx].children {
+        nodes.push(ui.elements[c.index.to_u64()].layout_node)
+    }
+    ui.layout.set_children(ui.elements[pidx].layout_node, move nodes)
     ui.dirty = true
+    old.retain { c => ui.elements[c.index.to_u64()].parent is .None }
+    old
+}
+
+/// Replaces the child list. Children left out stay alive but detached, except those playing an
+/// exit effect, which stay in place until it finishes. A child of another element moves here.
+/// Duplicates, `parent` itself, and its ancestors are ignored.
+pub fn UiTree.set_children(mut ui: UiTree, parent: ElementId, move children: Vec<ElementId>) {
+    if !ui.alive(parent) { return }
+    let _ = adopt_children(mut ui, parent, children)
 }
 
 /// Removes and disposes all child subtrees of `parent`.
@@ -589,39 +609,17 @@ pub fn UiTree.clear_children(mut ui: UiTree, parent: ElementId) {
     ui.dirty = true
 }
 
-/// Replaces `parent`'s children with `children`, disposing any previous children not retained in `children`.
-/// Children playing an exit effect stay in place until it finishes.
+/// Like `set_children`, but disposes previous children that end up without a parent.
 pub fn UiTree.replace_children(mut ui: UiTree, parent: ElementId, move children: Vec<ElementId>) {
-    if !ui.alive(parent) {
-        return
+    if !ui.alive(parent) { return }
+    for dropped in adopt_children(mut ui, parent, children) {
+        ui.dispose_subtree(dropped)
     }
-    let pidx = parent.index.to_u64()
-    let old_children = std.mem.take(mut ui.elements[pidx].children)
-    let next_kids = keep_exiting_children(ui, old_children, children)
-    let layout_children: Vec<mosaic_layout.LayoutNodeId> = Vec.with_capacity(next_kids.len())
-    for c in next_kids {
-        if ui.alive(c) {
-            ui.elements[c.index.to_u64()].parent = .Some(parent)
-            layout_children.push(ui.elements[c.index.to_u64()].layout_node)
-        }
-    }
-    ui.elements[pidx].children = next_kids.clone()
-    ui.layout.set_children(ui.elements[pidx].layout_node, move layout_children)
-    for old_c in old_children {
-        let kept = for nc in next_kids { if nc == old_c { break true } } else { false }
-        if !kept {
-            ui.dispose_subtree(old_c)
-        }
-    }
-    ui.dirty = true
 }
 
+/// Appends `child`, taking it from its previous parent. Follows the rules of `set_children`.
 pub fn UiTree.append_child(mut ui: UiTree, parent: ElementId, child: ElementId) {
-    if !ui.alive(parent) || !ui.alive(child) {
-        return
-    }
-    ui.elements[child.index.to_u64()].parent = .Some(parent)
-    ui.elements[parent.index.to_u64()].children.push(child)
+    if !ui.alive(parent) || !adopt_child(mut ui, parent, child) { return }
     ui.layout.append_child(
         ui.elements[parent.index.to_u64()].layout_node,
         ui.elements[child.index.to_u64()].layout_node,

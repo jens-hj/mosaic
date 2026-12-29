@@ -1,0 +1,69 @@
+/// Who may receive input: disabled, hidden, exiting, and modal-blocked elements, plus pointer
+/// cancellation, child edges, and what survives a view rebuild.
+namespace mosaic_widgets
+
+priv const OPS_VP: mosaic_core.Size = mosaic_core.Size { width: 400.0, height: 600.0 }
+
+/// How often `child` appears as a child in the retained tree and whether `parent` is its only one.
+priv fn only_parent(ui: UiTree, child: ElementId, parent: ElementId) -> bool {
+    let edges: u64 = 0
+    for i in 0..ui.elements.len() {
+        for c in ui.elements[i].children {
+            if ui.elements[i].alive && c == child { edges += 1 }
+        }
+    }
+    edges == 1
+        && ui.elements[parent.index.to_u64()].children.contains(child)
+        && ui.elements[child.index.to_u64()].parent == .Some(parent)
+}
+
+test "R-UI-09 every child API leaves an element with exactly one parent" {
+    for api in 0..3 {
+        let ui = UiTree.new()
+        let root = ui.container(mosaic_layout.Style.row())
+        let from = ui.container(mosaic_layout.Style.fixed(100.0, 100.0))
+        let to = ui.container(mosaic_layout.Style.fixed(100.0, 100.0))
+        let child = ui.button(mosaic_layout.Style.fixed(10.0, 10.0), Visual.none())
+        ui.set_children(root, [from, to])
+        ui.set_children(from, [child])
+        match api {
+            0 => ui.set_children(to, [child, child]),
+            1 => ui.replace_children(to, [child, child]),
+            _ => {
+                ui.append_child(to, child)
+                ui.append_child(to, child)
+            }
+        }
+        assert only_parent(ui, child, to)
+        ui.compute_layout(root, OPS_VP)
+        assert ui.layout_rect(child).x == 100.0
+        // Clearing the old parent must not dispose a child it no longer has.
+        ui.clear_children(from)
+        assert ui.alive(child)
+
+        // Edges to itself or an ancestor are refused.
+        match api {
+            0 => ui.set_children(to, [child, to, root]),
+            1 => ui.replace_children(to, [child, to, root]),
+            _ => {
+                ui.append_child(to, to)
+                ui.append_child(to, root)
+            }
+        }
+        assert only_parent(ui, child, to) && only_parent(ui, to, root)
+        assert ui.elements[root.index.to_u64()].parent is .None
+        ui.compute_layout(root, OPS_VP)
+        assert ui.hit_test(root, ui.layout_rect(child).center()) == .Some(child)
+    }
+}
+
+test "R-UI-09 wrapping a child in its own parent keeps it alive" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.col())
+    let child = ui.button(mosaic_layout.Style.fixed(10.0, 10.0), Visual.none())
+    ui.set_children(root, [child])
+    let wrapper = ui.container(mosaic_layout.Style.col())
+    ui.append_child(wrapper, child)
+    ui.replace_children(root, [wrapper])
+    assert only_parent(ui, child, wrapper) && only_parent(ui, wrapper, root)
+}
