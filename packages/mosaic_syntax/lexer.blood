@@ -1,4 +1,5 @@
-/// Lexer for the `.mosaic` declarative UI DSL with exact byte/line/column source spans.
+/// Lexer for the `.mosaic` declarative UI DSL with exact byte/line/column source spans. Comments are
+/// not tokens: each one is attached to the token it precedes, or to the one it trails on its line.
 namespace mosaic_syntax
 
 @derive(Copy, Eq)
@@ -47,10 +48,21 @@ pub enum TokenKind {
     Eof
 }
 
+/// A `// ...` comment, slashes included.
+@derive(Eq)
+pub struct Comment {
+    pub text: str
+    pub line: u32
+}
+
 @derive(Eq)
 pub struct Token {
     pub kind: TokenKind
     pub span: Span
+    /// Comments between the previous token's line and this token.
+    pub before: Vec<Comment> = []
+    /// Comment after this token on the same line.
+    pub after: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -76,9 +88,19 @@ priv fn is_hex(b: u8) -> bool {
     is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
 }
 
+/// Whether only spaces separate `at` from the token that ends at `end`.
+priv fn same_line(src: str, end: u64, at: u64) -> bool {
+    for i in end..at {
+        if src.byte(i) == 10 { return false }
+    }
+    true
+}
+
 /// Tokenizes `.mosaic` source text into a vector ending with `TokenKind.Eof`.
 pub fn tokenize(src: str) -> Vec<Token> fails { LexError } {
     let tokens: Vec<Token> = []
+    // Comments that belong to the token at the given index, which may not be read yet.
+    let leading: Vec<(u64, Comment)> = []
     let n = src.len()
     let i: u64 = 0
     let line: u32 = 1
@@ -102,13 +124,18 @@ pub fn tokenize(src: str) -> Vec<Token> fails { LexError } {
         }
         // Line comment `// ...`
         if b == 47 && i + 1 < n && src.byte(i + 1) == 47 {
-            i = i + 2
-            col = col + 2
+            let cstart = i
             loop () {
                 if i >= n || src.byte(i) == 10 { break }
                 i = i + 1
-                col = col + 1
                 continue()
+            }
+            let text = std.text.trim_end(src[cstart..i])
+            let count = tokens.len()
+            if count > 0 && same_line(src, tokens[count - 1].span.end, cstart) {
+                tokens[count - 1].after = .Some(move text)
+            } else {
+                leading.push((count, Comment { text: move text, line }))
             }
             continue()
         }
@@ -133,14 +160,20 @@ pub fn tokenize(src: str) -> Vec<Token> fails { LexError } {
                     break
                 }
                 if ch == 92 && i + 1 < n {
+                    // An escape other than `\n` and `\t` stands for the character itself.
                     let esc = src.byte(i + 1)
+                    let size = std.text.decode_char_bounded(src, i + 1, n).len
+                    if size == 0 { break }
                     if esc == 110 { out.push("\n") }
                     else if esc == 116 { out.push("\t") }
-                    else if esc == 34 { out.push("\"") }
-                    else if esc == 92 { out.push("\\") }
-                    else { std.text.push_scalar(mut out, esc.to_u32()) }
-                    i = i + 2
-                    col = col + 2
+                    else { std.text.push_scalar(mut out, std.text.scalar_at(src, i + 1)) }
+                    i = i + 1 + size
+                    if esc == 10 {
+                        line = line + 1
+                        col = 1
+                    } else {
+                        col = col + 2
+                    }
                     continue()
                 }
                 if ch == 10 {
@@ -355,5 +388,6 @@ pub fn tokenize(src: str) -> Vec<Token> fails { LexError } {
     }
 
     tokens.push(Token { kind: .Eof, span: Span { start: n, end: n, line, col } })
+    for (at, comment) in leading { tokens[at].before.push(comment.clone()) }
     tokens
 }

@@ -1,0 +1,186 @@
+/// Diagnostics for parsed `.mosaic` documents: names, arguments, and style classes nothing defines.
+namespace mosaic_syntax
+
+/// Computes Levenshtein edit distance between two ASCII identifiers for "did you mean?" diagnostics.
+pub fn levenshtein(a: str, b: str) -> u64 {
+    let m = a.len()
+    let n = b.len()
+    if m == 0 { return n }
+    if n == 0 { return m }
+    let prev: Vec<u64> = Vec.with_capacity(n + 1)
+    for j in 0..=n { prev.push(j) }
+    for i in 1..=m {
+        let cur: Vec<u64> = Vec.filled(n + 1, 0u64)
+        cur[0] = i
+        for j in 1..=n {
+            let cost: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            let del = prev[j] + 1
+            let ins = cur[j - 1] + 1
+            let sub = prev[j - 1] + cost
+            cur[j] = std.num.min(del, std.num.min(ins, sub))
+        }
+        prev = move cur
+    }
+    prev[n]
+}
+
+/// Built-in element tags.
+priv fn known_tags() -> Vec<str> {
+    [
+        "el", "row", "col", "stack", "grid", "card", "text", "button", "input", "slider",
+        "toggle", "checkbox", "radio", "stepper", "code_editor", "progress", "select",
+        "tabs", "modal", "popover", "tooltip", "scroll", "split", "icon", "image", "markdown",
+    ]
+}
+
+priv fn known_attrs() -> Vec<str> {
+    [
+        "w", "width", "h", "height", "min_w", "max_w", "max_width", "min_h", "max_h",
+        "margin", "pad", "padding", "pad_x", "pad_y", "gap", "row_gap", "col_gap",
+        "cols", "rows", "inset_x", "inset_y", "inset_right", "inset_bottom",
+        "align", "align_self", "justify", "place", "wrap", "z", "z_index", "shrink",
+        "translate", "aspect_ratio", "bg", "fill", "radius", "opacity", "clip", "rotate",
+        "blur", "refract", "displace", "gloss", "sample", "light", "shadow", "stroke",
+        "transition", "tooltip", "cursor", "role", "label", "text", "scale",
+        "font_size", "font_weight", "font_family", "color", "italic", "svg", "src", "size",
+        "min", "max", "step", "value", "checked", "placeholder", "placeholder_color",
+        "accent", "multiline", "track", "thumb", "border", "track_off", "knob",
+        "axis", "options", "selected", "group", "index", "key", "disabled",
+        "slot", "grad_from", "grad_to", "grad_angle",
+        "border_left", "border_right", "border_top", "border_bottom",
+        "ellipsis", "fx", "cascade", "overlay", "draggable", "resizable",
+    ]
+}
+
+priv fn closest_match(name: str, vocab: Vec<str>) -> Option<str> {
+    let best_d: u64 = 3
+    let best: Option<str> = .None
+    for cand in vocab {
+        let d = levenshtein(name, cand)
+        if d < best_d {
+            best_d = d
+            best = .Some(cand.clone())
+        }
+    }
+    best
+}
+
+priv fn name_in(name: str, vocab: Vec<str>) -> bool {
+    for v in vocab {
+        if v == name { return true }
+    }
+    false
+}
+
+priv fn push_at(span: SrcSpan, move message: str, mut diags: Vec<LintDiagnostic>) {
+    diags.push(LintDiagnostic { message: move message, line: span.line, col: span.col })
+}
+
+/// Appends an "unknown" diagnostic with the closest known name.
+priv fn push_unknown(
+    span: SrcSpan,
+    what: str,
+    name: str,
+    place: str,
+    vocab: Vec<str>,
+    mut diags: Vec<LintDiagnostic>,
+) {
+    let sug = closest_match(name, vocab)
+    let msg = match sug {
+        .Some(s) => "unknown $what '$name'$place; did you mean '$s'?",
+        .None => "unknown $what '$name'$place",
+    }
+    diags.push(LintDiagnostic { message: move msg, suggestion: move sug, line: span.line, col: span.col })
+}
+
+priv fn validate_attrs(
+    attrs: Vec<Attr>,
+    state_blocks: Vec<StateStyleBlock>,
+    vocab: Vec<str>,
+    mut diags: Vec<LintDiagnostic>,
+) {
+    for a in attrs {
+        if !name_in(a.name, vocab) {
+            push_unknown(a.span, "attribute", a.name, "", vocab, mut diags)
+        } else if a.name == "fx" && parse_fx(a.value) is .None {
+            push_at(a.span, "unknown `fx` effect; use fade, slide, slide-x, or fly", mut diags)
+        }
+    }
+    for sb in state_blocks {
+        for a in sb.attrs {
+            if !name_in(a.name, vocab) {
+                push_unknown(a.span, "attribute", a.name, " in ${sb.state_name}", vocab, mut diags)
+            }
+        }
+    }
+}
+
+priv fn validate_nodes(nodes: Vec<Node>, doc: Document, mut diags: Vec<LintDiagnostic>) {
+    for n in nodes {
+        match n {
+            .Element { tag, attrs, state_blocks, children, args, classes, span, class_spans, .. } => {
+                let vocab = known_attrs()
+                if find_component(doc, tag) is .Some(comp) {
+                    for p in comp.params { vocab.push(p.clone()) }
+                    if args.len() > comp.params.len() {
+                        push_at(span, "component '$tag' takes ${comp.params.len()} arguments, got ${args.len()}", mut diags)
+                    }
+                    if !children.is_empty() && !has_children_slot(comp.body) {
+                        push_at(span, "component '$tag' has no `<children />` slot; its children are dropped", mut diags)
+                    }
+                } else {
+                    let tags = known_tags()
+                    if !name_in(tag, tags) {
+                        for c in doc.components { tags.push(c.name.clone()) }
+                        push_unknown(span, "tag", tag, "", tags, mut diags)
+                    }
+                }
+                validate_attrs(attrs, state_blocks, vocab, mut diags)
+                let style_names: Vec<str> = []
+                for st in doc.styles { style_names.push(st.name.clone()) }
+                for i in 0..classes.len() {
+                    if !name_in(classes[i], style_names) {
+                        let at = if i < class_spans.list.len() { class_spans.list[i] } else { span }
+                        push_unknown(at, "style class", classes[i], "", style_names, mut diags)
+                    }
+                }
+                validate_nodes(children, doc, mut diags)
+            }
+            .If { then_nodes, else_nodes, .. } => {
+                validate_nodes(then_nodes, doc, mut diags)
+                validate_nodes(else_nodes, doc, mut diags)
+            }
+            .ForRange { body, .. } => {
+                validate_nodes(body, doc, mut diags)
+            }
+            .ForEach { collection, body, span, .. } => {
+                if collection is .StateRef(name) {
+                    for st in doc.states {
+                        if st.name == name && !(st.initial is .List { .. }) {
+                            push_at(span, "`for` over '$name' needs a list `$$state`", mut diags)
+                        }
+                    }
+                }
+                validate_nodes(body, doc, mut diags)
+            }
+            .ChildrenSlot => {}
+        }
+    }
+}
+
+/// Validates tag, attribute, style-class, and component usage across a `.mosaic` document,
+/// returning Levenshtein diagnostics.
+pub fn validate_document(doc: Document) -> Vec<LintDiagnostic> {
+    let diags: Vec<LintDiagnostic> = []
+    for st in doc.styles {
+        validate_attrs(st.attrs, st.state_blocks, known_attrs(), mut diags)
+    }
+    for comp in doc.components {
+        if component_is_recursive(doc, comp.name) {
+            push_at(comp.span, "component '${comp.name}' contains itself", mut diags)
+        }
+        validate_nodes(comp.body, doc, mut diags)
+    }
+    validate_nodes(doc.roots, doc, mut diags)
+    diags
+}

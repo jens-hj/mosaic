@@ -1,0 +1,403 @@
+/// Canonical `.mosaic` source formatter. Formatted source parses to the same tree, keeps every
+/// comment, and formats to itself.
+namespace mosaic_syntax
+
+priv fn push_indent(mut out: str, depth: u64) {
+    for _ in 0..depth {
+        out.push("    ")
+    }
+}
+
+priv fn push_hex_byte(mut out: str, b: u8) {
+    let digits = "0123456789abcdef"
+    let hi = ((b >> 4) & 0xf).to_u64()
+    let lo = (b & 0xf).to_u64()
+    std.text.push_scalar(mut out, digits.byte(hi).to_u32())
+    std.text.push_scalar(mut out, digits.byte(lo).to_u32())
+}
+
+/// Rewrites `1.5e-7` as `0.00000015`.
+priv fn plain_decimal(s: str) -> str {
+    let at = (try std.text.find(s, "e")).ok() ?? s.len()
+    if at == s.len() { return s.clone() }
+    let exponent = (try std.num.parse_i64(s[(at + 1)..])).ok() ?? 0
+    let negative = s.starts_with("-")
+    let mantissa = s[(if negative { 1 } else { 0 })..at].clone()
+    let whole_len = (try std.text.find(mantissa, ".")).ok() ?? mantissa.len()
+    let digits = mantissa.replace(".", "")
+    let count = digits.len().to_i64()
+    // Position of the decimal point within `digits`.
+    let point = whole_len.to_i64() + exponent
+    let out = if negative { "-" } else { "" }
+    if point <= 0 {
+        out.push("0.")
+        for _ in 0..(-point) { out.push("0") }
+        out.push(digits)
+    } else if point >= count {
+        out.push(digits)
+        for _ in 0..(point - count) { out.push("0") }
+    } else {
+        out.push(digits[0..point.to_u64()])
+        out.push(".")
+        out.push(digits[point.to_u64()..digits.len()])
+    }
+    out
+}
+
+/// Shortest decimal text that reads back as exactly `v`. The DSL has no exponent syntax, so tiny
+/// and huge numbers are written out in full.
+pub fn format_num(v: f32) -> str {
+    if v == 0.0 { return "0" }
+    let s = plain_decimal("$v")
+    if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }
+}
+
+/// Contents of a string literal that decodes to `s`.
+priv fn escape_mosaic_str(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t")
+}
+
+priv fn format_list(items: Vec<Expr>, mut out: str) {
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        format_expr(items[i], mut out)
+    }
+}
+
+priv fn format_expr(e: Expr, mut out: str) {
+    match e {
+        .Num { value, unit } => {
+            out.push(format_num(value))
+            match unit {
+                .None => {}
+                .Px => out.push("px"),
+                .Pct => out.push("%"),
+                .Fr => out.push("fr"),
+            }
+        }
+        .Str(s) => {
+            out.push("\"")
+            out.push(escape_mosaic_str(s))
+            out.push("\"")
+        }
+        .Color(rgb, a) => {
+            out.push("#")
+            push_hex_byte(mut out, ((rgb >> 16) & 0xff).to_u8())
+            push_hex_byte(mut out, ((rgb >> 8) & 0xff).to_u8())
+            push_hex_byte(mut out, (rgb & 0xff).to_u8())
+            if a != 255 {
+                push_hex_byte(mut out, a)
+            }
+        }
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Ident(s) => out.push(s),
+        .StateRef(s) => {
+            out.push("$$")
+            out.push(s)
+        }
+        .Record { fields } => {
+            out.push("(")
+            for i in 0..fields.len() {
+                if i > 0 { out.push(", ") }
+                out.push(fields[i].name)
+                out.push(": ")
+                format_expr(fields[i].value, mut out)
+            }
+            out.push(")")
+        }
+        .List { items } => {
+            out.push("[")
+            format_list(items, mut out)
+            out.push("]")
+        }
+        .Not { inner } => {
+            out.push("!")
+            format_expr(inner, mut out)
+        }
+        .Binary { op, left, right } => {
+            format_expr(left, mut out)
+            out.push(" ")
+            out.push(op)
+            out.push(" ")
+            // `-$$x` is read as `0 - $$x`, which as a right operand needs the short form: there are
+            // no parentheses to group it.
+            if negated(right) is .Some(inner) {
+                out.push("-")
+                format_expr(inner, mut out)
+            } else {
+                format_expr(right, mut out)
+            }
+        }
+        .Template { parts } => {
+            for p in parts { format_expr(p, mut out) }
+        }
+    }
+}
+
+/// `x` when `e` is `0 - x`.
+priv fn negated(e: Expr) -> Option<Expr> {
+    let zero: Expr = .Num { value: 0.0, unit: .None }
+    match e {
+        .Binary { op, left, right } if op == "-" && left == zero => .Some(right.clone()),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comments
+// ---------------------------------------------------------------------------
+
+/// Comments on lines of their own. An empty one is a blank line.
+priv fn format_comments(comments: Vec<str>, depth: u64, mut out: str) {
+    for c in comments {
+        if !c.is_empty() {
+            push_indent(mut out, depth)
+            out.push(c)
+        }
+        out.push("\n")
+    }
+}
+
+/// Ends a line, with the comment behind it.
+priv fn end_line(comment: Option<str>, mut out: str) {
+    if comment is .Some(c) {
+        out.push(" ")
+        out.push(c)
+    }
+    out.push("\n")
+}
+
+/// Closes a block opened at `depth`, with the comments inside its end and behind it.
+priv fn close_braces(notes: Trivia, depth: u64, mut out: str) {
+    format_comments(notes.end, depth + 1, mut out)
+    push_indent(mut out, depth)
+    out.push("}")
+    end_line(notes.close, mut out)
+}
+
+/// Formats attributes that have lines of their own.
+priv fn format_attr_lines(attrs: Vec<Attr>, depth: u64, mut out: str) {
+    for a in attrs {
+        format_comments(a.notes.before, depth, mut out)
+        push_indent(mut out, depth)
+        out.push(a.name)
+        out.push(": ")
+        format_expr(a.value, mut out)
+        end_line(a.notes.after, mut out)
+    }
+}
+
+/// Formats pseudo-state blocks, one attribute per line.
+priv fn format_state_blocks(blocks: Vec<StateStyleBlock>, depth: u64, mut out: str) {
+    for sb in blocks {
+        format_comments(sb.notes.before, depth, mut out)
+        push_indent(mut out, depth)
+        out.push(sb.state_name)
+        out.push(" {")
+        end_line(sb.notes.after, mut out)
+        format_attr_lines(sb.attrs, depth + 1, mut out)
+        close_braces(sb.notes, depth, mut out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nodes
+// ---------------------------------------------------------------------------
+
+/// Formats sibling nodes. `slot_notes` are the comments above their first children placeholder.
+priv fn format_nodes(nodes: Vec<Node>, slot_notes: Vec<str>, depth: u64, mut out: str) {
+    let slot_seen = false
+    for n in nodes {
+        if n is .ChildrenSlot && !slot_seen {
+            slot_seen = true
+            format_comments(slot_notes, depth, mut out)
+        }
+        format_node(n, depth, mut out)
+    }
+}
+
+priv fn format_handler(h: EventHandler, mut out: str) {
+    out.push(" @")
+    out.push(h.event)
+    out.push(": ")
+    out.push(h.handler)
+    if !h.args.is_empty() {
+        out.push("(")
+        format_list(h.args, mut out)
+        out.push(")")
+    }
+}
+
+/// Formats a loop whose header, up to `in`, is already written.
+priv fn format_loop_body(body: Vec<Node>, notes: Trivia, depth: u64, mut out: str) {
+    out.push(" {")
+    end_line(notes.after, mut out)
+    format_nodes(body, notes.slot, depth + 1, mut out)
+    close_braces(notes, depth, mut out)
+}
+
+priv fn format_node(node: Node, depth: u64, mut out: str) {
+    match node {
+        .Element { tag, text_arg, attrs, handlers, state_blocks, children, args, classes, span: _, class_spans: _, notes } => {
+            format_comments(notes.before, depth, mut out)
+            push_indent(mut out, depth)
+            out.push(tag)
+            if !args.is_empty() {
+                out.push("(")
+                format_list(args, mut out)
+                out.push(")")
+            }
+            for c in classes {
+                out.push(" #")
+                out.push(c)
+            }
+            if text_arg is .Some(ta) {
+                out.push(" ")
+                format_expr(ta, mut out)
+            }
+            for a in attrs {
+                out.push(" ")
+                out.push(a.name)
+                out.push(": ")
+                format_expr(a.value, mut out)
+            }
+            for h in handlers { format_handler(h, mut out) }
+            let has_body = !state_blocks.is_empty()
+                || !children.is_empty()
+                || !notes.end.is_empty()
+                || (notes.after is .Some(_) && notes.close is .Some(_))
+            if has_body {
+                out.push(" {")
+                end_line(notes.after, mut out)
+                format_state_blocks(state_blocks, depth + 1, mut out)
+                format_nodes(children, notes.slot, depth + 1, mut out)
+                close_braces(notes, depth, mut out)
+            } else if notes.after is .Some(_) {
+                end_line(notes.after, mut out)
+            } else {
+                end_line(notes.close, mut out)
+            }
+        }
+        .If { cond, then_nodes, else_nodes, span: _, notes, else_notes } => {
+            format_comments(notes.before, depth, mut out)
+            push_indent(mut out, depth)
+            out.push("if ")
+            format_expr(cond, mut out)
+            out.push(" {")
+            end_line(notes.after, mut out)
+            format_nodes(then_nodes, notes.slot, depth + 1, mut out)
+            let has_else = !else_nodes.is_empty()
+                || else_notes.after is .Some(_)
+                || else_notes.close is .Some(_)
+                || !else_notes.end.is_empty()
+            if !has_else {
+                close_braces(notes, depth, mut out)
+                return
+            }
+            format_comments(notes.end, depth + 1, mut out)
+            push_indent(mut out, depth)
+            out.push("} else {")
+            end_line(else_notes.after, mut out)
+            format_comments(else_notes.before, depth + 1, mut out)
+            format_nodes(else_nodes, else_notes.slot, depth + 1, mut out)
+            close_braces(else_notes, depth, mut out)
+        }
+        .ForRange { var_name, start, end, body, span: _, notes } => {
+            format_comments(notes.before, depth, mut out)
+            push_indent(mut out, depth)
+            out.push("for ")
+            out.push(var_name)
+            out.push(" in ")
+            format_expr(start, mut out)
+            out.push("..")
+            format_expr(end, mut out)
+            format_loop_body(body, notes, depth, mut out)
+        }
+        .ForEach { index_name, var_name, collection, body, span: _, notes } => {
+            format_comments(notes.before, depth, mut out)
+            push_indent(mut out, depth)
+            out.push("for ")
+            if index_name is .Some(ix) {
+                out.push("($ix, $var_name)")
+            } else {
+                out.push(var_name)
+            }
+            out.push(" in ")
+            format_expr(collection, mut out)
+            format_loop_body(body, notes, depth, mut out)
+        }
+        .ChildrenSlot => {
+            push_indent(mut out, depth)
+            out.push("<children />\n")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------
+
+priv fn format_binding(keyword: str, name: str, value: Expr, notes: Trivia, mut out: str) {
+    format_comments(notes.before, 0, mut out)
+    out.push("$$")
+    out.push(keyword)
+    out.push(" ")
+    out.push(name)
+    out.push(" = ")
+    format_expr(value, mut out)
+    end_line(notes.after, mut out)
+}
+
+/// Formats a parsed `.mosaic` `Document` into canonical, idempotent source text.
+pub fn format_document(doc: Document) -> str {
+    let out = ""
+    if !doc.notes.before.is_empty() {
+        format_comments(doc.notes.before, 0, mut out)
+        out.push("\n")
+    }
+    for st in doc.states { format_binding("state", st.name, st.initial, st.notes, mut out) }
+    for dv in doc.derived { format_binding("derived", dv.name, dv.expr, dv.notes, mut out) }
+    if !doc.states.is_empty() || !doc.derived.is_empty() { out.push("\n") }
+    for sc in doc.schemes {
+        format_comments(sc.notes.before, 0, mut out)
+        out.push("@scheme ")
+        out.push(sc.name)
+        out.push(" {")
+        end_line(sc.notes.after, mut out)
+        format_attr_lines(sc.entries, 1, mut out)
+        close_braces(sc.notes, 0, mut out)
+        out.push("\n")
+    }
+    for st in doc.styles {
+        format_comments(st.notes.before, 0, mut out)
+        out.push("style ")
+        out.push(st.name)
+        out.push(" {")
+        end_line(st.notes.after, mut out)
+        format_attr_lines(st.attrs, 1, mut out)
+        format_state_blocks(st.state_blocks, 1, mut out)
+        close_braces(st.notes, 0, mut out)
+        out.push("\n")
+    }
+    for comp in doc.components {
+        format_comments(comp.notes.before, 0, mut out)
+        out.push("@component ")
+        out.push(comp.name)
+        if !comp.params.is_empty() {
+            out.push("(")
+            out.push(std.text.join(comp.params, ", "))
+            out.push(")")
+        }
+        out.push(" {")
+        end_line(comp.notes.after, mut out)
+        format_nodes(comp.body, comp.notes.slot, 1, mut out)
+        close_braces(comp.notes, 0, mut out)
+        out.push("\n")
+    }
+    format_nodes(doc.roots, doc.notes.slot, 0, mut out)
+    if !doc.notes.end.is_empty() {
+        if !out.is_empty() { out.push("\n") }
+        format_comments(doc.notes.end, 0, mut out)
+    }
+    out
+}

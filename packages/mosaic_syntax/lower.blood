@@ -133,17 +133,17 @@ priv fn node_names(nodes: Vec<Node>, known: Vec<str>, mut out: Vec<str>) {
                 }
                 node_names(children, known, mut out)
             }
-            .If { cond, then_nodes, else_nodes } => {
+            .If { cond, then_nodes, else_nodes, .. } => {
                 expr_names(cond, known, mut out)
                 node_names(then_nodes, known, mut out)
                 node_names(else_nodes, known, mut out)
             }
-            .ForRange { var_name: _, start, end, body } => {
+            .ForRange { start, end, body, .. } => {
                 expr_names(start, known, mut out)
                 expr_names(end, known, mut out)
                 node_names(body, known, mut out)
             }
-            .ForEach { index_name: _, var_name: _, collection, body } => {
+            .ForEach { collection, body, .. } => {
                 expr_names(collection, known, mut out)
                 node_names(body, known, mut out)
             }
@@ -164,9 +164,9 @@ priv fn has_children_slot(nodes: Vec<Node>) -> bool {
         let found = match n {
             .ChildrenSlot => true,
             .Element { children, .. } => has_children_slot(children),
-            .If { cond: _, then_nodes, else_nodes } => has_children_slot(then_nodes) || has_children_slot(else_nodes),
-            .ForRange { var_name: _, start: _, end: _, body } => has_children_slot(body),
-            .ForEach { index_name: _, var_name: _, collection: _, body } => has_children_slot(body),
+            .If { then_nodes, else_nodes, .. } => has_children_slot(then_nodes) || has_children_slot(else_nodes),
+            .ForRange { body, .. } => has_children_slot(body),
+            .ForEach { body, .. } => has_children_slot(body),
         }
         if found { return true }
     }
@@ -184,12 +184,12 @@ priv fn called_components(nodes: Vec<Node>, doc: Document, mut out: Vec<str>) {
                 }
                 called_components(children, doc, mut out)
             }
-            .If { cond: _, then_nodes, else_nodes } => {
+            .If { then_nodes, else_nodes, .. } => {
                 called_components(then_nodes, doc, mut out)
                 called_components(else_nodes, doc, mut out)
             }
-            .ForRange { var_name: _, start: _, end: _, body } => called_components(body, doc, mut out),
-            .ForEach { index_name: _, var_name: _, collection: _, body } => called_components(body, doc, mut out),
+            .ForRange { body, .. } => called_components(body, doc, mut out),
+            .ForEach { body, .. } => called_components(body, doc, mut out),
             .ChildrenSlot => {}
         }
     }
@@ -480,14 +480,14 @@ priv fn lower_node(node: Node, doc: Document, cx: LowerCx, mut out: Vec<Node>) {
         .ChildrenSlot => {
             for n in cx.slot { out.push(n.clone()) }
         }
-        .If { cond, then_nodes, else_nodes } => {
+        .If { cond, then_nodes, else_nodes, .. } => {
             let then_out: Vec<Node> = []
             let else_out: Vec<Node> = []
             lower_nodes(then_nodes, doc, cx, mut then_out)
             lower_nodes(else_nodes, doc, cx, mut else_out)
             out.push(.If { cond: subst_expr(cond, cx), then_nodes: move then_out, else_nodes: move else_out })
         }
-        .ForRange { var_name, start, end, body } => {
+        .ForRange { var_name, start, end, body, .. } => {
             let inner = cx.clone()
             let name = bind_loop_var(var_name, mut inner)
             let body_out: Vec<Node> = []
@@ -499,7 +499,7 @@ priv fn lower_node(node: Node, doc: Document, cx: LowerCx, mut out: Vec<Node>) {
                 body: move body_out,
             })
         }
-        .ForEach { index_name, var_name, collection, body } => {
+        .ForEach { index_name, var_name, collection, body, .. } => {
             let inner = cx.clone()
             let index: Option<str> = match index_name {
                 .Some(ix) => .Some(bind_loop_var(ix, mut inner)),
@@ -515,7 +515,7 @@ priv fn lower_node(node: Node, doc: Document, cx: LowerCx, mut out: Vec<Node>) {
                 body: move body_out,
             })
         }
-        .Element { tag, text_arg, attrs, handlers, state_blocks, children, args, classes } => {
+        .Element { tag, text_arg, attrs, handlers, state_blocks, children, args, classes, .. } => {
             let own_attrs = subst_attrs(attrs, cx)
             let own_text: Option<Expr> = match text_arg {
                 .Some(ta) => if is_missing(ta, cx) { .None } else { .Some(subst_expr(ta, cx)) },
