@@ -91,6 +91,36 @@ void mosaic_text_shape_ex(
     MosaicTextMetrics *out_metrics
 );
 
+/* Editing geometry indexed by transformed UTF-8 byte offset, including the
+ * terminal caret. Flags: 1 = cluster start, 2 = RTL, 4 = hard line break.
+ * Repeated bytes inside a cluster carry its trailing caret. */
+typedef struct MosaicTextCell {
+    float start_x;
+    float end_x;
+    uint32_t line;
+    uint32_t flags;
+} MosaicTextCell;
+
+/* Uses the same line breaking, HarfBuzz advances and alignment as shape_ex.
+ * Supply text_len + 1 cells. No bitmap rasterization is performed. */
+void mosaic_text_shape_cells(
+    uint64_t handle,
+    uint32_t font_id,
+    const char *text,
+    uint32_t text_len,
+    float font_size,
+    float line_height,
+    float letter_spacing,
+    uint32_t align,
+    uint32_t overflow,
+    uint32_t max_lines,
+    float scale,
+    float max_width,
+    MosaicTextCell *out_cells,
+    uint32_t out_cap,
+    MosaicTextMetrics *out_metrics
+);
+
 /* Rasterizes a glyph into 8-bit grayscale coverage pixels.
  * Pass buf=NULL / buf_cap=0 to query required byte_len first. */
 void mosaic_text_rasterize(

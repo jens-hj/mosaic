@@ -1,0 +1,105 @@
+/// Painting of the built-in find bar and of selection and match highlights.
+namespace mosaic_runtime
+
+const FIND_FONT_SIZE: f32 = 13.0
+const FIND_PADDING: f32 = 14.0
+
+priv fn highlight_range(
+    mut r: Runtime,
+    range: mosaic_widgets.TextRange,
+    color: mosaic_core.Color,
+) needs { mosaic_text.TextSys } {
+    for rect in text_range_rects(mut r, range) {
+        r.ui.push_text_highlight(range.element, mosaic_widgets.TextHighlight { rect, color })
+    }
+}
+
+/// Rebuilds the highlights behind static text for the selection and the visible find matches,
+/// and scrolls to the exact position of a newly active match. Runs after layout.
+priv fn sync_text_highlights(
+    mut r: Runtime,
+    root: mosaic_widgets.ElementId,
+) needs { mosaic_text.TextSys } {
+    r.ui.clear_text_highlights()
+    let palette = r.theme().palette
+    if r.ui.find.open {
+        r.ui.refresh_find(root)
+        let vp = r.viewport_size()
+        let screen = mosaic_core.Rect.new(0.0, 0.0, vp.width, vp.height)
+        let active = r.ui.find.active_match()
+        for found in r.ui.find.matches.clone() {
+            if r.ui.layout_rect(found.element).intersect(screen) is .None { continue }
+            let alpha = if active == .Some(found) { 0.70 } else { 0.28 }
+            let range = mosaic_widgets.TextRange { element: found.element, start: found.start_char, end: found.end_char }
+            highlight_range(mut r, range, palette.warning.with_alpha(alpha))
+        }
+        if r.ui.take_find_reveal() is .Some(found) {
+            let range = mosaic_widgets.TextRange { element: found.element, start: found.start_char, end: found.end_char }
+            let rects = text_range_rects(mut r, range)
+            if !rects.is_empty() {
+                let origin = r.ui.text_origin(found.element)
+                let corner = r.ui.layout_rect(found.element)
+                let local = rects[0]
+                local.x += origin.x - corner.x
+                local.y += origin.y - corner.y
+                r.ui.reveal_rect(found.element, local)
+            }
+        }
+    }
+    for range in r.ui.selected_text_ranges() {
+        highlight_range(mut r, range, palette.accent.with_alpha(0.32))
+    }
+}
+
+/// Paints the open find bar: the query with its caret on the left, `N / M` on the right.
+priv fn paint_find_bar(mut r: Runtime, mut scene: mosaic_render.Scene) needs { mosaic_text.TextSys } {
+    if !r.ui.find.open { return }
+    let palette = r.theme().palette
+    let scale = r.effective_scale()
+    let bar = r.ui.find.bar_rect(r.viewport_size())
+    scene.push_shape(mosaic_render.Shape {
+        rect: bar,
+        radii: mosaic_render.CornerRadii.all(10.0),
+        exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+        fill: .Some(.Solid(palette.surface0)),
+        strokes: [mosaic_render.Stroke.inset(palette.border, 1.0)],
+        shadows: [mosaic_render.Shadow {
+            color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.35),
+            offset: mosaic_core.Vec2.new(0.0, 6.0),
+            blur: 18.0,
+        }],
+    })
+
+    let spec = mosaic_text.FontSpec.sans(FIND_FONT_SIZE, 500)
+    let counter = r.ui.find.counter()
+    let counter_size = r.text.measure(counter, spec, scale, 0.0)
+    let top = bar.y + (bar.height - counter_size.height) * 0.5
+    let counter_x = bar.max_x() - FIND_PADDING - counter_size.width
+    let missing = r.ui.find.matches.is_empty() && !r.ui.find.query.is_empty()
+    let counter_ink = if missing { palette.danger } else { palette.subtext0 }
+    let _ = r.text.draw_text(mut scene, counter, mosaic_core.Point.new(counter_x, top), spec, .Solid(counter_ink), scale, 0.0)
+
+    let query = r.ui.find.query.clone()
+    let field = mosaic_core.Rect.new(
+        bar.x + FIND_PADDING,
+        bar.y + 1.0,
+        std.f32.max(counter_x - bar.x - FIND_PADDING * 2.0, 1.0),
+        bar.height - 2.0,
+    )
+    scene.push_clip(mosaic_render.ClipShape { rect: field })
+    let caret_x = field.x
+    if query.is_empty() {
+        let _ = r.text.draw_text(mut scene, "Find", mosaic_core.Point.new(field.x + 3.0, top), spec, .Solid(palette.overlay1), scale, 0.0)
+    } else {
+        let width = r.text.measure(query, spec, scale, 0.0).width
+        // Keep the end of a long query, where typing happens, in view.
+        let x = field.x - std.f32.max(width + 2.0 - field.width, 0.0)
+        let _ = r.text.draw_text(mut scene, query, mosaic_core.Point.new(x, top), spec, .Solid(palette.text), scale, 0.0)
+        caret_x = x + width
+    }
+    scene.push_shape(mosaic_render.Shape.rect_solid(
+        mosaic_core.Rect.new(caret_x, top, 1.5, counter_size.height),
+        palette.accent,
+    ))
+    scene.pop_clip()
+}

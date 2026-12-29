@@ -1,0 +1,187 @@
+/// Named periodic and animation drivers (`TickScheduler`) plus a queued update channel
+/// (`StateChannel`) that feeds asynchronous results into a `ReactiveGraph`.
+///
+/// The scheduler holds deadlines rather than callbacks: the host calls `step(now)` once per
+/// frame, handles the returned driver ids, and parks for `next_wake_ms(now)` when idle.
+namespace mosaic_core
+
+/// When a driver should run next.
+@derive(Copy, Eq)
+pub enum TickOutcome {
+    /// Run again on the next frame.
+    Continue
+    /// Idle for this many seconds, then run. Repeats at the same period until rescheduled.
+    Sleep(f64)
+    /// Finished: drop the driver.
+    Done
+}
+
+/// Slack that absorbs rounding when a deadline is compared with the frame clock.
+const TICK_EPSILON_S: f64 = 1e-9
+
+/// `next_wake_ms` result when no driver is registered.
+pub const TICK_WAIT_FOREVER: i32 = -1
+
+/// Longest wait `next_wake_ms` reports, so hosts re-check at least once a day.
+const TICK_MAX_WAIT_MS: i32 = 86400000
+
+priv struct TickDriver {
+    id: u64
+    name: str
+    outcome: TickOutcome
+    due_s: f64
+}
+
+/// Deadline table for named or id-keyed drivers.
+pub struct TickScheduler {
+    priv drivers: Vec<TickDriver>
+    priv next_id: u64
+}
+
+priv fn tick_delay_s(outcome: TickOutcome) -> f64 {
+    match outcome {
+        .Sleep(secs) => if secs > 0.0 { secs } else { 0.0 },
+        _ => 0.0,
+    }
+}
+
+pub fn TickScheduler.new() -> TickScheduler {
+    TickScheduler { drivers: [], next_id: 1 }
+}
+
+/// Registers a driver and returns its id. `.Continue` is due on the next `step`; `.Sleep(d)` is
+/// first due `d` seconds after `now_s`. Reusing a live name reschedules that driver and keeps its
+/// id. `.Done` cancels a live driver of that name and returns `0`, which is never a valid id.
+pub fn TickScheduler.register(mut t: TickScheduler, name: str, now_s: f64, outcome: TickOutcome) -> u64 {
+    if t.id_of(name) is .Some(id) {
+        let live = t.reschedule(id, now_s, outcome) && !(outcome is .Done)
+        if live { return id }
+        return 0
+    }
+    if outcome is .Done { return 0 }
+    let id = t.next_id
+    t.next_id = t.next_id + 1
+    t.drivers.push(TickDriver {
+        id,
+        name: name.clone(),
+        outcome,
+        due_s: now_s + tick_delay_s(outcome),
+    })
+    id
+}
+
+/// Id of the live driver called `name`.
+pub fn TickScheduler.id_of(t: TickScheduler, name: str) -> Option<u64> {
+    for d in t.drivers {
+        if d.name == name { return .Some(d.id) }
+    }
+    .None
+}
+
+/// Applies the outcome a driver returned after it ran. `.Done` drops it. Returns whether `id` was live.
+pub fn TickScheduler.reschedule(mut t: TickScheduler, id: u64, now_s: f64, outcome: TickOutcome) -> bool {
+    if outcome is .Done { return t.cancel(id) }
+    for i in 0..t.drivers.len() {
+        if t.drivers[i].id == id {
+            t.drivers[i].outcome = outcome
+            t.drivers[i].due_s = now_s + tick_delay_s(outcome)
+            return true
+        }
+    }
+    false
+}
+
+/// Drops a driver. Returns whether it was live.
+pub fn TickScheduler.cancel(mut t: TickScheduler, id: u64) -> bool {
+    let before = t.drivers.len()
+    t.drivers.retain { d => d.id != id }
+    t.drivers.len() < before
+}
+
+/// Returns the ids due at `now_s` in registration order and re-arms each one: `.Continue` for the
+/// next frame, `.Sleep(d)` one period later. A driver that fell several periods behind runs once.
+pub fn TickScheduler.step(mut t: TickScheduler, now_s: f64) -> Vec<u64> {
+    let due: Vec<u64> = []
+    for i in 0..t.drivers.len() {
+        let at = t.drivers[i].due_s
+        if at <= now_s + TICK_EPSILON_S {
+            due.push(t.drivers[i].id)
+            let period = tick_delay_s(t.drivers[i].outcome)
+            let next = at + period
+            t.drivers[i].due_s = if next > now_s { next } else { now_s + period }
+        }
+    }
+    due
+}
+
+/// Milliseconds the host may park before a driver is due: `0` to render immediately,
+/// `TICK_WAIT_FOREVER` when no driver is registered. Rounded up so the host never wakes early.
+pub fn TickScheduler.next_wake_ms(t: TickScheduler, now_s: f64) -> i32 {
+    if t.drivers.is_empty() { return TICK_WAIT_FOREVER }
+    let earliest = t.drivers[0].due_s
+    for d in t.drivers {
+        if d.due_s < earliest { earliest = d.due_s }
+    }
+    let wait_ms = (earliest - now_s - TICK_EPSILON_S) * 1000.0
+    if wait_ms <= 0.0 { return 0 }
+    if wait_ms >= TICK_MAX_WAIT_MS.to_f64() { return TICK_MAX_WAIT_MS }
+    let whole = wait_ms.to_i32()
+    if whole.to_f64() < wait_ms { whole + 1 } else { whole }
+}
+
+/// Whether any driver is registered, including sleeping ones.
+pub fn TickScheduler.has_active(t: TickScheduler) -> bool {
+    !t.drivers.is_empty()
+}
+
+priv struct StateUpdate {
+    target: StateId
+    value: ReactiveValue
+}
+
+/// Queue of `State` writes produced outside the reactive graph (timers, IO, worker results).
+///
+/// The queue owns plain values and holds no graph reference. It does not synchronize by itself:
+/// give each worker its own channel, or guard one with a mutex, then drain it on the UI thread.
+pub struct StateChannel {
+    priv pending: Vec<StateUpdate>
+    priv wake: bool
+}
+
+pub fn StateChannel.new() -> StateChannel {
+    StateChannel { pending: [], wake: false }
+}
+
+/// Queues `value` for `target` and raises the wake signal.
+pub fn StateChannel.send(mut ch: StateChannel, target: StateId, move value: ReactiveValue) {
+    ch.pending.push(StateUpdate { target, value: move value })
+    ch.wake = true
+}
+
+/// Number of queued updates.
+pub fn StateChannel.len(ch: StateChannel) -> u64 {
+    ch.pending.len()
+}
+
+/// Consumes the wake signal: true once after one or more sends, so a host posts a single wake event.
+pub fn StateChannel.take_wake(mut ch: StateChannel) -> bool {
+    let was = ch.wake
+    ch.wake = false
+    was
+}
+
+/// Applies every queued update in order inside one graph batch, so effects run once with the
+/// newest values. Updates for disposed states are dropped. Returns how many writes changed a state.
+pub fn StateChannel.drain_into(mut ch: StateChannel, mut g: ReactiveGraph) -> u64 {
+    let batch = std.mem.take(mut ch.pending)
+    ch.wake = false
+    let changed: u64 = 0
+    g.begin_batch()
+    for up in batch {
+        if g.set(up.target, up.value.clone()) {
+            changed = changed + 1
+        }
+    }
+    g.end_batch()
+    changed
+}

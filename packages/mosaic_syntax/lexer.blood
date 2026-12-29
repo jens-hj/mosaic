@@ -17,6 +17,8 @@ pub enum TokenKind {
     StrLit(str)
     NumLit(str)
     HexColor(str)
+    /// `#Name` style-class reference.
+    Hash(str)
     LBrace
     RBrace
     LParen
@@ -163,7 +165,7 @@ pub fn tokenize(src: str) -> Vec<Token> fails { LexError } {
             continue()
         }
 
-        // Hex color `#rrggbb` or `#rrggbbaa`
+        // Hex color `#rrggbb` / `#rrggbbaa`, or a `#Name` style-class reference.
         if b == 35 {
             i = i + 1
             col = col + 1
@@ -175,6 +177,21 @@ pub fn tokenize(src: str) -> Vec<Token> fails { LexError } {
                 continue()
             }
             let hlen = i - hstart
+            let named = hstart < n && is_alpha(src.byte(hstart))
+            let continues = i < n && is_ident_cont(src.byte(i))
+            if named && (continues || (hlen != 6 && hlen != 8)) {
+                loop () {
+                    if i >= n || !is_ident_cont(src.byte(i)) { break }
+                    i = i + 1
+                    col = col + 1
+                    continue()
+                }
+                tokens.push(Token {
+                    kind: .Hash(src[hstart..i].clone()),
+                    span: Span { start, end: i, line: sline, col: scol },
+                })
+                continue()
+            }
             if hlen != 6 && hlen != 8 {
                 fail LexError { message: "hex color must have 6 or 8 hex digits", line: sline, col: scol }
             }

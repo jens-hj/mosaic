@@ -40,6 +40,14 @@ pub enum TextDecoration {
     Both
 }
 
+@derive(Copy, Eq)
+pub enum TextTransform {
+    None
+    Uppercase
+    Lowercase
+    Capitalize
+}
+
 /// Typography styling for a shaped text run.
 @derive(Eq)
 pub struct FontSpec {
@@ -53,6 +61,12 @@ pub struct FontSpec {
     pub overflow: TextOverflow = .Clip
     pub decoration: TextDecoration = .None
     pub max_lines: u32 = 0
+    /// Positive absolute height takes precedence over scale, then legacy line_height.
+    pub line_height_scale: f32 = 0.0
+    pub line_height_px: f32 = 0.0
+    pub tab_size: u32 = 4
+    pub overline: bool = false
+    pub transform: TextTransform = .None
 }
 
 pub fn FontSpec.sans(size: f32, weight: u16) -> FontSpec {
@@ -61,6 +75,46 @@ pub fn FontSpec.sans(size: f32, weight: u16) -> FontSpec {
 
 pub fn FontSpec.mono(size: f32, weight: u16) -> FontSpec {
     FontSpec { family: "monospace", size, weight, line_height: 1.4 }
+}
+
+priv fn FontSpec.height_factor(spec: FontSpec) -> f32 {
+    if spec.line_height_px > 0.0 && spec.size > 0.0 {
+        return spec.line_height_px / spec.size
+    }
+    if spec.line_height_scale > 0.0 { return spec.line_height_scale }
+    spec.line_height
+}
+
+/// A boundary table is needed only for editing. Each index still addresses a
+/// scalar of the original text even if its display bytes change or it is a tab.
+priv fn display_text(text: str, spec: FontSpec, record: bool, mut offsets: Vec<u64>) -> str {
+    let out = ""
+    let word_start = true
+    for ch in text.chars() {
+        if record { offsets.push(out.len()) }
+        if ch == '\t' {
+            for _ in 0..spec.tab_size.to_u64() { out.push(" ") }
+        } else {
+            let mapped = match spec.transform {
+                .None => ch,
+                .Uppercase => std.text.upper_char(ch),
+                .Lowercase => std.text.lower_char(ch),
+                .Capitalize => if word_start { std.text.upper_char(ch) } else { ch },
+            }
+            std.text.push_char(mut out, mapped)
+        }
+        word_start = std.text.is_whitespace(ch)
+    }
+    if record { offsets.push(out.len()) }
+    out
+}
+
+priv fn display_bytes(text: str, spec: FontSpec) -> Vec<u8> {
+    if spec.transform is .None && !text.contains("\t") {
+        return std.bytes.of_str(text)
+    }
+    let offsets: Vec<u64> = []
+    std.bytes.of_str(display_text(text, spec, false, mut offsets))
 }
 
 /// Shaped run ready for layout measurement and painting into `mosaic_render.Scene`.
@@ -99,6 +153,15 @@ priv struct RawTextMetrics {
     glyph_count: u32 = 0
     line_count: u32 = 0
     pad: u32 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+priv struct RawTextCell {
+    start_x: f32 = 0.0
+    end_x: f32 = 0.0
+    line: u32 = 0
+    flags: u32 = 0
 }
 
 @repr(C)
@@ -144,6 +207,23 @@ pub extern service TextSys {
         out_cap: u32,
         mut out_metrics: RawTextMetrics,
     ) = "mosaic_text_shape_ex"
+    fn shape_cells(
+        handle: u64,
+        font_id: u32,
+        @ptr text: Option<[u8]>,
+        text_len: u32,
+        font_size: f32,
+        line_height: f32,
+        letter_spacing: f32,
+        align: u32,
+        overflow: u32,
+        max_lines: u32,
+        scale: f32,
+        max_width: f32,
+        @ptr mut out_cells: [RawTextCell],
+        out_cap: u32,
+        mut out_metrics: RawTextMetrics,
+    ) = "mosaic_text_shape_cells"
     fn rasterize(
         handle: u64,
         font_id: u32,
@@ -162,6 +242,7 @@ pub linear struct TextEngine {
     priv uploaded_keys: Set<u64>
     priv pending_uploads: Vec<mosaic_render.GlyphUpload>
     priv scratch: Vec<RawShapedGlyph>
+    priv cell_scratch: Vec<RawTextCell>
 }
 
 pub fn TextEngine.new() -> TextEngine needs { TextSys } fails { TextError } {
@@ -174,11 +255,12 @@ pub fn TextEngine.new() -> TextEngine needs { TextSys } fails { TextError } {
         uploaded_keys: Set.new(),
         pending_uploads: [],
         scratch: Vec.filled(256, RawShapedGlyph {}),
+        cell_scratch: [],
     }
 }
 
 pub fn TextEngine.close(move t: TextEngine) needs { TextSys } {
-    let TextEngine { raw, uploaded_keys: _, pending_uploads: _, scratch: _ } = t
+    let TextEngine { raw, uploaded_keys: _, pending_uploads: _, scratch: _, cell_scratch: _ } = t
     TextSys.destroy(raw)
 }
 
@@ -260,15 +342,15 @@ pub fn TextEngine.shape(
     max_width: f32,
 ) -> ShapedText needs { TextSys } {
     let font_id = t.resolve_font(spec)
-    if font_id == 0 || text.is_empty() {
+    let bytes = display_bytes(text, spec)
+    if font_id == 0 || bytes.is_empty() {
         return ShapedText {
-            size: mosaic_core.Size.new(0.0, spec.size * spec.line_height),
+            size: mosaic_core.Size.new(0.0, spec.size * spec.height_factor()),
             line_count: 1,
             glyphs: [],
         }
     }
 
-    let bytes = std.bytes.of_str(text)
     let text_len = bytes.len().to_u32()
     let metrics = RawTextMetrics {}
 
@@ -279,7 +361,7 @@ pub fn TextEngine.shape(
         .Some(bytes.view_of()),
         text_len,
         spec.size,
-        spec.line_height,
+        spec.height_factor(),
         spec.letter_spacing,
         spec.align.code(),
         spec.overflow.code(),
@@ -302,7 +384,7 @@ pub fn TextEngine.shape(
             .Some(bytes.view_of()),
             text_len,
             spec.size,
-            spec.line_height,
+            spec.height_factor(),
             spec.letter_spacing,
             spec.align.code(),
             spec.overflow.code(),
@@ -328,10 +410,10 @@ pub fn TextEngine.shape(
     }
 
     let decs: Vec<mosaic_core.Rect> = []
-    if !(spec.decoration is .None) && !glyphs.is_empty() {
+    if (spec.overline || !(spec.decoration is .None)) && !glyphs.is_empty() {
         let thickness = std.f32.max(spec.size * 0.075, 1.0)
         let lines = std.num.max(metrics.line_count, 1)
-        let step = if metrics.line_step > 0.0 { metrics.line_step } else { spec.size * spec.line_height }
+        let step = if metrics.line_step > 0.0 { metrics.line_step } else { spec.size * spec.height_factor() }
         let asc = if metrics.ascent > 0.0 { metrics.ascent } else { spec.size * 0.8 }
         let min_x: Vec<f32> = Vec.filled(lines.to_u64(), 1e9)
         let max_x: Vec<f32> = Vec.filled(lines.to_u64(), -1e9)
@@ -345,6 +427,9 @@ pub fn TextEngine.shape(
             if max_x[li] <= min_x[li] { continue }
             let lw = max_x[li] - min_x[li]
             let base_y = li.to_f32() * step + asc
+            if spec.overline {
+                decs.push(mosaic_core.Rect.new(min_x[li], base_y - asc, lw, thickness))
+            }
             if spec.decoration is .Underline || spec.decoration is .Both {
                 decs.push(mosaic_core.Rect.new(min_x[li], base_y + thickness * 1.4, lw, thickness))
             }
@@ -374,10 +459,10 @@ pub fn TextEngine.measure(
     max_width: f32,
 ) -> mosaic_core.Size needs { TextSys } {
     let font_id = t.resolve_font(spec)
-    if font_id == 0 || text.is_empty() {
-        return mosaic_core.Size.new(0.0, spec.size * spec.line_height)
+    let bytes = display_bytes(text, spec)
+    if font_id == 0 || bytes.is_empty() {
+        return mosaic_core.Size.new(0.0, spec.size * spec.height_factor())
     }
-    let bytes = std.bytes.of_str(text)
     let metrics = RawTextMetrics {}
     TextSys.shape_ex(
         t.raw,
@@ -385,7 +470,7 @@ pub fn TextEngine.measure(
         .Some(bytes.view_of()),
         bytes.len().to_u32(),
         spec.size,
-        spec.line_height,
+        spec.height_factor(),
         spec.letter_spacing,
         spec.align.code(),
         spec.overflow.code(),
@@ -492,7 +577,7 @@ pub fn TextEngine.draw_rich_text_wrapped(
         for hi in 0..nh {
             if hi > 0 {
                 line_widths[cur_line] = cursor_x
-                let adv = std.f32.max(line_h, sp.spec.size * sp.spec.line_height)
+                let adv = std.f32.max(line_h, sp.spec.size * sp.spec.height_factor())
                 line_heights[cur_line] = adv
                 cursor_x = 0.0
                 cursor_y = cursor_y + adv
@@ -513,7 +598,7 @@ pub fn TextEngine.draw_rich_text_wrapped(
                 t.flush_uploads(mut scene)
                 if max_width > 0.0 && cursor_x > 0.0 && cursor_x + shaped.size.width > max_width {
                     line_widths[cur_line] = cursor_x
-                    let adv = std.f32.max(line_h, sp.spec.size * sp.spec.line_height)
+                    let adv = std.f32.max(line_h, sp.spec.size * sp.spec.height_factor())
                     line_heights[cur_line] = adv
                     cursor_x = 0.0
                     cursor_y = cursor_y + adv
@@ -634,4 +719,381 @@ pub fn TextEngine.hit_test_x(
         continue(next_at)
     }
     idx
+}
+
+priv struct EditingLayout {
+    cells: Vec<RawTextCell>
+    step: f32
+}
+
+priv fn TextEngine.editing_layout(
+    mut t: TextEngine,
+    text: str,
+    spec: FontSpec,
+    scale: f32,
+    max_width: f32,
+) -> EditingLayout needs { TextSys } {
+    let offsets: Vec<u64> = []
+    let display = display_text(text, spec, true, mut offsets)
+    let font_id = t.resolve_font(spec)
+    if display.is_empty() || font_id == 0 {
+        let w = std.f32.max(max_width, 0.0)
+        let x = match spec.align {
+            .Left => 0.0,
+            .Center => w * 0.5,
+            .Right => w,
+        }
+        return EditingLayout {
+            cells: [RawTextCell { start_x: x, end_x: x }],
+            step: spec.size * spec.height_factor(),
+        }
+    }
+
+    let bytes = std.bytes.of_str(display)
+    let cap = bytes.len() + 1
+    if t.cell_scratch.len() < cap {
+        t.cell_scratch = Vec.filled(cap, RawTextCell {})
+    }
+    let metrics = RawTextMetrics {}
+    TextSys.shape_cells(
+        t.raw,
+        font_id,
+        .Some(bytes.view_of()),
+        bytes.len().to_u32(),
+        spec.size,
+        spec.height_factor(),
+        spec.letter_spacing,
+        spec.align.code(),
+        spec.overflow.code(),
+        spec.max_lines,
+        scale,
+        max_width,
+        mut t.cell_scratch.items.slice_mut(0, cap),
+        cap.to_u32(),
+        mut metrics,
+    )
+    let cells: Vec<RawTextCell> = Vec.with_capacity(offsets.len())
+    for i in 0..offsets.len() {
+        let at = offsets[i]
+        let cell = t.cell_scratch[at]
+        if i + 1 < offsets.len() {
+            let after = offsets[i + 1]
+            if after > at {
+                // A tab can span multiple displayed cells but has only two caret stops.
+                cell.end_x = t.cell_scratch[after - 1].end_x
+            } else {
+                cell.end_x = cell.start_x
+                cell.flags = 0
+            }
+        }
+        cells.push(cell)
+    }
+    EditingLayout { cells: move cells, step: metrics.line_step }
+}
+
+/// Nearest source scalar boundary, in paragraph-local logical pixels.
+pub fn TextEngine.hit_test_xy(
+    mut t: TextEngine,
+    text: str,
+    spec: FontSpec,
+    scale: f32,
+    max_width: f32,
+    local_pos: mosaic_core.Point,
+) -> u64 needs { TextSys } {
+    let layout = t.editing_layout(text, spec, scale, max_width)
+    let last = layout.cells.len() - 1
+    let row = std.f32.floor(local_pos.y / std.f32.max(layout.step, 0.001))
+    let line = std.f32.clamp(row, 0.0, layout.cells[last].line.to_f32()).to_u32()
+    let best: u64 = 0
+    let distance: f32 = 1e30
+    for i in 0..layout.cells.len() {
+        let cell = layout.cells[i]
+        if cell.line != line { continue }
+        // Continuation scalars inside one HarfBuzz cluster are not caret stops.
+        if (cell.flags & 5) != 0 || i == last || i == 0 || layout.cells[i - 1].line != line {
+            let d = std.f32.abs(local_pos.x - cell.start_x)
+            if d < distance {
+                distance = d
+                best = i
+            }
+        }
+        if (cell.flags & 1) != 0 {
+            let d = std.f32.abs(local_pos.x - cell.end_x)
+            if d <= distance {
+                distance = d
+                best = i + 1
+                while best < last && layout.cells[best].line == line && (layout.cells[best].flags & 5) == 0
+                    && layout.cells[best].start_x == cell.end_x && layout.cells[best + 1].line == line {
+                    best += 1
+                }
+            }
+        }
+    }
+    best
+}
+
+/// A forward or reversed half-open scalar range. An explicit newline has a
+/// half-em highlight so empty selected lines remain visible.
+pub fn TextEngine.selection_rects(
+    mut t: TextEngine,
+    text: str,
+    spec: FontSpec,
+    scale: f32,
+    max_width: f32,
+    start_char: u64,
+    end_char: u64,
+) -> Vec<mosaic_core.Rect> needs { TextSys } {
+    let rects: Vec<mosaic_core.Rect> = []
+    if start_char == end_char { return rects }
+    let layout = t.editing_layout(text, spec, scale, max_width)
+    let last = layout.cells.len() - 1
+    let start = std.num.min(start_char, end_char)
+    let end = std.num.min(std.num.max(start_char, end_char), last)
+    if start >= end { return rects }
+    let line = layout.cells[start].line
+    let left = layout.cells[start].start_x
+    let right = left
+    for i in start..end {
+        let cell = layout.cells[i]
+        if cell.line != line {
+            if right > left {
+                rects.push(mosaic_core.Rect.new(left, line.to_f32() * layout.step, right - left, layout.step))
+            }
+            line = cell.line
+            left = cell.start_x
+            right = left
+        }
+        let edge = if (cell.flags & 4) != 0 {
+            if (cell.flags & 2) != 0 { cell.end_x - spec.size * 0.5 } else { cell.end_x + spec.size * 0.5 }
+        } else {
+            cell.end_x
+        }
+        left = std.f32.min(left, std.f32.min(cell.start_x, edge))
+        right = std.f32.max(right, std.f32.max(cell.start_x, edge))
+    }
+    if right > left {
+        rects.push(mosaic_core.Rect.new(left, line.to_f32() * layout.step, right - left, layout.step))
+    }
+    rects
+}
+
+/// Caret and IME anchor in paragraph-local logical pixels, clamped to the text end.
+pub fn TextEngine.caret_rect_multiline(
+    mut t: TextEngine,
+    text: str,
+    spec: FontSpec,
+    scale: f32,
+    max_width: f32,
+    char_idx: u64,
+) -> mosaic_core.Rect needs { TextSys } {
+    let layout = t.editing_layout(text, spec, scale, max_width)
+    let cell = layout.cells[std.num.min(char_idx, layout.cells.len() - 1)]
+    mosaic_core.Rect.new(cell.start_x, cell.line.to_f32() * layout.step, 1.5, layout.step)
+}
+
+@derive(Copy, Eq)
+pub struct SpanBackground {
+    pub color: mosaic_core.Color
+    pub pad_x: f32 = 4.0
+    pub pad_y: f32 = 1.5
+    pub radius: f32 = 4.0
+}
+
+@derive(Eq)
+pub struct InlineSpan {
+    pub text: str
+    pub spec: FontSpec
+    pub color: mosaic_core.Color
+    pub underline: bool = false
+    pub strikethrough: bool = false
+    pub overline: bool = false
+    pub background: Option<SpanBackground> = .None
+}
+
+pub struct ShapedRichParagraph {
+    pub size: mosaic_core.Size
+    pub runs: Vec<mosaic_render.TextRun>
+    pub bg_shapes: Vec<mosaic_render.Shape>
+    pub line_count: u64
+}
+
+@derive(Copy)
+priv struct InlineLine {
+    width: f32 = 0.0
+    above: f32 = 0.0
+    below: f32 = 0.0
+    top: f32 = 0.0
+}
+
+priv struct InlineFragment {
+    span_idx: u64
+    row: u64
+    x: f32
+    baseline: f32
+    size: mosaic_core.Size
+    glyphs: Vec<mosaic_render.PositionedGlyph>
+}
+
+priv fn InlineLine.include_metrics(mut line: InlineLine, above: f32, below: f32) {
+    line.above = std.f32.max(line.above, above)
+    line.below = std.f32.max(line.below, below)
+}
+
+priv fn inline_decorations(
+    mut shapes: Vec<mosaic_render.Shape>,
+    span: InlineSpan,
+    x: f32,
+    y: f32,
+    size: mosaic_core.Size,
+    ascent: f32,
+) {
+    if span.background is .Some(bg) {
+        shapes.push(mosaic_render.Shape {
+            rect: mosaic_core.Rect.new(x - bg.pad_x, y - bg.pad_y, size.width + 2.0 * bg.pad_x, size.height + 2.0 * bg.pad_y),
+            radii: mosaic_render.CornerRadii.all(bg.radius),
+            fill: .Some(.Solid(bg.color)),
+        })
+    }
+    let thickness = std.f32.max(span.spec.size * 0.075, 1.0)
+    let dec = span.spec.decoration
+    if span.underline || dec is .Underline || dec is .Both {
+        let rect = mosaic_core.Rect.new(x, y + ascent + thickness * 1.4, size.width, thickness)
+        shapes.push(mosaic_render.Shape.rect_solid(rect, span.color))
+    }
+    if span.strikethrough || dec is .Strikethrough || dec is .Both {
+        let rect = mosaic_core.Rect.new(x, y + ascent * 0.66, size.width, thickness)
+        shapes.push(mosaic_render.Shape.rect_solid(rect, span.color))
+    }
+    if span.overline || span.spec.overline {
+        shapes.push(mosaic_render.Shape.rect_solid(mosaic_core.Rect.new(x, y, size.width, thickness), span.color))
+    }
+}
+
+/// One run and optional chip per contiguous span fragment on each visual line.
+/// Origins are paragraph-local. Flush uploads before drawing the returned runs.
+pub fn TextEngine.shape_rich_paragraph(
+    mut t: TextEngine,
+    spans: Vec<InlineSpan>,
+    scale: f32,
+    max_width: f32,
+    align: TextAlign,
+) -> ShapedRichParagraph needs { TextSys } {
+    let lines: Vec<InlineLine> = [InlineLine {}]
+    let fragments: Vec<InlineFragment> = []
+    let row: u64 = 0
+    let density = if scale > 0.0 { scale } else { 1.0 }
+    for si in 0..spans.len() {
+        let sp = spans[si]
+        let offsets: Vec<u64> = []
+        let display = display_text(sp.text, sp.spec, false, mut offsets)
+        let spec = sp.spec.clone()
+        spec.transform = .None
+        spec.decoration = .None
+        spec.overline = false
+        spec.align = .Left
+        let pad_x = match sp.background { .Some(bg) => bg.pad_x, .None => 0.0 }
+        let pad_y = match sp.background { .Some(bg) => bg.pad_y, .None => 0.0 }
+        let segments = display.split("\n")
+        for hi in 0..segments.len() {
+            if hi > 0 {
+                let step = spec.size * spec.height_factor()
+                if lines[row].above + lines[row].below == 0.0 {
+                    lines[row].include_metrics(step * 0.8, step * 0.2)
+                }
+                lines.push(InlineLine {})
+                row += 1
+                if segments[hi].is_empty() {
+                    lines[row].include_metrics(step * 0.8, step * 0.2)
+                }
+            }
+            let seg = segments[hi]
+            // Keep a chip intact when it fits on a fresh line. Only split chips
+            // that are themselves wider than the paragraph.
+            if sp.background is .Some(_) && max_width > 0.0 && lines[row].width > 0.0 && !seg.is_empty() {
+                let chip_width = t.measure(seg, spec, scale, 0.0).width + 2.0 * pad_x
+                if chip_width <= max_width && lines[row].width + chip_width > max_width {
+                    lines.push(InlineLine {})
+                    row += 1
+                }
+            }
+            let start: u64 = 0
+            while start < seg.len() {
+                let end = seg.len()
+                let next_start = end
+                if max_width > 0.0 {
+                    let available = max_width - lines[row].width - pad_x * 2.0
+                    let fit = start
+                    while fit < seg.len() {
+                        let next_word = fit
+                        while next_word < seg.len() && seg.byte(next_word) == ' ' { next_word += 1 }
+                        while next_word < seg.len() && seg.byte(next_word) != ' ' { next_word += 1 }
+                        let w = t.measure(seg[start..next_word], spec, scale, 0.0).width
+                        if w > available {
+                            // Permit an unbreakable word to overflow an otherwise empty line.
+                            if fit == start && lines[row].width == 0.0 { fit = next_word }
+                            break
+                        }
+                        fit = next_word
+                    }
+                    end = fit
+                    next_start = end
+                    while next_start < seg.len() && seg.byte(next_start) == ' ' { next_start += 1 }
+                }
+                if end > start {
+                    let shaped = t.shape(seg[start..end], spec, scale, 0.0)
+                    let baseline = std.f32.round(shaped.ascent * density) / density
+                    let x = lines[row].width + pad_x
+                    lines[row].include_metrics(baseline + pad_y, shaped.size.height - baseline + pad_y)
+                    lines[row].width += shaped.size.width + pad_x * 2.0
+                    fragments.push(InlineFragment {
+                        span_idx: si,
+                        row,
+                        x,
+                        baseline,
+                        size: shaped.size,
+                        glyphs: move shaped.glyphs,
+                    })
+                }
+                if next_start < seg.len() {
+                    lines.push(InlineLine {})
+                    row += 1
+                }
+                start = next_start
+            }
+        }
+    }
+
+    let width = 0.0
+    let height = 0.0
+    for line in mut lines {
+        line.top = height
+        height += line.above + line.below
+        width = std.f32.max(width, line.width)
+    }
+    let box_width = if max_width > 0.0 { max_width } else { width }
+    let runs: Vec<mosaic_render.TextRun> = Vec.with_capacity(fragments.len())
+    let shapes: Vec<mosaic_render.Shape> = []
+    for frag in move fragments {
+        let line = lines[frag.row]
+        let spare = std.f32.max(box_width - line.width, 0.0)
+        let dx = match align {
+            .Left => 0.0,
+            .Center => spare * 0.5,
+            .Right => spare,
+        }
+        let x = dx + frag.x
+        let y = line.top + line.above - frag.baseline
+        inline_decorations(mut shapes, spans[frag.span_idx], x, y, frag.size, frag.baseline)
+        runs.push(mosaic_render.TextRun {
+            origin: mosaic_core.Point.new(x, y),
+            paint: .Solid(spans[frag.span_idx].color),
+            glyphs: move frag.glyphs,
+        })
+    }
+    ShapedRichParagraph {
+        size: mosaic_core.Size.new(width, height),
+        runs: move runs,
+        bg_shapes: move shapes,
+        line_count: lines.len(),
+    }
 }

@@ -210,3 +210,185 @@ col gap: 8 {
     assert out.contains("ui.mount_code_editor(\"fn main() {}\"")
     assert out.contains("ui.set_disabled(")
 }
+
+const LIBRARY_MOSAIC: str = """
+$$state count = 1
+$$state open = false
+$$state tint = #ff0000
+$$state names = ["Ada", "Grace"]
+
+style Panel {
+    pad: 12
+    bg: #112233
+    radius: 8
+    hover {
+        bg: #445566
+    }
+}
+
+@component Card(title, accent) {
+    col #Panel gap: 4 {
+        text $$title color: $$accent
+        <children />
+    }
+}
+
+col gap: 8 {
+    Card("Total $$count", #00ff00) {
+        text "Body"
+    }
+    el #Panel bg: #abcdef w: 40px h: 20px
+    el bg: $$tint w: 40px h: 20px
+    if $$open {
+        text "Open"
+    }
+    for (i, name) in $$names {
+        text "$$i: $$name of $$count"
+    }
+}
+"""
+
+/// Every text shown under `root`, in tree order.
+priv fn shown_texts(ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId) -> Vec<str> {
+    let out: Vec<str> = []
+    let tree = ui.build_accessibility_tree(root)
+    for n in tree.nodes {
+        if ui.text_of(n.id) is .Some(t) { out.push(t) }
+    }
+    out
+}
+
+test "styles, component calls, children slots, and collection loops survive formatting" {
+    let doc = parse(LIBRARY_MOSAIC)?
+    assert doc.styles.len() == 1
+    assert doc.styles[0].state_blocks.len() == 1
+    assert doc.components[0].params == ["title", "accent"]
+    assert validate_document(doc).is_empty()
+
+    let once = format_document(doc)
+    let again = parse(once)?
+    assert again == doc
+    assert format_document(again) == once
+}
+
+test "codegen merges style classes under inline attributes" {
+    let doc = parse("style Panel { pad: 12 bg: #112233 }\nrow #Panel bg: #abcdef gap: 2")?
+    let out = codegen_blood(doc, "styled")
+    assert out.contains("padding: mosaic_core.Edges.all(12.0)")
+    assert out.contains("fill: .Some(.Solid(mosaic_core.Color.from_hex(0xabcdef)))")
+    assert !out.contains("0x112233")
+}
+
+test "codegen expands component props and children" {
+    let doc = parse(LIBRARY_MOSAIC)?
+    let out = codegen_blood(doc, "library")
+    assert !out.contains("build_comp_Card")
+    assert out.contains("ui.set_text(el_2, \"Total $${state.count}\")")
+    assert out.contains("font_color: .Some(mosaic_core.Color.from_hex(0x00ff00))")
+    assert out.contains("ui.set_text(el_3, \"Body\")")
+    assert out.contains("ui.set_children(el_1, [el_2, el_3])")
+}
+
+test "codegen iterates collections and keeps numeric ranges" {
+    let doc = parse(LIBRARY_MOSAIC)?
+    let out = codegen_blood(doc, "library")
+    assert out.contains("pub names: Vec<str> = [\"Ada\", \"Grace\"]")
+    assert out.contains("for name_at in 0..state.names.len() {")
+    assert out.contains("let name = state.names[name_at].clone()")
+    assert out.contains("let i = name_at.to_i64()")
+
+    let range = parse("$$state n = 3\ncol { for i in 0..$$n { text \"Row $$i\" } }")?
+    let range_out = codegen_blood(range, "ranged")
+    assert range_out.contains("for i in (0)..(state.n) {")
+    assert range_out.contains("\"Row $${i}\"")
+}
+
+test "codegen emits transitions, effects, overlays, dragging, and resizing" {
+    let dsl = """
+$$state open = true
+col {
+    el transition: 0.25 fx: fade overlay: $$open draggable: true resizable: true
+    el transition: (dur: 0.4, ease: linear) cascade: true fx: slide-x draggable: overlay
+    el fx: slide overlay: true
+    el fx: fly
+}
+"""
+    let doc = parse(dsl)?
+    assert validate_document(doc).is_empty()
+    let out = codegen_blood(doc, "motion")
+    assert out.contains("ui.set_transition(el_1, mosaic_widgets.ElementTransition.all(mosaic_core.Transition.timed(0.25, .EaseInOut)))")
+    assert !out.contains("ui.set_inherited_transition(el_1,")
+    assert out.contains("ui.set_fx(el_1, mosaic_widgets.EnterExitFx.fade(")
+    assert out.contains("ui.set_overlay(el_1, state.open)")
+    assert out.contains("ui.set_draggable(el_1, .InPlace)")
+    assert out.contains("ui.set_resizable(el_1, mosaic_widgets.RESIZE_EDGE_ALL, 6.0)")
+    assert out.contains("ui.set_inherited_transition(el_2, mosaic_widgets.ElementTransition.all(mosaic_core.Transition.timed(0.4, .Linear)))")
+    assert out.contains("ui.set_fx(el_2, mosaic_widgets.EnterExitFx.slide_x(")
+    assert out.contains("ui.set_draggable(el_2, .Overlay)")
+    assert out.contains("ui.set_fx(el_3, mosaic_widgets.EnterExitFx.slide(")
+    assert out.contains("ui.set_fx(el_4, mosaic_widgets.EnterExitFx.fly(")
+}
+
+test "patch_view updates text and fills in place and rebuilds on structural changes" {
+    let doc = parse(LIBRARY_MOSAIC)?
+    let out = codegen_blood(doc, "library")
+    assert out.contains("pub text_bindings: Map<str, mosaic_widgets.ElementId>")
+    assert out.contains("pub fill_bindings: Map<str, mosaic_widgets.ElementId>")
+    assert out.contains("pub fn patch_view(mut ui: mosaic_widgets.UiTree, view: ViewBindings, prev: ViewState, next: ViewState) -> bool {")
+    assert out.contains("text_bindings.insert(\"el_2\", el_2)")
+    assert out.contains("if prev.count != next.count {")
+    assert out.contains("ui.set_text(id, \"Total $${next.count}\")")
+    assert out.contains("fill_bindings.insert(\"el_5\", el_5)")
+    assert out.contains("ui.set_fill(id, .Some(.Solid(next.tint)))")
+    assert out.contains("if prev.open != next.open { return false }")
+    assert out.contains("if prev.names != next.names { return false }")
+    // Elements inside a loop are keyed by iteration.
+    assert out.contains(":$${name_at}\"")
+    assert out.contains("for name_at in 0..next.names.len() {")
+}
+
+test "patch_view of a static document has nothing to do" {
+    let doc = parse("row { text \"Hello\" }")?
+    let out = codegen_blood(doc, "fixed")
+    assert out.contains("let _ = prev")
+    assert out.contains("let _ = next")
+    assert !out.contains("return false")
+}
+
+test "live evaluator applies styles, props, children, and collection loops" {
+    let doc = parse(LIBRARY_MOSAIC)?
+    let ui = mosaic_widgets.UiTree.new()
+    let env = EvalEnv.new()
+    let root = eval_into_ui(doc, env, mut ui)
+    let expected: Vec<str> = ["Total 1", "Body", "0: Ada of 1", "1: Grace of 1"]
+    assert shown_texts(ui, root) == expected
+
+    let ui2 = mosaic_widgets.UiTree.new()
+    let env2 = EvalEnv.new()
+    env2.set_i64("count", 7)
+    env2.set_bool("open", true)
+    env2.set("names", .List([.Text("Lin")]))
+    let root2 = eval_into_ui(doc, env2, mut ui2)
+    let expected2: Vec<str> = ["Total 7", "Body", "Open", "0: Lin of 7"]
+    assert shown_texts(ui2, root2) == expected2
+}
+
+test "validation reports unknown style classes and misused component arguments" {
+    let dsl = """
+style Panel {
+    pad: 4
+}
+@component Tag(caption) {
+    text $$caption
+}
+col {
+    el #Panle
+    Tag("a", "b")
+}
+"""
+    let doc = parse(dsl)?
+    let diags = validate_document(doc)
+    assert diags.len() == 2
+    assert diags[0].suggestion == .Some("Panel")
+    assert diags[1].message.contains("takes 1 arguments")
+}

@@ -101,3 +101,119 @@ test "shapes and measures system sans font with glyph uploads cached" {
         TextEngine.close(move eng)
     }
 }
+
+test "transform, tabs and line height use the same display text for shaping and measurement" {
+    provide { TextSys } {
+        let eng = TextEngine.new()?
+        let spec = FontSpec { transform: .Capitalize, tab_size: 3, line_height_scale: 2.0, overline: true }
+        let plain = FontSpec { line_height_px: 32.0 }
+        let shaped = eng.shape("élan\twide  world", spec, 1.5, 0.0)
+        let expected = eng.shape("Élan   Wide  World", plain, 1.5, 0.0)
+        assert shaped.glyphs == expected.glyphs
+        assert shaped.decoration_rects.len() == 1
+        assert shaped.size == eng.measure("élan\twide  world", spec, 1.5, 0.0)
+        assert shaped.line_step == 32.0
+        spec.line_height_px = 40.0
+        spec.transform = .Uppercase
+        let upper = eng.shape("aBc", spec, 1.0, 0.0)
+        assert upper.line_step == 40.0
+        let reference = eng.shape("ABC", spec, 1.0, 0.0)
+        assert upper.glyphs == reference.glyphs
+        spec.transform = .Lowercase
+        let lower = eng.shape("ABC", spec, 1.0, 0.0)
+        spec.transform = .None
+        let lower_reference = eng.shape("abc", spec, 1.0, 0.0)
+        assert lower.glyphs == lower_reference.glyphs
+        TextEngine.close(move eng)
+    }
+}
+
+test "rich paragraph aligns mixed fonts and paints a single padded chip per span fragment" {
+    provide { TextSys } {
+        let eng = TextEngine.new()?
+        let small = FontSpec.sans(12.0, 450)
+        let big = FontSpec.mono(22.0, 650)
+        let spans: Vec<InlineSpan> = [
+            InlineSpan { text: "Try ", spec: small.clone(), color: mosaic_core.COLOR_BLACK },
+            InlineSpan {
+                text: "code chip",
+                spec: big.clone(),
+                color: mosaic_core.COLOR_WHITE,
+                background: .Some(SpanBackground { color: mosaic_core.COLOR_BLACK }),
+                underline: true,
+                strikethrough: true,
+                overline: true,
+            },
+            InlineSpan { text: "\nend", spec: small.clone(), color: mosaic_core.COLOR_BLACK },
+        ]
+        let p = eng.shape_rich_paragraph(spans, 1.0, 400.0, .Right)
+        assert p.line_count == 2
+        assert p.runs.len() == 3
+        assert p.bg_shapes.len() == 4
+        assert p.runs[1].paint == mosaic_render.Paint.Solid(mosaic_core.COLOR_WHITE)
+        let a = eng.shape("Try ", small, 1.0, 0.0)
+        let b = eng.shape("code chip", big, 1.0, 0.0)
+        assert p.runs[0].origin.y + std.f32.round(a.ascent) == p.runs[1].origin.y + std.f32.round(b.ascent)
+        assert p.bg_shapes[0].rect.width == b.size.width + 8.0
+        assert p.bg_shapes[0].rect.height == b.size.height + 3.0
+        assert p.bg_shapes[0].rect.max_x() == 400.0
+        assert p.runs[2].origin.y > p.runs[0].origin.y
+        let wrapped = eng.shape_rich_paragraph(spans, 1.0, b.size.width + 8.0, .Center)
+        assert wrapped.line_count == 3
+        assert wrapped.runs[1].origin.y > wrapped.runs[0].origin.y
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        eng.flush_uploads(mut scene)
+        assert scene.glyph_uploads.len() > 0
+        TextEngine.close(move eng)
+    }
+}
+
+test "wrapped hit testing and selection share scalar offsets with caret geometry" {
+    provide { TextSys } {
+        let eng = TextEngine.new()?
+        let spec = FontSpec { family: "monospace", line_height_px: 24.0 }
+        let text = "éé ab\ncd"
+        let width = eng.measure("éé", spec, 1.5, 0.0).width + 1.0
+        let shaped = eng.shape(text, spec, 1.5, width)
+        assert shaped.line_count == 3
+        let caret = eng.caret_rect_multiline(text, spec, 1.5, width, 3)
+        assert caret == mosaic_core.Rect.new(0.0, 24.0, 1.5, 24.0)
+        assert eng.hit_test_xy(text, spec, 1.5, width, mosaic_core.Point.new(0.0, 25.0)) == 3
+        assert eng.hit_test_xy(text, spec, 1.5, width, mosaic_core.Point.new(0.0, 50.0)) == 6
+        assert eng.hit_test_xy(text, spec, 1.5, width, mosaic_core.Point.new(500.0, 500.0)) == 8
+        let end = eng.caret_rect_multiline(text, spec, 1.5, width, 999)
+        assert end.y == 48.0
+        assert end.x > 0.0
+        let rects = eng.selection_rects(text, spec, 1.5, width, 1, 7)
+        assert rects.len() == 3
+        assert rects[0].x > 0.0
+        assert rects[1].y == 24.0
+        assert rects[2].y == 48.0
+        assert rects == eng.selection_rects(text, spec, 1.5, width, 7, 1)
+        assert eng.selection_rects(text, spec, 1.5, width, 3, 3).is_empty()
+        TextEngine.close(move eng)
+    }
+}
+
+test "editing handles tab stops, aligned blank lines, combining clusters and RTL" {
+    provide { TextSys } {
+        let eng = TextEngine.new()?
+        let spec = FontSpec { line_height_px: 24.0, tab_size: 3, transform: .Uppercase }
+        let tab = eng.caret_rect_multiline("é\tx", spec, 1.0, 0.0, 2)
+        assert tab.x == eng.measure("É   ", spec, 1.0, 0.0).width
+        assert eng.hit_test_xy("é\tx", spec, 1.0, 0.0, mosaic_core.Point.new(tab.x, 0.0)) == 2
+        let cluster = eng.caret_rect_multiline("é", spec, 1.0, 0.0, 2)
+        assert eng.hit_test_xy("é", spec, 1.0, 0.0, mosaic_core.Point.new(cluster.x, 0.0)) == 2
+        let rtl_start = eng.caret_rect_multiline("שלום", spec, 1.0, 0.0, 0)
+        assert rtl_start.x > 0.0
+        assert eng.hit_test_xy("שלום", spec, 1.0, 0.0, mosaic_core.POINT_ZERO) == 4
+        spec.align = .Center
+        let blank = eng.caret_rect_multiline("a\n\n", spec, 1.0, 200.0, 3)
+        assert blank.x == 100.0
+        assert blank.y == 48.0
+        assert eng.selection_rects("a\n\n", spec, 1.0, 200.0, 1, 3).len() == 2
+        let empty = eng.caret_rect_multiline("", spec, 1.0, 200.0, 0)
+        assert empty == mosaic_core.Rect.new(100.0, 0.0, 1.5, 24.0)
+        TextEngine.close(move eng)
+    }
+}

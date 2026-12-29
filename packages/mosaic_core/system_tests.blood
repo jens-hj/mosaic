@@ -1,0 +1,225 @@
+/// Unit tests for tick drivers, state channels, design tokens, and routing.
+namespace mosaic_core
+
+test "tick scheduler runs periodic, per-frame, and finished drivers" {
+    let t = TickScheduler.new()
+    assert !t.has_active()
+    assert t.next_wake_ms(0.0) == TICK_WAIT_FOREVER
+
+    let poll = t.register("poll", 0.0, .Sleep(6.0))
+    assert t.has_active()
+    assert t.id_of("poll") == .Some(poll)
+    assert t.next_wake_ms(0.0) == 6000
+    assert t.next_wake_ms(5.9995) == 1
+    assert t.step(5.0).is_empty()
+    let first = t.step(6.0)
+    assert first.len() == 1 && first[0] == poll
+    // Re-armed for the next period, on the original grid.
+    assert t.step(6.0).is_empty()
+    assert t.next_wake_ms(6.0) == 6000
+    // Falling several periods behind runs once, then waits a full period.
+    assert t.step(40.0).len() == 1
+    assert t.step(41.0).is_empty()
+    assert t.step(46.0).len() == 1
+
+    let anim = t.register("anim", 46.0, .Continue)
+    assert anim != poll
+    assert t.next_wake_ms(46.0) == 0
+    assert t.step(46.0).contains(anim)
+    assert t.step(46.016).contains(anim)
+    assert t.reschedule(anim, 46.016, .Done)
+    assert !t.reschedule(anim, 46.016, .Continue)
+    assert t.step(46.1).is_empty()
+
+    // A live name keeps its id.
+    assert t.register("poll", 50.0, .Sleep(1.0)) == poll
+    assert t.next_wake_ms(50.0) == 1000
+    assert t.cancel(poll)
+    assert !t.cancel(poll)
+    assert !t.has_active()
+}
+
+priv fn count_reads(mut g: ReactiveGraph, ud: u64) {
+    let source = StateId { index: (ud >> 32).to_u32(), gen: 1 }
+    let runs = StateId { index: (ud & 0xffffffff).to_u32(), gen: 1 }
+    let _ = g.get(source)
+    let prev = match g.get_untracked(runs) {
+        .I64(v) => v,
+        _ => 0,
+    }
+    let _ = g.set_i64(runs, prev + 1)
+}
+
+test "state channel wakes once and drains in one batch" {
+    let g = ReactiveGraph.new()
+    let value = g.create_i64(0)
+    let runs = g.create_i64(0)
+    let _eff = g.create_effect(count_reads, pack_ids(value.index, runs.index))
+    assert g.get_i64(runs) == 1
+
+    let ch = StateChannel.new()
+    assert !ch.take_wake()
+    ch.send(value, .I64(1))
+    ch.send(value, .I64(7))
+    ch.send(StateId { index: 99, gen: 1 }, .I64(3))
+    assert ch.len() == 3
+    assert ch.take_wake()
+    assert !ch.take_wake()
+    assert g.get_i64(value) == 0
+
+    assert ch.drain_into(mut g) == 2
+    assert ch.len() == 0
+    assert g.get_i64(value) == 7
+    assert g.get_i64(runs) == 2
+}
+
+test "design system versions each scheme on its own" {
+    let ds = DesignSystem.from_theme(Theme.dark())
+    let accent = ds.color_token("accent")
+    let radius = ds.length_token("radius_md")
+    assert accent.scheme() == .Palette
+    assert radius.scheme() == .Metrics
+    assert ds.resolve_color(accent) == Theme.dark().palette.accent
+    assert ds.resolve_length(radius) == 14.0
+    let missing = ds.color_token("missing")
+    assert ds.resolve_color(missing) == TOKEN_FALLBACK_COLOR
+
+    let palette = ds.epoch_of(.Palette)
+    let metrics = ds.epoch_of(.Metrics)
+    ds.set_scheme_metrics([("radius_md", 20.0)], [("density", 0.8)])
+    assert ds.resolve_length(radius) == 20.0
+    let density = ds.scalar_token("density")
+    assert approx(ds.resolve_scalar(density), 0.8, 1e-6)
+    assert ds.epoch_of(.Metrics) == metrics + 1
+    assert ds.epoch_of(.Palette) == palette
+
+    // Reinstalling equal values invalidates nothing.
+    ds.set_scheme_metrics([("radius_md", 20.0)], [])
+    assert ds.epoch_of(.Metrics) == metrics + 1
+
+    ds.install_theme(Theme.light())
+    assert ds.epoch_of(.Palette) == palette + 1
+    assert ds.resolve_color(accent) == Theme.light().palette.accent
+
+    ds.set_scheme_motion([("quick", Transition.timed(0.12, .EaseOut))])
+    ds.set_scheme_icons([("close", "M0 0 L8 8")])
+    let quick = ds.motion_token("quick")
+    let close = ds.icon_token("close")
+    assert ds.resolve_motion(quick) == Transition.timed(0.12, .EaseOut)
+    assert ds.resolve_icon(close) == "M0 0 L8 8"
+    assert ds.epoch_of(.Motion) == 1
+    assert ds.epoch_of(.Icons) == 1
+}
+
+test "scoped theme overlays shadow their parent chain" {
+    let ds = DesignSystem.from_theme(Theme.dark())
+    let accent = ds.color_token("accent")
+    let gap = ds.length_token("spacing_md")
+    let base = ds.resolve_color(accent)
+    let outer = ds.scoped_theme(THEME_SCOPE_ROOT)
+    let inner = ds.scoped_theme(outer)
+    ds.override_color(outer, accent, COLOR_WHITE)
+    ds.override_length(inner, gap, 2.0)
+
+    assert ds.resolve_color(accent) == base
+    assert ds.resolve_color_in(outer, accent) == COLOR_WHITE
+    assert ds.resolve_color_in(inner, accent) == COLOR_WHITE
+    assert ds.resolve_length_in(inner, gap) == 2.0
+    assert ds.resolve_length_in(outer, gap) == 14.0
+
+    let metrics = ds.epoch_of(.Metrics)
+    let palette = ds.epoch_of(.Palette)
+    ds.drop_scope(inner)
+    assert ds.epoch_of(.Metrics) == metrics + 1
+    assert ds.epoch_of(.Palette) == palette
+    assert !ds.scope_alive(inner)
+    assert ds.resolve_length_in(inner, gap) == 14.0
+    // The slot is reused under a new generation, so the stale handle stays dead.
+    let fresh = ds.scoped_theme(THEME_SCOPE_ROOT)
+    assert fresh != inner
+    assert ds.resolve_color_in(fresh, accent) == base
+}
+
+test "scheme signals only notify subscribers of the changed scheme" {
+    let g = ReactiveGraph.new()
+    let ds = DesignSystem.from_theme(Theme.dark())
+    let signals = SchemeSignals.new(mut g, ds)
+    let palette_runs = g.create_i64(0)
+    let metrics_runs = g.create_i64(0)
+    let _p = g.create_effect(count_reads, pack_ids(signals.palette.index, palette_runs.index))
+    let _m = g.create_effect(count_reads, pack_ids(signals.metrics.index, metrics_runs.index))
+
+    ds.set_scheme_metrics([("spacing_md", 10.0)], [])
+    assert signals.publish(mut g, ds)
+    assert g.get_i64(metrics_runs) == 2
+    assert g.get_i64(palette_runs) == 1
+    assert signals.track(mut g, .Metrics) == ds.epoch_of(.Metrics)
+    assert !signals.publish(mut g, ds)
+}
+
+test "hsl construction and oklab lighten and darken" {
+    let red = Color.from_hsl(0.0, 1.0, 0.5, 1.0)
+    assert approx(red.r, 1.0, 1e-4) && approx(red.g, 0.0, 1e-4) && approx(red.b, 0.0, 1e-4)
+    let blue = Color.from_hsl(-120.0, 1.0, 0.5, 0.5)
+    assert approx(blue.b, 1.0, 1e-4) && approx(blue.r, 0.0, 1e-4) && approx(blue.a, 0.5, 1e-6)
+    let grey = Color.from_hsl(200.0, 0.0, 0.5, 1.0)
+    assert approx(grey.r, srgb_to_linear(0.5), 1e-4) && approx(grey.r, grey.b, 1e-5)
+
+    let c = Color.from_hex(0x3b82f6).with_alpha(0.4)
+    assert Oklab.from_color(c.lighten(0.3)).l > Oklab.from_color(c).l
+    assert Oklab.from_color(c.darken(0.3)).l < Oklab.from_color(c).l
+    assert approx(c.lighten(0.3).a, 0.4, 1e-6)
+    assert approx(c.darken(1.0).r, 0.0, 1e-4)
+}
+
+test "router history navigation" {
+    let r = Router.new("/")
+    assert r.current() == "/"
+    assert !r.can_back() && !r.can_forward()
+    assert !r.back() && !r.forward()
+
+    r.navigate("/mail")
+    r.navigate("/mail/42")
+    r.navigate("/mail/42")
+    assert r.history_len() == 3
+    assert r.back()
+    assert r.current() == "/mail"
+    assert r.can_forward()
+    assert r.forward()
+    assert r.current() == "/mail/42"
+
+    // Navigating from the middle drops forward history.
+    assert r.back()
+    r.navigate("/settings")
+    assert r.history_len() == 3
+    assert !r.can_forward()
+    r.replace("/settings/general")
+    assert r.history_len() == 3
+    assert r.current() == "/settings/general"
+    assert r.match_current("/settings/:tab") is .Some(_)
+}
+
+test "route patterns capture parameters and wildcards" {
+    let hit = Router.match_route("/users/:id/posts/:post", "/users/7/posts/abc?draft=1#top")
+    assert hit is .Some(_)
+    if hit is .Some(params) {
+        assert params.lookup("id") == .Some("7")
+        assert params.lookup("post") == .Some("abc")
+    }
+    assert Router.match_route("/users/:id", "/users") is .None
+    assert Router.match_route("/users/:id", "/users/7/posts") is .None
+    assert Router.match_route("/users", "/teams") is .None
+    assert Router.match_route("/", "") is .Some(_)
+
+    let rest = Router.match_route("/files/*", "/files/a/b/c.txt")
+    assert rest is .Some(_)
+    if rest is .Some(params) {
+        assert params.lookup("*") == .Some("a/b/c.txt")
+    }
+    assert Router.match_route("/files/*", "/files") is .Some(_)
+    assert Router.match_route("/a/*/c", "/a/b/c") is .Some(_)
+    assert Router.match_route("/a/*/c", "/a/b/d") is .None
+    if Router.match_route("/docs/*page", "/docs/x/y") is .Some(params) {
+        assert params.lookup("page") == .Some("x/y")
+    }
+}

@@ -2,65 +2,180 @@
 /// directly into a retained `mosaic_widgets.UiTree` (no recompilation needed).
 namespace mosaic_syntax
 
+/// Value of a `$state`, `$derived`, or loop variable during live evaluation.
+pub enum EvalValue {
+    Int(i64)
+    Float(f32)
+    Bool(bool)
+    Text(str)
+    Color(mosaic_core.Color)
+    List(Vec<EvalValue>)
+}
+
 /// Runtime variable environment passed into `eval_into_ui` (overrides or reads `$state` values).
 pub struct EvalEnv {
-    priv ints: Map<str, i64>
-    priv bools: Map<str, bool>
-    priv strings: Map<str, str>
+    priv vars: Map<str, EvalValue>
 }
 
 pub fn EvalEnv.new() -> EvalEnv {
-    EvalEnv { ints: Map.new(), bools: Map.new(), strings: Map.new() }
+    EvalEnv { vars: Map.new() }
+}
+
+/// Binds `name` to any value, including floats, colors, and lists.
+pub fn EvalEnv.set(mut env: EvalEnv, name: str, move value: EvalValue) {
+    env.vars.insert(name.clone(), move value)
 }
 
 pub fn EvalEnv.set_i64(mut env: EvalEnv, name: str, val: i64) {
-    env.ints.insert(name.clone(), val)
+    env.set(name, .Int(val))
 }
 
 pub fn EvalEnv.set_bool(mut env: EvalEnv, name: str, val: bool) {
-    env.bools.insert(name.clone(), val)
+    env.set(name, .Bool(val))
 }
 
 pub fn EvalEnv.set_str(mut env: EvalEnv, name: str, val: str) {
-    env.strings.insert(name.clone(), val.clone())
+    env.set(name, .Text(val.clone()))
+}
+
+/// Value of `name`; an unbound name is empty text.
+priv fn env_value(env: EvalEnv, name: str) -> EvalValue {
+    match env.vars.lookup(name) {
+        .Some(v) => v.clone(),
+        .None => .Text(""),
+    }
+}
+
+/// Names whose values can be interpolated into text.
+priv fn env_text_names(env: EvalEnv) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in env.vars.keys_view() {
+        let shown = match env_value(env, name) {
+            .Color(_) | .List(_) => false,
+            _ => true,
+        }
+        if shown { out.push(name.clone()) }
+    }
+    out
+}
+
+priv fn eval_value(e: Expr, env: EvalEnv) -> EvalValue {
+    match e {
+        .Bool(b) => .Bool(b),
+        .Num { value, unit: _ } => {
+            let whole = std.f32.round(value)
+            if std.f32.abs(value - whole) < 1e-4 { .Int(whole.to_i64()) } else { .Float(value) }
+        }
+        .Str(_) | .Template { .. } => .Text(eval_text(e, env)),
+        .Color(rgb, a) => .Color(mosaic_core.Color.from_hex(rgb).with_alpha(a.to_f32() / 255.0)),
+        .StateRef(name) => env_value(env, name),
+        .Ident(name) => match env.vars.lookup(name) {
+            .Some(v) => v.clone(),
+            .None => .Text(name.clone()),
+        },
+        .List { items } => {
+            let values: Vec<EvalValue> = []
+            for it in items { values.push(eval_value(it, env)) }
+            .List(move values)
+        }
+        .Not { .. } => .Bool(eval_bool(e, env)),
+        .Binary { op, left, right } => {
+            if is_comparison(op) || op == "&&" || op == "||" { return .Bool(eval_bool(e, env)) }
+            if eval_value(left, env) is .Int(l) {
+                if eval_value(right, env) is .Int(r) {
+                    return .Int(if op == "-" { l - r } else { l + r })
+                }
+            }
+            .Float(eval_f32(e, env))
+        }
+        .Record { .. } => .Text(""),
+    }
+}
+
+/// Displayed form of a value. Colors and lists have none.
+priv fn value_text(v: EvalValue) -> str {
+    match v {
+        .Int(i) => "$i",
+        .Float(f) => "$f",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Text(s) => s.clone(),
+        .Color(_) | .List(_) => "",
+    }
+}
+
+/// Text displayed for `e`, with `$name` references filled in from `env`.
+priv fn eval_text(e: Expr, env: EvalEnv) -> str {
+    match e {
+        .Str(s) => {
+            let out = ""
+            for part in split_interp(s, env_text_names(env)) {
+                match part {
+                    .Lit(t) => out.push(t),
+                    .Var(name) => out.push(value_text(env_value(env, name))),
+                }
+            }
+            out
+        }
+        .Template { parts } => {
+            let out = ""
+            for p in parts { out.push(eval_text(p, env)) }
+            out
+        }
+        .Num { value, unit: _ } => format_num(value),
+        _ => value_text(eval_value(e, env)),
+    }
+}
+
+/// Nonzero numbers and nonempty text or lists are true.
+priv fn value_truthy(v: EvalValue) -> bool {
+    match v {
+        .Int(i) => i != 0,
+        .Float(f) => f != 0.0,
+        .Bool(b) => b,
+        .Text(s) => !s.is_empty(),
+        .Color(_) => false,
+        .List(items) => !items.is_empty(),
+    }
 }
 
 priv fn eval_bool(e: Expr, env: EvalEnv) -> bool {
     match e {
         .Bool(b) => b,
         .Num { value, unit: _ } => value != 0.0,
-        .StateRef(name) | .Ident(name) => {
-            if env.bools.lookup(name) is .Some(b) {
-                b
-            } else if env.ints.lookup(name) is .Some(i) {
-                i != 0
-            } else {
-                false
-            }
-        }
+        .StateRef(name) | .Ident(name) => value_truthy(env_value(env, name)),
+        .Str(s) => !s.is_empty(),
         .Not { inner } => !eval_bool(inner, env),
         .Binary { op, left, right } => {
+            if op == "&&" { return eval_bool(left, env) && eval_bool(right, env) }
+            if op == "||" { return eval_bool(left, env) || eval_bool(right, env) }
+            if eval_value(left, env) is .Text(lt) {
+                if eval_value(right, env) is .Text(rt) {
+                    return text_matches(op, lt, rt)
+                }
+            }
             let l = eval_f32(left, env)
             let r = eval_f32(right, env)
-            if op == "==" { std.f32.abs(l - r) < 1e-4 }
-            else if op == "!=" { std.f32.abs(l - r) >= 1e-4 }
+            let same = std.f32.abs(l - r) < 1e-4
+            if op == "==" { same }
+            else if op == "!=" { !same }
+            else if op == "<" { l < r && !same }
+            else if op == "<=" { l < r || same }
+            else if op == ">" { l > r && !same }
+            else if op == ">=" { l > r || same }
             else { false }
         }
         _ => false,
     }
 }
 
+/// Compares two strings; text has no order in the DSL.
+priv fn text_matches(op: str, left: str, right: str) -> bool {
+    if op == "==" { left == right } else if op == "!=" { left != right } else { false }
+}
+
 priv fn eval_f32(e: Expr, env: EvalEnv) -> f32 {
     match e {
         .Num { value, unit: _ } => value,
-        .Bool(b) => if b { 1.0 } else { 0.0 },
-        .StateRef(name) | .Ident(name) => {
-            if env.ints.lookup(name) is .Some(i) {
-                i.to_f32()
-            } else {
-                0.0
-            }
-        }
         .Binary { op, left, right } => {
             let l = eval_f32(left, env)
             let r = eval_f32(right, env)
@@ -68,15 +183,53 @@ priv fn eval_f32(e: Expr, env: EvalEnv) -> f32 {
             else if op == "-" { l - r }
             else { l }
         }
-        _ => 0.0,
+        _ => match eval_value(e, env) {
+            .Int(i) => i.to_f32(),
+            .Float(f) => f,
+            .Bool(b) => if b { 1.0 } else { 0.0 },
+            _ => 0.0,
+        },
     }
 }
 
-priv fn eval_color(e: Expr) -> mosaic_core.Color {
-    match e {
-        .Color(rgb, a) => mosaic_core.Color.from_hex(rgb).with_alpha(a.to_f32() / 255.0),
+priv fn eval_color(e: Expr, env: EvalEnv) -> mosaic_core.Color {
+    match eval_value(e, env) {
+        .Color(c) => c,
         _ => mosaic_core.COLOR_WHITE,
     }
+}
+
+/// Runtime form of a parsed motion spec, matching `emit_motion`.
+priv fn eval_motion(spec: TransitionSpec) -> mosaic_core.Transition {
+    if spec.ease == "smooth" {
+        mosaic_core.Transition.spring(mosaic_core.Spring.smooth())
+    } else if spec.ease == "snappy" {
+        mosaic_core.Transition.spring(mosaic_core.Spring.snappy())
+    } else if spec.ease == "bouncy" {
+        mosaic_core.Transition.spring(mosaic_core.Spring.bouncy())
+    } else if spec.ease == "linear" {
+        mosaic_core.Transition.timed(spec.secs, .Linear)
+    } else if spec.ease == "ease-in" {
+        mosaic_core.Transition.timed(spec.secs, .EaseIn)
+    } else if spec.ease == "ease-out" {
+        mosaic_core.Transition.timed(spec.secs, .EaseOut)
+    } else {
+        mosaic_core.Transition.timed(spec.secs, .EaseInOut)
+    }
+}
+
+/// Runtime form of a parsed effect spec, matching `emit_fx`.
+priv fn eval_fx(spec: FxSpec) -> mosaic_widgets.EnterExitFx {
+    let motion = eval_motion(spec.motion)
+    if spec.kind == "fade" { return mosaic_widgets.EnterExitFx.fade(motion) }
+    let base = if spec.kind == "slide" {
+        mosaic_widgets.EnterExitFx.slide(motion)
+    } else if spec.kind == "slide-x" {
+        mosaic_widgets.EnterExitFx.slide_x(motion)
+    } else {
+        mosaic_widgets.EnterExitFx.fly(spec.dx, spec.dy, motion)
+    }
+    if spec.fade { base.with_fade() } else { base }
 }
 
 priv fn eval_dim(e: Expr, env: EvalEnv) -> mosaic_layout.Dimension {
@@ -116,19 +269,17 @@ priv fn eval_role(name: str) -> mosaic_widgets.AccessibilityRole {
 
 priv fn eval_node_list(
     nodes: Vec<Node>,
-    doc: Document,
     env: EvalEnv,
     mut ui: mosaic_widgets.UiTree,
     mut out_ids: Vec<mosaic_widgets.ElementId>,
 ) {
     for n in nodes {
-        eval_node(n, doc, env, mut ui, mut out_ids)
+        eval_node(n, env, mut ui, mut out_ids)
     }
 }
 
 priv fn eval_node(
     node: Node,
-    doc: Document,
     env: EvalEnv,
     mut ui: mosaic_widgets.UiTree,
     mut out_ids: Vec<mosaic_widgets.ElementId>,
@@ -136,9 +287,9 @@ priv fn eval_node(
     match node {
         .If { cond, then_nodes, else_nodes } => {
             if eval_bool(cond, env) {
-                eval_node_list(then_nodes, doc, env, mut ui, mut out_ids)
+                eval_node_list(then_nodes, env, mut ui, mut out_ids)
             } else {
-                eval_node_list(else_nodes, doc, env, mut ui, mut out_ids)
+                eval_node_list(else_nodes, env, mut ui, mut out_ids)
             }
         }
         .ForRange { var_name, start, end, body } => {
@@ -147,25 +298,26 @@ priv fn eval_node(
             if e > s && (e - s) <= 4096 {
                 let count = (e - s).to_u64()
                 for k in 0..count {
-                    let iter_env = EvalEnv {
-                        ints: env.ints.clone(),
-                        bools: env.bools.clone(),
-                        strings: env.strings.clone(),
-                    }
+                    let iter_env = env.clone()
                     iter_env.set_i64(var_name, s + k.to_i64())
-                    eval_node_list(body, doc, iter_env, mut ui, mut out_ids)
+                    eval_node_list(body, iter_env, mut ui, mut out_ids)
                 }
             }
         }
-        .Element { tag, text_arg: _, attrs, handlers: _, state_blocks, children } => {
-            // Check if `tag` resolves to a user-defined `@component`.
-            for comp in doc.components {
-                if comp.name == tag {
-                    eval_node_list(comp.body, doc, env, mut ui, mut out_ids)
-                    return
+        .ForEach { index_name, var_name, collection, body } => {
+            if eval_value(collection, env) is .List(items) {
+                for k in 0..items.len() {
+                    if k >= 4096 { break }
+                    let iter_env = env.clone()
+                    iter_env.set(var_name, items[k].clone())
+                    if index_name is .Some(ix) { iter_env.set_i64(ix, k.to_i64()) }
+                    eval_node_list(body, iter_env, mut ui, mut out_ids)
                 }
             }
-
+        }
+        // Lowering replaced every slot with the caller's children.
+        .ChildrenSlot => {}
+        .Element { tag, text_arg, attrs, state_blocks, children, .. } => {
             let style = mosaic_layout.Style {
                 direction: match tag {
                     "row" => .Row,
@@ -182,13 +334,28 @@ priv fn eval_node(
             }
             let a11y_role: Option<mosaic_widgets.AccessibilityRole> = .None
             let a11y_label = ""
+            let text_opt: Option<str> = match text_arg {
+                .Some(ta) => .Some(eval_text(ta, env)),
+                .None => .None,
+            }
             let tooltip_opt: Option<str> = .None
-            let transition_opt: Option<mosaic_widgets.ElementTransition> = .None
+            let motion_opt: Option<mosaic_core.Transition> = .None
+            let cascade = false
+            let fx_opt: Option<mosaic_widgets.EnterExitFx> = .None
+            let drag_mode = mosaic_widgets.DragMode.Disabled
+            let overlay = false
+            let resizable = false
             let text_style = mosaic_widgets.InheritedTextStyle {}
             let has_text_style = false
             let blur_sigma: Option<f32> = .None
             let refraction: Option<mosaic_render.Refraction> = .None
             let bd_scale = 1.0
+
+            // Text sizes to its content, as in generated code.
+            if tag == "text" {
+                style.width = .Auto
+                style.height = .Auto
+            }
 
             for a in attrs {
                 if a.name == "w" || a.name == "width" {
@@ -234,7 +401,7 @@ priv fn eval_node(
                         else { style.justify = .Start }
                     }
                 } else if a.name == "bg" || a.name == "fill" {
-                    vis.fill = .Some(.Solid(eval_color(a.value)))
+                    vis.fill = .Some(.Solid(eval_color(a.value, env)))
                 } else if a.name == "radius" {
                     vis.radii = mosaic_render.CornerRadii.all(eval_f32(a.value, env))
                 } else if a.name == "opacity" {
@@ -246,11 +413,32 @@ priv fn eval_node(
                 } else if a.name == "scale" {
                     bd_scale = eval_f32(a.value, env)
                 } else if a.name == "tooltip" {
-                    if a.value is .Str(ts) { tooltip_opt = .Some(ts.clone()) }
+                    tooltip_opt = .Some(eval_text(a.value, env))
                 } else if a.name == "transition" {
-                    transition_opt = .Some(mosaic_widgets.ElementTransition.all(
-                        mosaic_core.Transition.timed(std.f32.max(eval_f32(a.value, env), 0.05), .EaseOut)
-                    ))
+                    if parse_transition(a.value) is .Some(spec) {
+                        motion_opt = .Some(eval_motion(spec))
+                        if spec.cascade { cascade = true }
+                    }
+                } else if a.name == "cascade" {
+                    cascade = eval_bool(a.value, env)
+                } else if a.name == "fx" {
+                    if parse_fx(a.value) is .Some(spec) { fx_opt = .Some(eval_fx(spec)) }
+                } else if a.name == "overlay" {
+                    overlay = eval_bool(a.value, env)
+                } else if a.name == "draggable" {
+                    let floats = match a.value {
+                        .Ident(mode) => mode == "overlay",
+                        _ => false,
+                    }
+                    drag_mode = if floats {
+                        .Overlay
+                    } else if eval_bool(a.value, env) {
+                        .InPlace
+                    } else {
+                        .Disabled
+                    }
+                } else if a.name == "resizable" {
+                    resizable = eval_bool(a.value, env)
                 } else if a.name == "font_size" {
                     text_style.font_size = .Some(eval_f32(a.value, env))
                     has_text_style = true
@@ -258,12 +446,10 @@ priv fn eval_node(
                     text_style.font_weight = .Some(eval_f32(a.value, env).to_u16())
                     has_text_style = true
                 } else if a.name == "color" {
-                    text_style.font_color = .Some(eval_color(a.value))
+                    text_style.font_color = .Some(eval_color(a.value, env))
                     has_text_style = true
                 } else if a.name == "svg" {
-                    if a.value is .Str(svg_src) {
-                        vis.icon = .Some(mosaic_render.SvgIcon.parse(svg_src))
-                    }
+                    vis.icon = .Some(mosaic_render.SvgIcon.parse(eval_text(a.value, env)))
                 } else if a.name == "refract" {
                     if a.value is .Record { fields } {
                         let prof = mosaic_render.SurfaceProfile.Dome
@@ -292,15 +478,19 @@ priv fn eval_node(
                         let col = mosaic_core.COLOR_WHITE.with_alpha(0.25)
                         let sw = 1.0
                         for rf in fields {
-                            if rf.name == "color" { col = eval_color(rf.value) }
+                            if rf.name == "color" { col = eval_color(rf.value, env) }
                             else if rf.name == "width" { sw = eval_f32(rf.value, env) }
                         }
                         vis.strokes.push(mosaic_render.Stroke.inset(col, sw))
+                    } else {
+                        vis.strokes.push(mosaic_render.Stroke.inset(eval_color(a.value, env), 1.0))
                     }
                 } else if a.name == "role" {
                     if a.value is .Ident(rs) { a11y_role = .Some(eval_role(rs)) }
-                } else if a.name == "label" {
-                    if a.value is .Str(ls) { a11y_label = ls.clone() }
+                } else if a.name == "label" || a.name == "text" {
+                    let shown = eval_text(a.value, env)
+                    if a.name == "label" { a11y_label = shown.clone() }
+                    text_opt = .Some(move shown)
                 }
             }
 
@@ -317,9 +507,9 @@ priv fn eval_node(
                 for a in sb.attrs {
                     if a.name == "bg" || a.name == "fill" {
                         if sb.state_name == "hover" {
-                            vis.hover_fill = .Some(.Solid(eval_color(a.value)))
+                            vis.hover_fill = .Some(.Solid(eval_color(a.value, env)))
                         } else if sb.state_name == "pressed" {
-                            vis.press_fill = .Some(.Solid(eval_color(a.value)))
+                            vis.press_fill = .Some(.Solid(eval_color(a.value, env)))
                         }
                     }
                 }
@@ -329,9 +519,21 @@ priv fn eval_node(
             if tooltip_opt is .Some(tt) {
                 ui.set_tooltip(elem, .Some(move tt))
             }
-            if transition_opt is .Some(tr) {
-                ui.set_transition(elem, move tr)
+            if text_opt is .Some(shown) {
+                if !is_native_tag(tag) || tag == "input" || tag == "code_editor" {
+                    ui.set_text(elem, shown)
+                }
             }
+            if motion_opt is .Some(motion) {
+                ui.set_transition(elem, mosaic_widgets.ElementTransition.all(motion))
+                if cascade {
+                    ui.set_inherited_transition(elem, mosaic_widgets.ElementTransition.all(motion))
+                }
+            }
+            if fx_opt is .Some(fx) { ui.set_fx(elem, fx) }
+            if overlay { ui.set_overlay(elem, true) }
+            if drag_mode != .Disabled { ui.set_draggable(elem, drag_mode) }
+            if resizable { ui.set_resizable(elem, mosaic_widgets.RESIZE_EDGE_ALL, 6.0) }
             if has_text_style {
                 ui.set_text_style(elem, move text_style)
             }
@@ -342,7 +544,7 @@ priv fn eval_node(
             }
 
             let child_ids: Vec<mosaic_widgets.ElementId> = []
-            eval_node_list(children, doc, env, mut ui, mut child_ids)
+            eval_node_list(children, env, mut ui, mut child_ids)
             if !child_ids.is_empty() {
                 ui.set_children(elem, move child_ids)
             }
@@ -352,40 +554,29 @@ priv fn eval_node(
 }
 
 /// Evaluates a parsed `.mosaic` `Document` into `ui`, initializing `$state` defaults into `env`
-/// if not already overridden, and returns the root `ElementId`.
+/// and evaluating `$derived` values where not already overridden, and returns the root `ElementId`.
 pub fn eval_into_ui(
     doc: Document,
     env: EvalEnv,
     mut ui: mosaic_widgets.UiTree,
 ) -> mosaic_widgets.ElementId {
-    let eff_env = EvalEnv {
-        ints: env.ints.clone(),
-        bools: env.bools.clone(),
-        strings: env.strings.clone(),
-    }
+    let eff_env = env.clone()
     for st in doc.states {
-        match st.initial {
-            .Bool(b) => {
-                if eff_env.bools.lookup(st.name) is .None {
-                    eff_env.set_bool(st.name, b)
-                }
-            }
-            .Num { value, unit: _ } => {
-                if eff_env.ints.lookup(st.name) is .None {
-                    eff_env.set_i64(st.name, value.to_i64())
-                }
-            }
-            .Str(s) => {
-                if eff_env.strings.lookup(st.name) is .None {
-                    eff_env.set_str(st.name, s)
-                }
-            }
-            _ => {}
+        if eff_env.vars.lookup(st.name) is .None {
+            eff_env.set(st.name, eval_value(st.initial, EvalEnv.new()))
+        }
+    }
+    for dv in doc.derived {
+        if eff_env.vars.lookup(dv.name) is .None {
+            let value = eval_value(dv.expr, eff_env)
+            eff_env.set(dv.name, move value)
         }
     }
 
+    // Every component is expanded in place.
+    let low = lower_document(doc, [])
     let roots: Vec<mosaic_widgets.ElementId> = []
-    eval_node_list(doc.roots, doc, eff_env, mut ui, mut roots)
+    eval_node_list(low.roots, eff_env, mut ui, mut roots)
     if roots.is_empty() {
         ui.container(mosaic_layout.Style.col())
     } else if roots.len() == 1 {

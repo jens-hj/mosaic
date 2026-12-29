@@ -30,6 +30,8 @@ pub enum Expr {
     List { items: Vec<Expr> }
     Not { inner: Expr }
     Binary { op: str, left: Expr, right: Expr }
+    /// Concatenated text pieces, produced when a component argument is substituted into a string.
+    Template { parts: Vec<Expr> }
 }
 
 /// Attribute on a view element (`width: 240px`, `fill: #1e1e2e`, `refract:(...)`).
@@ -63,6 +65,10 @@ pub enum Node {
         handlers: Vec<EventHandler>
         state_blocks: Vec<StateStyleBlock>
         children: Vec<Node>
+        /// Positional arguments of a component call, `Card("Title", $count)`.
+        args: Vec<Expr> = []
+        /// `#Name` style classes in source order.
+        classes: Vec<str> = []
     }
     If {
         cond: Expr
@@ -75,6 +81,15 @@ pub enum Node {
         end: Expr
         body: Vec<Node>
     }
+    /// `for item in $list { ... }` or `for (index, item) in $list { ... }`.
+    ForEach {
+        index_name: Option<str>
+        var_name: str
+        collection: Expr
+        body: Vec<Node>
+    }
+    /// `<children />` placeholder inside a component body.
+    ChildrenSlot
 }
 
 /// Top-level reactive state binding (`$state count = 0`).
@@ -106,6 +121,14 @@ pub struct ComponentDecl {
     pub body: Vec<Node>
 }
 
+/// Reusable `style Name { ... }` class applied to elements with `#Name`.
+@derive(Eq)
+pub struct StyleDecl {
+    pub name: str
+    pub attrs: Vec<Attr>
+    pub state_blocks: Vec<StateStyleBlock> = []
+}
+
 /// Parsed `.mosaic` source document.
 @derive(Eq)
 pub struct Document {
@@ -114,6 +137,7 @@ pub struct Document {
     pub schemes: Vec<SchemeDecl> = []
     pub components: Vec<ComponentDecl>
     pub roots: Vec<Node>
+    pub styles: Vec<StyleDecl> = []
 }
 
 /// Diagnostic with optional Levenshtein "did you mean?" suggestion.
@@ -225,8 +249,19 @@ priv fn Parser.parse_expr(mut p: Parser) -> Expr fails { ParseError } {
     left
 }
 
+/// Whether the next tokens are `<children />`, which must not parse as a `<` comparison.
+priv fn Parser.at_children_tag(p: Parser) -> bool {
+    if !(p.peek().kind is .Lt) { return false }
+    let is_children = match p.peek_at(1).kind {
+        .Ident(name) => name == "children",
+        _ => false,
+    }
+    is_children && (p.peek_at(2).kind is .Slash || p.peek_at(2).kind is .Gt)
+}
+
 priv fn Parser.parse_cmp(mut p: Parser) -> Expr fails { ParseError } {
     let left = p.parse_add()?
+    if p.at_children_tag() { return left }
     let t = p.peek()
     match t.kind {
         .EqEq => { let _ = p.bump(); .Binary { op: "==", left: move left, right: p.parse_add()? } }
@@ -367,6 +402,159 @@ priv fn Parser.parse_primary(mut p: Parser) -> Expr fails { ParseError } {
     }
 }
 
+priv fn is_state_block_name(name: str) -> bool {
+    name == "hover" || name == "pressed" || name == "focused"
+}
+
+/// Style-class name at the cursor. A name made of 6 or 8 hex letters lexes as a color.
+priv fn Parser.peek_class(p: Parser) -> Option<str> {
+    match p.peek().kind {
+        .Hash(name) => .Some(name.clone()),
+        .HexColor(name) => if is_alpha(name.byte(0)) { .Some(name.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Parses `name { attr: value ... }`, with the cursor on the pseudo-state name.
+priv fn Parser.parse_state_block(mut p: Parser) -> StateStyleBlock fails { ParseError } {
+    let state_name = p.expect_ident()?
+    p.expect_lbrace()?
+    let attrs: Vec<Attr> = []
+    loop () {
+        if p.peek().kind is .RBrace || p.peek().kind is .Eof {
+            break
+        }
+        let aname = p.expect_ident()?
+        let col = p.bump()
+        if !(col.kind is .Colon) {
+            fail ParseError { message: "expected `:` in state block", line: col.span.line, col: col.span.col }
+        }
+        let aval = p.parse_expr()?
+        attrs.push(Attr { name: move aname, value: move aval })
+        if p.peek().kind is .Comma { let _ = p.bump() }
+        continue()
+    }
+    p.expect_rbrace()?
+    StateStyleBlock { state_name: move state_name, attrs: move attrs }
+}
+
+/// Parses `style Name { ... }`, with the cursor on `style`.
+priv fn Parser.parse_style_decl(mut p: Parser) -> StyleDecl fails { ParseError } {
+    let _ = p.bump()
+    let name = p.expect_ident()?
+    p.expect_lbrace()?
+    let attrs: Vec<Attr> = []
+    let state_blocks: Vec<StateStyleBlock> = []
+    loop () {
+        let pk = p.peek()
+        if pk.kind is .RBrace || pk.kind is .Eof {
+            break
+        }
+        if pk.kind is .Ident(sname) && is_state_block_name(sname) && p.peek_at(1).kind is .LBrace {
+            state_blocks.push(p.parse_state_block()?)
+            continue()
+        }
+        let aname = p.expect_ident()?
+        let col = p.bump()
+        if !(col.kind is .Colon) {
+            fail ParseError { message: "expected `:` in `style`", line: col.span.line, col: col.span.col }
+        }
+        let aval = p.parse_expr()?
+        attrs.push(Attr { name: move aname, value: move aval })
+        if p.peek().kind is .Comma { let _ = p.bump() }
+        continue()
+    }
+    p.expect_rbrace()?
+    StyleDecl { name: move name, attrs: move attrs, state_blocks: move state_blocks }
+}
+
+/// Parses a range or collection loop, with the cursor on `for`.
+priv fn Parser.parse_for(mut p: Parser) -> Node fails { ParseError } {
+    let kw = p.bump()
+    let index_name: Option<str> = .None
+    let var_name = if p.peek().kind is .LParen {
+        let _ = p.bump()
+        index_name = .Some(p.expect_ident()?)
+        let comma = p.bump()
+        if !(comma.kind is .Comma) {
+            fail ParseError { message: "expected `,` in `for (index, item)`", line: comma.span.line, col: comma.span.col }
+        }
+        let item = p.expect_ident()?
+        let close = p.bump()
+        if !(close.kind is .RParen) {
+            fail ParseError { message: "expected `)` in `for (index, item)`", line: close.span.line, col: close.span.col }
+        }
+        item
+    } else {
+        p.expect_ident()?
+    }
+    let in_tok = p.expect_ident()?
+    if in_tok != "in" {
+        fail ParseError { message: "expected `in` in `for` loop", line: kw.span.line, col: kw.span.col }
+    }
+    let start = p.parse_primary()?
+    let after = p.peek()
+    if index_name is .None && after.kind is .DotDot {
+        let _ = p.bump()
+        let end = p.parse_primary()?
+        p.expect_lbrace()?
+        let body = p.parse_node_list()?
+        p.expect_rbrace()?
+        return .ForRange { var_name: move var_name, start: move start, end: move end, body: move body }
+    }
+    let iterable = match start {
+        .StateRef(_) | .Ident(_) => true,
+        .List { .. } => true,
+        _ => false,
+    }
+    if !iterable || after.kind is .DotDot {
+        fail ParseError { message: "expected `..` in `for` range", line: after.span.line, col: after.span.col }
+    }
+    p.expect_lbrace()?
+    let body = p.parse_node_list()?
+    p.expect_rbrace()?
+    .ForEach {
+        index_name: move index_name,
+        var_name: move var_name,
+        collection: move start,
+        body: move body,
+    }
+}
+
+/// Parses `<children />` or a bare `children` placeholder when the cursor is on one.
+priv fn Parser.take_children_slot(mut p: Parser) -> bool fails { ParseError } {
+    if p.at_children_tag() {
+        let _ = p.bump()
+        let _ = p.bump()
+        if p.peek().kind is .Slash { let _ = p.bump() }
+        let close = p.bump()
+        if !(close.kind is .Gt) {
+            fail ParseError { message: "expected `/>` after `<children`", line: close.span.line, col: close.span.col }
+        }
+        return true
+    }
+    let bare = match p.peek().kind {
+        .Ident(name) => name == "children",
+        _ => false,
+    }
+    if bare && !(p.peek_at(1).kind is .LBrace) {
+        let _ = p.bump()
+        return true
+    }
+    false
+}
+
+/// Whether an identifier starts a sibling node rather than naming a value.
+priv fn starts_node(name: str) -> bool {
+    if name == "if" || name == "for" || name == "else" || name == "children" { return true }
+    let first = name.byte(0)
+    if first >= 65 && first <= 90 { return true }
+    for t in known_tags() {
+        if t == name { return true }
+    }
+    false
+}
+
 priv fn Parser.parse_node_list(mut p: Parser) -> Vec<Node> fails { ParseError } {
     let nodes: Vec<Node> = []
     loop () {
@@ -397,39 +585,71 @@ priv fn Parser.parse_node(mut p: Parser) -> Node fails { ParseError } {
         return .If { cond: move cond, then_nodes: move then_nodes, else_nodes: move else_nodes }
     }
     if t.kind is .Ident(kw) && kw == "for" {
-        let _ = p.bump()
-        let var_name = p.expect_ident()?
-        let in_tok = p.expect_ident()?
-        if in_tok != "in" {
-            fail ParseError { message: "expected `in` in `for` loop", line: t.span.line, col: t.span.col }
-        }
-        let start = p.parse_primary()?
-        let dd = p.bump()
-        if !(dd.kind is .DotDot) {
-            fail ParseError { message: "expected `..` in `for` range", line: dd.span.line, col: dd.span.col }
-        }
-        let end = p.parse_primary()?
-        p.expect_lbrace()?
-        let body = p.parse_node_list()?
-        p.expect_rbrace()?
-        return .ForRange { var_name: move var_name, start: move start, end: move end, body: move body }
+        return p.parse_for()?
+    }
+    if p.take_children_slot()? {
+        return .ChildrenSlot
     }
 
     let tag = p.expect_ident()?
-    // Optional direct text/expression payload for `text "Hello"` or `button "Save"`.
-    let text_arg: Option<Expr> = match p.peek().kind {
-        .StrLit(_) | .DollarIdent(_) => .Some(p.parse_expr()?),
-        _ => .None,
-    }
-
+    let args: Vec<Expr> = []
+    let classes: Vec<str> = []
     let attrs: Vec<Attr> = []
     let handlers: Vec<EventHandler> = []
     let state_blocks: Vec<StateStyleBlock> = []
     let children: Vec<Node> = []
 
-    // Header attributes and `@event: handler` bindings before `{`.
+    // Component call arguments: `Card("Title", accent: #38bdf8)`.
+    if p.peek().kind is .LParen {
+        let _ = p.bump()
+        loop () {
+            let pk = p.peek()
+            if pk.kind is .RParen || pk.kind is .Eof {
+                break
+            }
+            if pk.kind is .Ident(name) && p.peek_at(1).kind is .Colon {
+                let _ = p.bump()
+                let _ = p.bump()
+                attrs.push(Attr { name: name.clone(), value: p.parse_expr()? })
+            } else {
+                args.push(p.parse_expr()?)
+            }
+            if p.peek().kind is .Comma { let _ = p.bump() }
+            continue()
+        }
+        let close = p.bump()
+        if !(close.kind is .RParen) {
+            fail ParseError { message: "expected `)` after arguments", line: close.span.line, col: close.span.col }
+        }
+    }
+    loop () {
+        let .Some(class_name) = p.peek_class() else { break }
+        let _ = p.bump()
+        classes.push(move class_name)
+        continue()
+    }
+
+    // Optional direct text/expression payload for `text "Hello"` or `button "Save"`. A bare
+    // identifier (`text title`) counts on the tag's own line.
+    let next_tok = p.peek()
+    let has_text_arg = match next_tok.kind {
+        .StrLit(_) | .DollarIdent(_) => true,
+        .Ident(name) => (tag == "text" || tag == "button")
+            && next_tok.span.line == t.span.line
+            && !(p.peek_at(1).kind is .Colon)
+            && !starts_node(name),
+        _ => false,
+    }
+    let text_arg: Option<Expr> = if has_text_arg { .Some(p.parse_expr()?) } else { .None }
+
+    // Header attributes, `#Class` references, and `@event: handler` bindings before `{`.
     loop () {
         let pk = p.peek()
+        if p.peek_class() is .Some(class_name) {
+            let _ = p.bump()
+            classes.push(class_name.clone())
+            continue()
+        }
         if pk.kind is .AtIdent(ev_name) && p.peek_at(1).kind is .Colon {
             let _ = p.bump()
             let _ = p.bump()
@@ -461,29 +681,13 @@ priv fn Parser.parse_node(mut p: Parser) -> Node fails { ParseError } {
                 break
             }
             // Interactive state block: `hover { ... }`, `pressed { ... }`, or `focused { ... }`
-            if pk.kind is .Ident(sname)
-                && (sname == "hover" || sname == "pressed" || sname == "focused")
-                && p.peek_at(1).kind is .LBrace
-            {
+            if pk.kind is .Ident(sname) && is_state_block_name(sname) && p.peek_at(1).kind is .LBrace {
+                state_blocks.push(p.parse_state_block()?)
+                continue()
+            }
+            if p.peek_class() is .Some(class_name) {
                 let _ = p.bump()
-                let _ = p.bump()
-                let sattrs: Vec<Attr> = []
-                loop () {
-                    if p.peek().kind is .RBrace || p.peek().kind is .Eof {
-                        break
-                    }
-                    let aname = p.expect_ident()?
-                    let col = p.bump()
-                    if !(col.kind is .Colon) {
-                        fail ParseError { message: "expected `:` in state block", line: col.span.line, col: col.span.col }
-                    }
-                    let aval = p.parse_expr()?
-                    sattrs.push(Attr { name: move aname, value: move aval })
-                    if p.peek().kind is .Comma { let _ = p.bump() }
-                    continue()
-                }
-                p.expect_rbrace()?
-                state_blocks.push(StateStyleBlock { state_name: sname.clone(), attrs: move sattrs })
+                classes.push(class_name.clone())
                 continue()
             }
             // Event handler inside body: `@click: handler`
@@ -517,6 +721,8 @@ priv fn Parser.parse_node(mut p: Parser) -> Node fails { ParseError } {
         handlers: move handlers,
         state_blocks: move state_blocks,
         children: move children,
+        args: move args,
+        classes: move classes,
     }
 }
 
@@ -531,6 +737,7 @@ pub fn parse(src: str) -> Document fails { ParseError } {
     let schemes: Vec<SchemeDecl> = []
     let components: Vec<ComponentDecl> = []
     let roots: Vec<Node> = []
+    let styles: Vec<StyleDecl> = []
 
     loop () {
         let t = p.peek()
@@ -597,6 +804,14 @@ pub fn parse(src: str) -> Document fails { ParseError } {
             components.push(ComponentDecl { name: move name, params: move params, body: move body })
             continue()
         }
+        if t.kind is .Ident(kw)
+            && kw == "style"
+            && p.peek_at(1).kind is .Ident(_)
+            && p.peek_at(2).kind is .LBrace
+        {
+            styles.push(p.parse_style_decl()?)
+            continue()
+        }
         roots.push(p.parse_node()?)
         continue()
     }
@@ -607,6 +822,7 @@ pub fn parse(src: str) -> Document fails { ParseError } {
         schemes: move schemes,
         components: move components,
         roots: move roots,
+        styles: move styles,
     }
 }
 
@@ -633,6 +849,7 @@ pub fn levenshtein(a: str, b: str) -> u64 {
     prev[n]
 }
 
+/// Built-in element tags.
 priv fn known_tags() -> Vec<str> {
     [
         "el", "row", "col", "stack", "grid", "card", "text", "button", "input", "slider",
@@ -656,7 +873,7 @@ priv fn known_attrs() -> Vec<str> {
         "axis", "options", "selected", "group", "index", "key", "disabled",
         "slot", "grad_from", "grad_to", "grad_angle",
         "border_left", "border_right", "border_top", "border_bottom",
-        "ellipsis",
+        "ellipsis", "fx", "cascade", "overlay", "draggable", "resizable",
     ]
 }
 
@@ -673,44 +890,75 @@ priv fn closest_match(name: str, vocab: Vec<str>) -> Option<str> {
     best
 }
 
+priv fn name_in(name: str, vocab: Vec<str>) -> bool {
+    for v in vocab {
+        if v == name { return true }
+    }
+    false
+}
+
+/// Appends an "unknown" diagnostic with the closest known name.
+priv fn push_unknown(what: str, name: str, place: str, vocab: Vec<str>, mut diags: Vec<LintDiagnostic>) {
+    let sug = closest_match(name, vocab)
+    let msg = match sug {
+        .Some(s) => "unknown $what '$name'$place; did you mean '$s'?",
+        .None => "unknown $what '$name'$place",
+    }
+    diags.push(LintDiagnostic { message: move msg, suggestion: move sug })
+}
+
+priv fn validate_attrs(
+    attrs: Vec<Attr>,
+    state_blocks: Vec<StateStyleBlock>,
+    vocab: Vec<str>,
+    mut diags: Vec<LintDiagnostic>,
+) {
+    for a in attrs {
+        if !name_in(a.name, vocab) {
+            push_unknown("attribute", a.name, "", vocab, mut diags)
+        } else if a.name == "fx" && parse_fx(a.value) is .None {
+            diags.push(LintDiagnostic { message: "unknown `fx` effect; use fade, slide, slide-x, or fly" })
+        }
+    }
+    for sb in state_blocks {
+        for a in sb.attrs {
+            if !name_in(a.name, vocab) {
+                push_unknown("attribute", a.name, " in ${sb.state_name}", vocab, mut diags)
+            }
+        }
+    }
+}
+
 priv fn validate_nodes(nodes: Vec<Node>, doc: Document, mut diags: Vec<LintDiagnostic>) {
-    let tags = known_tags()
-    let attr_vocab = known_attrs()
     for n in nodes {
         match n {
-            .Element { tag, text_arg: _, attrs, handlers: _, state_blocks, children } => {
-                let is_comp = for c in doc.components { if c.name == tag { break true } } else { false }
-                let is_known_tag = is_comp || (for kt in tags { if kt == tag { break true } } else { false })
-                if !is_known_tag {
-                    let sug = closest_match(tag, tags)
-                    let msg = match sug {
-                        .Some(s) => "unknown tag '$tag'; did you mean '$s'?",
-                        .None => "unknown tag '$tag'",
+            .Element { tag, attrs, state_blocks, children, args, classes, .. } => {
+                let vocab = known_attrs()
+                if find_component(doc, tag) is .Some(comp) {
+                    for p in comp.params { vocab.push(p.clone()) }
+                    if args.len() > comp.params.len() {
+                        diags.push(LintDiagnostic {
+                            message: "component '$tag' takes ${comp.params.len()} arguments, got ${args.len()}",
+                        })
                     }
-                    diags.push(LintDiagnostic { message: move msg, suggestion: move sug })
-                }
-                for a in attrs {
-                    let ok = for ka in attr_vocab { if ka == a.name { break true } } else { false }
-                    if !ok {
-                        let sug = closest_match(a.name, attr_vocab)
-                        let msg = match sug {
-                            .Some(s) => "unknown attribute '${a.name}'; did you mean '$s'?",
-                            .None => "unknown attribute '${a.name}'",
-                        }
-                        diags.push(LintDiagnostic { message: move msg, suggestion: move sug })
+                    if !children.is_empty() && !has_children_slot(comp.body) {
+                        diags.push(LintDiagnostic {
+                            message: "component '$tag' has no `<children />` slot; its children are dropped",
+                        })
+                    }
+                } else {
+                    let tags = known_tags()
+                    if !name_in(tag, tags) {
+                        for c in doc.components { tags.push(c.name.clone()) }
+                        push_unknown("tag", tag, "", tags, mut diags)
                     }
                 }
-                for sb in state_blocks {
-                    for a in sb.attrs {
-                        let ok = for ka in attr_vocab { if ka == a.name { break true } } else { false }
-                        if !ok {
-                            let sug = closest_match(a.name, attr_vocab)
-                            let msg = match sug {
-                                .Some(s) => "unknown attribute '${a.name}' in ${sb.state_name}; did you mean '$s'?",
-                                .None => "unknown attribute '${a.name}' in ${sb.state_name}",
-                            }
-                            diags.push(LintDiagnostic { message: move msg, suggestion: move sug })
-                        }
+                validate_attrs(attrs, state_blocks, vocab, mut diags)
+                let style_names: Vec<str> = []
+                for st in doc.styles { style_names.push(st.name.clone()) }
+                for c in classes {
+                    if !name_in(c, style_names) {
+                        push_unknown("style class", c, "", style_names, mut diags)
                     }
                 }
                 validate_nodes(children, doc, mut diags)
@@ -722,14 +970,32 @@ priv fn validate_nodes(nodes: Vec<Node>, doc: Document, mut diags: Vec<LintDiagn
             .ForRange { var_name: _, start: _, end: _, body } => {
                 validate_nodes(body, doc, mut diags)
             }
+            .ForEach { index_name: _, var_name: _, collection, body } => {
+                if collection is .StateRef(name) {
+                    for st in doc.states {
+                        if st.name == name && !(st.initial is .List { .. }) {
+                            diags.push(LintDiagnostic { message: "`for` over '$name' needs a list `$$state`" })
+                        }
+                    }
+                }
+                validate_nodes(body, doc, mut diags)
+            }
+            .ChildrenSlot => {}
         }
     }
 }
 
-/// Validates tag and attribute names across a `.mosaic` document, returning Levenshtein diagnostics.
+/// Validates tag, attribute, style-class, and component usage across a `.mosaic` document,
+/// returning Levenshtein diagnostics.
 pub fn validate_document(doc: Document) -> Vec<LintDiagnostic> {
     let diags: Vec<LintDiagnostic> = []
+    for st in doc.styles {
+        validate_attrs(st.attrs, st.state_blocks, known_attrs(), mut diags)
+    }
     for comp in doc.components {
+        if component_is_recursive(doc, comp.name) {
+            diags.push(LintDiagnostic { message: "component '${comp.name}' contains itself" })
+        }
         validate_nodes(comp.body, doc, mut diags)
     }
     validate_nodes(doc.roots, doc, mut diags)

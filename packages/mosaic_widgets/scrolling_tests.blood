@@ -1,0 +1,160 @@
+/// Paint-only scrolling, scrollbar fading, scroll-into-view, and measured virtual lists.
+namespace mosaic_widgets
+
+/// A 200x100 scroll view over ten 40px rows.
+priv fn scroll_fixture(mut ui: UiTree) -> (ElementId, Vec<ElementId>) {
+    let view = ui.mount_scroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(200.0, 100.0))
+    let rows: Vec<ElementId> = []
+    for _ in 0..10 {
+        rows.push(ui.button(
+            mosaic_layout.Style { width: .Px(200.0), height: .Px(40.0) },
+            Visual.none(),
+        ))
+    }
+    ui.set_children(view, rows.clone())
+    ui.compute_layout(view, mosaic_core.Size.new(200.0, 100.0))
+    (view, move rows)
+}
+
+test "scrolling moves painted rects and hits without recomputing layout" {
+    let ui = UiTree.new()
+    let vp = mosaic_core.Size.new(200.0, 100.0)
+    let (view, rows) = scroll_fixture(mut ui)
+    let _ = ui.take_resized_elements()
+    assert ui.hit_test(view, mosaic_core.Point.new(20.0, 10.0)) == .Some(rows[0])
+
+    ui.set_scroll_offset(view, 0.0, 80.0)
+    ui.compute_layout(view, vp)
+    assert ui.layout.stats().computed_nodes == 0
+    assert ui.layout_rect(rows[2]).y == 0.0
+    assert ui.hit_test(view, mosaic_core.Point.new(20.0, 10.0)) == .Some(rows[2])
+    assert ui.take_resized_elements().is_empty()
+
+    // The wheel spring animates paint offsets only.
+    let _ = ui.dispatch_input(view, .MouseWheel { pos: mosaic_core.Point.new(20.0, 10.0), delta_x: 0.0, delta_y: -1.0 }, vp)
+    for _ in 0..20 {
+        let _ = ui.tick(0.016)
+        ui.compute_layout(view, vp)
+        assert ui.layout.stats().computed_nodes == 0
+    }
+    assert ui.scroll_offset_y(view) > 100.0
+    assert std.f32.abs(ui.layout_rect(rows[0]).y + ui.scroll_offset_y(view)) < 0.01
+}
+
+test "idle scrollbars fade out and return on scroll or hover" {
+    let ui = UiTree.new()
+    let vp = mosaic_core.Size.new(200.0, 100.0)
+    let (view, _) = scroll_fixture(mut ui)
+    let _ = ui.tick(0.016)
+    assert ui.scrollbar_opacity_of(view) == 1.0
+    let wake = ui.next_wake_ms()
+    assert wake > 1100 && wake <= 1202
+
+    // Time asleep counts, but the fade itself is always shown.
+    ui.advance_idle(30.0)
+    assert ui.scrollbar_opacity_of(view) == 1.0
+    assert ui.tick(0.1)
+    let fading = ui.scrollbar_opacity_of(view)
+    assert fading > 0.0 && fading < 1.0
+    for _ in 0..10 { let _ = ui.tick(0.05) }
+    assert ui.scrollbar_opacity_of(view) == 0.0
+    assert !ui.tick(0.05)
+    assert ui.next_wake_ms() == -1
+
+    let thumb = mosaic_core.Point.new(193.0, 15.0)
+    let _ = ui.dispatch_input(view, .PointerMove(thumb), vp)
+    assert ui.tick(0.016)
+    assert ui.scrollbar_opacity_of(view) == 1.0
+
+    let _ = ui.dispatch_input(view, .PointerMove(mosaic_core.Point.new(20.0, 50.0)), vp)
+    for _ in 0..40 { let _ = ui.tick(0.05) }
+    assert ui.scrollbar_opacity_of(view) == 0.0
+    let _ = ui.dispatch_input(view, .MouseWheel { pos: mosaic_core.Point.new(20.0, 50.0), delta_x: 0.0, delta_y: -1.0 }, vp)
+    assert ui.scrollbar_opacity_of(view) == 1.0
+
+    // Keyed views stay faded across a rebuild.
+    for _ in 0..80 { let _ = ui.tick(0.05) }
+    ui.set_key(view, "list")
+    let snap = ui.capture_state(view)
+    let (next, _) = scroll_fixture(mut ui)
+    ui.set_key(next, "list")
+    ui.restore_state(next, snap)
+    assert ui.scrollbar_opacity_of(next) == 0.0
+    assert ui.scroll_offset_y(next) == ui.scroll_offset_y(view)
+}
+
+test "reveal_element scrolls nested views just far enough" {
+    let ui = UiTree.new()
+    let vp = mosaic_core.Size.new(200.0, 100.0)
+    let (view, rows) = scroll_fixture(mut ui)
+    ui.reveal_element(rows[1])
+    assert ui.next_wake_ms() != 0
+    // Row 4 spans 160..200, so its bottom edge lands on the bottom of the view.
+    ui.reveal_element(rows[4])
+    assert ui.next_wake_ms() == 0
+    for _ in 0..120 { let _ = ui.tick(0.016) }
+    assert ui.scroll_offset_y(view) == 100.0
+    assert ui.layout_rect(rows[4]).max_y() == 100.0
+    // Row 1 is above the view now, so its top edge lands on the top.
+    ui.reveal_element(rows[1])
+    for _ in 0..120 { let _ = ui.tick(0.016) }
+    assert ui.scroll_offset_y(view) == 40.0
+
+    // The outer view aims at where the inner one ends up.
+    let outer = ui.mount_scroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(200.0, 100.0))
+    let spacer = ui.container(mosaic_layout.Style { width: .Px(200.0), height: .Px(150.0) })
+    let (inner, inner_rows) = scroll_fixture(mut ui)
+    let inner_style = mosaic_layout.Style.fixed(200.0, 100.0)
+    inner_style.scroll_y = true
+    ui.set_style(inner, move inner_style)
+    ui.set_children(outer, [spacer, inner])
+    ui.compute_layout(outer, vp)
+    ui.reveal_element(inner_rows[9])
+    for _ in 0..200 { let _ = ui.tick(0.016) }
+    let shown = ui.layout_rect(inner_rows[9])
+    assert std.f32.abs(ui.scroll_offset_y(inner) - 300.0) < 0.01
+    assert shown.y >= -0.01 && shown.max_y() <= 100.01
+}
+
+test "measured virtual list places rows by measured height and follows the end" {
+    let list = MeasuredVirtualList.new(4, 20.0)
+    list.gap = 2.0
+    list.header_height = 10.0
+    list.footer_height = 5.0
+    assert list.total_height() == 10.0 + 4.0 * 20.0 + 3.0 * 2.0 + 5.0
+    list.set_item_height(1, 50.0)
+    assert list.item_y(0) == 10.0
+    assert list.item_y(1) == 32.0
+    assert list.item_y(2) == 84.0
+    assert list.total_height() == 131.0
+    // Measuring again replaces the height, and appended rows see earlier measurements.
+    list.set_item_height(1, 30.0)
+    list.set_count(9)
+    assert list.item_y(8) == 10.0 + 7.0 * 20.0 + 30.0 + 8.0 * 2.0
+    list.set_item_height(8, 100.0)
+    list.set_count(3)
+    assert list.item_count() == 3 && list.item_y(3) == 10.0 + 2.0 * 20.0 + 30.0 + 3.0 * 2.0
+    // A new estimate moves only the rows that were never measured.
+    list.estimated_height = 40.0
+    assert list.item_y(2) == 10.0 + 40.0 + 30.0 + 2.0 * 2.0
+
+    let log = MeasuredVirtualList.new(100000, 20.0)
+    assert log.visible_range(0.0, 100.0, 0) == (0, 5)
+    assert log.visible_range(1000.0, 100.0, 2) == (48, 57)
+    log.set_item_height(0, 520.0)
+    assert log.visible_range(1000.0, 100.0, 0) == (25, 30)
+    assert log.visible_range(1e9, 100.0, 1) == (99999, 100000)
+
+    let chat = MeasuredVirtualList.new(10, 20.0)
+    chat.follow_end = true
+    let y = chat.max_scroll(100.0)
+    assert y == 100.0
+    y = chat.append_items(3, y, 100.0)
+    assert y == 160.0
+    y = chat.measure_item(12, 60.0, y, 100.0)
+    assert y == 200.0 && chat.is_at_end(y, 100.0)
+    // Reading further up: new rows do not move the view, growth above it keeps rows in place.
+    assert chat.append_items(5, 50.0, 100.0) == 50.0
+    assert chat.measure_item(0, 35.0, 50.0, 100.0) == 65.0
+    assert chat.measure_item(9, 35.0, 65.0, 100.0) == 65.0
+}

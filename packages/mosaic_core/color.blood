@@ -156,3 +156,53 @@ pub fn Color.mix_oklab(a: Color, b: Color, t: f32) -> Color {
         alpha,
     }.to_color()
 }
+
+/// Builds a color from HSL in sRGB space. `h_deg` wraps around 360, and `s` and `l` are clamped
+/// to `0.0..=1.0`.
+pub fn Color.from_hsl(h_deg: f32, s: f32, l: f32, a: f32) -> Color {
+    let sector = (h_deg - 360.0 * std.f32.floor(h_deg / 360.0)) / 60.0
+    let sat = std.f32.clamp(s, 0.0, 1.0)
+    let light = std.f32.clamp(l, 0.0, 1.0)
+    let chroma = (1.0 - std.f32.abs(2.0 * light - 1.0)) * sat
+    let in_pair = sector - 2.0 * std.f32.floor(sector / 2.0)
+    let x = chroma * (1.0 - std.f32.abs(in_pair - 1.0))
+    let m = light - chroma * 0.5
+    let r = 0.0
+    let g = 0.0
+    let b = 0.0
+    if sector < 1.0 {
+        r = chroma
+        g = x
+    } else if sector < 2.0 {
+        r = x
+        g = chroma
+    } else if sector < 3.0 {
+        g = chroma
+        b = x
+    } else if sector < 4.0 {
+        g = x
+        b = chroma
+    } else if sector < 5.0 {
+        r = x
+        b = chroma
+    } else {
+        r = chroma
+        b = x
+    }
+    Color.from_srgb(r + m, g + m, b + m, a)
+}
+
+/// Mixes toward white by `amount` (`0.0..=1.0`) in Oklab space, keeping alpha.
+pub fn Color.lighten(c: Color, amount: f32) -> Color {
+    mix_opaque(c, COLOR_WHITE, amount)
+}
+
+/// Mixes toward black by `amount` (`0.0..=1.0`) in Oklab space, keeping alpha.
+pub fn Color.darken(c: Color, amount: f32) -> Color {
+    mix_opaque(c, COLOR_BLACK, amount)
+}
+
+priv fn mix_opaque(c: Color, toward: Color, amount: f32) -> Color {
+    let t = std.f32.clamp(amount, 0.0, 1.0)
+    Color.mix_oklab(c.with_alpha(1.0), toward, t).with_alpha(c.a)
+}

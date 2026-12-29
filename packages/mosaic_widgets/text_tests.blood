@@ -1,0 +1,275 @@
+/// `TextInput` editing, rich text, static text selection, and the find bar.
+namespace mosaic_widgets
+
+priv fn input_fixture(mut ui: UiTree, text: str, multiline: bool) -> ElementId {
+    let ink = mosaic_core.COLOR_WHITE
+    let id = ui.mount_text_input(text, "hint", multiline, ink, ink, ink, ink, ink, mosaic_layout.Style.fixed(200.0, 60.0))
+    ui.compute_layout(id, mosaic_core.Size.new(200.0, 60.0))
+    ui.set_focused(.Some(id))
+    id
+}
+
+priv fn at_char(index: u64) -> TextPressPoint {
+    TextPressPoint { caret: index, cell: index }
+}
+
+priv fn key(keycode: u32, mods: u32) -> UiInput {
+    .KeyDown { keycode, mods, repeat: false }
+}
+
+test "passwords show bullets, keep the real text, and cannot be copied or cut" {
+    let ui = UiTree.new()
+    let id = input_fixture(mut ui, "hé1", false)
+    ui.set_text_input_password(id, true)
+    assert ui.text_input_is_password(id)
+    assert ui.text_of(id) == .Some("•••")
+    let _ = ui.dispatch_input(id, .TextInput("x"), mosaic_core.Size.new(200.0, 60.0))
+    assert ui.text_of(id) == .Some("••••") && ui.text_input_str(id) == "hé1x"
+    let reqs: Vec<TextInputMetricReq> = []
+    ui.collect_text_input_metric_reqs(id, mut reqs)
+    assert reqs[0].text == "••••" && reqs[0].cursor == 4
+    // A double click selects everything rather than revealing a word boundary.
+    ui.press_text_input(id, at_char(1), 2)
+    assert ui.text_input_selection(id) == .Some((0, 4))
+    assert ui.focused_copy_text().is_empty()
+    assert ui.cut_focused_selection() is .None
+    assert ui.text_input_str(id) == "hé1x"
+}
+
+test "cut removes the selection and can be undone" {
+    let ui = UiTree.new()
+    let id = input_fixture(mut ui, "alpha beta", false)
+    assert ui.cut_focused_selection() is .None
+    ui.press_text_input(id, at_char(7), 2)
+    assert ui.text_input_selection(id) == .Some((6, 10))
+    let .Some((cut, changed)) = ui.cut_focused_selection() else { fail std.NotFound {} }
+    assert cut == "beta" && changed == .ChangedText { id, text: "alpha " }
+    assert ui.text_input_str(id) == "alpha "
+    let _ = ui.dispatch_input(id, key(122, 2), mosaic_core.Size.new(200.0, 60.0))
+    assert ui.text_input_str(id) == "alpha beta"
+}
+
+test "presses select by drag, word, and line" {
+    let ui = UiTree.new()
+    let vp = mosaic_core.Size.new(200.0, 60.0)
+    let id = input_fixture(mut ui, "one two\nthree four\nfive", true)
+    let pos = mosaic_core.Point.new(30.0, 20.0)
+    let _ = ui.dispatch_input(id, .PointerDown { pos, button: 1 }, vp)
+    ui.press_text_input(id, at_char(4), 1)
+    assert ui.dragging_text_input() == .Some(id)
+    ui.drag_text_input(id, 11)
+    assert ui.text_input_selection(id) == .Some((4, 11))
+    ui.drag_text_input(id, 1)
+    assert ui.text_input_selection(id) == .Some((1, 4))
+    let _ = ui.dispatch_input(id, .PointerUp { pos, button: 1 }, vp)
+    assert ui.dragging_text_input() is .None
+    ui.drag_text_input(id, 9)
+    assert ui.text_input_selection(id) == .Some((1, 4))
+
+    ui.press_text_input(id, at_char(10), 2)
+    assert ui.focused_copy_text() == "three"
+    ui.press_text_input(id, at_char(10), 3)
+    assert ui.focused_copy_text() == "three four\n"
+    ui.press_text_input(id, at_char(20), 3)
+    assert ui.focused_copy_text() == "five"
+
+    let single = input_fixture(mut ui, "one two", false)
+    ui.press_text_input(single, at_char(1), 3)
+    assert ui.text_input_selection(single) == .Some((0, 7))
+}
+
+test "the caret blinks and restarts on input" {
+    let ui = UiTree.new()
+    let id = input_fixture(mut ui, "a", false)
+    assert ui.caret_visible(id)
+    let wake = ui.next_wake_ms()
+    assert wake >= 560 && wake <= 562
+    assert !ui.tick(0.5)
+    assert ui.caret_visible(id)
+    assert ui.tick(0.1)
+    assert !ui.caret_visible(id)
+    ui.advance_idle(0.5)
+    assert ui.caret_visible(id)
+    let _ = ui.tick(0.55)
+    assert !ui.caret_visible(id)
+    let _ = ui.dispatch_input(id, .TextInput("b"), mosaic_core.Size.new(200.0, 60.0))
+    assert ui.caret_visible(id)
+    ui.set_focused(.None)
+    assert !ui.caret_visible(id) && ui.next_wake_ms() == -1
+}
+
+test "multiline inputs follow the caret and scroll with the wheel" {
+    let ui = UiTree.new()
+    let vp = mosaic_core.Size.new(200.0, 60.0)
+    let id = input_fixture(mut ui, "1\n2\n3\n4\n5", true)
+    let reqs: Vec<TextInputMetricReq> = []
+    ui.collect_text_input_metric_reqs(id, mut reqs)
+    // 60px minus 8px padding on both sides.
+    assert reqs[0].inner_height == 44.0 && reqs[0].follow_caret
+    let caret = mosaic_core.Rect.new(7.0, 80.0, 1.5, 20.0)
+    let scroll_y = reqs[0].scroll_y_for(caret, 100.0)
+    assert scroll_y == 56.0
+    ui.set_text_input_layout(id, TextInputLayout { caret, selection: [], content_height: 100.0, scroll_y })
+    assert ui.focused_text_input_area() == .Some((mosaic_core.Rect.new(10.0, 32.0, 180.0, 20.0), 7.0))
+
+    let wheel: UiInput = .MouseWheel { pos: mosaic_core.Point.new(50.0, 30.0), delta_x: 0.0, delta_y: 1.0 }
+    let (used, _) = ui.dispatch_input(id, wheel, vp)
+    assert used && ui.text_input_scroll_y(id) == 8.0
+    reqs.clear()
+    ui.collect_text_input_metric_reqs(id, mut reqs)
+    assert reqs[0].scroll_y_for(caret, 100.0) == 8.0
+    let _ = ui.dispatch_input(id, key(1073741904, 0), vp)
+    reqs.clear()
+    ui.collect_text_input_metric_reqs(id, mut reqs)
+    assert reqs[0].scroll_y_for(caret, 100.0) == 56.0
+}
+
+/// Two labels, a button, and a third label in a column.
+priv fn document_fixture(mut ui: UiTree) -> (ElementId, Vec<ElementId>) {
+    let root = ui.container(mosaic_layout.Style.col())
+    let ids: Vec<ElementId> = []
+    let row = mosaic_layout.Style.fixed(200.0, 20.0)
+    ids.push(ui.mount_label("Hello world", row.clone(), InheritedTextStyle {}))
+    ids.push(ui.mount_label("second line", row.clone(), InheritedTextStyle {}))
+    ids.push(ui.mount_button("World button", row.clone(), Visual.none(), InheritedTextStyle {}))
+    ids.push(ui.mount_label("last WORLD", move row, InheritedTextStyle {}))
+    ui.set_children(root, ids.clone())
+    ui.compute_layout(root, mosaic_core.Size.new(200.0, 200.0))
+    (root, move ids)
+}
+
+test "static text is selected across elements in document order" {
+    let ui = UiTree.new()
+    let (root, ids) = document_fixture(mut ui)
+    ui.set_text_selectable(true)
+    assert ui.selectable_text_at(root, mosaic_core.Point.new(10.0, 5.0)) == .Some(ids[0])
+    assert ui.selectable_text_at(root, mosaic_core.Point.new(10.0, 45.0)) is .None
+    assert ui.nearest_selectable_text(root, mosaic_core.Point.new(10.0, 150.0)) == .Some(ids[3])
+
+    ui.press_static_text(ids[0], at_char(7), 2)
+    assert ui.focused_copy_text() == "world"
+    ui.press_static_text(ids[1], at_char(7), 3)
+    assert ui.focused_copy_text() == "second line"
+
+    ui.press_static_text(ids[0], at_char(6), 1)
+    assert ui.selected_text_ranges().is_empty()
+    ui.drag_static_text(ids[3], 4)
+    assert ui.focused_copy_text() == "world\nsecond line\nlast"
+    ui.end_static_text_drag()
+    ui.drag_static_text(ids[1], 0)
+    assert ui.selected_text_ranges().len() == 3
+
+    // Dragging upwards selects the same text.
+    ui.press_static_text(ids[3], at_char(4), 1)
+    ui.drag_static_text(ids[0], 6)
+    assert ui.focused_copy_text() == "world\nsecond line\nlast"
+    ui.set_text_selectable(false)
+    assert ui.focused_copy_text().is_empty()
+}
+
+test "find matches across elements, steps with wraparound, and closes" {
+    let ui = UiTree.new()
+    let vp = mosaic_core.Size.new(600.0, 200.0)
+    let (root, ids) = document_fixture(mut ui)
+    let open = key(102, 2)
+    assert !ui.dispatch_find_input(root, open, vp)
+    ui.set_text_searchable(true)
+    assert ui.dispatch_find_input(root, open, vp) && ui.find.open
+    assert ui.find.counter() == "0 / 0"
+    assert ui.dispatch_find_input(root, .TextInput("world!"), vp)
+    assert ui.find.matches.is_empty()
+    assert ui.dispatch_find_input(root, key(8, 0), vp)
+    assert ui.find.query == "world" && ui.find.counter() == "1 / 3"
+    assert ui.find.matches[0] == FindMatch { element: ids[0], start_char: 6, end_char: 11 }
+    assert ui.find.matches[1].element == ids[2]
+    assert ui.find.matches[2] == FindMatch { element: ids[3], start_char: 5, end_char: 10 }
+    assert ui.take_find_reveal() == ui.find.active_match()
+    assert ui.take_find_reveal() is .None
+
+    let _ = ui.dispatch_find_input(root, key(13, 1), vp)
+    assert ui.find.counter() == "3 / 3"
+    let _ = ui.dispatch_find_input(root, key(13, 0), vp)
+    assert ui.find.counter() == "1 / 3"
+    let _ = ui.dispatch_find_input(root, key(13, 0), vp)
+
+    // The active match survives text changes elsewhere.
+    ui.set_text(ids[0], "gone")
+    ui.refresh_find(root)
+    assert ui.find.counter() == "1 / 2" && ui.find.matches[0].element == ids[2]
+    ui.find.match_case = true
+    ui.refresh_find(root)
+    assert ui.find.matches.is_empty() && ui.find.counter() == "0 / 0"
+
+    let bar = ui.find.bar_rect(vp)
+    assert bar.max_x() == 588.0 && bar.y == 12.0
+    assert ui.dispatch_find_input(root, .PointerDown { pos: bar.center(), button: 1 }, vp)
+    assert ui.dispatch_find_input(root, key(27, 0), vp)
+    assert !ui.find.open && ui.find.query.is_empty()
+    assert !ui.dispatch_find_input(root, .TextInput("x"), vp)
+}
+
+test "stepping through matches scrolls them into view" {
+    let ui = UiTree.new()
+    let view = ui.mount_scroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(200.0, 60.0))
+    let rows: Vec<ElementId> = []
+    for i in 0..10 {
+        let style = mosaic_layout.Style { width: .Px(200.0), height: .Px(30.0) }
+        rows.push(ui.mount_label("row $i", move style, InheritedTextStyle {}))
+    }
+    ui.set_children(view, rows.clone())
+    ui.compute_layout(view, mosaic_core.Size.new(200.0, 60.0))
+    ui.set_text_searchable(true)
+    ui.open_find()
+    ui.set_find_query(view, "row 7")
+    for _ in 0..120 { let _ = ui.tick(0.016) }
+    assert ui.scroll_offset_y(view) == 180.0
+}
+
+test "rich text is shaped through requests and replaced by plain text" {
+    let ui = UiTree.new()
+    let id = ui.container(mosaic_layout.Style { width: .Px(120.0), height: .Auto })
+    let span = mosaic_text.InlineSpan {
+        text: "bold",
+        spec: mosaic_text.FontSpec.sans(14.0, 700),
+        color: mosaic_core.COLOR_WHITE,
+    }
+    let plain = mosaic_text.InlineSpan { text: " plain", ..span.clone() }
+    ui.set_rich_text(id, [span, plain])
+    ui.set_text_options(id, TextOptions { wrap: true })
+    assert ui.text_of(id) == .Some("bold plain")
+    let texts: Vec<TextShapeReq> = []
+    ui.collect_text_reqs(id, 1.0, false, mut texts)
+    assert texts.is_empty()
+    let reqs: Vec<RichShapeReq> = []
+    ui.collect_rich_reqs(id, 1.0, false, mut reqs)
+    assert reqs.len() == 1 && reqs[0].spans.len() == 2 && reqs[0].max_width == 0.0
+
+    let shaped = mosaic_text.ShapedRichParagraph {
+        size: mosaic_core.Size.new(100.0, 40.0),
+        runs: [mosaic_render.TextRun {
+            origin: mosaic_core.Point.new(3.0, 4.0),
+            paint: .Solid(mosaic_core.COLOR_WHITE),
+            glyphs: [],
+        }],
+        bg_shapes: [mosaic_render.Shape.rect_solid(mosaic_core.Rect.new(1.0, 2.0, 10.0, 10.0), mosaic_core.COLOR_BLACK)],
+        line_count: 2,
+    }
+    ui.set_shaped_rich(id, move shaped, 0.0, 1.0)
+    let root = ui.container(mosaic_layout.Style.col())
+    ui.set_children(root, [id])
+    ui.compute_layout(root, mosaic_core.Size.new(200.0, 200.0))
+    assert ui.layout_rect(id).height == 40.0
+    assert ui.rich_run_origins(id) == [mosaic_core.Point.new(3.0, 4.0)]
+    // Wrapping to the laid-out width needs a second pass.
+    reqs.clear()
+    ui.collect_rich_reqs(id, 1.0, true, mut reqs)
+    assert reqs.len() == 1 && reqs[0].max_width == 120.0
+
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    ui.push_text_highlight(id, TextHighlight { rect: mosaic_core.Rect.new(0.0, 0.0, 5.0, 5.0), color: mosaic_core.COLOR_WHITE })
+    ui.paint(id, mut scene)
+    assert scene.commands.len() == 3
+
+    ui.set_text(id, "bold plain")
+    assert ui.rich_text_of(id).is_empty() && ui.rich_run_origins(id).is_empty()
+}

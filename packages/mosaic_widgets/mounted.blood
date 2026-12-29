@@ -54,7 +54,14 @@ pub enum WidgetKind {
         state: CodeEditorState
         theme: CodeEditorTheme
     }
-    ScrollView { state: ScrollState, thumb_color: mosaic_core.Color }
+    ScrollView {
+        state: ScrollState
+        thumb_color: mosaic_core.Color
+        /// Seconds since the last scroll, thumb hover, or drag.
+        idle_timer: f32
+        /// Overlay scrollbar opacity, fading out once idle.
+        thumb_opacity: f32
+    }
     SplitPane { state: SplitPaneState, handle_color: mosaic_core.Color }
     ReorderList {
         state: ReorderListState
@@ -99,6 +106,10 @@ pub struct UiTreeSnapshot {
     pub focused_key: Option<str>
     pub text_inputs: Map<str, EditBuffer>
     pub scrolls: Map<str, (f32, f32, f32, f32)>
+    /// Scrollbar idle time, so a rebuild does not flash faded thumbs.
+    priv scroll_idle: Map<str, f32>
+    /// Vertical scroll of multiline inputs.
+    priv input_scrolls: Map<str, f32>
     pub toggles: Map<str, f32>
     pub code_editors: Map<str, (EditBuffer, f32, f32)>
     /// Displayed values and in-flight transitions of keyed elements.
@@ -167,9 +178,14 @@ pub struct TextInputMetricReq {
     pub multiline: bool
     pub inner_width: f32
     pub prev_scroll_x: f32
+    /// Visible text height (multiline only).
+    pub inner_height: f32
+    pub prev_scroll_y: f32
+    /// Whether the caret must be scrolled into view.
+    pub follow_caret: bool
 }
 
-/// Hit-test metadata for the currently focused single-line `TextInput`.
+/// Hit-test metadata for the currently focused `TextInput`.
 pub struct TextInputHitInfo {
     pub id: ElementId
     pub text: str
@@ -177,6 +193,10 @@ pub struct TextInputHitInfo {
     pub rect: mosaic_core.Rect
     pub padding: mosaic_core.Edges
     pub scroll_x: f32
+    pub multiline: bool
+    /// On-screen origin of the scrolled text.
+    pub origin: mosaic_core.Point
+    pub inner_width: f32
 }
 
 // ---------------------------------------------------------------------------
@@ -517,6 +537,8 @@ pub fn UiTree.mount_scroll_view(
     ui.elements[id.index.to_u64()].widget = .ScrollView {
         state: ScrollState {},
         thumb_color,
+        idle_timer: 0.0,
+        thumb_opacity: 1.0,
     }
     id
 }
@@ -535,6 +557,8 @@ pub fn UiTree.mount_hscroll_view(
     ui.elements[id.index.to_u64()].widget = .ScrollView {
         state: ScrollState { horizontal: true },
         thumb_color,
+        idle_timer: 0.0,
+        thumb_opacity: 1.0,
     }
     id
 }
@@ -771,7 +795,7 @@ pub fn UiTree.set_text_input_str(mut ui: UiTree, id: ElementId, text: str) {
 pub fn UiTree.scroll_offset_y(ui: UiTree, id: ElementId) -> f32 {
     if !ui.alive(id) { return 0.0 }
     match ui.elements[id.index.to_u64()].widget {
-        .ScrollView { state, thumb_color: _ } => state.offset_y,
+        .ScrollView { state, .. } => state.offset_y,
         _ => 0.0,
     }
 }
@@ -779,7 +803,7 @@ pub fn UiTree.scroll_offset_y(ui: UiTree, id: ElementId) -> f32 {
 pub fn UiTree.scroll_offset_x(ui: UiTree, id: ElementId) -> f32 {
     if !ui.alive(id) { return 0.0 }
     match ui.elements[id.index.to_u64()].widget {
-        .ScrollView { state, thumb_color: _ } => state.offset_x,
+        .ScrollView { state, .. } => state.offset_x,
         _ => 0.0,
     }
 }
@@ -787,7 +811,7 @@ pub fn UiTree.scroll_offset_x(ui: UiTree, id: ElementId) -> f32 {
 pub fn UiTree.set_scroll_offset(mut ui: UiTree, id: ElementId, x: f32, y: f32) {
     if !ui.alive(id) { return }
     let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .ScrollView { state, thumb_color } {
+    if ui.elements[idx].widget is .ScrollView { state, .. } {
         let next = state
         let sx = std.f32.max(x, 0.0)
         let sy = std.f32.max(y, 0.0)
@@ -797,8 +821,7 @@ pub fn UiTree.set_scroll_offset(mut ui: UiTree, id: ElementId, x: f32, y: f32) {
         next.offset_y = sy
         next.target_y = sy
         next.motion = mosaic_core.SpringMotion.at(sy)
-        ui.elements[idx].widget = .ScrollView { state: next, thumb_color }
-        ui.layout.set_scroll_offset(ui.elements[idx].layout_node, mosaic_core.Vec2.new(sx, sy))
+        put_active_scroll(mut ui, id, next)
         ui.dirty = true
     }
 }
@@ -1040,9 +1063,11 @@ priv fn UiTree.capture_node_state(ui: UiTree, id: ElementId, mut snap: UiTreeSna
         match ui.elements[idx].widget {
             .TextInput { buffer, .. } => {
                 snap.text_inputs.insert(k.clone(), buffer.clone())
+                snap.input_scrolls.insert(k.clone(), ui.elements[idx].input.scroll_y)
             }
-            .ScrollView { state, .. } => {
+            .ScrollView { state, idle_timer, .. } => {
                 snap.scrolls.insert(k.clone(), (state.offset_x, state.target_x, state.offset_y, state.target_y))
+                snap.scroll_idle.insert(k.clone(), idle_timer)
             }
             .Toggle { state, .. } => {
                 snap.toggles.insert(k.clone(), state.motion.value)
@@ -1065,6 +1090,8 @@ pub fn UiTree.capture_state(ui: UiTree, root: ElementId) -> UiTreeSnapshot {
         focused_key: .None,
         text_inputs: Map.new(),
         scrolls: Map.new(),
+        scroll_idle: Map.new(),
+        input_scrolls: Map.new(),
         toggles: Map.new(),
         code_editors: Map.new(),
         anims: Map.new(),
@@ -1104,6 +1131,7 @@ priv fn UiTree.restore_node_state(mut ui: UiTree, id: ElementId, snap: UiTreeSna
                 buffer: _, placeholder, multiline, accent, border, bg, text_color, muted_color,
                 caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
             } => {
+                ui.elements[idx].input.scroll_y = snap.input_scrolls.lookup(k) ?? 0.0
                 if snap.text_inputs.lookup(k) is .Some(buf) {
                     ui.elements[idx].widget = .TextInput {
                         buffer: move buf,
@@ -1125,7 +1153,7 @@ priv fn UiTree.restore_node_state(mut ui: UiTree, id: ElementId, snap: UiTreeSna
                     ui.sync_text_input_display(id)
                 }
             }
-            .ScrollView { state, thumb_color } => {
+            .ScrollView { state, .. } => {
                 if snap.scrolls.lookup(k) is .Some((ox, tx, oy, ty)) {
                     let next = state
                     next.offset_x = ox
@@ -1134,8 +1162,8 @@ priv fn UiTree.restore_node_state(mut ui: UiTree, id: ElementId, snap: UiTreeSna
                     next.offset_y = oy
                     next.target_y = ty
                     next.motion = mosaic_core.SpringMotion.at(oy)
-                    ui.elements[idx].widget = .ScrollView { state: next, thumb_color }
-                    ui.layout.set_scroll_offset(ui.elements[idx].layout_node, mosaic_core.Vec2.new(ox, oy))
+                    let idle = snap.scroll_idle.lookup(k) ?? 0.0
+                    put_scroll(mut ui, id, next, idle)
                 }
             }
             .Toggle { state, accent, track_off, knob, border } => {
@@ -1243,11 +1271,12 @@ pub fn UiTree.sync_text_input_display(mut ui: UiTree, id: ElementId) {
             if buffer.len_chars() == 0 && buffer.preedit.is_empty() && !focused {
                 (placeholder.clone(), muted_color)
             } else {
-                (buffer.text_with_preedit(), text_color)
+                (visible_input_text(ui, idx, buffer), text_color)
             }
         }
         _ => return,
     }
+    wake_caret(mut ui, id)
     let cur_ts = ui.elements[idx].text_style.clone()
     let fsize: Option<f32> = .Some(cur_ts.font_size ?? 13.5)
     ui.set_text_style(id, InheritedTextStyle {
@@ -1278,7 +1307,7 @@ pub fn UiTree.collect_text_input_metric_reqs(
         let pre_extra: u64 = if buffer.preedit.is_empty() { 0 } else { str_to_scalars(buffer.preedit).len() + 2 }
         out.push(TextInputMetricReq {
             id: root,
-            text: buffer.text_with_preedit(),
+            text: visible_input_text(ui, idx, buffer),
             style: ui.resolved_text_style(root),
             cursor: buffer.cursor + pre_extra,
             sel_start: slo,
@@ -1287,6 +1316,9 @@ pub fn UiTree.collect_text_input_metric_reqs(
             multiline,
             inner_width: inner_w,
             prev_scroll_x: scroll_x,
+            inner_height: input_inner_height(ui, root),
+            prev_scroll_y: ui.elements[idx].input.scroll_y,
+            follow_caret: ui.elements[idx].input.follow_caret,
         })
     }
     for c in ui.elements[idx].children {
@@ -1324,56 +1356,23 @@ pub fn UiTree.set_text_input_metrics(
             scroll_x,
             line_height,
         }
+        // Multiline geometry measured for older text no longer applies.
+        ui.elements[idx].input.caret = .None
+        ui.elements[idx].input.selection.clear()
     }
 }
 
 /// Repositions the caret of a mounted `TextInput` to `char_idx` (e.g. from pointer hit-testing).
 pub fn UiTree.set_text_input_cursor_from_click(mut ui: UiTree, id: ElementId, char_idx: u64) {
-    if !ui.alive(id) { return }
-    let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .TextInput {
-        buffer, placeholder, multiline, accent, border, bg, text_color, muted_color,
-        caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
-    } {
-        let next_buf = buffer.clone()
-        next_buf.set_cursor(char_idx, false)
-        ui.elements[idx].widget = .TextInput {
-            buffer: move next_buf,
-            placeholder: placeholder.clone(),
-            multiline,
-            accent,
-            border,
-            bg,
-            text_color,
-            muted_color,
-            caret_x,
-            sel_start_x,
-            sel_end_x,
-            scroll_x,
-            line_height,
-        }
-        ui.sync_text_input_display(id)
-        ui.dirty = true
-    }
+    let .Some(buffer) = input_buffer(ui, id) else { return }
+    buffer.set_cursor(char_idx, false)
+    put_input_buffer(mut ui, id, move buffer)
 }
 
 /// Returns hit-test info if the currently focused element is a single-line `TextInput`.
 pub fn UiTree.focused_single_line_text_input_hit_info(ui: UiTree) -> Option<TextInputHitInfo> {
-    let .Some(fid) = ui.focused else { return .None }
-    if !ui.alive(fid) { return .None }
-    let idx = fid.index.to_u64()
-    if ui.elements[idx].widget is .TextInput { buffer, multiline, scroll_x, .. } {
-        if multiline { return .None }
-        return .Some(TextInputHitInfo {
-            id: fid,
-            text: buffer.to_str(),
-            style: ui.resolved_text_style(fid),
-            rect: ui.layout_rect(fid),
-            padding: ui.elements[idx].visual.text_padding,
-            scroll_x,
-        })
-    }
-    .None
+    let .Some(info) = ui.focused_text_input_hit_info() else { return .None }
+    if info.multiline { .None } else { .Some(move info) }
 }
 
 /// Returns `true` when `pos` hits an overlay scrollbar thumb belonging to widget `id`.
@@ -1440,12 +1439,18 @@ priv fn input_caret_area(
     multiline: bool,
     caret_x: f32,
     scroll_x: f32,
+    input: InputState,
 ) -> (mosaic_core.Rect, f32) {
     let area = first
-    if multiline {
-        let (line, _) = buffer.line_col(buffer.cursor)
-        area.y += line.to_f32() * area.height
+    if !multiline { return (area, caret_x - scroll_x) }
+    if input.caret is .Some(caret) {
+        area.y += caret.y - input.scroll_y
+        area.height = caret.height
+        return (area, caret.x)
     }
+    // Not measured yet: logical lines only, without soft wraps.
+    let (line, _) = buffer.line_col(buffer.cursor)
+    area.y += line.to_f32() * area.height - input.scroll_y
     (area, caret_x - scroll_x)
 }
 
@@ -1471,7 +1476,7 @@ pub fn UiTree.focused_text_input_area(ui: UiTree) -> Option<(mosaic_core.Rect, f
     match ui.elements[idx].widget {
         .TextInput { buffer, multiline, caret_x, scroll_x, line_height, .. } => {
             let first = input_line_area(rect, ui.elements[idx].visual.text_padding, multiline, line_height)
-            .Some(input_caret_area(first, buffer, multiline, caret_x, scroll_x))
+            .Some(input_caret_area(first, buffer, multiline, caret_x, scroll_x, ui.elements[idx].input))
         }
         .CodeEditor { state, .. } => {
             let (line, col) = state.buffer.line_col(state.buffer.cursor)
@@ -1481,19 +1486,28 @@ pub fn UiTree.focused_text_input_area(ui: UiTree) -> Option<(mosaic_core.Rect, f
     }
 }
 
-/// Returns the text to copy on `Ctrl+C` from the focused `TextInput` or `CodeEditor`
-/// (active selection if non-empty, otherwise full buffer text).
+/// Returns the text to copy on `Ctrl+C`: the selection of the focused `TextInput` or `CodeEditor`,
+/// else the selected static text, else the full text of the focused input. Passwords are never
+/// returned.
 pub fn UiTree.focused_copy_text(ui: UiTree) -> str {
-    let .Some(fid) = ui.focused else { return "" }
-    if !ui.alive(fid) { return "" }
-    match ui.elements[fid.index.to_u64()].widget {
+    let static_text = ui.selected_static_text()
+    let .Some(fid) = ui.focused else { return static_text }
+    if !ui.alive(fid) { return static_text }
+    let idx = fid.index.to_u64()
+    let (selected, full): (str, str) = match ui.elements[idx].widget {
         .TextInput { buffer, .. } => {
-            if buffer.has_selection() { buffer.selected_str() } else { buffer.to_str() }
+            if ui.elements[idx].input.password { return static_text }
+            (buffer.selected_str(), buffer.to_str())
         }
-        .CodeEditor { state, .. } => {
-            if state.buffer.has_selection() { state.buffer.selected_str() } else { state.buffer.to_str() }
-        }
-        _ => "",
+        .CodeEditor { state, .. } => (state.buffer.selected_str(), state.buffer.to_str()),
+        _ => return static_text,
+    }
+    if !selected.is_empty() {
+        selected
+    } else if !static_text.is_empty() {
+        static_text
+    } else {
+        full
     }
 }
 
@@ -1503,6 +1517,9 @@ pub fn UiTree.focused_copy_text(ui: UiTree) -> str {
 
 pub fn UiTree.tick_widgets(mut ui: UiTree, dt: f32) -> bool {
     let active = false
+    if ui.focused is .Some(fid) && ui.alive(fid) {
+        active = advance_caret(mut ui, fid, dt)
+    }
     for i in 0..ui.elements.len() {
         if !ui.elements[i].alive { continue }
         let eid = ElementId { index: i.to_u32(), gen: ui.elements[i].gen }
@@ -1546,7 +1563,7 @@ pub fn UiTree.tick_widgets(mut ui: UiTree, dt: f32) -> bool {
                     active = true
                 }
             }
-            .ScrollView { state, thumb_color } => {
+            .ScrollView { state, thumb_color: _, idle_timer, thumb_opacity } => {
                 let next = state
                 let rect = ui.layout_rect(eid)
                 if rect.width > 0.0 || rect.height > 0.0 {
@@ -1556,22 +1573,20 @@ pub fn UiTree.tick_widgets(mut ui: UiTree, dt: f32) -> bool {
                     next.viewport_height = rect.height
                     next.content_height = content_sz.height
                     let moved = next.step(dt)
-                    if moved
                         || std.f32.abs(next.offset_y - state.offset_y) > 0.01
                         || std.f32.abs(next.offset_x - state.offset_x) > 0.01
-                    {
-                        let st = ui.layout.style_of(ui.elements[i].layout_node)
-                        if std.f32.abs(st.scroll_offset.y - next.offset_y) > 0.05
-                            || std.f32.abs(st.scroll_offset.x - next.offset_x) > 0.05
-                        {
-                            ui.layout.set_scroll_offset(
-                                ui.elements[i].layout_node,
-                                mosaic_core.Vec2.new(next.offset_x, next.offset_y),
-                            )
-                        }
+                    let held = next.dragging_thumb
+                        || (ui.hovered == .Some(eid) && next.hits_thumb(rect, ui.pointer))
+                    let fits = next.max_scroll() <= 1.0 && next.max_scroll_x() <= 1.0
+                    let idle: f32 = if moved || held || fits {
+                        0.0
+                    } else {
+                        std.f32.min(idle_timer + dt, SCROLLBAR_IDLE_S + SCROLLBAR_FADE_S)
+                    }
+                    put_scroll(mut ui, eid, next, idle)
+                    if moved || scrollbar_opacity(idle) != thumb_opacity {
                         active = true
                     }
-                    ui.elements[i].widget = .ScrollView { state: next, thumb_color }
                 }
             }
             .CodeEditor { state, theme } => {
@@ -1721,21 +1736,17 @@ pub fn UiTree.dispatch_input(
                         ui.elements[idx].widget = .Slider { state: next, accent, track, thumb, track_h, thumb_r }
                         return (true, move events)
                     }
-                    .ScrollView { state, thumb_color } => {
+                    .ScrollView { state, .. } => {
                         let next = state
                         let coord = if next.horizontal { pos.x } else { pos.y }
                         if next.update_thumb_drag(rect, coord) {
-                            ui.layout.set_scroll_offset(
-                                ui.elements[idx].layout_node,
-                                mosaic_core.Vec2.new(next.offset_x, next.offset_y),
-                            )
                             events.push(.Scrolled {
                                 id: cid,
                                 offset_y: if next.horizontal { next.offset_x } else { next.offset_y },
                             })
                             ui.dirty = true
                         }
-                        ui.elements[idx].widget = .ScrollView { state: next, thumb_color }
+                        put_active_scroll(mut ui, cid, next)
                         return (true, move events)
                     }
                     .CodeEditor { state, theme } => {
@@ -1889,15 +1900,15 @@ pub fn UiTree.dispatch_input(
                             ui.elements[idx].widget = .Slider { state: next, accent, track, thumb, track_h, thumb_r }
                             ui.dirty = true
                         }
-                        .ScrollView { state, thumb_color } => {
+                        .ScrollView { state, idle_timer, .. } => {
                             let next = state
                             let csz = ui.layout.content_size(ui.elements[idx].layout_node)
                             next.viewport_width = rect.width
                             next.content_width = csz.width
                             next.viewport_height = rect.height
                             next.content_height = csz.height
-                            let _ = next.begin_thumb_drag(rect, pos)
-                            ui.elements[idx].widget = .ScrollView { state: next, thumb_color }
+                            let grabbed = next.begin_thumb_drag(rect, pos)
+                            put_scroll(mut ui, cid, next, if grabbed { 0.0 } else { idle_timer })
                         }
                         .CodeEditor { state, theme } => {
                             let next = state.clone()
@@ -1976,6 +1987,9 @@ pub fn UiTree.dispatch_input(
                 return (true, move events)
             }
             let was_cap = ui.captured
+            if button == 1 && ui.dragging_text_input() is .Some(tid) {
+                ui.elements[tid.index.to_u64()].input.dragging = false
+            }
             let out = ui.dispatch_pointer_up(root, pos, button)
             if button == 1 {
                 if was_cap is .Some(cid) && ui.alive(cid) {
@@ -1987,10 +2001,10 @@ pub fn UiTree.dispatch_input(
                             ui.elements[idx].widget = .Slider { state: next, accent, track, thumb, track_h, thumb_r }
                             return (true, move events)
                         }
-                        .ScrollView { state, thumb_color } => {
+                        .ScrollView { state, idle_timer, .. } => {
                             let next = state
                             next.end_thumb_drag()
-                            ui.elements[idx].widget = .ScrollView { state: next, thumb_color }
+                            put_scroll(mut ui, cid, next, if state.dragging_thumb { 0.0 } else { idle_timer })
                             return (true, move events)
                         }
                         .CodeEditor { state, theme } => {
@@ -2142,7 +2156,7 @@ pub fn UiTree.dispatch_input(
                 let fallback_hscroll: Option<ElementId> = .None
                 for anc in ui.ancestors(hid) {
                     let aidx = anc.index.to_u64()
-                    if ui.elements[aidx].widget is .ScrollView { state, thumb_color } {
+                    if ui.elements[aidx].widget is .ScrollView { state, .. } {
                         let next = state
                         let rect = ui.layout_rect(anc)
                         let csz = ui.layout.content_size(ui.elements[aidx].layout_node)
@@ -2156,7 +2170,7 @@ pub fn UiTree.dispatch_input(
                                 let prev_tx = next.target_x
                                 next.scroll_by_x(delta_x * 48.0)
                                 if std.f32.abs(next.target_x - prev_tx) > 0.01 {
-                                    ui.elements[aidx].widget = .ScrollView { state: next, thumb_color }
+                                    put_active_scroll(mut ui, anc, next)
                                     events.push(.Scrolled { id: anc, offset_y: next.target_x })
                                     ui.dirty = true
                                     return (true, move events)
@@ -2173,12 +2187,15 @@ pub fn UiTree.dispatch_input(
                             let prev_ty = next.target_y
                             next.scroll_by(delta_y * 48.0)
                             if std.f32.abs(next.target_y - prev_ty) > 0.01 {
-                                ui.elements[aidx].widget = .ScrollView { state: next, thumb_color }
+                                put_active_scroll(mut ui, anc, next)
                                 events.push(.Scrolled { id: anc, offset_y: next.target_y })
                                 ui.dirty = true
                                 return (true, move events)
                             }
                         }
+                    }
+                    if wheel_text_input(mut ui, anc, delta_y) {
+                        return (true, move events)
                     }
                     if ui.elements[aidx].widget is .CodeEditor { state, theme } {
                         let next = state.clone()
@@ -2206,7 +2223,7 @@ pub fn UiTree.dispatch_input(
                 if std.f32.abs(delta_y) > 0.001 {
                     if fallback_hscroll is .Some(h_anc) {
                         let hidx = h_anc.index.to_u64()
-                        if ui.elements[hidx].widget is .ScrollView { state, thumb_color } {
+                        if ui.elements[hidx].widget is .ScrollView { state, .. } {
                             let next = state
                             let rect = ui.layout_rect(h_anc)
                             let csz = ui.layout.content_size(ui.elements[hidx].layout_node)
@@ -2215,7 +2232,7 @@ pub fn UiTree.dispatch_input(
                             let prev_tx = next.target_x
                             next.scroll_by_x(delta_y * 48.0)
                             if std.f32.abs(next.target_x - prev_tx) > 0.01 {
-                                ui.elements[hidx].widget = .ScrollView { state: next, thumb_color }
+                                put_active_scroll(mut ui, h_anc, next)
                                 events.push(.Scrolled { id: h_anc, offset_y: next.target_x })
                                 ui.dirty = true
                                 return (true, move events)
@@ -2865,14 +2882,15 @@ priv fn widget_focus_accent(widget: WidgetKind) -> Option<mosaic_core.Color> {
 
 pub fn UiTree.paint_widget_after_children(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mut scene: mosaic_render.Scene) {
     let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .ScrollView { state, thumb_color } {
+    if ui.elements[idx].widget is .ScrollView { state, thumb_color, thumb_opacity, .. } {
+        if thumb_opacity <= 0.001 { return }
         let s = state
         let csz = ui.layout.content_size(ui.elements[idx].layout_node)
         s.viewport_width = rect.width
         s.content_width = csz.width
         s.viewport_height = rect.height
         s.content_height = csz.height
-        s.paint_scrollbar(rect, thumb_color, mut scene)
+        s.paint_scrollbar(rect, thumb_color.with_alpha(thumb_color.a * thumb_opacity), mut scene)
     } else if ui.elements[idx].widget is .CodeEditor { state, theme } {
         if rect.width > 1.0 && rect.height > 1.0 {
             let s = state.clone()
@@ -3161,7 +3179,7 @@ pub fn UiTree.collect_text_reqs(
     if !ui.alive(root) { return }
     let idx = root.index.to_u64()
     if !ui.elements[idx].visible { return }
-    if ui.elements[idx].text_content is .Some(txt) {
+    if ui.elements[idx].rich_spans.is_empty() && ui.elements[idx].text_content is .Some(txt) {
         let wrap = ui.elements[idx].text_wrap
         let pad = ui.elements[idx].visual.text_padding
         let rect = ui.layout_rect(root)

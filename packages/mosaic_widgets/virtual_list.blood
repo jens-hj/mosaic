@@ -1,0 +1,188 @@
+/// Virtualized list for rows whose heights are only known once measured (`MeasuredVirtualList`),
+/// such as chat transcripts and logs.
+namespace mosaic_widgets
+
+/// Distance from the bottom, in pixels, that still counts as "at the end".
+const FOLLOW_END_SLACK: f32 = 2.0
+
+/// Row geometry built from measured heights, with an estimate for rows not measured yet.
+/// Offsets, updates, and range queries stay logarithmic in the number of rows.
+pub struct MeasuredVirtualList {
+    /// Height assumed for rows that were never measured.
+    pub estimated_height: f32
+    pub gap: f32 = 0.0
+    pub header_height: f32 = 0.0
+    pub footer_height: f32 = 0.0
+    /// Keep the view pinned to the bottom while it is already there.
+    pub follow_end: bool = false
+    /// Measured heights. Negative means not measured.
+    priv heights: Vec<f32>
+    /// Fenwick trees over the measured heights and over how many rows are measured. They are
+    /// `f64` because pixel offsets of long lists exceed what `f32` can add up exactly.
+    priv height_sums: Vec<f64>
+    priv measured_counts: Vec<u64>
+}
+
+pub fn MeasuredVirtualList.new(count: u64, estimated_height: f32) -> MeasuredVirtualList {
+    let list = MeasuredVirtualList {
+        estimated_height: std.f32.max(estimated_height, 1.0),
+        heights: [],
+        height_sums: [],
+        measured_counts: [],
+    }
+    list.set_count(count)
+    list
+}
+
+pub fn MeasuredVirtualList.item_count(l: MeasuredVirtualList) -> u64 {
+    l.heights.len()
+}
+
+/// Measured height and number of measured rows among the first `count` rows.
+priv fn measured_prefix(l: MeasuredVirtualList, count: u64) -> (f64, u64) {
+    let sum: f64 = 0.0
+    let rows: u64 = 0
+    let i = count
+    while i > 0 {
+        sum += l.height_sums[i - 1]
+        rows += l.measured_counts[i - 1]
+        i -= lowbit(i)
+    }
+    (sum, rows)
+}
+
+/// Grows the list with unmeasured rows or drops rows from the end.
+pub fn MeasuredVirtualList.set_count(mut l: MeasuredVirtualList, count: u64) {
+    if l.heights.len() > count {
+        l.heights.truncate(count)
+        l.height_sums.truncate(count)
+        l.measured_counts.truncate(count)
+    }
+    while l.heights.len() < count {
+        // A Fenwick node covers the `lowbit` rows ending at it, so a new one starts with the
+        // rows before it that fall in its span.
+        let node = l.heights.len() + 1
+        let (upto, upto_rows) = measured_prefix(l, node - 1)
+        let (before, before_rows) = measured_prefix(l, node - lowbit(node))
+        l.heights.push(-1.0)
+        l.height_sums.push(upto - before)
+        l.measured_counts.push(upto_rows - before_rows)
+    }
+}
+
+/// Height of row `idx`: measured if known, otherwise the estimate.
+pub fn MeasuredVirtualList.item_height(l: MeasuredVirtualList, idx: u64) -> f32 {
+    if idx < l.heights.len() && l.heights[idx] >= 0.0 { l.heights[idx] } else { l.estimated_height }
+}
+
+/// Records the measured height of row `idx`. Out-of-range rows are ignored.
+pub fn MeasuredVirtualList.set_item_height(mut l: MeasuredVirtualList, idx: u64, h: f32) {
+    let n = l.heights.len()
+    if idx >= n { return }
+    let height = std.f32.max(h, 0.0)
+    let prev = l.heights[idx]
+    if prev == height { return }
+    let fresh = prev < 0.0
+    let delta = height.to_f64() - (if fresh { 0.0 } else { prev.to_f64() })
+    l.heights[idx] = height
+    let i = idx + 1
+    while i <= n {
+        l.height_sums[i - 1] += delta
+        if fresh { l.measured_counts[i - 1] += 1 }
+        i += lowbit(i)
+    }
+}
+
+/// Combined height of the first `count` rows including the gap after each.
+priv fn rows_extent(l: MeasuredVirtualList, count: u64) -> f64 {
+    let (sum, rows) = measured_prefix(l, count)
+    sum + (count - rows).to_f64() * l.estimated_height.to_f64() + count.to_f64() * l.gap.to_f64()
+}
+
+/// Top of row `idx`, below the header. `idx == item_count()` gives the end of the rows.
+pub fn MeasuredVirtualList.item_y(l: MeasuredVirtualList, idx: u64) -> f32 {
+    let count = std.num.min(idx, l.heights.len())
+    (l.header_height.to_f64() + rows_extent(l, count)).to_f32()
+}
+
+/// Height of the whole content: header, rows, gaps between rows, and footer.
+pub fn MeasuredVirtualList.total_height(l: MeasuredVirtualList) -> f32 {
+    let n = l.heights.len()
+    let trailing_gap = if n > 0 { l.gap.to_f64() } else { 0.0 }
+    let rows = rows_extent(l, n) - trailing_gap
+    (l.header_height.to_f64() + rows + l.footer_height.to_f64()).to_f32()
+}
+
+/// First row whose bottom edge lies below `y`.
+priv fn row_below(l: MeasuredVirtualList, y: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = l.heights.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.item_y(mid) + l.item_height(mid) > y { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+/// Half-open `[start, end)` range of rows intersecting the viewport, plus `overscan` rows on
+/// each side.
+pub fn MeasuredVirtualList.visible_range(
+    l: MeasuredVirtualList,
+    scroll_y: f32,
+    viewport_h: f32,
+    overscan: u64,
+) -> (u64, u64) {
+    let n = l.heights.len()
+    if n == 0 || viewport_h <= 0.0 { return (0, 0) }
+    let first = row_below(l, scroll_y)
+    let end = first
+    while end < n && l.item_y(end) < scroll_y + viewport_h {
+        end += 1
+    }
+    let start = if first > overscan { first - overscan } else { 0 }
+    (start, std.num.min(end + overscan, n))
+}
+
+/// Largest scroll offset for a viewport of `viewport_h`.
+pub fn MeasuredVirtualList.max_scroll(l: MeasuredVirtualList, viewport_h: f32) -> f32 {
+    std.f32.max(l.total_height() - viewport_h, 0.0)
+}
+
+pub fn MeasuredVirtualList.is_at_end(l: MeasuredVirtualList, scroll_y: f32, viewport_h: f32) -> bool {
+    scroll_y >= l.max_scroll(viewport_h) - FOLLOW_END_SLACK
+}
+
+/// Appends `added` rows and returns the scroll offset to use next: the new bottom when
+/// `follow_end` is set and the view was at the end, otherwise `scroll_y` unchanged.
+pub fn MeasuredVirtualList.append_items(
+    mut l: MeasuredVirtualList,
+    added: u64,
+    scroll_y: f32,
+    viewport_h: f32,
+) -> f32 {
+    let pinned = l.follow_end && l.is_at_end(scroll_y, viewport_h)
+    l.set_count(l.heights.len() + added)
+    if pinned { l.max_scroll(viewport_h) } else { scroll_y }
+}
+
+/// Records a measured height and returns the scroll offset that keeps the visible rows in place:
+/// pinned to the bottom when following the end, otherwise shifted by any change above the view.
+pub fn MeasuredVirtualList.measure_item(
+    mut l: MeasuredVirtualList,
+    idx: u64,
+    h: f32,
+    scroll_y: f32,
+    viewport_h: f32,
+) -> f32 {
+    let pinned = l.follow_end && l.is_at_end(scroll_y, viewport_h)
+    let above = l.item_y(idx) + l.item_height(idx) <= scroll_y
+    let prev = l.item_height(idx)
+    l.set_item_height(idx, h)
+    if pinned {
+        l.max_scroll(viewport_h)
+    } else if above {
+        std.f32.max(scroll_y + l.item_height(idx) - prev, 0.0)
+    } else {
+        scroll_y
+    }
+}

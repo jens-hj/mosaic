@@ -1,0 +1,255 @@
+/// Document-wide selection of static text. `UiTree` tracks the selection in characters; the host
+/// maps pointer positions to characters and measures the highlight rects.
+namespace mosaic_widgets
+
+/// Selection over static text, from the pressed character to the one under the pointer. The two
+/// ends may lie in different elements and in either order.
+@derive(Copy, Eq)
+pub struct StaticTextSelection {
+    pub anchor_el: ElementId
+    pub anchor_char: u64
+    pub focus_el: ElementId
+    pub focus_char: u64
+    pub dragging: bool = false
+}
+
+/// Highlight behind text, relative to the text origin of its element.
+@derive(Copy, Eq)
+pub struct TextHighlight {
+    pub rect: mosaic_core.Rect
+    pub color: mosaic_core.Color
+}
+
+/// Characters `[start, end)` of one element's text.
+@derive(Copy, Eq)
+pub struct TextRange {
+    pub element: ElementId
+    pub start: u64
+    pub end: u64
+}
+
+/// Lets the pointer select static text. Turning it off drops the current selection.
+pub fn UiTree.set_text_selectable(mut ui: UiTree, selectable: bool) {
+    ui.text_selectable = selectable
+    if !selectable { ui.clear_text_selection() }
+}
+
+pub fn UiTree.clear_text_selection(mut ui: UiTree) {
+    if ui.text_selection is .Some(_) { ui.dirty = true }
+    ui.text_selection = .None
+}
+
+/// Whether `id` shows text of its own rather than the contents of a widget.
+priv fn has_static_text(ui: UiTree, id: ElementId) -> bool {
+    let idx = id.index.to_u64()
+    if !(ui.elements[idx].widget is .None) { return false }
+    if ui.elements[idx].text_content is .Some(text) { !text.is_empty() } else { false }
+}
+
+/// Static text outside buttons and draggable elements, where a press means something else.
+priv fn is_selectable_text(ui: UiTree, id: ElementId) -> bool {
+    if !ui.alive(id) || !has_static_text(ui, id) { return false }
+    for anc in ui.ancestors(id) {
+        let idx = anc.index.to_u64()
+        if ui.elements[idx].focusable || ui.elements[idx].disabled { return false }
+        if ui.elements[idx].interactions.drag_mode != .Disabled { return false }
+        if ui.elements[idx].interactions.reorder_slot is .Some(_) { return false }
+    }
+    true
+}
+
+/// Visible static text elements in document order.
+priv fn collect_static_text(ui: UiTree, root: ElementId, mut out: Vec<ElementId>) {
+    if !ui.alive(root) { return }
+    let idx = root.index.to_u64()
+    if !ui.elements[idx].visible || ui.elements[idx].exiting { return }
+    if has_static_text(ui, root) { out.push(root) }
+    for c in ui.elements[idx].children {
+        collect_static_text(ui, c, mut out)
+    }
+}
+
+/// Topmost element at `p` that shows text or takes pointer input.
+priv fn text_hit(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Option<ElementId> {
+    if !ui.alive(root) { return .None }
+    let idx = root.index.to_u64()
+    if !ui.elements[idx].visible || ui.elements[idx].disabled || ui.elements[idx].exiting { return .None }
+    let rect = ui.layout_rect(root)
+    if ui.elements[idx].visual.clip_children && !rect.contains(p) { return .None }
+    if ui.hits_widget_scrollbar(root, rect, p) { return .Some(root) }
+    let kids = ui.elements[idx].children.clone()
+    sort_by_z(ui, mut kids)
+    let i = kids.len()
+    while i > 0 {
+        i -= 1
+        if !ui.alive(kids[i]) || is_promoted(ui, kids[i].index.to_u64()) { continue }
+        if text_hit(ui, kids[i], p) is .Some(hit) { return .Some(hit) }
+    }
+    if rect.contains(p) && (ui.elements[idx].hit_testable || has_static_text(ui, root)) { .Some(root) } else { .None }
+}
+
+/// Selectable text under `p`, or `.None` where something else covers it.
+pub fn UiTree.selectable_text_at(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Option<ElementId> {
+    let top = ui.active_modal(root) ?? root
+    let promoted = promoted_in_paint_order(ui, top, true)
+    let hit: Option<ElementId> = .None
+    let i = promoted.len()
+    while i > 0 && hit is .None {
+        i -= 1
+        hit = text_hit(ui, promoted[i], p)
+    }
+    if hit is .None { hit = text_hit(ui, top, p) }
+    if hit is .Some(id) && is_selectable_text(ui, id) { .Some(id) } else { .None }
+}
+
+/// Selectable text at `p`, or the element nearest to it, so a drag can leave the text.
+pub fn UiTree.nearest_selectable_text(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Option<ElementId> {
+    if ui.selectable_text_at(root, p) is .Some(id) { return .Some(id) }
+    let all: Vec<ElementId> = []
+    collect_static_text(ui, ui.active_modal(root) ?? root, mut all)
+    let best: Option<ElementId> = .None
+    let best_score: f32 = 0.0
+    for id in all {
+        if !is_selectable_text(ui, id) { continue }
+        let rect = ui.layout_rect(id)
+        let dx = std.f32.max(std.f32.max(rect.x - p.x, p.x - rect.max_x()), 0.0)
+        let dy = std.f32.max(std.f32.max(rect.y - p.y, p.y - rect.max_y()), 0.0)
+        // Lines are read top to bottom, so vertical distance dominates.
+        let score = dy * 8.0 + dx
+        if best is .None || score < best_score {
+            best = .Some(id)
+            best_score = score
+        }
+    }
+    best
+}
+
+/// Starts a selection at a press on static text: one press anchors a drag, two select the word,
+/// three the whole element.
+pub fn UiTree.press_static_text(mut ui: UiTree, id: ElementId, at: TextPressPoint, press_count: u32) {
+    let .Some(text) = ui.text_of(id) else { return }
+    let buffer = EditBuffer.from_str(text)
+    if press_count == 2 {
+        buffer.select_word_at(at.cell)
+    } else if press_count >= 3 {
+        buffer.select_all()
+    } else {
+        buffer.set_cursor(at.caret, false)
+    }
+    ui.text_selection = .Some(StaticTextSelection {
+        anchor_el: id,
+        anchor_char: buffer.anchor,
+        focus_el: id,
+        focus_char: buffer.cursor,
+        dragging: press_count <= 1,
+    })
+    ui.dirty = true
+}
+
+/// Moves the dragged end of the selection.
+pub fn UiTree.drag_static_text(mut ui: UiTree, id: ElementId, caret: u64) {
+    let .Some(selection) = ui.text_selection else { return }
+    if !selection.dragging || (selection.focus_el == id && selection.focus_char == caret) { return }
+    let next = selection
+    next.focus_el = id
+    next.focus_char = caret
+    ui.text_selection = .Some(next)
+    ui.dirty = true
+}
+
+/// Ends a selection drag. The selection stays until the next press.
+pub fn UiTree.end_static_text_drag(mut ui: UiTree) {
+    let .Some(selection) = ui.text_selection else { return }
+    let next = selection
+    next.dragging = false
+    ui.text_selection = .Some(next)
+}
+
+/// Selected characters per element in document order. Empty when nothing is selected.
+pub fn UiTree.selected_text_ranges(ui: UiTree) -> Vec<TextRange> {
+    let out: Vec<TextRange> = []
+    let .Some(sel) = ui.text_selection else { return out }
+    if !ui.alive(sel.anchor_el) || !ui.alive(sel.focus_el) { return out }
+    if sel.anchor_el == sel.focus_el {
+        let start = std.num.min(sel.anchor_char, sel.focus_char)
+        let end = std.num.max(sel.anchor_char, sel.focus_char)
+        if start < end { out.push(TextRange { element: sel.anchor_el, start, end }) }
+        return out
+    }
+    let chain = ui.ancestors(sel.anchor_el)
+    let all: Vec<ElementId> = []
+    collect_static_text(ui, chain[chain.len() - 1], mut all)
+    let inside = false
+    for id in all {
+        let is_end = id == sel.anchor_el || id == sel.focus_el
+        if !inside && !is_end { continue }
+        if !is_end && !is_selectable_text(ui, id) { continue }
+        let len = str_to_scalars(ui.text_of(id) ?? "").len()
+        let at = std.num.min(if id == sel.anchor_el { sel.anchor_char } else { sel.focus_char }, len)
+        let closes = is_end && inside
+        let start = if is_end && !inside { at } else { 0 }
+        let end = if closes { at } else { len }
+        if start < end { out.push(TextRange { element: id, start, end }) }
+        if closes { return out }
+        inside = true
+    }
+    // One end is hidden or detached.
+    []
+}
+
+/// Text selected across static elements, one line per element.
+pub fn UiTree.selected_static_text(ui: UiTree) -> str {
+    let out = ""
+    for range in ui.selected_text_ranges() {
+        let buffer = EditBuffer.from_str(ui.text_of(range.element) ?? "")
+        buffer.set_cursor(range.start, false)
+        buffer.set_cursor(range.end, true)
+        if !out.is_empty() { out.push("\n") }
+        out.push(buffer.selected_str())
+    }
+    out
+}
+
+/// How the text of `id` was last shaped, for measuring character positions.
+pub fn UiTree.text_layout_of(ui: UiTree, id: ElementId) -> Option<TextShapeReq> {
+    let .Some(text) = ui.text_of(id) else { return .None }
+    let idx = id.index.to_u64()
+    .Some(TextShapeReq {
+        id,
+        text,
+        style: ui.resolved_text_style(id),
+        max_width: std.f32.max(ui.elements[idx].last_shape_width, 0.0),
+        align: ui.elements[idx].text_align,
+        max_lines: ui.elements[idx].text_max_lines,
+        ellipsis: ui.elements[idx].text_ellipsis,
+        decoration: ui.elements[idx].text_decoration,
+    })
+}
+
+/// On-screen origin of the text of `id`.
+pub fn UiTree.text_origin(ui: UiTree, id: ElementId) -> mosaic_core.Point {
+    if !ui.alive(id) { return mosaic_core.POINT_ZERO }
+    ui.layout_rect(id).inset(ui.elements[id.index.to_u64()].visual.text_padding).origin()
+}
+
+/// Removes all text highlights. Hosts rebuild them every frame.
+pub fn UiTree.clear_text_highlights(mut ui: UiTree) {
+    for i in 0..ui.elements.len() {
+        ui.elements[i].text_highlights.clear()
+    }
+}
+
+pub fn UiTree.push_text_highlight(mut ui: UiTree, id: ElementId, highlight: TextHighlight) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].text_highlights.push(highlight)
+}
+
+priv fn paint_text_highlights(ui: UiTree, idx: u64, origin: mosaic_core.Point, mut scene: mosaic_render.Scene) {
+    for h in ui.elements[idx].text_highlights {
+        scene.push_shape(mosaic_render.Shape {
+            rect: mosaic_core.Rect.new(origin.x + h.rect.x, origin.y + h.rect.y, h.rect.width, h.rect.height),
+            radii: mosaic_render.CornerRadii.all(2.0),
+            fill: .Some(.Solid(h.color)),
+        })
+    }
+}

@@ -1,0 +1,64 @@
+/// Character positions in plain and rich text, checked against real shaping.
+namespace mosaic_runtime
+
+test "press points separate the nearest caret from the character under the pointer" {
+    provide { mosaic_text.TextSys } {
+        let t = mosaic_text.TextEngine.new()?
+        let spec = mosaic_text.FontSpec.sans(16.0, 400)
+        let start = t.caret_x("one two", spec, 1.0, 2)
+        let end = t.caret_x("one two", spec, 1.0, 3)
+        // The right part of the "e" is nearest to the caret after it, but still on the "e".
+        let near = mosaic_core.Point.new(start + (end - start) * 0.9, 5.0)
+        assert press_point(mut t, "one two", spec, 1.0, 0.0, near) == mosaic_widgets.TextPressPoint { caret: 3, cell: 2 }
+        let left = mosaic_core.Point.new(start + (end - start) * 0.1, 5.0)
+        assert press_point(mut t, "one two", spec, 1.0, 0.0, left) == mosaic_widgets.TextPressPoint { caret: 2, cell: 2 }
+        assert press_point(mut t, "", spec, 1.0, 0.0, near) == mosaic_widgets.TextPressPoint { caret: 0, cell: 0 }
+        mosaic_text.TextEngine.close(move t)
+    }
+}
+
+test "rich fragments match the shaped runs across wraps, chips, and line breaks" {
+    provide { mosaic_text.TextSys } {
+        let t = mosaic_text.TextEngine.new()?
+        let ink = mosaic_core.COLOR_WHITE
+        let spans: Vec<mosaic_text.InlineSpan> = [
+            mosaic_text.InlineSpan { text: "Some regular words ", spec: mosaic_text.FontSpec.sans(15.0, 400), color: ink },
+            mosaic_text.InlineSpan { text: "bold and larger", spec: mosaic_text.FontSpec.sans(20.0, 700), color: ink },
+            mosaic_text.InlineSpan {
+                text: "code()",
+                spec: mosaic_text.FontSpec.mono(13.0, 400),
+                color: ink,
+                background: .Some(mosaic_text.SpanBackground { color: ink }),
+            },
+            mosaic_text.InlineSpan { text: " tail\nnew line", spec: mosaic_text.FontSpec.sans(15.0, 400), color: ink },
+        ]
+        let joined = ""
+        for s in spans { joined.push(s.text) }
+        for width in [0.0f32, 90.0, 140.0, 260.0] {
+            let shaped = t.shape_rich_paragraph(spans, 1.0, width, .Center)
+            let origins: Vec<mosaic_core.Point> = []
+            for run in shaped.runs { origins.push(run.origin) }
+            let fragments = rich_fragments(mut t, spans, 1.0, width, origins)
+            assert fragments.len() == shaped.runs.len() && fragments.len() > 0
+            for f in fragments {
+                assert joined[f.start_char..f.start_char + f.chars] == f.text
+                // The middle of every fragment resolves back into it.
+                let mid = mosaic_core.Point.new(f.origin.x + f.size.width * 0.5, f.origin.y + f.size.height * 0.5)
+                let hit = rich_press_point(mut t, fragments, 1.0, mid)
+                assert hit.cell >= f.start_char && hit.cell < f.start_char + f.chars
+            }
+            let last = fragments[fragments.len() - 1]
+            let rects = rich_range_rects(mut t, fragments, 1.0, last.start_char, last.start_char + last.chars)
+            assert rects.len() == 1
+            assert std.f32.abs(rects[0].x - last.origin.x) < 1.0 && std.f32.abs(rects[0].width - last.size.width) < 1.5
+        }
+        mosaic_text.TextEngine.close(move t)
+    }
+}
+
+test "waits end at the sooner deadline" {
+    assert sooner(-1, -1) == -1
+    assert sooner(-1, 40) == 40
+    assert sooner(40, -1) == 40
+    assert sooner(40, 0) == 0
+}

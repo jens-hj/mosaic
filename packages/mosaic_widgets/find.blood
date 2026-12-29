@@ -1,0 +1,163 @@
+/// Find-in-page over the static text of a tree: query state, matches, keyboard control, and
+/// navigation. The host paints the bar and the match highlights.
+namespace mosaic_widgets
+
+pub const FIND_BAR_WIDTH: f32 = 320.0
+pub const FIND_BAR_HEIGHT: f32 = 40.0
+const FIND_BAR_MARGIN: f32 = 12.0
+
+/// One occurrence of the query, as characters `[start_char, end_char)` of an element's text.
+@derive(Copy, Eq)
+pub struct FindMatch {
+    pub element: ElementId
+    pub start_char: u64
+    pub end_char: u64
+}
+
+/// State of the built-in find bar.
+pub struct FindOverlayState {
+    pub open: bool
+    pub query: str
+    pub match_case: bool
+    /// Matches in document order.
+    pub matches: Vec<FindMatch>
+    pub active_idx: u64
+    /// Whether the host still has to scroll to the exact position of the active match.
+    priv reveal: bool
+}
+
+@derive(Copy, Eq)
+pub enum FindDirection {
+    Next
+    Previous
+}
+
+pub fn FindOverlayState.closed() -> FindOverlayState {
+    FindOverlayState { open: false, query: "", match_case: false, matches: [], active_idx: 0, reveal: false }
+}
+
+pub fn FindOverlayState.active_match(f: FindOverlayState) -> Option<FindMatch> {
+    if f.active_idx < f.matches.len() { .Some(f.matches[f.active_idx]) } else { .None }
+}
+
+/// `N / M` position of the active match, `0 / 0` without matches.
+pub fn FindOverlayState.counter(f: FindOverlayState) -> str {
+    let total = f.matches.len()
+    let current = if total == 0 { 0 } else { f.active_idx + 1 }
+    "$current / $total"
+}
+
+/// The bar floats in the top right corner and shrinks to fit narrow windows.
+pub fn FindOverlayState.bar_rect(_f: FindOverlayState, viewport: mosaic_core.Size) -> mosaic_core.Rect {
+    let width = std.f32.max(std.f32.min(FIND_BAR_WIDTH, viewport.width - FIND_BAR_MARGIN * 2.0), 1.0)
+    mosaic_core.Rect.new(viewport.width - width - FIND_BAR_MARGIN, FIND_BAR_MARGIN, width, FIND_BAR_HEIGHT)
+}
+
+/// Lets Ctrl+F open the find bar. Turning it off closes the bar.
+pub fn UiTree.set_text_searchable(mut ui: UiTree, searchable: bool) {
+    ui.text_searchable = searchable
+    if !searchable { ui.close_find() }
+}
+
+/// Opens the find bar with an empty query.
+pub fn UiTree.open_find(mut ui: UiTree) {
+    ui.find = FindOverlayState.closed()
+    ui.find.open = true
+    ui.dirty = true
+}
+
+pub fn UiTree.close_find(mut ui: UiTree) {
+    if ui.find.open { ui.dirty = true }
+    ui.find = FindOverlayState.closed()
+}
+
+/// Finds all matches again, for example after text changed. The active match stays the same
+/// while it still exists.
+pub fn UiTree.refresh_find(mut ui: UiTree, root: ElementId) {
+    let previous = ui.find.active_match()
+    let elements: Vec<ElementId> = []
+    if ui.find.open && !ui.find.query.is_empty() { collect_static_text(ui, root, mut elements) }
+    let matches: Vec<FindMatch> = []
+    let active: Option<u64> = .None
+    for element in elements {
+        for (start_char, end_char) in find_matches(ui.text_of(element) ?? "", ui.find.query, ui.find.match_case) {
+            let found = FindMatch { element, start_char, end_char }
+            if previous == .Some(found) { active = .Some(matches.len()) }
+            matches.push(found)
+        }
+    }
+    let last = if matches.is_empty() { 0 } else { matches.len() - 1 }
+    ui.find.active_idx = active ?? std.num.min(ui.find.active_idx, last)
+    ui.find.matches = move matches
+}
+
+priv fn reveal_active_match(mut ui: UiTree) {
+    ui.dirty = true
+    let .Some(found) = ui.find.active_match() else { return }
+    ui.find.reveal = true
+    ui.reveal_element(found.element)
+}
+
+/// Searches for `query` and scrolls to the first match.
+pub fn UiTree.set_find_query(mut ui: UiTree, root: ElementId, query: str) {
+    ui.find.query = query.clone()
+    ui.find.matches.clear()
+    ui.find.active_idx = 0
+    ui.refresh_find(root)
+    reveal_active_match(mut ui)
+}
+
+/// Moves to the next or previous match, wrapping around, and scrolls to it.
+pub fn UiTree.step_find(mut ui: UiTree, direction: FindDirection) {
+    let total = ui.find.matches.len()
+    if total == 0 { return }
+    let offset = if direction == .Next { 1 } else { total - 1 }
+    ui.find.active_idx = (ui.find.active_idx + offset) % total
+    reveal_active_match(mut ui)
+}
+
+/// Active match whose exact position still has to be scrolled into view. Clears the request.
+pub fn UiTree.take_find_reveal(mut ui: UiTree) -> Option<FindMatch> {
+    if !ui.find.reveal { return .None }
+    ui.find.reveal = false
+    ui.find.active_match()
+}
+
+/// Handles input for the find bar. Returns `true` when the event must not reach the tree.
+/// Ctrl+F toggles the bar while `text_searchable` is set. When open, typing edits the query,
+/// Enter and Shift+Enter move between matches, and Escape closes it.
+pub fn UiTree.dispatch_find_input(mut ui: UiTree, root: ElementId, input: UiInput, viewport: mosaic_core.Size) -> bool {
+    if !ui.text_searchable { return false }
+    let open = ui.find.open
+    match input {
+        .KeyDown { keycode, mods, .. } => {
+            let ctrl = (mods & 2) != 0
+            if ctrl && (keycode == 102 || keycode == 70) {
+                if open { ui.close_find() } else { ui.open_find() }
+                return true
+            }
+            if !open || ctrl { return false }
+            match keycode {
+                27 => ui.close_find(),
+                13 => ui.step_find(if (mods & 1) != 0 { .Previous } else { .Next }),
+                8 => {
+                    let query = EditBuffer.from_str(ui.find.query)
+                    if query.backspace() { ui.set_find_query(root, query.to_str()) }
+                }
+                _ => {}
+            }
+            true
+        }
+        .TextInput(text) => {
+            if !open { return false }
+            // Matches never span elements, so a pasted line break could not match.
+            let query = ui.find.query.clone()
+            query.push(split_editor_lines(text)[0])
+            ui.set_find_query(root, query)
+            true
+        }
+        .ImePreedit(_) => open,
+        .PointerDown { pos, .. } => open && ui.find.bar_rect(viewport).contains(pos),
+        _ => false,
+    }
+}

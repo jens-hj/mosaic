@@ -155,9 +155,15 @@ priv struct ElementNode {
     last_shape_height: f32
     last_shape_scale: f32
     text_run: Option<mosaic_render.TextRun>
+    rich_spans: Vec<mosaic_text.InlineSpan>
+    shaped_rich: Option<mosaic_text.ShapedRichParagraph>
+    /// Selection and find highlights behind the text, relative to its origin.
+    text_highlights: Vec<TextHighlight>
+    theme_scope: Option<mosaic_core.ThemeScope>
     decoration_rects: Vec<mosaic_core.Rect>
     widget_text_runs: Vec<ClippedTextRun>
     widget: WidgetKind
+    input: InputState
     key: str
     disabled: bool
     hit_testable: bool
@@ -191,6 +197,13 @@ priv struct ElementNode {
 pub struct UiTree {
     pub reactive: mosaic_core.ReactiveGraph
     pub layout: mosaic_layout.LayoutTree
+    pub bindings: ReactiveBindings
+    /// Whether the pointer can select static text. Change with `set_text_selectable`.
+    pub text_selectable: bool = false
+    pub text_selection: Option<StaticTextSelection> = .None
+    /// Whether Ctrl+F opens the find overlay. Change with `set_text_searchable`.
+    pub text_searchable: bool = false
+    pub find: FindOverlayState
     priv elements: Vec<ElementNode>
     priv free_list: Vec<u32>
     priv hovered: Option<ElementId>
@@ -217,6 +230,8 @@ pub fn UiTree.new() -> UiTree {
     UiTree {
         reactive: mosaic_core.ReactiveGraph.new(),
         layout: mosaic_layout.LayoutTree.new(),
+        bindings: ReactiveBindings.new(),
+        find: FindOverlayState.closed(),
         elements: [],
         free_list: [],
         hovered: .None,
@@ -324,9 +339,14 @@ pub fn UiTree.add_element(
         last_shape_height: 0.0,
         last_shape_scale: 0.0,
         text_run: .None,
+        rich_spans: [],
+        shaped_rich: .None,
+        text_highlights: [],
+        theme_scope: .None,
         decoration_rects: [],
         widget_text_runs: [],
         widget: .None,
+        input: InputState {},
         key: "",
         disabled: false,
         hit_testable: interaction.hit_testable,
@@ -435,9 +455,14 @@ priv fn UiTree.dispose_subtree(mut ui: UiTree, id: ElementId) {
     ui.elements[idx].parent = .None
     ui.elements[idx].text_content = .None
     ui.elements[idx].text_run = .None
+    ui.elements[idx].rich_spans.clear()
+    ui.elements[idx].shaped_rich = .None
+    ui.elements[idx].text_highlights.clear()
+    ui.elements[idx].theme_scope = .None
     ui.elements[idx].decoration_rects.clear()
     ui.elements[idx].widget_text_runs.clear()
     ui.elements[idx].widget = .None
+    ui.elements[idx].input = InputState {}
     ui.elements[idx].key = ""
     ui.elements[idx].disabled = false
     ui.elements[idx].animating = false
@@ -694,9 +719,12 @@ priv fn mark_text_dirty(mut ui: UiTree, id: ElementId) {
 pub fn UiTree.set_text(mut ui: UiTree, id: ElementId, text: str) {
     if !ui.alive(id) { return }
     let idx = id.index.to_u64()
-    if ui.elements[idx].text_content is .Some(prev) && prev == text {
+    let rich = !ui.elements[idx].rich_spans.is_empty()
+    if !rich && ui.elements[idx].text_content is .Some(prev) && prev == text {
         return
     }
+    ui.elements[idx].rich_spans.clear()
+    ui.elements[idx].shaped_rich = .None
     ui.elements[idx].text_content = .Some(text.clone())
     ui.elements[idx].text_dirty = true
     ui.dirty = true
@@ -923,7 +951,8 @@ pub fn UiTree.set_shaped_text(
 priv fn UiTree.record_resized(mut ui: UiTree, id: ElementId) {
     if !ui.alive(id) { return }
     let idx = id.index.to_u64()
-    let rect = ui.layout_rect(id)
+    // Scrolling only moves the painted rect, so compare the unscrolled one.
+    let rect = ui.layout.layout_rect(ui.elements[idx].layout_node)
     if !ui.elements[idx].has_prev_layout_rect || ui.elements[idx].prev_layout_rect != rect {
         ui.elements[idx].prev_layout_rect = rect
         ui.elements[idx].has_prev_layout_rect = true
@@ -971,11 +1000,12 @@ pub fn UiTree.compute_layout_with_safe_area(
     ui.record_resized(root)
 }
 
+/// On-screen rect of `id`: its layout rect moved by every enclosing `ScrollView`'s scroll offset.
 pub fn UiTree.layout_rect(ui: UiTree, id: ElementId) -> mosaic_core.Rect {
     if !ui.alive(id) {
         return mosaic_core.RECT_ZERO
     }
-    ui.layout.layout_rect(ui.elements[id.index.to_u64()].layout_node)
+    ui.layout.visual_rect(ui.elements[id.index.to_u64()].layout_node)
 }
 
 /// Clears pre-shaped composite widget text runs on `root` and all descendants.
@@ -1393,6 +1423,16 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
                 std.f32.max(rect.height - 2.0, 1.0),
             ),
         })
+        let scroll_y = if multiline { ui.elements[idx].input.scroll_y } else { 0.0 }
+        if focused && multiline && buffer.has_selection() {
+            for sel in ui.elements[idx].input.selection {
+                scene.push_shape(mosaic_render.Shape {
+                    rect: mosaic_core.Rect.new(inner_x + sel.x, oy + sel.y - scroll_y, sel.width, sel.height),
+                    radii: mosaic_render.CornerRadii.all(2.0),
+                    fill: .Some(.Solid(accent.with_alpha(0.32))),
+                })
+            }
+        }
         if focused && buffer.has_selection() && !multiline {
             let sx0 = std.f32.min(sel_start_x, sel_end_x)
             let sx1 = std.f32.max(sel_start_x, sel_end_x)
@@ -1408,7 +1448,7 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
         if ui.elements[idx].text_run is .Some(tr) {
             let ink = displayed_text_paint(ui, root, tr)
             let text_ox = inner_x - scroll_x + tr.origin.x
-            let text_oy = oy + tr.origin.y
+            let text_oy = oy + tr.origin.y - scroll_y
             for dr in ui.elements[idx].decoration_rects {
                 scene.push_shape(mosaic_render.Shape {
                     rect: mosaic_core.Rect.new(text_ox + dr.x, text_oy + dr.y, dr.width, dr.height),
@@ -1423,8 +1463,8 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
             }
             scene.push_text(move positioned_run)
         }
-        if focused {
-            let (area, cursor) = input_caret_area(first, buffer, multiline, caret_x, scroll_x)
+        if ui.caret_visible(root) {
+            let (area, cursor) = input_caret_area(first, buffer, multiline, caret_x, scroll_x, ui.elements[idx].input)
             scene.push_shape(mosaic_render.Shape {
                 rect: mosaic_core.Rect.new(area.x + cursor, area.y, 1.5, area.height),
                 radii: mosaic_render.CornerRadii.all(0.75),
@@ -1432,7 +1472,12 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
             })
         }
         scene.pop_clip()
+    } else if ui.elements[idx].shaped_rich is .Some(rich) {
+        let inner = rect.inset(vis.text_padding)
+        paint_text_highlights(ui, idx, inner.origin(), mut scene)
+        paint_rich_text(rich, inner.origin(), mut scene)
     } else if ui.elements[idx].text_run is .Some(tr) {
+        paint_text_highlights(ui, idx, rect.inset(vis.text_padding).origin(), mut scene)
         let ink = displayed_text_paint(ui, root, tr)
         let inner = rect.inset(vis.text_padding)
         let ox = inner.x + tr.origin.x

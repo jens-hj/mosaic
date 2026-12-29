@@ -1,0 +1,497 @@
+/// Typed design tokens grouped into independently versioned schemes, with scoped overlays.
+///
+/// Installing metrics never bumps the palette epoch (and so on), so subscribers of one scheme are
+/// not invalidated by another. `ThemeScope` overlays form a parent chain for themed subtrees.
+namespace mosaic_core
+
+/// Independently versioned group of tokens.
+@derive(Copy, Eq)
+pub enum SchemeKind {
+    Palette
+    Metrics
+    Icons
+    Motion
+}
+
+/// Handle to a color in the `Palette` scheme. `key` is interned by the `DesignSystem` that made it.
+@derive(Copy, Eq)
+pub struct ColorToken {
+    pub key: u32
+}
+
+pub fn ColorToken.scheme(_t: ColorToken) -> SchemeKind {
+    .Palette
+}
+
+/// Handle to a length in logical pixels in the `Metrics` scheme. `key` is interned by the `DesignSystem` that made it.
+@derive(Copy, Eq)
+pub struct LengthToken {
+    pub key: u32
+}
+
+pub fn LengthToken.scheme(_t: LengthToken) -> SchemeKind {
+    .Metrics
+}
+
+/// Handle to a unitless number in the `Metrics` scheme. `key` is interned by the `DesignSystem` that made it.
+@derive(Copy, Eq)
+pub struct ScalarToken {
+    pub key: u32
+}
+
+pub fn ScalarToken.scheme(_t: ScalarToken) -> SchemeKind {
+    .Metrics
+}
+
+/// Handle to a transition in the `Motion` scheme. `key` is interned by the `DesignSystem` that made it.
+@derive(Copy, Eq)
+pub struct MotionToken {
+    pub key: u32
+}
+
+pub fn MotionToken.scheme(_t: MotionToken) -> SchemeKind {
+    .Motion
+}
+
+/// Handle to SVG icon source in the `Icons` scheme. `key` is interned by the `DesignSystem` that made it.
+@derive(Copy, Eq)
+pub struct IconToken {
+    pub key: u32
+}
+
+pub fn IconToken.scheme(_t: IconToken) -> SchemeKind {
+    .Icons
+}
+
+/// Generational handle to an overlay that shadows its parent's tokens.
+@derive(Copy, Eq)
+pub struct ThemeScope {
+    pub index: u32
+    pub gen: u32
+}
+
+/// The base layer every scope falls back to.
+pub const THEME_SCOPE_ROOT: ThemeScope = ThemeScope { index: 0, gen: 1 }
+
+/// Loud magenta returned for a color token with no installed value.
+pub const TOKEN_FALLBACK_COLOR: Color = Color { r: 1.0, g: 0.0, b: 1.0, a: 1.0 }
+
+priv struct TokenLayer {
+    gen: u32
+    parent: ThemeScope
+    colors: Map<u32, Color>
+    lengths: Map<u32, f32>
+    scalars: Map<u32, f32>
+    motions: Map<u32, Transition>
+    icons: Map<u32, str>
+}
+
+/// Token values for every scheme, layered by `ThemeScope`.
+pub struct DesignSystem {
+    priv names: Map<str, u32>
+    priv layers: Vec<TokenLayer>
+    priv free_layers: Vec<u32>
+    priv palette_epoch: u64
+    priv metrics_epoch: u64
+    priv icons_epoch: u64
+    priv motion_epoch: u64
+}
+
+priv fn empty_layer(gen: u32, parent: ThemeScope) -> TokenLayer {
+    TokenLayer {
+        gen,
+        parent,
+        colors: Map.new(),
+        lengths: Map.new(),
+        scalars: Map.new(),
+        motions: Map.new(),
+        icons: Map.new(),
+    }
+}
+
+/// Creates a design system with no token values.
+pub fn DesignSystem.new() -> DesignSystem {
+    DesignSystem {
+        names: Map.new(),
+        layers: [empty_layer(1, THEME_SCOPE_ROOT)],
+        free_layers: [],
+        palette_epoch: 0,
+        metrics_epoch: 0,
+        icons_epoch: 0,
+        motion_epoch: 0,
+    }
+}
+
+/// Creates a design system holding every color, radius, font size, and spacing of `theme` under
+/// its field name (`accent`, `radius_md`, `font_lg`, ...).
+pub fn DesignSystem.from_theme(theme: Theme) -> DesignSystem {
+    let ds = DesignSystem.new()
+    ds.install_theme(theme)
+    ds
+}
+
+/// Installs the values of `theme`, bumping only the schemes whose values differ.
+pub fn DesignSystem.install_theme(mut ds: DesignSystem, theme: Theme) {
+    let p = theme.palette.clone()
+    ds.set_scheme_colors([
+        ("base", p.base),
+        ("mantle", p.mantle),
+        ("crust", p.crust),
+        ("surface0", p.surface0),
+        ("surface1", p.surface1),
+        ("surface2", p.surface2),
+        ("overlay0", p.overlay0),
+        ("overlay1", p.overlay1),
+        ("text", p.text),
+        ("subtext0", p.subtext0),
+        ("subtext1", p.subtext1),
+        ("accent", p.accent),
+        ("accent_secondary", p.accent_secondary),
+        ("success", p.success),
+        ("warning", p.warning),
+        ("danger", p.danger),
+        ("info", p.info),
+        ("border", p.border),
+        ("border_strong", p.border_strong),
+        ("shadow", p.shadow),
+        ("glass_tint", p.glass_tint),
+        ("glass_border", p.glass_border),
+    ])
+    ds.set_scheme_metrics([
+        ("radius_sm", theme.radius_sm),
+        ("radius_md", theme.radius_md),
+        ("radius_lg", theme.radius_lg),
+        ("radius_pill", theme.radius_pill),
+        ("font_sm", theme.font_sm),
+        ("font_md", theme.font_md),
+        ("font_lg", theme.font_lg),
+        ("font_xl", theme.font_xl),
+        ("spacing_xs", theme.spacing_xs),
+        ("spacing_sm", theme.spacing_sm),
+        ("spacing_md", theme.spacing_md),
+        ("spacing_lg", theme.spacing_lg),
+    ], [])
+}
+
+priv fn DesignSystem.intern(mut ds: DesignSystem, name: str) -> u32 {
+    if ds.names.lookup(name) is .Some(key) { return key }
+    let key = ds.names.len().to_u32()
+    ds.names.insert(name.clone(), key)
+    key
+}
+
+/// Interns `name` as a color token. The token is valid before it has a value.
+pub fn DesignSystem.color_token(mut ds: DesignSystem, name: str) -> ColorToken {
+    ColorToken { key: ds.intern(name) }
+}
+
+/// Interns `name` as a length token. The token is valid before it has a value.
+pub fn DesignSystem.length_token(mut ds: DesignSystem, name: str) -> LengthToken {
+    LengthToken { key: ds.intern(name) }
+}
+
+/// Interns `name` as a scalar token. The token is valid before it has a value.
+pub fn DesignSystem.scalar_token(mut ds: DesignSystem, name: str) -> ScalarToken {
+    ScalarToken { key: ds.intern(name) }
+}
+
+/// Interns `name` as a motion token. The token is valid before it has a value.
+pub fn DesignSystem.motion_token(mut ds: DesignSystem, name: str) -> MotionToken {
+    MotionToken { key: ds.intern(name) }
+}
+
+/// Interns `name` as an icon token. The token is valid before it has a value.
+pub fn DesignSystem.icon_token(mut ds: DesignSystem, name: str) -> IconToken {
+    IconToken { key: ds.intern(name) }
+}
+
+/// Counter bumped whenever a token value of `scheme` changes in any scope.
+pub fn DesignSystem.epoch_of(ds: DesignSystem, scheme: SchemeKind) -> u64 {
+    match scheme {
+        .Palette => ds.palette_epoch,
+        .Metrics => ds.metrics_epoch,
+        .Icons => ds.icons_epoch,
+        .Motion => ds.motion_epoch,
+    }
+}
+
+priv fn DesignSystem.bump(mut ds: DesignSystem, scheme: SchemeKind) {
+    match scheme {
+        .Palette => { ds.palette_epoch = ds.palette_epoch + 1 }
+        .Metrics => { ds.metrics_epoch = ds.metrics_epoch + 1 }
+        .Icons => { ds.icons_epoch = ds.icons_epoch + 1 }
+        .Motion => { ds.motion_epoch = ds.motion_epoch + 1 }
+    }
+}
+
+/// Layer slot of `scope`. A dropped scope resolves to the root layer.
+priv fn DesignSystem.layer_index(ds: DesignSystem, scope: ThemeScope) -> u64 {
+    let idx = scope.index.to_u64()
+    if idx < ds.layers.len() && ds.layers[idx].gen == scope.gen { idx } else { 0 }
+}
+
+pub fn DesignSystem.scope_alive(ds: DesignSystem, scope: ThemeScope) -> bool {
+    let idx = scope.index.to_u64()
+    idx < ds.layers.len() && ds.layers[idx].gen == scope.gen
+}
+
+/// Opens an empty overlay above `parent` for a themed subtree.
+pub fn DesignSystem.scoped_theme(mut ds: DesignSystem, parent: ThemeScope) -> ThemeScope {
+    if ds.free_layers.len() > 0 {
+        let index = ds.free_layers.pop() ?? 0
+        let gen = ds.layers[index.to_u64()].gen
+        ds.layers[index.to_u64()] = empty_layer(gen, parent)
+        return ThemeScope { index, gen }
+    }
+    let index = ds.layers.len().to_u32()
+    ds.layers.push(empty_layer(1, parent))
+    ThemeScope { index, gen: 1 }
+}
+
+/// Closes an overlay, bumping each scheme it overrode. Scopes opened above it fall back to the
+/// root layer. The root stays open.
+pub fn DesignSystem.drop_scope(mut ds: DesignSystem, scope: ThemeScope) {
+    if scope.index == 0 || !ds.scope_alive(scope) { return }
+    let idx = scope.index.to_u64()
+    let had_colors = ds.layers[idx].colors.len() > 0
+    let had_metrics = ds.layers[idx].lengths.len() + ds.layers[idx].scalars.len() > 0
+    let had_icons = ds.layers[idx].icons.len() > 0
+    let had_motions = ds.layers[idx].motions.len() > 0
+    let next_gen = ds.layers[idx].gen + 1
+    ds.layers[idx] = empty_layer(next_gen, THEME_SCOPE_ROOT)
+    ds.free_layers.push(scope.index)
+    if had_colors { ds.bump(.Palette) }
+    if had_metrics { ds.bump(.Metrics) }
+    if had_icons { ds.bump(.Icons) }
+    if had_motions { ds.bump(.Motion) }
+}
+
+priv fn DesignSystem.put_color(mut ds: DesignSystem, idx: u64, key: u32, v: Color) -> bool {
+    if ds.layers[idx].colors.lookup(key) is .Some(old) && old == v { return false }
+    ds.layers[idx].colors.insert(key, v)
+    true
+}
+
+/// Overrides a color token in `scope` and the scopes above it. Ignored when `scope` was dropped.
+pub fn DesignSystem.override_color(mut ds: DesignSystem, scope: ThemeScope, token: ColorToken, v: Color) {
+    if !ds.scope_alive(scope) { return }
+    if ds.put_color(scope.index.to_u64(), token.key, v) { ds.bump(.Palette) }
+}
+
+/// Resolves a color token at the root layer.
+pub fn DesignSystem.resolve_color(ds: DesignSystem, token: ColorToken) -> Color {
+    ds.resolve_color_in(THEME_SCOPE_ROOT, token)
+}
+
+/// Resolves a color token from `scope` outward to the root.
+pub fn DesignSystem.resolve_color_in(ds: DesignSystem, scope: ThemeScope, token: ColorToken) -> Color {
+    let idx = ds.layer_index(scope)
+    for _ in 0..ds.layers.len() {
+        if ds.layers[idx].colors.lookup(token.key) is .Some(v) { return v }
+        if idx == 0 { break }
+        idx = ds.layer_index(ds.layers[idx].parent)
+    }
+    TOKEN_FALLBACK_COLOR
+}
+
+priv fn DesignSystem.put_length(mut ds: DesignSystem, idx: u64, key: u32, v: f32) -> bool {
+    if ds.layers[idx].lengths.lookup(key) is .Some(old) && old == v { return false }
+    ds.layers[idx].lengths.insert(key, v)
+    true
+}
+
+/// Overrides a length token in `scope` and the scopes above it. Ignored when `scope` was dropped.
+pub fn DesignSystem.override_length(mut ds: DesignSystem, scope: ThemeScope, token: LengthToken, v: f32) {
+    if !ds.scope_alive(scope) { return }
+    if ds.put_length(scope.index.to_u64(), token.key, v) { ds.bump(.Metrics) }
+}
+
+/// Resolves a length token at the root layer.
+pub fn DesignSystem.resolve_length(ds: DesignSystem, token: LengthToken) -> f32 {
+    ds.resolve_length_in(THEME_SCOPE_ROOT, token)
+}
+
+/// Resolves a length token from `scope` outward to the root.
+pub fn DesignSystem.resolve_length_in(ds: DesignSystem, scope: ThemeScope, token: LengthToken) -> f32 {
+    let idx = ds.layer_index(scope)
+    for _ in 0..ds.layers.len() {
+        if ds.layers[idx].lengths.lookup(token.key) is .Some(v) { return v }
+        if idx == 0 { break }
+        idx = ds.layer_index(ds.layers[idx].parent)
+    }
+    0.0
+}
+
+priv fn DesignSystem.put_scalar(mut ds: DesignSystem, idx: u64, key: u32, v: f32) -> bool {
+    if ds.layers[idx].scalars.lookup(key) is .Some(old) && old == v { return false }
+    ds.layers[idx].scalars.insert(key, v)
+    true
+}
+
+/// Overrides a scalar token in `scope` and the scopes above it. Ignored when `scope` was dropped.
+pub fn DesignSystem.override_scalar(mut ds: DesignSystem, scope: ThemeScope, token: ScalarToken, v: f32) {
+    if !ds.scope_alive(scope) { return }
+    if ds.put_scalar(scope.index.to_u64(), token.key, v) { ds.bump(.Metrics) }
+}
+
+/// Resolves a scalar token at the root layer.
+pub fn DesignSystem.resolve_scalar(ds: DesignSystem, token: ScalarToken) -> f32 {
+    ds.resolve_scalar_in(THEME_SCOPE_ROOT, token)
+}
+
+/// Resolves a scalar token from `scope` outward to the root.
+pub fn DesignSystem.resolve_scalar_in(ds: DesignSystem, scope: ThemeScope, token: ScalarToken) -> f32 {
+    let idx = ds.layer_index(scope)
+    for _ in 0..ds.layers.len() {
+        if ds.layers[idx].scalars.lookup(token.key) is .Some(v) { return v }
+        if idx == 0 { break }
+        idx = ds.layer_index(ds.layers[idx].parent)
+    }
+    0.0
+}
+
+priv fn DesignSystem.put_motion(mut ds: DesignSystem, idx: u64, key: u32, v: Transition) -> bool {
+    if ds.layers[idx].motions.lookup(key) is .Some(old) && old == v { return false }
+    ds.layers[idx].motions.insert(key, v)
+    true
+}
+
+/// Overrides a motion token in `scope` and the scopes above it. Ignored when `scope` was dropped.
+pub fn DesignSystem.override_motion(mut ds: DesignSystem, scope: ThemeScope, token: MotionToken, v: Transition) {
+    if !ds.scope_alive(scope) { return }
+    if ds.put_motion(scope.index.to_u64(), token.key, v) { ds.bump(.Motion) }
+}
+
+/// Resolves a motion token at the root layer.
+pub fn DesignSystem.resolve_motion(ds: DesignSystem, token: MotionToken) -> Transition {
+    ds.resolve_motion_in(THEME_SCOPE_ROOT, token)
+}
+
+/// Resolves a motion token from `scope` outward to the root.
+pub fn DesignSystem.resolve_motion_in(ds: DesignSystem, scope: ThemeScope, token: MotionToken) -> Transition {
+    let idx = ds.layer_index(scope)
+    for _ in 0..ds.layers.len() {
+        if ds.layers[idx].motions.lookup(token.key) is .Some(v) { return v }
+        if idx == 0 { break }
+        idx = ds.layer_index(ds.layers[idx].parent)
+    }
+    Transition.Instant
+}
+
+priv fn DesignSystem.put_icon(mut ds: DesignSystem, idx: u64, key: u32, v: str) -> bool {
+    if ds.layers[idx].icons.lookup(key) is .Some(old) && old == v { return false }
+    ds.layers[idx].icons.insert(key, v.clone())
+    true
+}
+
+/// Overrides an icon token in `scope` and the scopes above it. Ignored when `scope` was dropped.
+pub fn DesignSystem.override_icon(mut ds: DesignSystem, scope: ThemeScope, token: IconToken, v: str) {
+    if !ds.scope_alive(scope) { return }
+    if ds.put_icon(scope.index.to_u64(), token.key, v) { ds.bump(.Icons) }
+}
+
+/// Resolves an icon token at the root layer.
+pub fn DesignSystem.resolve_icon(ds: DesignSystem, token: IconToken) -> str {
+    ds.resolve_icon_in(THEME_SCOPE_ROOT, token)
+}
+
+/// Resolves an icon token from `scope` outward to the root.
+pub fn DesignSystem.resolve_icon_in(ds: DesignSystem, scope: ThemeScope, token: IconToken) -> str {
+    let idx = ds.layer_index(scope)
+    for _ in 0..ds.layers.len() {
+        if ds.layers[idx].icons.lookup(token.key) is .Some(v) { return v }
+        if idx == 0 { break }
+        idx = ds.layer_index(ds.layers[idx].parent)
+    }
+    ""
+}
+
+/// Installs root palette values by name, keeping tokens not listed. Bumps the `Palette` epoch once, and only if a value changed.
+pub fn DesignSystem.set_scheme_colors(mut ds: DesignSystem, colors: Vec<(str, Color)>) {
+    let changed = false
+    for entry in colors {
+        let (name, v) = entry
+        let key = ds.intern(name)
+        if ds.put_color(0, key, v) { changed = true }
+    }
+    if changed { ds.bump(.Palette) }
+}
+
+/// Installs root length and scalar values by name.
+/// Bumps the `Metrics` epoch once, and only if a value changed.
+pub fn DesignSystem.set_scheme_metrics(mut ds: DesignSystem, lengths: Vec<(str, f32)>, scalars: Vec<(str, f32)>) {
+    let changed = false
+    for entry in lengths {
+        let (name, v) = entry
+        let key = ds.intern(name)
+        if ds.put_length(0, key, v) { changed = true }
+    }
+    for entry in scalars {
+        let (name, v) = entry
+        let key = ds.intern(name)
+        if ds.put_scalar(0, key, v) { changed = true }
+    }
+    if changed { ds.bump(.Metrics) }
+}
+
+/// Installs root icon sources by name. Bumps the `Icons` epoch once, and only if a value changed.
+pub fn DesignSystem.set_scheme_icons(mut ds: DesignSystem, icons: Vec<(str, str)>) {
+    let changed = false
+    for entry in icons {
+        let (name, v) = entry
+        let key = ds.intern(name)
+        if ds.put_icon(0, key, v) { changed = true }
+    }
+    if changed { ds.bump(.Icons) }
+}
+
+/// Installs root transitions by name. Bumps the `Motion` epoch once, and only if a value changed.
+pub fn DesignSystem.set_scheme_motion(mut ds: DesignSystem, motions: Vec<(str, Transition)>) {
+    let changed = false
+    for entry in motions {
+        let (name, v) = entry
+        let key = ds.intern(name)
+        if ds.put_motion(0, key, v) { changed = true }
+    }
+    if changed { ds.bump(.Motion) }
+}
+
+/// One `State` per scheme that mirrors its epoch, so effects subscribe to single schemes.
+@derive(Copy, Eq)
+pub struct SchemeSignals {
+    pub palette: StateId
+    pub metrics: StateId
+    pub icons: StateId
+    pub motion: StateId
+}
+
+/// Allocates the epoch states in `g`, initialized from `ds`.
+pub fn SchemeSignals.new(mut g: ReactiveGraph, ds: DesignSystem) -> SchemeSignals {
+    SchemeSignals {
+        palette: g.create_u64(ds.palette_epoch),
+        metrics: g.create_u64(ds.metrics_epoch),
+        icons: g.create_u64(ds.icons_epoch),
+        motion: g.create_u64(ds.motion_epoch),
+    }
+}
+
+/// Copies the epochs of `ds` into the graph. Only subscribers of changed schemes re-run.
+pub fn SchemeSignals.publish(s: SchemeSignals, mut g: ReactiveGraph, ds: DesignSystem) -> bool {
+    g.begin_batch()
+    let palette = g.set_u64(s.palette, ds.palette_epoch)
+    let metrics = g.set_u64(s.metrics, ds.metrics_epoch)
+    let icons = g.set_u64(s.icons, ds.icons_epoch)
+    let motion = g.set_u64(s.motion, ds.motion_epoch)
+    g.end_batch()
+    palette || metrics || icons || motion
+}
+
+/// Subscribes the running `Derived` or `Effect` to `scheme` and returns its epoch.
+pub fn SchemeSignals.track(s: SchemeSignals, mut g: ReactiveGraph, scheme: SchemeKind) -> u64 {
+    match scheme {
+        .Palette => g.get_u64(s.palette),
+        .Metrics => g.get_u64(s.metrics),
+        .Icons => g.get_u64(s.icons),
+        .Motion => g.get_u64(s.motion),
+    }
+}

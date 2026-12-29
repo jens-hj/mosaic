@@ -111,6 +111,14 @@ pub linear struct Runtime {
     pub renderer: mosaic_render_wgpu.WgpuRenderer
     pub text: mosaic_text.TextEngine
     pub ui: mosaic_widgets.UiTree
+    /// Design tokens, kept in step with the cross-faded theme.
+    pub design: mosaic_core.DesignSystem
+    /// Named periodic drivers. The app steps them with `ticks.step(rt.monotonic_secs())`; idle
+    /// waits end in time for the next one.
+    pub ticks: mosaic_core.TickScheduler
+    pub router: mosaic_core.Router
+    /// Application state. Changes flow to elements bound with `ui.bind_*` before each layout.
+    pub reactive: mosaic_core.ReactiveGraph
     pub themes: mosaic_widgets.ThemeRegistry
     pub tooltip: mosaic_widgets.TooltipState
     pub metrics: mosaic_platform.WindowMetrics
@@ -122,6 +130,8 @@ pub linear struct Runtime {
     pub dark_mode: bool
     pub theme_blend: mosaic_core.AnimatedF32
     pub needs_redraw: bool
+    /// `theme_blend` value that `design` was last filled from.
+    priv design_blend: f32
     priv current_cursor: mosaic_platform.CursorKind
     priv text_input_active: bool
     priv text_input_area: Option<(mosaic_core.Rect, f32)>
@@ -179,6 +189,8 @@ pub fn Runtime.open(
     if !dark_mode {
         let _ = themes.set_active("light", 0.0)
     }
+    let blend: f32 = if dark_mode { 0.0 } else { 1.0 }
+    let base_theme = if dark_mode { mosaic_core.Theme.dark() } else { mosaic_core.Theme.light() }
     let now = mosaic_platform.now_ns()
     Runtime {
         window: move window,
@@ -186,14 +198,19 @@ pub fn Runtime.open(
         renderer: move renderer,
         text: move text,
         ui: mosaic_widgets.UiTree.new(),
+        design: mosaic_core.DesignSystem.from_theme(base_theme),
+        ticks: mosaic_core.TickScheduler.new(),
+        router: mosaic_core.Router.new("/"),
+        reactive: mosaic_core.ReactiveGraph.new(),
         themes: move themes,
         tooltip: mosaic_widgets.TooltipState.new(0.45),
         metrics,
         clock: FrameClock {},
         running: true,
         dark_mode,
-        theme_blend: mosaic_core.AnimatedF32.at(if dark_mode { 0.0 } else { 1.0 }),
+        theme_blend: mosaic_core.AnimatedF32.at(blend),
         needs_redraw: true,
+        design_blend: blend,
         current_cursor: .Default,
         text_input_active: false,
         text_input_area: .None,
@@ -215,6 +232,10 @@ pub fn Runtime.close(move r: Runtime) needs {
         renderer,
         text,
         ui: _,
+        design: _,
+        ticks: _,
+        router: _,
+        reactive: _,
         themes: _,
         tooltip: _,
         metrics: _,
@@ -225,6 +246,7 @@ pub fn Runtime.close(move r: Runtime) needs {
         dark_mode: _,
         theme_blend: _,
         needs_redraw: _,
+        design_blend: _,
         current_cursor: _,
         text_input_active: _,
         text_input_area: _,
@@ -322,9 +344,10 @@ pub fn Runtime.sync_cursor_from_ui(mut r: Runtime) needs { mosaic_platform.Platf
     r.set_cursor(native_cursor(r.ui.active_cursor(), edges))
 }
 
-/// Automatically enables/disables OS SDL text-input events whenever a `TextInput` or `CodeEditor` gains or loses focus.
+/// Automatically enables/disables OS SDL text-input events whenever a `TextInput` or `CodeEditor` gains or loses focus
+/// or the find bar opens or closes.
 priv fn Runtime.sync_text_input_mode(mut r: Runtime) needs { mosaic_platform.PlatformSys } {
-    let want = r.ui.focused_is_text_input()
+    let want = r.ui.focused_is_text_input() || r.ui.find.open
     if want != r.text_input_active {
         r.text_input_active = want
         r.text_input_area = .None
@@ -347,7 +370,12 @@ priv fn window_input_area(rect: mosaic_core.Rect, cursor: f32, zoom: f32) -> (mo
 
 priv fn Runtime.sync_text_input_area(mut r: Runtime) needs { mosaic_platform.PlatformSys } {
     if !r.text_input_active { return }
-    let .Some((rect, cursor)) = r.ui.focused_text_input_area() else { return }
+    let target: Option<(mosaic_core.Rect, f32)> = if r.ui.find.open {
+        .Some((r.ui.find.bar_rect(r.viewport_size()), 0.0))
+    } else {
+        r.ui.focused_text_input_area()
+    }
+    let .Some((rect, cursor)) = target else { return }
     let area = window_input_area(rect, cursor, r.ui_scale)
     if r.text_input_area == .Some(area) { return }
     r.window.set_text_input_area(area.0, area.1)
@@ -396,6 +424,31 @@ priv fn font_spec_from_resolved(style: mosaic_widgets.ResolvedTextStyle) -> mosa
     }
 }
 
+/// Measures caret, selection, and vertical scroll of a multiline input, including soft wraps.
+priv fn Runtime.sync_multiline_input(
+    mut r: Runtime,
+    req: mosaic_widgets.TextInputMetricReq,
+    spec: mosaic_text.FontSpec,
+    scale: f32,
+) needs { mosaic_text.TextSys } {
+    let caret = r.text.caret_rect_multiline(req.text, spec, scale, req.inner_width, req.cursor)
+    // The byte length is past the last character, so this is the caret at the very end.
+    let end = r.text.caret_rect_multiline(req.text, spec, scale, req.inner_width, req.text.len())
+    let selection: Vec<mosaic_core.Rect> = if req.has_selection {
+        r.text.selection_rects(req.text, spec, scale, req.inner_width, req.sel_start, req.sel_end)
+    } else {
+        []
+    }
+    let content_height = end.max_y()
+    r.ui.set_text_input_metrics(req.id, caret.x, 0.0, 0.0, 0.0, caret.height)
+    r.ui.set_text_input_layout(req.id, mosaic_widgets.TextInputLayout {
+        caret,
+        selection: move selection,
+        content_height,
+        scroll_y: req.scroll_y_for(caret, content_height),
+    })
+}
+
 priv fn Runtime.sync_text_input_metrics(
     mut r: Runtime,
     root: mosaic_widgets.ElementId,
@@ -405,39 +458,29 @@ priv fn Runtime.sync_text_input_metrics(
     r.ui.collect_text_input_metric_reqs(root, mut reqs)
     for req in reqs {
         let spec = font_spec_from_resolved(req.style)
+        if req.multiline {
+            r.sync_multiline_input(req, spec, scale)
+            continue
+        }
         let total_sz = r.text.measure(if req.text.is_empty() { "M" } else { req.text }, spec, scale, 0.0)
-        let lh = if req.multiline {
-            spec.size * spec.line_height
-        } else if total_sz.height > 1.0 {
+        let lh = if total_sz.height > 1.0 {
             total_sz.height
         } else {
             spec.size * spec.line_height
         }
         let text_w = if req.text.is_empty() { 0.0 } else { total_sz.width }
-        let caret_x = if req.multiline {
-            let lines = mosaic_widgets.split_editor_lines(req.text)
-            let (l1, c1) = mosaic_widgets.line_col_at_char(req.text, req.cursor)
-            let line_idx = if l1 > 0 { l1 - 1 } else { 0 }
-            let col0 = if c1 > 0 { c1 - 1 } else { 0 }
-            if line_idx < lines.len() {
-                r.text.caret_x(lines[line_idx], spec, scale, col0)
-            } else {
-                0.0
-            }
-        } else {
-            r.text.caret_x(req.text, spec, scale, req.cursor)
-        }
-        let sel_start_x = if !req.multiline && req.has_selection {
+        let caret_x = r.text.caret_x(req.text, spec, scale, req.cursor)
+        let sel_start_x = if req.has_selection {
             r.text.caret_x(req.text, spec, scale, req.sel_start)
         } else {
             0.0
         }
-        let sel_end_x = if !req.multiline && req.has_selection {
+        let sel_end_x = if req.has_selection {
             r.text.caret_x(req.text, spec, scale, req.sel_end)
         } else {
             0.0
         }
-        let scroll_x: f32 = if req.multiline || text_w <= req.inner_width - 2.0 {
+        let scroll_x: f32 = if text_w <= req.inner_width - 2.0 {
             0.0
         } else {
             let sx = req.prev_scroll_x
@@ -478,6 +521,22 @@ priv fn Runtime.apply_text_reqs(mut r: Runtime, reqs: Vec<mosaic_widgets.TextSha
     }
 }
 
+/// Shapes rich paragraphs that changed. Returns whether any did.
+priv fn Runtime.shape_rich_text(
+    mut r: Runtime,
+    root: mosaic_widgets.ElementId,
+    post_layout: bool,
+) -> bool needs { mosaic_text.TextSys } {
+    let scale = r.effective_scale()
+    let reqs: Vec<mosaic_widgets.RichShapeReq> = []
+    r.ui.collect_rich_reqs(root, scale, post_layout, mut reqs)
+    for req in reqs {
+        let shaped = r.text.shape_rich_paragraph(req.spans, scale, req.max_width, req.align)
+        r.ui.set_shaped_rich(req.id, move shaped, req.max_width, scale)
+    }
+    !reqs.is_empty()
+}
+
 /// Shapes dirty declarative text, runs incremental layout (with safe-area insets),
 /// re-shapes wrapped text to laid-out widths, and paints the entire retained `UiTree`
 /// including mounted widgets, floating overlays (`Select`), and hover tooltips.
@@ -486,6 +545,8 @@ pub fn Runtime.layout_and_paint(
     root: mosaic_widgets.ElementId,
     mut scene: mosaic_render.Scene,
 ) needs { mosaic_text.TextSys, mosaic_platform.PlatformSys } {
+    let _ = r.ui.flush_reactive(mut r.reactive)
+    let _ = r.reactive.take_dirty()
     r.sync_text_input_mode()
     let vp = r.viewport_size()
     let safe = scaled_safe_area(r.metrics.safe_area(), r.ui_scale)
@@ -503,6 +564,7 @@ pub fn Runtime.layout_and_paint(
     if !pre_reqs.is_empty() {
         r.apply_text_reqs(pre_reqs)
     }
+    let _ = r.shape_rich_text(root, false)
 
     // 2. Compute layout with safe area.
     r.ui.compute_layout_with_safe_area(root, vp, safe)
@@ -510,8 +572,11 @@ pub fn Runtime.layout_and_paint(
     // 3. Post-layout wrapped / ellipsis text shaping against allocated widths.
     let post_reqs: Vec<mosaic_widgets.TextShapeReq> = []
     r.ui.collect_text_reqs(root, scale, true, mut post_reqs)
+    let rewrapped = r.shape_rich_text(root, true)
     if !post_reqs.is_empty() {
         r.apply_text_reqs(post_reqs)
+    }
+    if rewrapped || !post_reqs.is_empty() {
         r.ui.compute_layout_with_safe_area(root, vp, safe)
     }
 
@@ -546,6 +611,7 @@ pub fn Runtime.layout_and_paint(
     }
     r.sync_text_input_metrics(root)
     r.sync_text_input_area()
+    sync_text_highlights(mut r, root)
     r.text.flush_uploads(mut scene)
 
     // 5. Paint retained UiTree + mounted widgets + painter-order composite widget text.
@@ -575,7 +641,9 @@ pub fn Runtime.layout_and_paint(
         }
     }
 
-    // 6. Paint hover-delay Tooltip bubble on top if active.
+    paint_find_bar(mut r, mut scene)
+
+    // 7. Paint hover-delay Tooltip bubble on top if active.
     if r.tooltip.opacity.value > 0.02 && !r.tooltip.text.is_empty() {
         if r.tooltip.target is .Some(tid) && r.ui.alive(tid) {
             let spec = mosaic_text.FontSpec.sans(12.0, 600)
@@ -667,7 +735,8 @@ priv fn touch_input(
 }
 
 /// Routes a native platform event through `rt.ui.dispatch_input`, automatically syncing
-/// OS mouse cursor, single-line `TextInput` click-to-caret hit-testing, and native clipboard (`Ctrl+C` / `Ctrl+V`).
+/// the OS mouse cursor, pointer selection in text inputs and static text, the find bar, and the
+/// native clipboard (`Ctrl+C` / `Ctrl+X` / `Ctrl+V`).
 pub fn Runtime.dispatch_ui_event(
     mut r: Runtime,
     root: mosaic_widgets.ElementId,
@@ -690,11 +759,34 @@ pub fn Runtime.dispatch_ui_event(
                 r.set_ui_scale(scale)
                 return []
             }
-            if (flags & 2) != 0 && r.ui.focused_is_text_input() {
-                if keycode == 99 || keycode == 67 {
-                    let s = r.ui.focused_copy_text()
-                    mosaic_platform.set_clipboard(s)
-                    r.sync_text_input_mode()
+            let key: mosaic_widgets.UiInput = .KeyDown { keycode, mods: flags, repeat }
+            if r.ui.dispatch_find_input(root, key, vp) {
+                r.needs_redraw = true
+                r.sync_text_input_mode()
+                return []
+            }
+            let shortcut = (flags & 2) != 0
+            if shortcut && r.ui.find.open && (keycode == 118 || keycode == 86) {
+                if mosaic_platform.get_clipboard() is .Some(clip) && r.ui.dispatch_find_input(root, .TextInput(clip), vp) {
+                    r.needs_redraw = true
+                }
+                return []
+            }
+            let copies = r.ui.focused_is_text_input() || !r.ui.selected_text_ranges().is_empty()
+            if shortcut && copies && (keycode == 99 || keycode == 67) {
+                let s = r.ui.focused_copy_text()
+                // Password fields have nothing to copy. Keep what is on the clipboard.
+                if !s.is_empty() { mosaic_platform.set_clipboard(s) }
+                r.sync_text_input_mode()
+                return []
+            }
+            if shortcut && r.ui.focused_is_text_input() {
+                if keycode == 120 || keycode == 88 {
+                    if r.ui.cut_focused_selection() is .Some((cut, changed)) {
+                        mosaic_platform.set_clipboard(cut)
+                        r.needs_redraw = true
+                        return [changed.clone()]
+                    }
                     return []
                 }
                 if keycode == 118 || keycode == 86 {
@@ -707,7 +799,7 @@ pub fn Runtime.dispatch_ui_event(
                     return []
                 }
             }
-            .Some(.KeyDown { keycode, mods: flags, repeat })
+            .Some(move key)
         }
         .TextChar { codepoint } => {
             let committed = mosaic_platform.last_text_input()
@@ -735,17 +827,14 @@ pub fn Runtime.dispatch_ui_event(
                     return [scrolled]
                 }
             }
+            if !(inp is .KeyDown { .. }) && r.ui.dispatch_find_input(root, inp, vp) {
+                r.needs_redraw = true
+                return []
+            }
             let (consumed, evs) = r.ui.dispatch_input(root, inp, vp)
             if consumed { r.needs_redraw = true }
-            if inp is .PointerDown { pos, button } && button == 1 {
-                if r.ui.focused_single_line_text_input_hit_info() is .Some(info) && info.rect.contains(pos) {
-                    let spec = font_spec_from_resolved(info.style)
-                    let local_x = pos.x - (info.rect.x + info.padding.left) + info.scroll_x
-                    let cidx = r.text.hit_test_x(info.text, spec, r.effective_scale(), local_x)
-                    r.ui.set_text_input_cursor_from_click(info.id, cidx)
-                    r.needs_redraw = true
-                }
-            }
+            let touch = ev is .TouchDown { .. } | .TouchMove { .. } | .TouchUp { .. }
+            route_text_pointer(mut r, root, inp, touch)
             evs
         }
         .None => [],
@@ -817,8 +906,14 @@ pub fn Runtime.monotonic_secs(r: Runtime) -> f64 needs { mosaic_platform.Platfor
     }
 }
 
+/// The sooner of two waits in milliseconds, where a negative value waits forever.
+priv fn sooner(a: i32, b: i32) -> i32 {
+    if a < 0 { b } else if b < 0 { a } else { std.num.min(a, b) }
+}
+
 /// Blocks on OS events when idle up to `max_wait_ms` (`< 0` = wait indefinitely),
-/// waking immediately on input, tooltip delay, or when `animating` is true.
+/// waking immediately on input or when `animating` is true, and in time for the tooltip delay,
+/// caret blink, scrollbar fade, and the next driver in `ticks`.
 pub fn Runtime.wait_event_if_idle_timeout(
     mut r: Runtime,
     animating: bool,
@@ -827,21 +922,17 @@ pub fn Runtime.wait_event_if_idle_timeout(
     mosaic_platform.PlatformSys,
     mosaic_render_wgpu.WgpuSys,
 } {
-    let busy = animating || r.needs_redraw || r.ui.is_dirty() || r.clock.frame_count < 2
+    let busy = animating || r.needs_redraw || r.ui.is_dirty() || r.reactive.is_dirty() || r.clock.frame_count < 2
     let ev = if busy {
         mosaic_platform.poll_event()
     } else {
         let tooltip_ms: i32 = if r.tooltip.target is .Some(_) && !r.tooltip.visible { 16 } else { -1 }
-        let timeout: i32 = if tooltip_ms >= 0 && max_wait_ms >= 0 {
-            std.num.min(tooltip_ms, max_wait_ms)
-        } else if tooltip_ms >= 0 {
-            tooltip_ms
-        } else {
-            max_wait_ms
-        }
-        let waited = mosaic_platform.wait_event(timeout)
+        let asleep_at = r.monotonic_secs()
+        let own_ms = sooner(sooner(tooltip_ms, r.ui.next_wake_ms()), r.ticks.next_wake_ms(asleep_at))
+        let waited = mosaic_platform.wait_event(sooner(own_ms, max_wait_ms))
         // Reset frame clock anchor after sleeping so the next frame has a clean dt.
         r.prev_ns = mosaic_platform.now_ns()
+        r.ui.advance_idle((r.monotonic_secs() - asleep_at).to_f32())
         waited
     }
     if ev is .Some(e) {
@@ -868,6 +959,10 @@ pub fn Runtime.tick_frame(mut r: Runtime) -> (f32, bool) needs { mosaic_platform
     r.clock.dt = dt
     r.clock.elapsed_s = ((now - r.start_ns).to_f64() / 1_000_000_000.0).to_f32()
     let a1 = r.theme_blend.step(dt)
+    if r.theme_blend.current != r.design_blend {
+        r.design_blend = r.theme_blend.current
+        r.design.install_theme(r.theme())
+    }
     let a2 = r.themes.step(dt)
     let a3 = r.ui.tick(dt)
     let a4 = r.tooltip.step(r.ui.hovered_element(), r.ui.hovered_tooltip(), dt)

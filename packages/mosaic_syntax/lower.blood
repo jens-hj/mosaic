@@ -1,0 +1,771 @@
+/// Shared lowering pass for the code generator and the live evaluator: merges `#Name` style
+/// classes into elements and expands `@component` calls with their arguments and children.
+/// Also holds the motion attribute parsers and `$name` string interpolation both back ends use.
+namespace mosaic_syntax
+
+/// Piece of a string literal split at `$name` / `${name}` references.
+@derive(Eq)
+priv enum InterpPart {
+    Lit(str)
+    Var(str)
+}
+
+/// Component parameter or loop variable in scope. `.None` marks an argument the caller left out.
+priv struct Binding {
+    name: str
+    value: Option<Expr>
+}
+
+priv struct LowerCx {
+    /// Component names left as calls to generated builder functions.
+    builders: Vec<str>
+    /// `$state` and `$derived` names.
+    globals: Vec<str>
+    /// Innermost binding last.
+    bindings: Vec<Binding>
+    /// Loop variable names already used by enclosing loops.
+    loop_names: Vec<str>
+    /// Components being expanded, to stop recursion.
+    active: Vec<str>
+    /// Lowered children of the enclosing component call.
+    slot: Vec<Node>
+}
+
+// ---------------------------------------------------------------------------
+// String interpolation
+// ---------------------------------------------------------------------------
+
+/// Longest entry of `names` that `run` starts with, or `""`.
+priv fn longest_name(run: str, names: Vec<str>) -> str {
+    let best = ""
+    for n in names {
+        if n.len() > best.len() && run.starts_with(n) { best = n.clone() }
+    }
+    best
+}
+
+/// Splits `s` at references to `names`. An unbraced reference takes the longest known name, so
+/// `$counter` prefers `counter` over `count`. Unknown references stay literal.
+priv fn split_interp(s: str, names: Vec<str>) -> Vec<InterpPart> {
+    let parts: Vec<InterpPart> = []
+    let n = s.len()
+    let lit_start: u64 = 0
+    let i: u64 = 0
+    loop () {
+        if i >= n { break }
+        if s.byte(i) != 36 {
+            i = i + 1
+            continue()
+        }
+        let braced = i + 1 < n && s.byte(i + 1) == 123
+        let name_start = if braced { i + 2 } else { i + 1 }
+        let j = name_start
+        loop () {
+            if j >= n || !(is_alpha(s.byte(j)) || is_digit(s.byte(j))) { break }
+            j = j + 1
+            continue()
+        }
+        let run = if j > name_start { s[name_start..j].clone() } else { "" }
+        let found = if !braced {
+            longest_name(run, names)
+        } else if j < n && s.byte(j) == 125 && name_in(run, names) {
+            run.clone()
+        } else {
+            ""
+        }
+        if found.is_empty() {
+            i = i + 1
+            continue()
+        }
+        if i > lit_start { parts.push(.Lit(s[lit_start..i].clone())) }
+        i = if braced { j + 1 } else { name_start + found.len() }
+        lit_start = i
+        parts.push(.Var(move found))
+        continue()
+    }
+    if lit_start < n { parts.push(.Lit(s[lit_start..n].clone())) }
+    parts
+}
+
+// ---------------------------------------------------------------------------
+// Expression and tree queries
+// ---------------------------------------------------------------------------
+
+/// Appends every variable name `e` refers to. Names inside strings must be in `known`.
+priv fn expr_names(e: Expr, known: Vec<str>, mut out: Vec<str>) {
+    match e {
+        .Ident(name) | .StateRef(name) => {
+            if !name_in(name, out) { out.push(name.clone()) }
+        }
+        .Str(s) => {
+            for part in split_interp(s, known) {
+                if part is .Var(name) && !name_in(name, out) { out.push(name.clone()) }
+            }
+        }
+        .Record { fields } => {
+            for f in fields { expr_names(f.value, known, mut out) }
+        }
+        .List { items } => {
+            for it in items { expr_names(it, known, mut out) }
+        }
+        .Not { inner } => expr_names(inner, known, mut out),
+        .Binary { op: _, left, right } => {
+            expr_names(left, known, mut out)
+            expr_names(right, known, mut out)
+        }
+        .Template { parts } => {
+            for p in parts { expr_names(p, known, mut out) }
+        }
+        _ => {}
+    }
+}
+
+/// Appends every variable name used by `nodes` and their descendants.
+priv fn node_names(nodes: Vec<Node>, known: Vec<str>, mut out: Vec<str>) {
+    for n in nodes {
+        match n {
+            .Element { text_arg, attrs, state_blocks, children, args, .. } => {
+                if text_arg is .Some(ta) { expr_names(ta, known, mut out) }
+                for a in attrs { expr_names(a.value, known, mut out) }
+                for a in args { expr_names(a, known, mut out) }
+                for sb in state_blocks {
+                    for a in sb.attrs { expr_names(a.value, known, mut out) }
+                }
+                node_names(children, known, mut out)
+            }
+            .If { cond, then_nodes, else_nodes } => {
+                expr_names(cond, known, mut out)
+                node_names(then_nodes, known, mut out)
+                node_names(else_nodes, known, mut out)
+            }
+            .ForRange { var_name: _, start, end, body } => {
+                expr_names(start, known, mut out)
+                expr_names(end, known, mut out)
+                node_names(body, known, mut out)
+            }
+            .ForEach { index_name: _, var_name: _, collection, body } => {
+                expr_names(collection, known, mut out)
+                node_names(body, known, mut out)
+            }
+            .ChildrenSlot => {}
+        }
+    }
+}
+
+priv fn find_component(doc: Document, name: str) -> Option<ComponentDecl> {
+    for c in doc.components {
+        if c.name == name { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn has_children_slot(nodes: Vec<Node>) -> bool {
+    for n in nodes {
+        let found = match n {
+            .ChildrenSlot => true,
+            .Element { children, .. } => has_children_slot(children),
+            .If { cond: _, then_nodes, else_nodes } => has_children_slot(then_nodes) || has_children_slot(else_nodes),
+            .ForRange { var_name: _, start: _, end: _, body } => has_children_slot(body),
+            .ForEach { index_name: _, var_name: _, collection: _, body } => has_children_slot(body),
+        }
+        if found { return true }
+    }
+    false
+}
+
+/// Appends the components `nodes` call, following their bodies.
+priv fn called_components(nodes: Vec<Node>, doc: Document, mut out: Vec<str>) {
+    for n in nodes {
+        match n {
+            .Element { tag, children, .. } => {
+                if !name_in(tag, out) && find_component(doc, tag) is .Some(comp) {
+                    out.push(tag.clone())
+                    called_components(comp.body, doc, mut out)
+                }
+                called_components(children, doc, mut out)
+            }
+            .If { cond: _, then_nodes, else_nodes } => {
+                called_components(then_nodes, doc, mut out)
+                called_components(else_nodes, doc, mut out)
+            }
+            .ForRange { var_name: _, start: _, end: _, body } => called_components(body, doc, mut out),
+            .ForEach { index_name: _, var_name: _, collection: _, body } => called_components(body, doc, mut out),
+            .ChildrenSlot => {}
+        }
+    }
+}
+
+priv fn component_is_recursive(doc: Document, name: str) -> bool {
+    let .Some(comp) = find_component(doc, name) else { return false }
+    let called: Vec<str> = []
+    called_components(comp.body, doc, mut called)
+    name_in(name, called)
+}
+
+priv fn global_names(doc: Document) -> Vec<str> {
+    let out: Vec<str> = []
+    for st in doc.states { out.push(st.name.clone()) }
+    for dv in doc.derived { out.push(dv.name.clone()) }
+    out
+}
+
+/// Whether `comp`, or a component it calls, reads any `$state` or `$derived` value.
+priv fn component_reads_state(doc: Document, comp: ComponentDecl) -> bool {
+    let globals = global_names(doc)
+    let names: Vec<str> = []
+    node_names(comp.body, globals, mut names)
+    let called: Vec<str> = []
+    called_components(comp.body, doc, mut called)
+    for c in called {
+        if find_component(doc, c) is .Some(inner) { node_names(inner.body, globals, mut names) }
+    }
+    for n in names {
+        if name_in(n, globals) { return true }
+    }
+    false
+}
+
+/// Components the code generator emits once as a `build_comp_*` function: no parameters and no
+/// children slot. One that reads state from a single root is inlined, so its bindings can be
+/// patched in place.
+priv fn builder_components(doc: Document) -> Vec<str> {
+    let out: Vec<str> = []
+    for comp in doc.components {
+        let single = comp.body.len() == 1 && comp.body[0] is .Element { .. }
+        let inlined = !comp.params.is_empty()
+            || has_children_slot(comp.body)
+            || (single && component_reads_state(doc, comp) && !component_is_recursive(doc, comp.name))
+        if !inlined { out.push(comp.name.clone()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Style classes
+// ---------------------------------------------------------------------------
+
+/// Folds attribute aliases to one name.
+priv fn canonical_attr(name: str) -> str {
+    match name {
+        "width" => "w",
+        "height" => "h",
+        "fill" => "bg",
+        "padding" => "pad",
+        "max_width" => "max_w",
+        "z_index" => "z",
+        "text" => "label",
+        _ => name.clone(),
+    }
+}
+
+/// Whether a overlaid attribute `over` replaces an underlying attribute `under`.
+priv fn attr_replaces(over: str, under: str) -> bool {
+    let o = canonical_attr(over)
+    let u = canonical_attr(under)
+    if o == u { return true }
+    if o == "pad" { return u == "pad_x" || u == "pad_y" }
+    if o == "bg" { return u == "grad_from" || u == "grad_to" || u == "grad_angle" }
+    false
+}
+
+/// Appends `top` to `base`, dropping the base attributes it replaces. Repeated attributes
+/// within `top` (several `stroke`s) are kept.
+priv fn overlay_attrs(base: Vec<Attr>, top: Vec<Attr>) -> Vec<Attr> {
+    let out: Vec<Attr> = []
+    for b in base {
+        let replaced = for l in top { if attr_replaces(l.name, b.name) { break true } } else { false }
+        if !replaced { out.push(b.clone()) }
+    }
+    for l in top { out.push(l.clone()) }
+    out
+}
+
+/// Attributes of an element after applying its classes in order, inline attributes last.
+priv fn styled_attrs(doc: Document, classes: Vec<str>, own: Vec<Attr>) -> Vec<Attr> {
+    let out: Vec<Attr> = []
+    for c in classes {
+        for st in doc.styles {
+            if st.name == c { out = overlay_attrs(out, st.attrs) }
+        }
+    }
+    overlay_attrs(out, own)
+}
+
+/// Pseudo-state blocks of an element's classes followed by its own. Later blocks win.
+priv fn styled_state_blocks(doc: Document, classes: Vec<str>, own: Vec<StateStyleBlock>) -> Vec<StateStyleBlock> {
+    let out: Vec<StateStyleBlock> = []
+    for c in classes {
+        for st in doc.styles {
+            if st.name == c {
+                for sb in st.state_blocks { out.push(sb.clone()) }
+            }
+        }
+    }
+    for sb in own { out.push(sb.clone()) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Argument substitution
+// ---------------------------------------------------------------------------
+
+priv fn find_binding(cx: LowerCx, name: str) -> Option<Binding> {
+    let n = cx.bindings.len()
+    for k in 0..n {
+        let idx = n - 1 - k
+        if cx.bindings[idx].name == name { return .Some(cx.bindings[idx].clone()) }
+    }
+    .None
+}
+
+/// Whether `e` is exactly a parameter the caller did not pass, so the attribute using it is dropped.
+priv fn is_missing(e: Expr, cx: LowerCx) -> bool {
+    match e {
+        .Ident(name) | .StateRef(name) => match find_binding(cx, name) {
+            .Some(b) => b.value is .None,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn subst_str(s: str, cx: LowerCx) -> Expr {
+    if !s.contains("$$") { return .Str(s.clone()) }
+    let names = cx.globals.clone()
+    for b in cx.bindings { names.push(b.name.clone()) }
+    let parts: Vec<Expr> = []
+    let text = ""
+    for part in split_interp(s, names) {
+        match part {
+            .Lit(t) => text.push(t),
+            .Var(name) => {
+                let value: Option<Expr> = match find_binding(cx, name) {
+                    .Some(b) => b.value.clone(),
+                    .None => .Some(.StateRef(name.clone())),
+                }
+                if value is .Some(v) {
+                    match v {
+                        .Str(t) => text.push(t),
+                        .Num { value: num, unit: _ } => text.push(format_num(num)),
+                        .Bool(b) => text.push(if b { "true" } else { "false" }),
+                        // A bare word passed as an argument is plain text, not a loop variable.
+                        .Ident(word) if !name_in(word, cx.loop_names) => text.push(word),
+                        .Ident(r) | .StateRef(r) => {
+                            text.push("$$")
+                            text.push("{")
+                            text.push(r)
+                            text.push("}")
+                        }
+                        _ => {
+                            if !text.is_empty() { parts.push(.Str(text.clone())) }
+                            text = ""
+                            parts.push(v.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if parts.is_empty() { return .Str(move text) }
+    if !text.is_empty() { parts.push(.Str(move text)) }
+    .Template { parts: move parts }
+}
+
+/// Replaces parameters and renamed loop variables in `e`.
+priv fn subst_expr(e: Expr, cx: LowerCx) -> Expr {
+    match e {
+        .Ident(name) | .StateRef(name) => match find_binding(cx, name) {
+            .Some(b) => match b.value {
+                .Some(v) => v.clone(),
+                .None => .Str(""),
+            },
+            .None => e.clone(),
+        },
+        .Str(s) => subst_str(s, cx),
+        .Record { fields } => {
+            let out: Vec<RecordField> = []
+            for f in fields {
+                if !is_missing(f.value, cx) {
+                    out.push(RecordField { name: f.name.clone(), value: subst_expr(f.value, cx) })
+                }
+            }
+            .Record { fields: move out }
+        }
+        .List { items } => {
+            let out: Vec<Expr> = []
+            for it in items { out.push(subst_expr(it, cx)) }
+            .List { items: move out }
+        }
+        .Not { inner } => .Not { inner: subst_expr(inner, cx) },
+        .Binary { op, left, right } => .Binary {
+            op: op.clone(),
+            left: subst_expr(left, cx),
+            right: subst_expr(right, cx),
+        },
+        .Template { parts } => {
+            let out: Vec<Expr> = []
+            for p in parts { out.push(subst_expr(p, cx)) }
+            .Template { parts: move out }
+        }
+        _ => e.clone(),
+    }
+}
+
+priv fn subst_attrs(attrs: Vec<Attr>, cx: LowerCx) -> Vec<Attr> {
+    let out: Vec<Attr> = []
+    for a in attrs {
+        if !is_missing(a.value, cx) {
+            out.push(Attr { name: a.name.clone(), value: subst_expr(a.value, cx) })
+        }
+    }
+    out
+}
+
+/// Resolves handler names that are component parameters, dropping ones the caller left out.
+priv fn subst_handlers(handlers: Vec<EventHandler>, cx: LowerCx) -> Vec<EventHandler> {
+    let out: Vec<EventHandler> = []
+    for h in handlers {
+        let target: Option<str> = .None
+        match find_binding(cx, h.handler) {
+            .Some(b) => match b.value {
+                .Some(.Str(s)) => { target = .Some(s.clone()) }
+                .Some(.Ident(s)) => { target = .Some(s.clone()) }
+                _ => {}
+            },
+            .None => { target = .Some(h.handler.clone()) }
+        }
+        if target is .Some(name) {
+            out.push(EventHandler { event: h.event.clone(), handler: name.clone() })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tree lowering
+// ---------------------------------------------------------------------------
+
+/// Names the generated functions use for their own locals, or that Blood reserves.
+priv fn is_reserved_loop_name(name: str) -> bool {
+    let reserved: Vec<str> = [
+        "ui", "state", "handlers", "slots", "root", "view", "prev", "next", "id",
+        "text_bindings", "fill_bindings", "prop_bindings",
+        "in", "mut", "move", "match", "loop", "region", "recur", "test", "self", "scope",
+        "layer", "service", "bundle", "type", "where", "provide", "fork", "defer",
+    ]
+    name_in(name, reserved)
+}
+
+/// Brings a loop variable into scope and returns the name generated code uses. It differs from
+/// `name` only when that is reserved or already used by an enclosing loop.
+priv fn bind_loop_var(name: str, mut cx: LowerCx) -> str {
+    let unique = if is_reserved_loop_name(name) || name_in(name, cx.loop_names) {
+        "${name}_${cx.loop_names.len()}"
+    } else {
+        name.clone()
+    }
+    cx.loop_names.push(unique.clone())
+    cx.bindings.push(Binding { name: name.clone(), value: .Some(.Ident(unique.clone())) })
+    unique
+}
+
+priv fn lower_nodes(nodes: Vec<Node>, doc: Document, cx: LowerCx, mut out: Vec<Node>) {
+    for n in nodes {
+        lower_node(n, doc, cx, mut out)
+    }
+}
+
+priv fn lower_node(node: Node, doc: Document, cx: LowerCx, mut out: Vec<Node>) {
+    match node {
+        .ChildrenSlot => {
+            for n in cx.slot { out.push(n.clone()) }
+        }
+        .If { cond, then_nodes, else_nodes } => {
+            let then_out: Vec<Node> = []
+            let else_out: Vec<Node> = []
+            lower_nodes(then_nodes, doc, cx, mut then_out)
+            lower_nodes(else_nodes, doc, cx, mut else_out)
+            out.push(.If { cond: subst_expr(cond, cx), then_nodes: move then_out, else_nodes: move else_out })
+        }
+        .ForRange { var_name, start, end, body } => {
+            let inner = cx.clone()
+            let name = bind_loop_var(var_name, mut inner)
+            let body_out: Vec<Node> = []
+            lower_nodes(body, doc, inner, mut body_out)
+            out.push(.ForRange {
+                var_name: move name,
+                start: subst_expr(start, cx),
+                end: subst_expr(end, cx),
+                body: move body_out,
+            })
+        }
+        .ForEach { index_name, var_name, collection, body } => {
+            let inner = cx.clone()
+            let index: Option<str> = match index_name {
+                .Some(ix) => .Some(bind_loop_var(ix, mut inner)),
+                .None => .None,
+            }
+            let name = bind_loop_var(var_name, mut inner)
+            let body_out: Vec<Node> = []
+            lower_nodes(body, doc, inner, mut body_out)
+            out.push(.ForEach {
+                index_name: move index,
+                var_name: move name,
+                collection: subst_expr(collection, cx),
+                body: move body_out,
+            })
+        }
+        .Element { tag, text_arg, attrs, handlers, state_blocks, children, args, classes } => {
+            let own_attrs = subst_attrs(attrs, cx)
+            let own_text: Option<Expr> = match text_arg {
+                .Some(ta) => if is_missing(ta, cx) { .None } else { .Some(subst_expr(ta, cx)) },
+                .None => .None,
+            }
+            let own_handlers = subst_handlers(handlers, cx)
+            let own_states: Vec<StateStyleBlock> = []
+            for sb in styled_state_blocks(doc, classes, state_blocks) {
+                own_states.push(StateStyleBlock {
+                    state_name: sb.state_name.clone(),
+                    attrs: subst_attrs(sb.attrs, cx),
+                })
+            }
+            let own_children: Vec<Node> = []
+            lower_nodes(children, doc, cx, mut own_children)
+
+            if find_component(doc, tag) is .Some(comp) {
+                let own_args: Vec<Expr> = []
+                for a in args { own_args.push(subst_expr(a, cx)) }
+                let params = bind_params(comp, own_args, own_text, own_attrs)
+                // Anything that is not a parameter restyles the component's single root element.
+                let extra: Vec<Attr> = []
+                for a in styled_attrs(doc, classes, own_attrs) {
+                    if !name_in(a.name, comp.params) { extra.push(a.clone()) }
+                }
+                let plain_call = extra.is_empty() && own_handlers.is_empty() && own_states.is_empty()
+                if plain_call && name_in(comp.name, cx.builders) {
+                    out.push(.Element {
+                        tag: comp.name.clone(),
+                        text_arg: .None,
+                        attrs: [],
+                        handlers: [],
+                        state_blocks: [],
+                        children: [],
+                    })
+                    return
+                }
+                if name_in(comp.name, cx.active) { return }
+                let inner = LowerCx {
+                    builders: cx.builders.clone(),
+                    globals: cx.globals.clone(),
+                    bindings: move params,
+                    loop_names: cx.loop_names.clone(),
+                    active: cx.active.clone(),
+                    slot: move own_children,
+                }
+                inner.active.push(comp.name.clone())
+                let body_out: Vec<Node> = []
+                lower_nodes(comp.body, doc, inner, mut body_out)
+                if body_out.len() == 1 && !plain_call {
+                    out.push(restyle_root(body_out[0], extra, own_handlers, own_states))
+                } else {
+                    for n in body_out { out.push(n.clone()) }
+                }
+                return
+            }
+
+            out.push(.Element {
+                tag: tag.clone(),
+                text_arg: move own_text,
+                attrs: styled_attrs(doc, classes, own_attrs),
+                handlers: move own_handlers,
+                state_blocks: move own_states,
+                children: move own_children,
+            })
+        }
+    }
+}
+
+/// Matches call arguments to parameters: by position, by `name: value`, and the direct text
+/// payload (`Card "Title"`) for the first parameter when nothing else sets it.
+priv fn bind_params(comp: ComponentDecl, args: Vec<Expr>, text_arg: Option<Expr>, attrs: Vec<Attr>) -> Vec<Binding> {
+    let out: Vec<Binding> = []
+    for i in 0..comp.params.len() {
+        let value: Option<Expr> = .None
+        if i < args.len() { value = .Some(args[i].clone()) }
+        for a in attrs {
+            if a.name == comp.params[i] { value = .Some(a.value.clone()) }
+        }
+        if i == 0 && value is .None { value = text_arg.clone() }
+        out.push(Binding { name: comp.params[i].clone(), value: move value })
+    }
+    out
+}
+
+/// Layers call-site attributes, handlers, and pseudo-states over a component's root element.
+priv fn restyle_root(root: Node, extra: Vec<Attr>, extra_handlers: Vec<EventHandler>, extra_states: Vec<StateStyleBlock>) -> Node {
+    match root {
+        .Element { tag, text_arg, attrs, handlers, state_blocks, children, .. } => {
+            let all_handlers = handlers.clone()
+            for h in extra_handlers { all_handlers.push(h.clone()) }
+            let all_states = state_blocks.clone()
+            for sb in extra_states { all_states.push(sb.clone()) }
+            .Element {
+                tag: tag.clone(),
+                text_arg: text_arg.clone(),
+                attrs: overlay_attrs(attrs, extra),
+                handlers: move all_handlers,
+                state_blocks: move all_states,
+                children: children.clone(),
+            }
+        }
+        _ => root.clone(),
+    }
+}
+
+/// Rewrites `doc` without style classes, component arguments, or children slots. Calls to a
+/// component in `builders` stay as elements, with its lowered body in `components`. Every other
+/// call is expanded in place.
+priv fn lower_document(doc: Document, builders: Vec<str>) -> Document {
+    let cx = LowerCx {
+        builders: builders.clone(),
+        globals: global_names(doc),
+        bindings: [],
+        loop_names: [],
+        active: [],
+        slot: [],
+    }
+    let components: Vec<ComponentDecl> = []
+    for comp in doc.components {
+        if name_in(comp.name, builders) {
+            let inner = cx.clone()
+            inner.active.push(comp.name.clone())
+            let body: Vec<Node> = []
+            lower_nodes(comp.body, doc, inner, mut body)
+            components.push(ComponentDecl { name: comp.name.clone(), params: [], body: move body })
+        }
+    }
+    let roots: Vec<Node> = []
+    lower_nodes(doc.roots, doc, cx, mut roots)
+    Document {
+        states: doc.states.clone(),
+        derived: doc.derived.clone(),
+        schemes: doc.schemes.clone(),
+        components: move components,
+        roots: move roots,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Motion attributes
+// ---------------------------------------------------------------------------
+
+/// Parsed `transition:` value.
+@derive(Eq)
+priv struct TransitionSpec {
+    secs: f32
+    /// `linear`, `ease-in`, `ease-out`, `ease-in-out`, `smooth`, `snappy`, or `bouncy`.
+    ease: str
+    cascade: bool = false
+}
+
+/// Parsed `fx:` value.
+@derive(Eq)
+priv struct FxSpec {
+    /// `fade`, `slide`, `slide-x`, or `fly`.
+    kind: str
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    fade: bool = false
+    motion: TransitionSpec
+}
+
+/// Durations are seconds. Values above 10 are read as milliseconds.
+priv fn duration_secs(v: f32) -> f32 {
+    if v > 10.0 { v / 1000.0 } else { std.f32.max(v, 0.0) }
+}
+
+/// Canonical easing or spring name, or `.None` when unknown.
+priv fn parse_ease(name: str) -> Option<str> {
+    let n = name.replace("_", "-")
+    if n == "ease" { return .Some("ease-in-out") }
+    if n == "spring" { return .Some("smooth") }
+    let known: Vec<str> = ["linear", "ease-in", "ease-out", "ease-in-out", "smooth", "snappy", "bouncy"]
+    if name_in(n, known) { .Some(move n) } else { .None }
+}
+
+/// Reads `dur` and `ease` fields over `base`.
+priv fn motion_fields(fields: Vec<RecordField>, base: TransitionSpec) -> TransitionSpec {
+    let out = base.clone()
+    for f in fields {
+        if f.name == "dur" || f.name == "duration" {
+            if f.value is .Num { value, unit: _ } { out.secs = duration_secs(value) }
+        } else if f.name == "ease" || f.name == "easing" {
+            if f.value is .Ident(name) {
+                if parse_ease(name) is .Some(ease) { out.ease = ease.clone() }
+            }
+        } else if f.name == "cascade" {
+            if f.value is .Bool(b) { out.cascade = b }
+        }
+    }
+    out
+}
+
+/// Parses `0.18`, an easing or spring name, or `(dur: 0.18, ease: ease-out, cascade: true)`.
+priv fn parse_transition(e: Expr) -> Option<TransitionSpec> {
+    match e {
+        .Num { value, unit: _ } => .Some(TransitionSpec { secs: duration_secs(value), ease: "ease-in-out" }),
+        .Ident(name) => match parse_ease(name) {
+            .Some(ease) => .Some(TransitionSpec { secs: 0.2, ease: ease.clone() }),
+            .None => .None,
+        },
+        .Record { fields } => .Some(motion_fields(fields, TransitionSpec { secs: 0.2, ease: "ease-in-out" })),
+        _ => .None,
+    }
+}
+
+/// Parses `fade`, `slide`, `slide-x`, `fly`, or
+/// `(kind: fly, dx: 0, dy: 16, dur: 0.2, ease: ease-out, fade: true)`.
+priv fn parse_fx(e: Expr) -> Option<FxSpec> {
+    let fields: Vec<RecordField> = match e {
+        .Record { fields: given } => given.clone(),
+        _ => [],
+    }
+    let raw = match e {
+        .Ident(name) => name.clone(),
+        _ => "",
+    }
+    for f in fields {
+        if f.name == "kind" {
+            if f.value is .Ident(name) { raw = name.clone() }
+        }
+    }
+    let kind = raw.replace("_", "-")
+    let known: Vec<str> = ["fade", "slide", "slide-x", "fly"]
+    if !name_in(kind, known) { return .None }
+    let flies = kind == "fly"
+    let spec = FxSpec {
+        kind: kind.clone(),
+        dy: if flies { 16.0 } else { 0.0 },
+        fade: flies,
+        motion: motion_fields(fields, TransitionSpec { secs: 0.2, ease: "ease-out" }),
+    }
+    for f in fields {
+        if f.name == "dx" {
+            if f.value is .Num { value, unit: _ } { spec.dx = value }
+        } else if f.name == "dy" {
+            if f.value is .Num { value, unit: _ } { spec.dy = value }
+        } else if f.name == "fade" {
+            if f.value is .Bool(b) { spec.fade = b }
+        }
+    }
+    .Some(move spec)
+}
+
+/// Last attribute whose canonical name is `name`.
+priv fn attr_value(attrs: Vec<Attr>, name: str) -> Option<Expr> {
+    let found: Option<Expr> = .None
+    for a in attrs {
+        if canonical_attr(a.name) == name { found = .Some(a.value.clone()) }
+    }
+    found
+}

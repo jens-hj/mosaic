@@ -1,0 +1,173 @@
+/// Fine-grained reactive bindings: states of a `ReactiveGraph` patch single properties of bound
+/// elements in place, so a state change never rebuilds the tree.
+namespace mosaic_widgets
+
+@derive(Copy, Eq)
+priv enum BoundProperty {
+    Text
+    Fill
+    Opacity
+    Visible
+}
+
+priv struct PropertyBinding {
+    id: ElementId
+    property: BoundProperty
+    state: mosaic_core.StateId
+    /// Value last written to the element. `.None` until the first flush.
+    applied: Option<mosaic_core.ReactiveValue>
+}
+
+/// Property bindings of a `UiTree`.
+pub struct ReactiveBindings {
+    priv entries: Vec<PropertyBinding>
+    /// Graph revision at the last flush, to skip flushes when nothing was written.
+    priv seen_version: u64
+    /// Whether a binding was added since the last flush.
+    priv fresh: bool
+}
+
+pub fn ReactiveBindings.new() -> ReactiveBindings {
+    ReactiveBindings { entries: [], seen_version: 0, fresh: false }
+}
+
+/// Number of live bindings.
+pub fn ReactiveBindings.len(b: ReactiveBindings) -> u64 {
+    b.entries.len()
+}
+
+/// Binds `property` of `id`, replacing any earlier binding of the same property.
+priv fn bind_property(mut ui: UiTree, id: ElementId, property: BoundProperty, state: mosaic_core.StateId) {
+    if !ui.alive(id) { return }
+    ui.bindings.fresh = true
+    for i in 0..ui.bindings.entries.len() {
+        if ui.bindings.entries[i].id == id && ui.bindings.entries[i].property == property {
+            ui.bindings.entries[i].state = state
+            ui.bindings.entries[i].applied = .None
+            return
+        }
+    }
+    ui.bindings.entries.push(PropertyBinding { id, property, state, applied: .None })
+}
+
+/// Shows the value of `state_id` as the text of `id`. Numbers and booleans are formatted.
+pub fn UiTree.bind_text(mut ui: UiTree, id: ElementId, state_id: mosaic_core.StateId) {
+    bind_property(mut ui, id, .Text, state_id)
+}
+
+/// Fills `id` with a color state. A `Unit` value clears the fill.
+pub fn UiTree.bind_fill(mut ui: UiTree, id: ElementId, state_id: mosaic_core.StateId) {
+    bind_property(mut ui, id, .Fill, state_id)
+}
+
+/// Binds the group opacity of `id` to an `f32` state.
+pub fn UiTree.bind_opacity(mut ui: UiTree, id: ElementId, state_id: mosaic_core.StateId) {
+    bind_property(mut ui, id, .Opacity, state_id)
+}
+
+/// Shows or hides `id` with a boolean state.
+pub fn UiTree.bind_visible(mut ui: UiTree, id: ElementId, state_id: mosaic_core.StateId) {
+    bind_property(mut ui, id, .Visible, state_id)
+}
+
+/// Display text of a reactive value, or `.None` for values without one.
+priv fn reactive_text(value: mosaic_core.ReactiveValue) -> Option<str> {
+    match value {
+        .Unit => .Some(""),
+        .Bool(v) => .Some("$v"),
+        .I64(v) => .Some("$v"),
+        .U64(v) => .Some("$v"),
+        .F32(v) => .Some("$v"),
+        .Str(v) => .Some(v.clone()),
+        _ => .None,
+    }
+}
+
+/// Writes `value` to one property. Returns `false` when the value has the wrong type for it.
+priv fn apply_binding(
+    mut ui: UiTree,
+    id: ElementId,
+    property: BoundProperty,
+    value: mosaic_core.ReactiveValue,
+) -> bool {
+    match property {
+        .Text => {
+            let .Some(text) = reactive_text(value) else { return false }
+            ui.set_text(id, text)
+        }
+        .Fill => match value {
+            .Color(c) => ui.set_fill(id, .Some(.Solid(c))),
+            .Unit => ui.set_fill(id, .None),
+            _ => return false,
+        },
+        .Opacity => {
+            let .F32(opacity) = value else { return false }
+            let visual = ui.elements[id.index.to_u64()].visual.clone()
+            visual.opacity = opacity
+            ui.set_visual(id, move visual)
+        }
+        .Visible => {
+            let .Bool(visible) = value else { return false }
+            ui.set_visible(id, visible)
+        }
+    }
+    true
+}
+
+/// Writes every bound state that changed since the last flush to its element, touching nothing
+/// else. Returns how many properties were patched. Bindings of removed elements or states are
+/// dropped.
+pub fn UiTree.flush_reactive(mut ui: UiTree, mut graph: mosaic_core.ReactiveGraph) -> u64 {
+    // Run queued effects first, since they may write bound states.
+    graph.flush()
+    if !ui.bindings.fresh && graph.version() == ui.bindings.seen_version { return 0 }
+    ui.bindings.fresh = false
+    ui.bindings.seen_version = graph.version()
+    let kept: Vec<PropertyBinding> = Vec.with_capacity(ui.bindings.entries.len())
+    let patched: u64 = 0
+    for entry in std.mem.take(mut ui.bindings.entries) {
+        if !ui.alive(entry.id) || !graph.state_alive(entry.state) { continue }
+        let value = graph.get_untracked(entry.state)
+        let same = if entry.applied is .Some(prev) { prev == value } else { false }
+        if !same && apply_binding(mut ui, entry.id, entry.property, value) {
+            patched += 1
+        }
+        kept.push(PropertyBinding {
+            id: entry.id,
+            property: entry.property,
+            state: entry.state,
+            applied: .Some(move value),
+        })
+    }
+    ui.bindings.entries = move kept
+    patched
+}
+
+// ---------------------------------------------------------------------------
+// Theme scopes
+// ---------------------------------------------------------------------------
+
+/// Resolves design tokens of `id` and its descendants in `scope`.
+pub fn UiTree.set_theme_scope(mut ui: UiTree, id: ElementId, scope: mosaic_core.ThemeScope) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].theme_scope = .Some(scope)
+    ui.dirty = true
+}
+
+/// Theme scope of `id`: its own or the nearest ancestor's, else the root scope.
+pub fn UiTree.theme_scope_of(ui: UiTree, id: ElementId) -> mosaic_core.ThemeScope {
+    for anc in ui.ancestors(id) {
+        if ui.elements[anc.index.to_u64()].theme_scope is .Some(scope) { return scope }
+    }
+    mosaic_core.THEME_SCOPE_ROOT
+}
+
+/// Color of `token` as seen by `id`, honoring the overrides of its theme scope.
+pub fn UiTree.resolve_color_for(
+    ui: UiTree,
+    design: mosaic_core.DesignSystem,
+    id: ElementId,
+    token: mosaic_core.ColorToken,
+) -> mosaic_core.Color {
+    design.resolve_color_in(ui.theme_scope_of(id), token)
+}

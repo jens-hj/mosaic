@@ -1,0 +1,312 @@
+/// `TextInput` editing beyond single keystrokes: caret blink, password masking, pointer
+/// selection, multiline geometry with vertical scrolling, and cut.
+namespace mosaic_widgets
+
+/// Full caret blink period in seconds.
+pub const CARET_BLINK_PERIOD_S: f32 = 1.06
+
+/// How long the caret stays visible at the start of each period.
+pub const CARET_BLINK_ON_S: f32 = 0.56
+
+const PASSWORD_BULLET: str = "•"
+
+/// Editing state of a mounted `TextInput` that its `WidgetKind` payload does not carry.
+priv struct InputState {
+    password: bool = false
+    /// Position inside the blink period. Reset on every key, text, and click.
+    caret_blink_s: f32 = 0.0
+    /// Vertical scroll of a multiline input.
+    scroll_y: f32 = 0.0
+    /// Measured text height, for wheel scrolling.
+    content_height: f32 = 0.0
+    /// Whether the next measurement scrolls the caret into view. Off after wheel scrolling.
+    follow_caret: bool = true
+    /// Whether a pointer press is extending the selection.
+    dragging: bool = false
+    /// Measured caret in text coordinates (multiline only).
+    caret: Option<mosaic_core.Rect> = .None
+    /// Measured selection in text coordinates (multiline only).
+    selection: Vec<mosaic_core.Rect> = []
+}
+
+/// Measured geometry of a multiline `TextInput`, relative to its unscrolled text origin.
+pub struct TextInputLayout {
+    pub caret: mosaic_core.Rect
+    pub selection: Vec<mosaic_core.Rect>
+    pub content_height: f32
+    pub scroll_y: f32
+}
+
+/// Whether the blinking caret shows `blink` seconds after the last edit.
+priv fn caret_shown(blink: f32) -> bool {
+    blink < CARET_BLINK_ON_S
+}
+
+/// Seconds until the caret next appears or disappears.
+priv fn caret_phase_left(blink: f32) -> f32 {
+    let edge = if caret_shown(blink) { CARET_BLINK_ON_S } else { CARET_BLINK_PERIOD_S }
+    std.f32.max(edge - blink, 0.0)
+}
+
+/// Advances the blink of `id`. Returns whether the caret appeared or disappeared.
+priv fn advance_caret(mut ui: UiTree, id: ElementId, seconds: f32) -> bool {
+    let idx = id.index.to_u64()
+    if !(ui.elements[idx].widget is .TextInput { .. }) { return false }
+    let before = ui.elements[idx].input.caret_blink_s
+    let total = before + seconds
+    let blink = total - std.f32.floor(total / CARET_BLINK_PERIOD_S) * CARET_BLINK_PERIOD_S
+    ui.elements[idx].input.caret_blink_s = blink
+    caret_shown(blink) != caret_shown(before)
+}
+
+/// Shows the caret for a full phase and lets the view follow it again.
+priv fn wake_caret(mut ui: UiTree, id: ElementId) {
+    let idx = id.index.to_u64()
+    ui.elements[idx].input.caret_blink_s = 0.0
+    ui.elements[idx].input.follow_caret = true
+}
+
+/// Whether the caret of a focused `TextInput` is in the visible half of its blink.
+pub fn UiTree.caret_visible(ui: UiTree, id: ElementId) -> bool {
+    ui.is_focused(id) && ui.alive(id) && caret_shown(ui.elements[id.index.to_u64()].input.caret_blink_s)
+}
+
+// ---------------------------------------------------------------------------
+// Password masking
+// ---------------------------------------------------------------------------
+
+/// One bullet per scalar, so indices into the mask match indices into the text.
+priv fn mask_text(text: str) -> str {
+    let out = ""
+    for _ in 0..str_to_scalars(text).len() {
+        out.push(PASSWORD_BULLET)
+    }
+    out
+}
+
+/// Shows bullets instead of the text of a `TextInput`. The edit buffer keeps the real text, which
+/// can still be read with `text_input_str` but not copied or cut by the user.
+pub fn UiTree.set_text_input_password(mut ui: UiTree, id: ElementId, password: bool) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].input.password = password
+    ui.sync_text_input_display(id)
+}
+
+pub fn UiTree.text_input_is_password(ui: UiTree, id: ElementId) -> bool {
+    ui.alive(id) && ui.elements[id.index.to_u64()].input.password
+}
+
+/// Text of `buffer` as the user sees it, including any IME preedit.
+priv fn visible_input_text(ui: UiTree, idx: u64, buffer: EditBuffer) -> str {
+    let text = buffer.text_with_preedit()
+    if ui.elements[idx].input.password { mask_text(text) } else { text }
+}
+
+// ---------------------------------------------------------------------------
+// Buffer access
+// ---------------------------------------------------------------------------
+
+priv fn input_buffer(ui: UiTree, id: ElementId) -> Option<EditBuffer> {
+    if !ui.alive(id) { return .None }
+    match ui.elements[id.index.to_u64()].widget {
+        .TextInput { buffer, .. } => .Some(buffer.clone()),
+        _ => .None,
+    }
+}
+
+/// Replaces the buffer of a `TextInput` and refreshes its caret and displayed text.
+priv fn put_input_buffer(mut ui: UiTree, id: ElementId, move next: EditBuffer) {
+    let idx = id.index.to_u64()
+    if ui.elements[idx].widget is .TextInput {
+        buffer: _, placeholder, multiline, accent, border, bg, text_color, muted_color,
+        caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
+    } {
+        ui.elements[idx].widget = .TextInput {
+            buffer: move next,
+            placeholder: placeholder.clone(),
+            multiline,
+            accent,
+            border,
+            bg,
+            text_color,
+            muted_color,
+            caret_x,
+            sel_start_x,
+            sel_end_x,
+            scroll_x,
+            line_height,
+        }
+        ui.sync_text_input_display(id)
+        ui.dirty = true
+    }
+}
+
+/// Selected character range of a `TextInput`, or `.None` when nothing is selected.
+pub fn UiTree.text_input_selection(ui: UiTree, id: ElementId) -> Option<(u64, u64)> {
+    let .Some(buffer) = input_buffer(ui, id) else { return .None }
+    if buffer.has_selection() { .Some(buffer.selection_range()) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Pointer selection
+// ---------------------------------------------------------------------------
+
+/// Where a press landed in shaped text. The caret goes to the nearest boundary, while a word
+/// selection needs the character actually under the pointer.
+@derive(Copy, Eq)
+pub struct TextPressPoint {
+    pub caret: u64
+    pub cell: u64
+}
+
+/// Applies a press on a `TextInput`: one press places the caret and starts a drag selection, two
+/// select the word, three select the line (multiline) or everything.
+pub fn UiTree.press_text_input(mut ui: UiTree, id: ElementId, at: TextPressPoint, press_count: u32) {
+    let .Some(buffer) = input_buffer(ui, id) else { return }
+    let idx = id.index.to_u64()
+    let multiline = match ui.elements[idx].widget {
+        .TextInput { multiline, .. } => multiline,
+        _ => false,
+    }
+    if press_count <= 1 {
+        buffer.set_cursor(at.caret, false)
+    } else if press_count == 2 && !ui.elements[idx].input.password {
+        buffer.select_word_at(at.cell)
+    } else if press_count >= 3 && multiline {
+        let (line, _) = buffer.line_col(at.cell)
+        let start = buffer.index_from_line_col(line, 0)
+        let end = if line + 1 < buffer.line_count() {
+            buffer.index_from_line_col(line + 1, 0)
+        } else {
+            buffer.len_chars()
+        }
+        buffer.set_cursor(start, false)
+        buffer.set_cursor(end, true)
+    } else {
+        // Word boundaries of a password are not revealed.
+        buffer.select_all()
+    }
+    ui.elements[idx].input.dragging = press_count <= 1
+    put_input_buffer(mut ui, id, move buffer)
+}
+
+/// Extends the selection of the `TextInput` being dragged to character boundary `caret`.
+pub fn UiTree.drag_text_input(mut ui: UiTree, id: ElementId, caret: u64) {
+    let .Some(buffer) = input_buffer(ui, id) else { return }
+    if !ui.elements[id.index.to_u64()].input.dragging || buffer.cursor == caret { return }
+    buffer.set_cursor(caret, true)
+    put_input_buffer(mut ui, id, move buffer)
+}
+
+/// The `TextInput` whose selection the pointer is currently dragging.
+pub fn UiTree.dragging_text_input(ui: UiTree) -> Option<ElementId> {
+    let .Some(id) = ui.captured else { return .None }
+    if ui.alive(id) && ui.elements[id.index.to_u64()].input.dragging { .Some(id) } else { .None }
+}
+
+/// Hit-test info for the focused `TextInput`, single or multiline. `text` is the displayed text,
+/// so passwords are masked.
+pub fn UiTree.focused_text_input_hit_info(ui: UiTree) -> Option<TextInputHitInfo> {
+    let .Some(fid) = ui.focused else { return .None }
+    if !ui.alive(fid) { return .None }
+    let idx = fid.index.to_u64()
+    if ui.elements[idx].widget is .TextInput { buffer, multiline, scroll_x, line_height, .. } {
+        let rect = ui.layout_rect(fid)
+        let pad = ui.elements[idx].visual.text_padding
+        let first = input_line_area(rect, pad, multiline, line_height)
+        let text = buffer.to_str()
+        return .Some(TextInputHitInfo {
+            id: fid,
+            text: if ui.elements[idx].input.password { mask_text(text) } else { move text },
+            style: ui.resolved_text_style(fid),
+            rect,
+            padding: pad,
+            scroll_x,
+            multiline,
+            origin: mosaic_core.Point.new(first.x - scroll_x, first.y - ui.elements[idx].input.scroll_y),
+            inner_width: first.width,
+        })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Multiline geometry
+// ---------------------------------------------------------------------------
+
+/// Stores measured multiline geometry after shaping.
+pub fn UiTree.set_text_input_layout(mut ui: UiTree, id: ElementId, move measured: TextInputLayout) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    ui.elements[idx].input.caret = .Some(measured.caret)
+    ui.elements[idx].input.content_height = measured.content_height
+    ui.elements[idx].input.scroll_y = measured.scroll_y
+    ui.elements[idx].input.selection = move measured.selection
+}
+
+/// Vertical scroll offset of a multiline `TextInput`.
+pub fn UiTree.text_input_scroll_y(ui: UiTree, id: ElementId) -> f32 {
+    if !ui.alive(id) { return 0.0 }
+    ui.elements[id.index.to_u64()].input.scroll_y
+}
+
+/// Visible height available to the text of a multiline input.
+priv fn input_inner_height(ui: UiTree, id: ElementId) -> f32 {
+    let pad = ui.elements[id.index.to_u64()].visual.text_padding
+    std.f32.max(ui.layout_rect(id).height - pad.vertical(), 1.0)
+}
+
+/// Scroll offset for the next frame: follows the caret while editing, otherwise only clamps.
+pub fn TextInputMetricReq.scroll_y_for(req: TextInputMetricReq, caret: mosaic_core.Rect, content_height: f32) -> f32 {
+    let y = req.prev_scroll_y
+    if req.follow_caret {
+        y = reveal_target(y, caret.y, caret.max_y(), req.inner_height)
+    }
+    std.f32.clamp(y, 0.0, std.f32.max(content_height - req.inner_height, 0.0))
+}
+
+/// Wheel-scrolls a multiline `TextInput`. Returns `false` at its edges so the wheel bubbles on.
+priv fn wheel_text_input(mut ui: UiTree, id: ElementId, delta_y: f32) -> bool {
+    let idx = id.index.to_u64()
+    if !(ui.elements[idx].widget is .TextInput { multiline: true, .. }) { return false }
+    let max_y = std.f32.max(ui.elements[idx].input.content_height - input_inner_height(ui, id), 0.0)
+    let prev = ui.elements[idx].input.scroll_y
+    let next = std.f32.clamp(prev - delta_y * 48.0, 0.0, max_y)
+    if std.f32.abs(next - prev) <= 0.01 { return false }
+    ui.elements[idx].input.scroll_y = next
+    ui.elements[idx].input.follow_caret = false
+    ui.dirty = true
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Cut
+// ---------------------------------------------------------------------------
+
+/// Deletes the selection of the focused `TextInput` or `CodeEditor`. Returns the removed text and
+/// the change event, or `.None` without a selection or in a password field.
+pub fn UiTree.cut_focused_selection(mut ui: UiTree) -> Option<(str, UiEvent)> {
+    let .Some(id) = ui.focused else { return .None }
+    if !ui.alive(id) { return .None }
+    let idx = id.index.to_u64()
+    if input_buffer(ui, id) is .Some(current) {
+        let buffer = current.clone()
+        if !buffer.has_selection() || ui.elements[idx].input.password { return .None }
+        let cut = buffer.selected_str()
+        if !buffer.delete_selection() { return .None }
+        let text = buffer.to_str()
+        put_input_buffer(mut ui, id, move buffer)
+        return .Some((move cut, .ChangedText { id, text: move text }))
+    }
+    if ui.elements[idx].widget is .CodeEditor { state, theme } {
+        let next = state.clone()
+        let cut = next.buffer.selected_str()
+        if !next.buffer.delete_selection() { return .None }
+        next.ensure_cursor_visible(ui.layout_rect(id))
+        let text = next.buffer.to_str()
+        ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
+        ui.dirty = true
+        return .Some((move cut, .ChangedText { id, text: move text }))
+    }
+    .None
+}

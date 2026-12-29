@@ -34,12 +34,18 @@ pub struct ViewBindings {
     pub root: mosaic_widgets.ElementId
     pub handlers: Map<u32, str>
     pub slots: Map<str, mosaic_widgets.ElementId>
+    pub text_bindings: Map<str, mosaic_widgets.ElementId>
+    pub fill_bindings: Map<str, mosaic_widgets.ElementId>
+    pub prop_bindings: Map<str, mosaic_widgets.ElementId>
 }
 
 pub fn build_view_with_state(mut ui: mosaic_widgets.UiTree, state: ViewState) -> ViewBindings {
     let _ = state
     let handlers: Map<u32, str> = Map.new()
     let slots: Map<str, mosaic_widgets.ElementId> = Map.new()
+    let text_bindings: Map<str, mosaic_widgets.ElementId> = Map.new()
+    let fill_bindings: Map<str, mosaic_widgets.ElementId> = Map.new()
+    let prop_bindings: Map<str, mosaic_widgets.ElementId> = Map.new()
     let el_0 = ui.add_element(
         mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill, margin: mosaic_core.EDGES_ZERO, padding: mosaic_core.Edges.all(36.0), gap: 20.0, align: .Center, justify: .Center, grid_cols: [], grid_rows: [], inset_x: .None, inset_y: .None, inset_right: .None, inset_bottom: .None },
         mosaic_widgets.Visual { fill: .None, hover_fill: .None, press_fill: .None, focus_stroke: .None, radii: mosaic_render.CORNER_RADII_ZERO, opacity: 1.0, clip_children: false, strokes: [], shadows: [], text_padding: mosaic_core.EDGES_ZERO },
@@ -71,6 +77,7 @@ pub fn build_view_with_state(mut ui: mosaic_widgets.UiTree, state: ViewState) ->
     )
     ui.set_text_style(el_4, mosaic_widgets.InheritedTextStyle { font_family: .None, font_size: .Some(96.0), font_weight: .Some(900), font_color: .Some(mosaic_core.Color.from_hex(0x89b4fa)) })
     ui.set_text(el_4, "${state.count}")
+    text_bindings.insert("el_4", el_4)
     let el_5 = ui.add_element(
         mosaic_layout.Style { direction: .Col, width: .Auto, height: .Auto, margin: mosaic_core.EDGES_ZERO, padding: mosaic_core.EDGES_ZERO, gap: 0.0, align: .Stretch, justify: .Start, grid_cols: [], grid_rows: [], inset_x: .None, inset_y: .None, inset_right: .None, inset_bottom: .None },
         mosaic_widgets.Visual { fill: .None, hover_fill: .None, press_fill: .None, focus_stroke: .None, radii: mosaic_render.CORNER_RADII_ZERO, opacity: 1.0, clip_children: false, strokes: [], shadows: [], text_padding: mosaic_core.EDGES_ZERO },
@@ -78,6 +85,7 @@ pub fn build_view_with_state(mut ui: mosaic_widgets.UiTree, state: ViewState) ->
     )
     ui.set_text_style(el_5, mosaic_widgets.InheritedTextStyle { font_family: .None, font_size: .Some(15.0), font_weight: .Some(700), font_color: .Some(mosaic_core.Color.from_hex(0xa6adc8)) })
     ui.set_text(el_5, "Doubled: ${state.doubled()}")
+    text_bindings.insert("el_5", el_5)
     ui.set_children(el_3, [el_4, el_5])
     let el_6 = ui.add_element(
         mosaic_layout.Style { direction: .Row, width: .Auto, height: .Auto, margin: mosaic_core.EDGES_ZERO, padding: mosaic_core.EDGES_ZERO, gap: 12.0, align: .Center, justify: .Start, grid_cols: [], grid_rows: [], inset_x: .None, inset_y: .None, inset_right: .None, inset_bottom: .None },
@@ -118,7 +126,30 @@ pub fn build_view_with_state(mut ui: mosaic_widgets.UiTree, state: ViewState) ->
     ui.set_text(el_10, "Compiled from counter.mosaic -> view_gen.blood -> native Vulkan via wgpu-native v29")
     ui.set_children(el_0, [el_1, el_2, el_3, el_6, el_10])
     let root = el_0
-    ViewBindings { root, handlers: move handlers, slots: move slots }
+    ViewBindings {
+        root,
+        handlers: move handlers,
+        slots: move slots,
+        text_bindings: move text_bindings,
+        fill_bindings: move fill_bindings,
+        prop_bindings: move prop_bindings,
+    }
+}
+
+/// Applies the change from `prev` to `next` to a built view. Returns `false`, touching nothing,
+/// when the change needs a rebuild.
+pub fn patch_view(mut ui: mosaic_widgets.UiTree, view: ViewBindings, prev: ViewState, next: ViewState) -> bool {
+    if prev.count != next.count {
+        if view.text_bindings.lookup("el_4") is .Some(id) {
+            ui.set_text(id, "${next.count}")
+        }
+    }
+    if prev.doubled() != next.doubled() {
+        if view.text_bindings.lookup("el_5") is .Some(id) {
+            ui.set_text(id, "Doubled: ${next.doubled()}")
+        }
+    }
+    true
 }
 
 pub fn build_view(mut ui: mosaic_widgets.UiTree) -> mosaic_widgets.ElementId {

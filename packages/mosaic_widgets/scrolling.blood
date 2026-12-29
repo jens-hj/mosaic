@@ -1,0 +1,154 @@
+/// Paint-only `ScrollView` offsets, idle-fading scrollbars, scroll-into-view, and the idle
+/// deadlines a host must wake for.
+namespace mosaic_widgets
+
+/// Seconds without scrolling, hovering, or dragging before a scrollbar thumb starts to fade.
+pub const SCROLLBAR_IDLE_S: f32 = 1.2
+
+/// Duration of the scrollbar fade.
+pub const SCROLLBAR_FADE_S: f32 = 0.35
+
+/// Thumb opacity after `idle` seconds without activity.
+priv fn scrollbar_opacity(idle: f32) -> f32 {
+    let t = std.f32.clamp((idle - SCROLLBAR_IDLE_S) / SCROLLBAR_FADE_S, 0.0, 1.0)
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// Stores scroll state and mirrors its offset into the layout tree, which moves descendants
+/// without dirtying them.
+priv fn put_scroll(mut ui: UiTree, id: ElementId, state: ScrollState, idle: f32) {
+    let idx = id.index.to_u64()
+    let node = ui.elements[idx].layout_node
+    if ui.elements[idx].widget is .ScrollView { thumb_color, .. } {
+        ui.elements[idx].widget = .ScrollView {
+            state,
+            thumb_color,
+            idle_timer: idle,
+            thumb_opacity: scrollbar_opacity(idle),
+        }
+        ui.layout.set_paint_scroll_offset(node, mosaic_core.Vec2.new(state.offset_x, state.offset_y))
+    }
+}
+
+/// `put_scroll` for user activity: shows the scrollbar again.
+priv fn put_active_scroll(mut ui: UiTree, id: ElementId, state: ScrollState) {
+    put_scroll(mut ui, id, state, 0.0)
+}
+
+/// Current scrollbar thumb opacity of a mounted `ScrollView`.
+pub fn UiTree.scrollbar_opacity_of(ui: UiTree, id: ElementId) -> f32 {
+    if !ui.alive(id) { return 0.0 }
+    match ui.elements[id.index.to_u64()].widget {
+        .ScrollView { thumb_opacity, .. } => thumb_opacity,
+        _ => 0.0,
+    }
+}
+
+/// Smallest change to scroll target `target` that shows `[lo, hi)` in a viewport of `extent`.
+/// Content longer than the viewport aligns to its start.
+priv fn reveal_target(target: f32, lo: f32, hi: f32, extent: f32) -> f32 {
+    if lo < target {
+        lo
+    } else if hi > target + extent {
+        std.f32.min(hi - extent, lo)
+    } else {
+        target
+    }
+}
+
+/// Scrolls every enclosing `ScrollView` just far enough to show all of `id`.
+pub fn UiTree.reveal_element(mut ui: UiTree, id: ElementId) {
+    if !ui.alive(id) { return }
+    let rect = ui.layout_rect(id)
+    ui.reveal_rect(id, mosaic_core.Rect.new(0.0, 0.0, rect.width, rect.height))
+}
+
+/// Scrolls every enclosing `ScrollView` just far enough to show `local`, a rect relative to the
+/// top-left corner of `id`.
+pub fn UiTree.reveal_rect(mut ui: UiTree, id: ElementId, local: mosaic_core.Rect) {
+    if !ui.alive(id) { return }
+    let origin = ui.layout_rect(id)
+    let rect = mosaic_core.Rect.new(origin.x + local.x, origin.y + local.y, local.width, local.height)
+    for anc in ui.ancestors(id) {
+        if anc == id { continue }
+        let idx = anc.index.to_u64()
+        if ui.elements[idx].widget is .ScrollView { state, .. } {
+            let view = ui.layout_rect(anc)
+            let content = ui.layout.content_size(ui.elements[idx].layout_node)
+            let next = state
+            next.viewport_width = view.width
+            next.viewport_height = view.height
+            next.content_width = content.width
+            next.content_height = content.height
+            if next.horizontal {
+                let lo = rect.x - view.x + next.offset_x
+                let want = reveal_target(next.target_x, lo, lo + rect.width, view.width)
+                next.target_x = std.f32.clamp(want, 0.0, next.max_scroll_x())
+            } else {
+                let lo = rect.y - view.y + next.offset_y
+                let want = reveal_target(next.target_y, lo, lo + rect.height, view.height)
+                next.target_y = std.f32.clamp(want, 0.0, next.max_scroll())
+            }
+            // Outer views must aim at where this one will have scrolled to.
+            rect.x -= next.target_x - next.offset_x
+            rect.y -= next.target_y - next.offset_y
+            if next.target_x != state.target_x || next.target_y != state.target_y {
+                put_active_scroll(mut ui, anc, next)
+                ui.dirty = true
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Idle deadlines
+// ---------------------------------------------------------------------------
+
+/// Whether `UiTree.tick` advances the scroll view at `idx`, which needs a laid-out area.
+priv fn scroll_view_ticks(ui: UiTree, idx: u64) -> bool {
+    let rect = ui.layout.layout_rect(ui.elements[idx].layout_node)
+    rect.width > 0.0 || rect.height > 0.0
+}
+
+/// Milliseconds until an idle tree needs a frame (caret blink or scrollbar fade), or `-1` when
+/// only input can change it.
+pub fn UiTree.next_wake_ms(ui: UiTree) -> i32 {
+    let wait: f32 = -1.0
+    if ui.focused is .Some(fid) && ui.alive(fid) {
+        let idx = fid.index.to_u64()
+        if ui.elements[idx].widget is .TextInput { .. } {
+            wait = caret_phase_left(ui.elements[idx].input.caret_blink_s)
+        }
+    }
+    for i in 0..ui.elements.len() {
+        if !ui.elements[i].alive { continue }
+        if ui.elements[i].widget is .ScrollView { state, idle_timer, .. } {
+            if !scroll_view_ticks(ui, i) { continue }
+            // Scrolled programmatically since the last tick.
+            if state.target_x != state.offset_x || state.target_y != state.offset_y { return 0 }
+            if state.max_scroll() <= 1.0 && state.max_scroll_x() <= 1.0 { continue }
+            if idle_timer >= SCROLLBAR_IDLE_S + SCROLLBAR_FADE_S { continue }
+            let left = std.f32.max(SCROLLBAR_IDLE_S - idle_timer, 0.0)
+            if wait < 0.0 || left < wait { wait = left }
+        }
+    }
+    if wait < 0.0 { return -1 }
+    std.f32.ceil(wait * 1000.0).to_i32() + 1
+}
+
+/// Accounts for `seconds` the host spent asleep, which `UiTree.tick` never sees. Fades still
+/// start from full opacity, so waking up late does not skip them.
+pub fn UiTree.advance_idle(mut ui: UiTree, seconds: f32) {
+    if seconds <= 0.0 { return }
+    if ui.focused is .Some(fid) && ui.alive(fid) {
+        if advance_caret(mut ui, fid, seconds) { ui.dirty = true }
+    }
+    for i in 0..ui.elements.len() {
+        if !ui.elements[i].alive { continue }
+        if ui.elements[i].widget is .ScrollView { state, idle_timer, .. } {
+            if idle_timer >= SCROLLBAR_IDLE_S || !scroll_view_ticks(ui, i) { continue }
+            let id = ElementId { index: i.to_u32(), gen: ui.elements[i].gen }
+            put_scroll(mut ui, id, state, std.f32.min(idle_timer + seconds, SCROLLBAR_IDLE_S))
+        }
+    }
+}

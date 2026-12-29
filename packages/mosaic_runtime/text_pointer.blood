@@ -1,0 +1,251 @@
+/// Maps pointer positions to characters and character ranges to rects, for `TextInput` editing,
+/// static text selection, and find highlights.
+namespace mosaic_runtime
+
+/// Part of a rich span that landed on one line.
+priv struct RichFragment {
+    spec: mosaic_text.FontSpec
+    text: str
+    /// Index of its first character in the joined paragraph text.
+    start_char: u64
+    chars: u64
+    origin: mosaic_core.Point
+    size: mosaic_core.Size
+}
+
+/// Splits rich spans into the fragments `TextEngine.shape_rich_paragraph` made of them, using its
+/// line breaking rules. `origins` are the origins of the shaped runs, one per fragment. Returns
+/// nothing if the split disagrees with them, since positions would be wrong.
+priv fn rich_fragments(
+    mut t: mosaic_text.TextEngine,
+    spans: Vec<mosaic_text.InlineSpan>,
+    scale: f32,
+    max_width: f32,
+    origins: Vec<mosaic_core.Point>,
+) -> Vec<RichFragment> needs { mosaic_text.TextSys } {
+    let out: Vec<RichFragment> = []
+    let line_width: f32 = 0.0
+    let at: u64 = 0
+    for span in spans {
+        let spec = span.spec.clone()
+        spec.align = .Left
+        let pad_x = match span.background { .Some(bg) => bg.pad_x, .None => 0.0 }
+        let segments = span.text.split("\n")
+        for si in 0..segments.len() {
+            if si > 0 {
+                line_width = 0.0
+                at += 1
+            }
+            let seg = segments[si]
+            if span.background is .Some(_) && max_width > 0.0 && line_width > 0.0 && !seg.is_empty() {
+                let chip = t.measure(seg, spec, scale, 0.0).width + 2.0 * pad_x
+                if chip <= max_width && line_width + chip > max_width { line_width = 0.0 }
+            }
+            let start: u64 = 0
+            while start < seg.len() {
+                let end = seg.len()
+                let next_start = end
+                if max_width > 0.0 {
+                    let available = max_width - line_width - pad_x * 2.0
+                    let fit = start
+                    while fit < seg.len() {
+                        let word = fit
+                        while word < seg.len() && seg.byte(word) == ' ' { word += 1 }
+                        while word < seg.len() && seg.byte(word) != ' ' { word += 1 }
+                        if t.measure(seg[start..word], spec, scale, 0.0).width > available {
+                            if fit == start && line_width == 0.0 { fit = word }
+                            break
+                        }
+                        fit = word
+                    }
+                    end = fit
+                    next_start = end
+                    while next_start < seg.len() && seg.byte(next_start) == ' ' { next_start += 1 }
+                }
+                if end > start {
+                    if out.len() >= origins.len() { return [] }
+                    let text = seg[start..end].clone()
+                    let size = t.measure(text, spec, scale, 0.0)
+                    let chars = count_chars(text)
+                    out.push(RichFragment {
+                        spec: spec.clone(),
+                        text: move text,
+                        start_char: at,
+                        chars,
+                        origin: origins[out.len()],
+                        size,
+                    })
+                    line_width += size.width + pad_x * 2.0
+                    at += chars
+                }
+                if next_start < seg.len() { line_width = 0.0 }
+                // Spaces swallowed by a line break belong to no fragment.
+                at += next_start - end
+                start = next_start
+            }
+        }
+    }
+    if out.len() == origins.len() { out } else { [] }
+}
+
+priv fn count_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// Caret boundary nearest to `local` and the character under it.
+priv fn press_point(
+    mut t: mosaic_text.TextEngine,
+    text: str,
+    spec: mosaic_text.FontSpec,
+    scale: f32,
+    max_width: f32,
+    local: mosaic_core.Point,
+) -> mosaic_widgets.TextPressPoint needs { mosaic_text.TextSys } {
+    let caret = t.hit_test_xy(text, spec, scale, max_width, local)
+    let edge = t.caret_rect_multiline(text, spec, scale, max_width, caret)
+    // The nearest boundary is the far side of the character when the pointer is left of it.
+    let cell = if caret > 0 && edge.x > local.x { caret - 1 } else { caret }
+    mosaic_widgets.TextPressPoint { caret, cell }
+}
+
+priv fn rich_press_point(
+    mut t: mosaic_text.TextEngine,
+    fragments: Vec<RichFragment>,
+    scale: f32,
+    local: mosaic_core.Point,
+) -> mosaic_widgets.TextPressPoint needs { mosaic_text.TextSys } {
+    let best: Option<u64> = .None
+    let best_score: f32 = 0.0
+    for i in 0..fragments.len() {
+        let f = fragments[i]
+        let dy = std.f32.max(std.f32.max(f.origin.y - local.y, local.y - f.origin.y - f.size.height), 0.0)
+        let dx = std.f32.max(std.f32.max(f.origin.x - local.x, local.x - f.origin.x - f.size.width), 0.0)
+        let score = dy * 1000.0 + dx
+        if best is .None || score < best_score {
+            best = .Some(i)
+            best_score = score
+        }
+    }
+    let .Some(i) = best else { return mosaic_widgets.TextPressPoint { caret: 0, cell: 0 } }
+    let f = fragments[i]
+    let inside = mosaic_core.Point.new(local.x - f.origin.x, 0.0)
+    let hit = press_point(mut t, f.text, f.spec, scale, 0.0, inside)
+    mosaic_widgets.TextPressPoint { caret: f.start_char + hit.caret, cell: f.start_char + hit.cell }
+}
+
+/// Rects of characters `[start, end)` of a rich paragraph.
+priv fn rich_range_rects(
+    mut t: mosaic_text.TextEngine,
+    fragments: Vec<RichFragment>,
+    scale: f32,
+    start: u64,
+    end: u64,
+) -> Vec<mosaic_core.Rect> needs { mosaic_text.TextSys } {
+    let out: Vec<mosaic_core.Rect> = []
+    for f in fragments {
+        let lo = std.num.max(start, f.start_char)
+        let hi = std.num.min(end, f.start_char + f.chars)
+        if lo >= hi { continue }
+        for r in t.selection_rects(f.text, f.spec, scale, 0.0, lo - f.start_char, hi - f.start_char) {
+            out.push(mosaic_core.Rect.new(f.origin.x + r.x, f.origin.y + r.y, r.width, r.height))
+        }
+    }
+    out
+}
+
+/// Rects of characters `[start, end)` of static text, relative to its text origin.
+priv fn text_range_rects(
+    mut r: Runtime,
+    range: mosaic_widgets.TextRange,
+) -> Vec<mosaic_core.Rect> needs { mosaic_text.TextSys } {
+    let .Some(req) = r.ui.text_layout_of(range.element) else { return [] }
+    let scale = r.effective_scale()
+    let spans = r.ui.rich_text_of(range.element)
+    if !spans.is_empty() {
+        let origins = r.ui.rich_run_origins(range.element)
+        let fragments = rich_fragments(mut r.text, spans, scale, req.max_width, origins)
+        return rich_range_rects(mut r.text, fragments, scale, range.start, range.end)
+    }
+    r.text.selection_rects(req.text, font_spec_from_req(req), scale, req.max_width, range.start, range.end)
+}
+
+priv fn static_press_point(
+    mut r: Runtime,
+    id: mosaic_widgets.ElementId,
+    pos: mosaic_core.Point,
+) -> mosaic_widgets.TextPressPoint needs { mosaic_text.TextSys } {
+    let .Some(req) = r.ui.text_layout_of(id) else { return mosaic_widgets.TextPressPoint { caret: 0, cell: 0 } }
+    let scale = r.effective_scale()
+    let origin = r.ui.text_origin(id)
+    let local = mosaic_core.Point.new(pos.x - origin.x, pos.y - origin.y)
+    let spans = r.ui.rich_text_of(id)
+    if !spans.is_empty() {
+        let origins = r.ui.rich_run_origins(id)
+        let fragments = rich_fragments(mut r.text, spans, scale, req.max_width, origins)
+        return rich_press_point(mut r.text, fragments, scale, local)
+    }
+    press_point(mut r.text, req.text, font_spec_from_req(req), scale, req.max_width, local)
+}
+
+priv fn input_press_point(
+    mut r: Runtime,
+    info: mosaic_widgets.TextInputHitInfo,
+    pos: mosaic_core.Point,
+) -> mosaic_widgets.TextPressPoint needs { mosaic_text.TextSys } {
+    let width = if info.multiline { info.inner_width } else { 0.0 }
+    let local = mosaic_core.Point.new(pos.x - info.origin.x, pos.y - info.origin.y)
+    press_point(mut r.text, info.text, font_spec_from_resolved(info.style), r.effective_scale(), width, local)
+}
+
+/// Turns pointer input that `UiTree` already dispatched into caret moves and text selections.
+/// Touches never select static text, since dragging a finger scrolls.
+priv fn route_text_pointer(
+    mut r: Runtime,
+    root: mosaic_widgets.ElementId,
+    input: mosaic_widgets.UiInput,
+    touch: bool,
+) needs { mosaic_text.TextSys } {
+    match input {
+        .PointerDown { pos, button } => {
+            if button != 1 { return }
+            let presses = r.ui.last_press_count()
+            if r.ui.focused_text_input_hit_info() is .Some(info)
+                && r.ui.captured_element() == .Some(info.id)
+                && info.rect.contains(pos)
+            {
+                let at = input_press_point(mut r, info, pos)
+                r.ui.press_text_input(info.id, at, presses)
+                r.needs_redraw = true
+            }
+            if !r.ui.text_selectable || touch { return }
+            if r.ui.selectable_text_at(root, pos) is .Some(id) {
+                let at = static_press_point(mut r, id, pos)
+                r.ui.press_static_text(id, at, presses)
+            } else {
+                r.ui.clear_text_selection()
+            }
+            r.needs_redraw = true
+        }
+        .PointerMove(pos) => {
+            if r.ui.dragging_text_input() is .Some(id) {
+                if r.ui.focused_text_input_hit_info() is .Some(info) && info.id == id {
+                    let at = input_press_point(mut r, info, pos)
+                    r.ui.drag_text_input(id, at.caret)
+                    r.needs_redraw = true
+                }
+            } else if r.ui.text_selection is .Some(selection) && selection.dragging {
+                if r.ui.nearest_selectable_text(root, pos) is .Some(id) {
+                    let at = static_press_point(mut r, id, pos)
+                    r.ui.drag_static_text(id, at.caret)
+                    r.needs_redraw = true
+                }
+            }
+        }
+        .PointerUp { button, .. } => {
+            if button == 1 { r.ui.end_static_text_drag() }
+        }
+        _ => {}
+    }
+}

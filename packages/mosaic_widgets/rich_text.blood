@@ -1,0 +1,123 @@
+/// Rich inline text on retained elements: mixed fonts, colors, decorations, and code chips in
+/// one wrapped paragraph.
+namespace mosaic_widgets
+
+/// Rich paragraph shaping request exported from `UiTree` to the text host.
+pub struct RichShapeReq {
+    pub id: ElementId
+    pub spans: Vec<mosaic_text.InlineSpan>
+    pub max_width: f32
+    pub align: mosaic_text.TextAlign
+}
+
+/// Shows `spans` as one wrapped paragraph on `id`, replacing its plain text. `text_of` returns
+/// the joined text. Each span carries its own font and color, so inherited text styles do not
+/// apply. An empty list clears the text.
+pub fn UiTree.set_rich_text(mut ui: UiTree, id: ElementId, move spans: Vec<mosaic_text.InlineSpan>) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if !spans.is_empty() && ui.elements[idx].rich_spans == spans { return }
+    let joined = ""
+    for span in spans {
+        joined.push(span.text)
+    }
+    if spans.is_empty() { ui.elements[idx].shaped_rich = .None }
+    ui.elements[idx].text_content = .Some(move joined)
+    ui.elements[idx].text_run = .None
+    ui.elements[idx].decoration_rects.clear()
+    ui.elements[idx].rich_spans = move spans
+    ui.elements[idx].text_dirty = true
+    ui.dirty = true
+}
+
+/// Spans last set with `set_rich_text`. Empty for plain text.
+pub fn UiTree.rich_text_of(ui: UiTree, id: ElementId) -> Vec<mosaic_text.InlineSpan> {
+    if !ui.alive(id) { return [] }
+    ui.elements[id.index.to_u64()].rich_spans.clone()
+}
+
+/// Collects rich paragraphs that need shaping. Like `collect_text_reqs`, the first pass measures
+/// unwrapped text and the pass after layout wraps it to the width it was given.
+pub fn UiTree.collect_rich_reqs(
+    ui: UiTree,
+    root: ElementId,
+    scale: f32,
+    post_layout: bool,
+    mut out: Vec<RichShapeReq>,
+) {
+    if !ui.alive(root) { return }
+    let idx = root.index.to_u64()
+    if !ui.elements[idx].visible { return }
+    if !ui.elements[idx].rich_spans.is_empty() {
+        let inner = ui.layout_rect(root).width - ui.elements[idx].visual.text_padding.horizontal()
+        let width: f32 = if post_layout && ui.elements[idx].text_wrap && inner > 4.0 { inner } else { 0.0 }
+        let unshaped = ui.elements[idx].text_dirty || ui.elements[idx].shaped_rich is .None
+        let rescaled = std.f32.abs(ui.elements[idx].last_shape_scale - scale) > 0.001
+        let rewrapped = std.f32.abs(ui.elements[idx].last_shape_width - width) > 0.5
+        if unshaped || (if post_layout { rewrapped } else { rescaled }) {
+            out.push(RichShapeReq {
+                id: root,
+                spans: ui.elements[idx].rich_spans.clone(),
+                max_width: width,
+                align: match ui.elements[idx].text_align {
+                    1 => .Center,
+                    2 => .Right,
+                    _ => .Left,
+                },
+            })
+        }
+    }
+    for c in ui.elements[idx].children {
+        ui.collect_rich_reqs(c, scale, post_layout, mut out)
+    }
+}
+
+/// Stores a shaped rich paragraph and updates the element's intrinsic size.
+pub fn UiTree.set_shaped_rich(
+    mut ui: UiTree,
+    id: ElementId,
+    move shaped: mosaic_text.ShapedRichParagraph,
+    shaped_width: f32,
+    scale: f32,
+) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    let pad = ui.elements[idx].visual.text_padding
+    let size = shaped.size
+    ui.elements[idx].shaped_rich = .Some(move shaped)
+    ui.elements[idx].text_dirty = false
+    ui.elements[idx].last_shape_width = shaped_width
+    ui.elements[idx].last_shape_height = size.height
+    ui.elements[idx].last_shape_scale = scale
+    ui.layout.set_intrinsic_size(
+        ui.elements[idx].layout_node,
+        mosaic_core.Size.new(size.width + pad.horizontal(), size.height + pad.vertical()),
+    )
+    ui.dirty = true
+}
+
+/// Origins of the shaped runs of a rich paragraph, one per span fragment on each line.
+pub fn UiTree.rich_run_origins(ui: UiTree, id: ElementId) -> Vec<mosaic_core.Point> {
+    let out: Vec<mosaic_core.Point> = []
+    if !ui.alive(id) { return out }
+    if ui.elements[id.index.to_u64()].shaped_rich is .Some(shaped) {
+        for run in shaped.runs { out.push(run.origin) }
+    }
+    out
+}
+
+/// Paints chips and decorations below the glyph runs of a rich paragraph.
+priv fn paint_rich_text(shaped: mosaic_text.ShapedRichParagraph, origin: mosaic_core.Point, mut scene: mosaic_render.Scene) {
+    for shape in shaped.bg_shapes {
+        let placed = shape.clone()
+        placed.rect.x += origin.x
+        placed.rect.y += origin.y
+        scene.push_shape(move placed)
+    }
+    for run in shaped.runs {
+        let placed = run.clone()
+        placed.origin.x += origin.x
+        placed.origin.y += origin.y
+        scene.push_text(move placed)
+    }
+}

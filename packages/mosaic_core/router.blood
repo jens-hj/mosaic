@@ -1,0 +1,118 @@
+/// In-memory navigation history and route pattern matching.
+namespace mosaic_core
+
+/// Linear navigation history with a cursor, like a browser tab.
+pub struct Router {
+    priv entries: Vec<str>
+    priv cursor: u64
+}
+
+/// Creates a router whose first history entry is `initial`.
+pub fn Router.new(initial: str) -> Router {
+    Router { entries: [initial.clone()], cursor: 0 }
+}
+
+/// Path of the current entry.
+pub fn Router.current(r: Router) -> str {
+    r.entries[r.cursor].clone()
+}
+
+/// Pushes `path` after the current entry and discards forward history.
+/// Navigating to the current path changes nothing.
+pub fn Router.navigate(mut r: Router, path: str) {
+    if r.entries[r.cursor] == path { return }
+    r.entries.truncate(r.cursor + 1)
+    r.entries.push(path.clone())
+    r.cursor = r.cursor + 1
+}
+
+/// Replaces the current entry in place, keeping back and forward history.
+pub fn Router.replace(mut r: Router, path: str) {
+    r.entries[r.cursor] = path.clone()
+}
+
+/// Moves one entry back. Returns whether it moved.
+pub fn Router.back(mut r: Router) -> bool {
+    if !r.can_back() { return false }
+    r.cursor = r.cursor - 1
+    true
+}
+
+/// Moves one entry forward. Returns whether it moved.
+pub fn Router.forward(mut r: Router) -> bool {
+    if !r.can_forward() { return false }
+    r.cursor = r.cursor + 1
+    true
+}
+
+pub fn Router.can_back(r: Router) -> bool {
+    r.cursor > 0
+}
+
+pub fn Router.can_forward(r: Router) -> bool {
+    r.cursor + 1 < r.entries.len()
+}
+
+/// Total entries, including forward history.
+pub fn Router.history_len(r: Router) -> u64 {
+    r.entries.len()
+}
+
+/// Matches the current path against `pattern`. See `Router.match_route`.
+pub fn Router.match_current(r: Router, pattern: str) -> Option<Map<str, str>> {
+    Router.match_route(pattern, r.entries[r.cursor])
+}
+
+/// Splits a path into non-empty segments, ignoring any `?query` or `#fragment` suffix.
+priv fn route_segments(path: str) -> Vec<str> {
+    let end = path.len()
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let out: Vec<str> = []
+    let body = path[0..end].clone()
+    for seg in body.split("/") {
+        if !seg.is_empty() { out.push(seg.clone()) }
+    }
+    out
+}
+
+/// Matches `path` against `pattern`, returning captured parameters.
+///
+/// `:name` captures one segment. `*` matches one segment, or every remaining segment (including
+/// none) when it comes last, and is captured under `"*"`; `*name` captures under `name`. Leading,
+/// trailing, and repeated slashes are ignored, as are the path's query and fragment.
+pub fn Router.match_route(pattern: str, path: str) -> Option<Map<str, str>> {
+    let pat = route_segments(pattern)
+    let segs = route_segments(path)
+    let params: Map<str, str> = Map.new()
+    for i in 0..pat.len() {
+        let p = pat[i].clone()
+        if p.starts_with("*") {
+            let name = if p.len() > 1 { p[1..p.len()].clone() } else { "*" }
+            if i + 1 == pat.len() {
+                let rest = ""
+                for j in i..segs.len() {
+                    if j > i { rest.push("/") }
+                    rest.push(segs[j])
+                }
+                params.insert(move name, move rest)
+                return .Some(move params)
+            }
+            if i >= segs.len() { return .None }
+            params.insert(move name, segs[i].clone())
+        } else if i >= segs.len() {
+            return .None
+        } else if p.starts_with(":") && p.len() > 1 {
+            params.insert(p[1..p.len()].clone(), segs[i].clone())
+        } else if p != segs[i] {
+            return .None
+        }
+    }
+    if segs.len() != pat.len() { return .None }
+    .Some(move params)
+}

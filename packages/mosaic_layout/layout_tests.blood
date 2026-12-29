@@ -264,3 +264,164 @@ test "scroll_y and scroll_x prevent flex shrinking and resolve flex children via
     assert approx(t.layout_rect(h1).width, 120.0, 1e-3)
     assert approx(t.content_size(hscroll).width, 248.0, 1e-3)
 }
+
+test "paint scroll composes across ancestors and skips layout" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style.col())
+    let list = t.add_node(Style { scroll_y: true })
+    let item = t.add_node(Style.fixed(150.0, 900.0))
+    t.append_child(root, list)
+    t.append_child(list, item)
+    let viewport = mosaic_core.Size.new(200.0, 100.0)
+    t.set_scroll_offset(list, mosaic_core.Vec2.new(0.0, 10.0))
+    t.compute_layout(root, viewport)
+    let before = t.layout_rect(item)
+    let content = t.content_size(list)
+    t.set_paint_scroll_offset(root, mosaic_core.Vec2.new(2.0, 4.0))
+    t.set_paint_scroll_offset(list, mosaic_core.Vec2.new(3.0, 50.0))
+    assert t.paint_scroll_offset(list).y == 50.0
+    assert t.visual_rect(root) == t.layout_rect(root)
+    assert t.visual_rect(list).y == -4.0
+    assert t.visual_rect(item).y == -64.0
+    assert t.visual_rect(item).x == -5.0
+    assert t.layout_rect(item) == before
+    assert t.content_size(list) == content
+    t.compute_layout(root, viewport)
+    assert t.stats().computed_nodes == 0
+    assert t.stats().intrinsic_measures == 0
+    t.remove_node(list)
+    let replacement = t.add_node(Style.col())
+    assert t.paint_scroll_offset(replacement) == mosaic_core.VEC2_ZERO
+    assert t.visual_rect(list) == mosaic_core.RECT_ZERO
+}
+
+test "viewport dimensions survive fixed ancestors and calc uses inner parent size" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style.stack())
+    let box_node = t.add_node(Style { direction: .Stack, width: .Px(300.0), height: .Px(200.0) })
+    let a = t.add_node(Style { width: .Vh(25.0), height: .Vw(10.0) })
+    let b = t.add_node(Style { width: .Calc { pct: 100.0, px: -32.0 }, height: .Calc { pct: 50.0, px: 6.0 } })
+    t.set_children(box_node, [a, b])
+    t.append_child(root, box_node)
+    t.compute_layout(root, mosaic_core.Size.new(800.0, 600.0))
+    assert approx(t.layout_rect(a).width, 150.0, 0.001)
+    assert approx(t.layout_rect(a).height, 80.0, 0.001)
+    assert approx(t.layout_rect(b).width, 268.0, 0.001)
+    assert approx(t.layout_rect(b).height, 106.0, 0.001)
+    t.compute_layout(root, mosaic_core.Size.new(1000.0, 800.0))
+    assert approx(t.layout_rect(a).width, 200.0, 0.001)
+    assert approx(t.layout_rect(a).height, 100.0, 0.001)
+}
+
+test "grow distributes space after basis and respects maximums" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style.row())
+    let a = t.add_node(Style { width: .Auto, basis: .Px(60.0), grow: 1.0, max_width: 120.0 })
+    let b = t.add_node(Style { width: .Px(40.0), grow: 2.0 })
+    t.set_children(root, [a, b])
+    t.compute_layout(root, mosaic_core.Size.new(250.0, 100.0))
+    assert approx(t.layout_rect(a).width, 110.0, 0.001)
+    assert approx(t.layout_rect(b).width, 140.0, 0.001)
+    t.compute_layout(root, mosaic_core.Size.new(400.0, 100.0))
+    assert approx(t.layout_rect(a).width, 120.0, 0.001)
+    assert approx(t.layout_rect(b).width, 280.0, 0.001)
+}
+
+test "max content measures unwrapped children and caches clean siblings" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style.stack())
+    let line = t.add_node(Style { direction: .Row, wrap: true, gap: 5.0, width: .MaxContent, height: .MaxContent })
+    let a = t.add_node(Style { width: .MaxContent, height: .MaxContent })
+    let b = t.add_node(Style.fixed(60.0, 20.0))
+    t.set_intrinsic_size(a, mosaic_core.Size.new(50.0, 10.0))
+    t.set_children(line, [a, b])
+    t.append_child(root, line)
+    let viewport = mosaic_core.Size.new(300.0, 200.0)
+    t.compute_layout(root, viewport)
+    assert t.layout_rect(line).width == 115.0
+    assert t.layout_rect(line).height == 20.0
+    assert t.stats().intrinsic_measures == 3
+    t.mark_dirty(root)
+    t.compute_layout(root, viewport)
+    assert t.stats().intrinsic_measures == 0
+    t.set_intrinsic_size(a, mosaic_core.Size.new(70.0, 10.0))
+    t.compute_layout(root, viewport)
+    assert t.stats().intrinsic_measures == 2
+    assert t.layout_rect(line).width == 135.0
+}
+
+test "grid freezes minmax tracks and measures intrinsic columns and rows" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style.grid(
+        [.Minmax { min_px: 120.0, max_fr: 1.0 }, .Fr(2.0), .MinContent, .MaxContent],
+        [.Minmax { min_px: 30.0, max_fr: 1.0 }],
+    ))
+    let a = t.add_node(Style {})
+    let b = t.add_node(Style {})
+    let c = t.add_node(Style {})
+    let d = t.add_node(Style {})
+    t.set_intrinsic_size(c, mosaic_core.Size.new(40.0, 10.0))
+    t.set_intrinsic_size(d, mosaic_core.Size.new(60.0, 10.0))
+    t.set_children(root, [a, b, c, d])
+    t.compute_layout(root, mosaic_core.Size.new(400.0, 20.0))
+    assert t.layout_rect(a).width == 120.0
+    assert t.layout_rect(a).height == 30.0
+    assert t.layout_rect(b).width == 180.0
+    assert t.layout_rect(c).width == 40.0
+    assert t.layout_rect(d).width == 60.0
+    t.compute_layout(root, mosaic_core.Size.new(700.0, 60.0))
+    assert t.layout_rect(a).width == 200.0
+    assert t.layout_rect(b).width == 400.0
+    assert t.stats().intrinsic_measures == 0
+}
+
+test "grid auto fit and dense placement backfill holes without crossing row spans" {
+    let t = LayoutTree.new()
+    let st = Style { direction: .Grid, grid_auto_fit_min: 100.0, gap: 10.0, grid_rows: [.Px(40.0), .Px(40.0)] }
+    let grid = t.add_node(st.clone())
+    let wide = t.add_node(Style { grid_col_span: 2 })
+    let next_wide = t.add_node(Style { grid_col_span: 2 })
+    let small = t.add_node(Style {})
+    t.set_children(grid, [wide, next_wide, small])
+    let viewport = mosaic_core.Size.new(320.0, 100.0)
+    t.compute_layout(grid, viewport)
+    assert t.layout_rect(next_wide).width == 210.0
+    assert t.layout_rect(next_wide).y == 50.0
+    assert t.layout_rect(small).y == 50.0
+    st.grid_dense = true
+    t.set_style(grid, move st)
+    t.compute_layout(grid, viewport)
+    assert t.layout_rect(small).x == 220.0
+    assert t.layout_rect(small).y == 0.0
+    let tall = t.add_node(Style { grid_col: .Some(0), grid_row: .Some(0), grid_row_span: 2 })
+    t.set_children(grid, [wide, next_wide, tall])
+    t.compute_layout(grid, viewport)
+    assert t.layout_rect(wide).x == 110.0
+    assert t.layout_rect(next_wide).x == 110.0
+    assert t.layout_rect(next_wide).y == 50.0
+}
+
+test "intrinsic grid tracks distinguish wrapped minimum from unbroken maximum" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style.stack())
+    let grid = t.add_node(Style {
+        direction: .Grid, width: .MaxContent, height: .MaxContent,
+        grid_cols: [.MinContent, .MaxContent], grid_rows: [.Px(60.0)], gap: 5.0,
+    })
+    let wrap_style = Style { direction: .Row, wrap: true, gap: 10.0 }
+    let left = t.add_node(wrap_style.clone())
+    let right = t.add_node(move wrap_style)
+    let lines: Vec<LayoutNodeId> = [left, right]
+    for line in lines {
+        let a = t.add_node(Style.fixed(30.0, 20.0))
+        let b = t.add_node(Style.fixed(40.0, 20.0))
+        t.set_children(line, [a, b])
+    }
+    t.set_children(grid, [left, right])
+    t.append_child(root, grid)
+    t.compute_layout(root, mosaic_core.Size.new(500.0, 200.0))
+    assert t.layout_rect(grid).width == 125.0
+    assert t.layout_rect(left).width == 40.0
+    assert t.layout_rect(right).width == 80.0
+    assert t.layout_rect(right).x == 45.0
+}
