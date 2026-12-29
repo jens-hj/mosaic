@@ -4,6 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef SDL_PLATFORM_LINUX
+#include <locale.h>
+#endif
+
 #ifdef __APPLE__
 #include <SDL3/SDL_metal.h>
 #endif
@@ -29,6 +33,48 @@ typedef struct MosaicWindowSlot {
 static int g_sdl_refcount = 0;
 static SDL_Cursor *g_cursors[MOSAIC_CURSOR_COUNT] = {0};
 static void purge_window_events(SDL_WindowID id, bool last);
+
+#ifdef SDL_PLATFORM_LINUX
+static bool restore_ctype;
+
+/* Xlib consults the process LC_CTYPE for UTF-8 window titles. SDL 3.4.22
+ * leaks the XTextProperty on a lossy conversion in the default C locale.
+ * Set only character handling at X11 startup, before attaching AccessKit.
+ * Preserve any locale the host already configured and leave numbers alone. */
+static void init_x11_ctype(void) {
+    const char *ctype = setlocale(LC_CTYPE, NULL);
+    if (ctype && strcmp(ctype, "C") == 0 && strcmp(SDL_GetCurrentVideoDriver(), "x11") == 0)
+        restore_ctype = setlocale(LC_CTYPE, "C.UTF-8") != NULL;
+}
+
+/* Preserve the legacy WM_NAME (STRING) used by XFetchName and xdotool.
+ * SDL's UTF-8 locale path otherwise uses a UTF-8 atom for both properties.
+ * Keep the full Unicode title in _NET_WM_NAME and in the accessibility tree. */
+static void set_legacy_x11_title(SDL_Window *window, const char *title) {
+    if (!restore_ctype || !title) return;
+    SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    void *display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, NULL);
+    unsigned long id = (unsigned long)SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+    if (!display || !id) return;
+    SDL_SharedObject *x11 = SDL_LoadObject("libX11.so.6");
+    if (!x11) return;
+    typedef int (*StoreName)(void *, unsigned long, const char *);
+    StoreName store_name = (StoreName)SDL_LoadFunction(x11, "XStoreName");
+    if (store_name) store_name(display, id, title);
+    SDL_UnloadObject(x11);
+}
+#endif
+
+static void quit_video(void) {
+    SDL_Quit();
+#ifdef SDL_PLATFORM_LINUX
+    if (restore_ctype) {
+        const char *ctype = setlocale(LC_CTYPE, NULL);
+        if (ctype && strcmp(ctype, "C.UTF-8") == 0) setlocale(LC_CTYPE, "C");
+        restore_ctype = false;
+    }
+#endif
+}
 
 static bool hit_enabled(HitTest hit) {
     return hit.border > 0 || hit.draggable || hit.drag_count > 0;
@@ -84,6 +130,9 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
         if (!SDL_Init(SDL_INIT_VIDEO)) {
             return 0;
         }
+#ifdef SDL_PLATFORM_LINUX
+        init_x11_ctype();
+#endif
         mosaic_platform_a11y_init();
     }
 
@@ -104,7 +153,7 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
     SDL_Window *win = SDL_CreateWindow(title ? title : "Mosaic", width, height, sdl_flags);
     if (!win) {
         if (g_sdl_refcount == 0) {
-            SDL_Quit();
+            quit_video();
         }
         return 0;
     }
@@ -113,11 +162,14 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
     if (!slot) {
         SDL_DestroyWindow(win);
         if (g_sdl_refcount == 0) {
-            SDL_Quit();
+            quit_video();
         }
         return 0;
     }
     slot->window = win;
+#ifdef SDL_PLATFORM_LINUX
+    set_legacy_x11_title(win, title);
+#endif
 #ifdef __APPLE__
     slot->metal_view = SDL_Metal_CreateView(win);
 #endif
@@ -155,7 +207,7 @@ void mosaic_window_close(uint64_t handle) {
     purge_window_events(id, g_sdl_refcount == 0);
     if (g_sdl_refcount == 0) {
         destroy_cached_cursors();
-        SDL_Quit();
+        quit_video();
     }
 }
 
@@ -203,6 +255,9 @@ void mosaic_window_set_title(uint64_t handle, const char *title) {
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
     if (slot->window) {
         SDL_SetWindowTitle(slot->window, title);
+#ifdef SDL_PLATFORM_LINUX
+        set_legacy_x11_title(slot->window, title);
+#endif
     }
 }
 
