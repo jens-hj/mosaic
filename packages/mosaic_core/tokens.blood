@@ -248,8 +248,8 @@ pub fn DesignSystem.scoped_theme(mut ds: DesignSystem, parent: ThemeScope) -> Th
     ThemeScope { index, gen: 1 }
 }
 
-/// Closes an overlay, bumping each scheme it overrode. Scopes opened above it fall back to the
-/// root layer. The root stays open.
+/// Closes an overlay, bumping each scheme it overrode. Scopes opened above it move to its parent,
+/// so they keep the overrides it inherited. The root stays open.
 pub fn DesignSystem.drop_scope(mut ds: DesignSystem, scope: ThemeScope) {
     if scope.index == 0 || !ds.scope_alive(scope) { return }
     let idx = scope.index.to_u64()
@@ -257,6 +257,10 @@ pub fn DesignSystem.drop_scope(mut ds: DesignSystem, scope: ThemeScope) {
     let had_metrics = ds.layers[idx].lengths.len() + ds.layers[idx].scalars.len() > 0
     let had_icons = ds.layers[idx].icons.len() > 0
     let had_motions = ds.layers[idx].motions.len() > 0
+    let parent = ds.layers[idx].parent
+    for i in 1..ds.layers.len() {
+        if ds.layers[i].parent == scope { ds.layers[i].parent = parent }
+    }
     let next_gen = ds.layers[idx].gen + 1
     ds.layers[idx] = empty_layer(next_gen, THEME_SCOPE_ROOT)
     ds.free_layers.push(scope.index)

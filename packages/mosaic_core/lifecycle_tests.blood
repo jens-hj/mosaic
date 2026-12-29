@@ -411,3 +411,78 @@ test "springs stay finite for non-finite inputs and state" {
     runaway.step(Spring { stiffness: 1.0, damping: -1e6 }, 1.0, 10.0)
     assert std.f32.is_finite(runaway.value) && std.f32.is_finite(runaway.velocity)
 }
+
+// ---------------------------------------------------------------------------
+// Theme layers
+// ---------------------------------------------------------------------------
+
+test "dropping an empty theme layer keeps inherited overrides" {
+    let ds = DesignSystem.from_theme(Theme.dark())
+    let accent = ds.color_token("accent")
+    let gap = ds.length_token("spacing_md")
+    let density = ds.scalar_token("density")
+    let close = ds.icon_token("close")
+    let quick = ds.motion_token("quick")
+    let motion = Transition.timed(0.12, .EaseOut)
+    let over = ds.scoped_theme(THEME_SCOPE_ROOT)
+    ds.override_color(over, accent, COLOR_WHITE)
+    ds.override_length(over, gap, 2.0)
+    ds.override_scalar(over, density, 0.5)
+    ds.override_icon(over, close, "M0 0 L8 8")
+    ds.override_motion(over, quick, motion)
+    let empty = ds.scoped_theme(over)
+    let leaf = ds.scoped_theme(empty)
+    let below = ds.scoped_theme(leaf)
+
+    let schemes: Vec<SchemeKind> = [.Palette, .Metrics, .Icons, .Motion]
+    let before = schemes.map { s => ds.epoch_of(s) }
+    ds.drop_scope(empty)
+    for scope in [leaf, below] {
+        assert ds.resolve_color_in(scope, accent) == COLOR_WHITE
+        assert ds.resolve_length_in(scope, gap) == 2.0
+        assert ds.resolve_scalar_in(scope, density) == 0.5
+        assert ds.resolve_icon_in(scope, close) == "M0 0 L8 8"
+        assert ds.resolve_motion_in(scope, quick) == motion
+    }
+    for i in 0..schemes.len() {
+        assert ds.epoch_of(schemes[i]) == before[i]
+    }
+
+    // A new layer in the recycled slot must not capture the re-parented children.
+    let reused = ds.scoped_theme(THEME_SCOPE_ROOT)
+    ds.override_color(reused, accent, COLOR_BLACK)
+    assert ds.resolve_color_in(leaf, accent) == COLOR_WHITE
+
+    let g = ReactiveGraph.new()
+    let signals = SchemeSignals.new(mut g, ds)
+    let runs = g.create_i64(0)
+    let _eff = g.create_effect(count_reads, pack_ids(signals.motion.index, runs.index))
+    let mid = schemes.map { s => ds.epoch_of(s) }
+    ds.drop_scope(over)
+    for i in 0..schemes.len() {
+        assert ds.epoch_of(schemes[i]) == mid[i] + 1
+    }
+    assert signals.publish(mut g, ds)
+    assert g.get_i64(runs) == 2
+    assert ds.resolve_color_in(leaf, accent) == Theme.dark().palette.accent
+    assert ds.resolve_length_in(below, gap) == 14.0
+}
+
+test "dropping a layer hands its children to the nearest live ancestor" {
+    let ds = DesignSystem.from_theme(Theme.dark())
+    let accent = ds.color_token("accent")
+    let gap = ds.length_token("spacing_md")
+    let outer = ds.scoped_theme(THEME_SCOPE_ROOT)
+    ds.override_color(outer, accent, COLOR_WHITE)
+    let middle = ds.scoped_theme(outer)
+    ds.override_color(middle, accent, COLOR_BLACK)
+    let leaf = ds.scoped_theme(middle)
+    ds.override_length(leaf, gap, 3.0)
+    let palette = ds.epoch_of(.Palette)
+    let metrics = ds.epoch_of(.Metrics)
+    ds.drop_scope(middle)
+    assert ds.resolve_color_in(leaf, accent) == COLOR_WHITE
+    assert ds.resolve_length_in(leaf, gap) == 3.0
+    assert ds.epoch_of(.Palette) == palette + 1
+    assert ds.epoch_of(.Metrics) == metrics
+}
