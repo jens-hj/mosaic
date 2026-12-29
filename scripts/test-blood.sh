@@ -6,6 +6,10 @@ unset MOSAIC_DUMP_PPM  # Would force the direct pixel tests through the offscree
 if [[ $(uname -s) == Linux ]]; then
     export VK_DRIVER_FILES="${MOSAIC_LVP_ICD:?run in nix develop}"
     test -r "$VK_DRIVER_FILES"
+    # Blood runs native cases concurrently. Bound each software renderer's
+    # worker pool and allow for cold shader compilation on shared runners.
+    export LP_NUM_THREADS="${LP_NUM_THREADS:-2}"
+    export BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS:-60000}"
 fi
 
 if [[ ${1:-} == --asan ]]; then

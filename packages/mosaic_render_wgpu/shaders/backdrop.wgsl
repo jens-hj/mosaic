@@ -25,6 +25,9 @@ const SPOT_PENUMBRA: f32 = LIGHT_SPOT_PENUMBRA;
 const DISPERSION_SPREAD: f32 = REFRACTION_DISPERSION_SPREAD;
 const PI: f32 = 3.14159265;
 
+// Dynamic displacement programs without clipping or refraction can omit both paths.
+const DISPLACEMENT_ONLY: bool = false;
+
 // CLIP_MODULE
 
 struct Params {
@@ -81,7 +84,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) params_index
                            s * params.bounds.z + c * params.bounds.w);
     var lo = max(params.bounds.xy - extent - vec2<f32>(1.0 / u.scale), vec2<f32>(0.0));
     var hi = min(params.bounds.xy + extent + vec2<f32>(1.0 / u.scale), u.viewport);
-    if (params.clip_rotation.z > 0.5 && params.clip_rotation.z < 1.5) {
+    if (!DISPLACEMENT_ONLY && params.clip_rotation.z > 0.5 && params.clip_rotation.z < 1.5) {
         let cc = abs(params.clip_rotation.x);
         let cs = abs(params.clip_rotation.y);
         let clip_extent = vec2<f32>(cc * params.clip_bounds.z + cs * params.clip_bounds.w,
@@ -289,7 +292,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let aa = 1.0 / max(u.scale, 1e-4);
     if (d > aa) { return vec4<f32>(0.0); }
     var mask = clamp(0.5 - d / aa, 0.0, 1.0);
-    if (params.clip_rotation.z > 0.5) {
+    if (!DISPLACEMENT_ONLY && params.clip_rotation.z > 0.5) {
         mask *= clip_coverage(in.world, params.clip_bounds, params.clip_radii, params.clip_exps,
                               params.clip_rotation, i32(params.clip_rotation.w));
         if (mask <= 0.0) { return vec4<f32>(0.0); }
@@ -298,7 +301,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let factor = max(params.transform.x, 1e-5);
     // Positive translation moves the visible sampled image in the same
     // direction as normal translation, hence subtracting it from the lookup.
-    let in_bezel = params.refraction.x > 0.0 && d <= max(0.0 /* RIM_LIMIT */, aa) && d >= -params.refraction.x;
+    let in_bezel = !DISPLACEMENT_ONLY && params.refraction.x > 0.0 && d <= max(0.0 /* RIM_LIMIT */, aa) && d >= -params.refraction.x;
     // Average the profile slope across one physical pixel footprint `[d - 0.5*aa, d + 0.5*aa]`
     // so the quartic dome's near-vertical tangent at `x = 0` never aliases into bright 1px dots
     // around curved corners!
@@ -406,7 +409,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // halfway vector against this fixed orthographic view can only ever reach
     // normals tilted 45° or less, which on a typical bezel is a sub-pixel
     // sliver at the inner edge — height would appear to do nothing.
-    if (params.lighting.x > 0.5 && params.refraction.x > 0.0 && d <= aa) {
+    if (!DISPLACEMENT_ONLY && params.lighting.x > 0.5 && params.refraction.x > 0.0 && d <= aa) {
         let x = bezel_x;
         let slope = surface_slope;
         // Smooth per-pixel analytic outward normal (`grad_d` is already unit length).

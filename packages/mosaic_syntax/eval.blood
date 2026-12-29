@@ -782,23 +782,27 @@ priv fn EvalCx.nodes(
                 if last <= first { continue }
                 let items = (last - first).to_u64()
                 if !cx.enter_loop(items, span) { return }
+                if body.is_empty() { continue }
                 for k in 0..items {
                     let i = first + k.to_i64()
                     cx.counters.push(i)
                     cx.locals.push(Local { name: var_name.clone(), value: .Int(i) })
                     cx.nodes(body, mut ui, mut out)
                     cx.leave_iteration(1)
+                    if cx.failed { return }
                 }
             }
             .ForEach { index_name, var_name, collection, body, span, first_id: _ } => {
                 let .List(items) = cx.value(collection) else { continue }
                 if !cx.enter_loop(items.len(), span) { return }
+                if body.is_empty() { continue }
                 for k in 0..items.len() {
                     cx.counters.push(k.to_i64())
                     if index_name is .Some(ix) { cx.locals.push(Local { name: ix.clone(), value: .Int(k.to_i64()) }) }
                     cx.locals.push(Local { name: var_name.clone(), value: items[k].clone() })
                     cx.nodes(body, mut ui, mut out)
                     cx.leave_iteration(if index_name is .Some(_) { 2 } else { 1 })
+                    if cx.failed { return }
                 }
             }
         }

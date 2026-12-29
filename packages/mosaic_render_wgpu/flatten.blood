@@ -1353,11 +1353,16 @@ priv fn FlattenedScene.flatten_backdrop(
         p.lights[i * 4 + 3] = slots[3]
     }
 
+    let displacement_only = p.clip_rotation[2] == 0.0 && bd.refraction is .None && custom_kernel_spec is .None
     let bidx = f.backdrops.len().to_u32()
     f.backdrops.push(move p)
     let key_hash: u64 = 0
     if custom_disp_prog is .Some(_) || custom_surf_prog is .Some(_) || custom_kernel_spec is .Some(_) {
         if synthesize_backdrop_wgsl(custom_disp_prog, custom_surf_prog, custom_kernel_spec) is .Some(wgsl) {
+            // Specialize before hashing so a later clip or refraction uses the full pipeline.
+            if displacement_only {
+                wgsl = wgsl.replace("const DISPLACEMENT_ONLY: bool = false;", "const DISPLACEMENT_ONLY: bool = true;")
+            }
             key_hash = fnv1a_str(wgsl)
             f.dynamic_backdrops.push(DynamicBackdropReq {
                 backdrop_idx: bidx.to_u64(),
