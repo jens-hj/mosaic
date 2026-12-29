@@ -9,9 +9,36 @@ namespace chat_demo
 const INITIAL_MESSAGES: u64 = 100_000
 
 priv struct SentMessage {
-    channel: u64
     author: str
     body: str
+}
+
+priv struct ChannelState {
+    sent: Vec<SentMessage>
+    vlist: mosaic_widgets.VirtualList
+    scroll: mosaic_widgets.ScrollState
+}
+
+priv fn new_channel() -> ChannelState {
+    let vlist = mosaic_widgets.VirtualList.new(INITIAL_MESSAGES, 66.0, 6.0)
+    let scroll = mosaic_widgets.ScrollState {
+        content_height: vlist.total_height() + 24.0,
+        viewport_height: 600.0,
+    }
+    // Start scrolled to the very bottom (message #100,000!).
+    scroll.jump_to(scroll.max_scroll())
+
+    ChannelState { sent: [], vlist: move vlist, scroll: move scroll }
+}
+
+priv fn send_message(mut state: ChannelState, mut composer: mosaic_widgets.EditBuffer) {
+    let body = composer.to_str()
+    if body.is_empty() { return }
+    state.sent.push(SentMessage { author: "You", body })
+    state.vlist.set_count(INITIAL_MESSAGES + state.sent.len())
+    state.scroll.content_height = state.vlist.total_height() + 24.0
+    state.scroll.target_y = state.scroll.max_scroll()
+    composer.clear()
 }
 
 priv struct ChatUi {
@@ -156,6 +183,11 @@ priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
     0
 }
 
+priv fn insert_commit(mut buffer: mosaic_widgets.EditBuffer, codepoint: u32, text: Option<str>) {
+    buffer.clear_preedit()
+    if text is .Some(commit) { buffer.insert_str(commit) } else { buffer.insert_char(codepoint) }
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
         run_chat()
@@ -184,15 +216,7 @@ priv fn run_chat() -> u8 needs {
 
     let nodes = build_chat_ui(mut rt.ui)
     let tabs = mosaic_widgets.Tabs.new(["# general", "# mosaic-blood", "# liquid-glass"], 1)
-    let sent: Vec<SentMessage> = []
-    let vlist = mosaic_widgets.VirtualList.new(INITIAL_MESSAGES, 66.0, 6.0)
-    let scroll = mosaic_widgets.ScrollState {
-        content_height: vlist.total_height(),
-        viewport_height: 600.0,
-    }
-    // Start scrolled to the very bottom (message #100,000!).
-    scroll.jump_to(scroll.max_scroll())
-
+    let channels = [new_channel(), new_channel(), new_channel()]
     let composer = mosaic_widgets.EditBuffer.from_str("")
     let composer_focused = true
     rt.window.set_text_input(true)
@@ -205,8 +229,8 @@ priv fn run_chat() -> u8 needs {
             break
         }
 
-        loop () {
-            let .Some(ev) = rt.poll_event() else { break }
+        let event = rt.wait_event_if_idle(true)
+        while event is .Some(ev) {
             match ev {
                 .PointerMove { pos } => {
                     let _ = rt.ui.dispatch_pointer_move(nodes.root, pos)
@@ -232,18 +256,11 @@ priv fn run_chat() -> u8 needs {
                         if cid == nodes.theme_btn {
                             rt.toggle_theme()
                         } else if cid == nodes.top_btn {
-                            scroll.target_y = 0.0
+                            channels[tabs.active].scroll.target_y = 0.0
                         } else if cid == nodes.bottom_btn {
-                            scroll.target_y = scroll.max_scroll()
+                            channels[tabs.active].scroll.target_y = channels[tabs.active].scroll.max_scroll()
                         } else if cid == nodes.send_btn {
-                            let body = composer.to_str()
-                            if !body.is_empty() {
-                                sent.push(SentMessage { channel: tabs.active, author: "You", body })
-                                vlist.set_count(INITIAL_MESSAGES + sent.len())
-                                scroll.content_height = vlist.total_height()
-                                scroll.target_y = scroll.max_scroll()
-                                composer.clear()
-                            }
+                            send_message(mut channels[tabs.active], mut composer)
                         } else {
                             for i in 0..3 {
                                 if cid == nodes.chan_btns[i] {
@@ -253,19 +270,22 @@ priv fn run_chat() -> u8 needs {
                         }
                     }
                 }
+                .FocusChanged { focused: false } => {
+                    let _ = rt.ui.dispatch_input(nodes.root, .PointerCancel, rt.viewport_size())
+                    composer.clear_preedit()
+                }
                 .Scroll { dx: _, dy, discrete_x: _, discrete_y: _, is_discrete } => {
                     let step = if is_discrete { dy * 110.0 } else { dy * 28.0 }
-                    scroll.scroll_by(step)
+                    channels[tabs.active].scroll.scroll_by(step)
                 }
-                .TextChar { codepoint } => {
+                .TextChar { codepoint, payload } => {
                     if composer_focused {
-                        composer.clear_preedit()
-                        composer.insert_char(codepoint)
+                        insert_commit(mut composer, codepoint, mosaic_platform.event_text(payload))
                     }
                 }
-                .TextEditing { cursor: _, length: _ } => {
+                .TextEditing { payload, .. } => {
                     if composer_focused {
-                        composer.set_preedit(mosaic_platform.last_preedit() ?? "")
+                        composer.set_preedit(mosaic_platform.event_text(payload) ?? "")
                     }
                 }
                 .KeyDown { keycode, scancode: _, mods, repeat: _ } => {
@@ -275,14 +295,7 @@ priv fn run_chat() -> u8 needs {
                         rt.running = false
                     } else if composer_focused {
                         if keycode == 13 {
-                            let body = composer.to_str()
-                            if !body.is_empty() {
-                                sent.push(SentMessage { channel: tabs.active, author: "You", body })
-                                vlist.set_count(INITIAL_MESSAGES + sent.len())
-                                scroll.content_height = vlist.total_height()
-                                scroll.target_y = scroll.max_scroll()
-                                composer.clear()
-                            }
+                            send_message(mut channels[tabs.active], mut composer)
                         } else if ctrl && keycode == 97 {
                             composer.select_all()
                         } else if ctrl && keycode == 99 {
@@ -314,7 +327,7 @@ priv fn run_chat() -> u8 needs {
                 }
                 _ => {}
             }
-            continue()
+            event = rt.poll_event()
         }
 
         if !rt.running {
@@ -333,9 +346,10 @@ priv fn run_chat() -> u8 needs {
             rt.metrics.safe_area(),
         )
         let vp_rect = rt.ui.layout_rect(nodes.list_viewport)
-        scroll.content_height = vlist.total_height() + 24.0
-        scroll.viewport_height = vp_rect.height
-        let _ = scroll.step(dt)
+        let active_idx = tabs.active
+        channels[active_idx].scroll.content_height = channels[active_idx].vlist.total_height() + 24.0
+        channels[active_idx].scroll.viewport_height = vp_rect.height
+        let _ = channels[active_idx].scroll.step(dt)
 
         // Style retained chrome with live Catppuccin theme tokens.
         rt.ui.set_visual(nodes.sidebar, mosaic_widgets.Visual {
@@ -367,7 +381,7 @@ priv fn run_chat() -> u8 needs {
         })
         rt.ui.set_shaped_text(nodes.top_btn, mosaic_render.TextRun { paint: .Solid(pal.text), glyphs: move top_sh.glyphs }, top_sh.size)
 
-        let bot_sh = rt.text.shape("Jump to #${vlist.item_count}", mosaic_text.FontSpec.sans(13.0, 600), scale, 180.0)
+        let bot_sh = rt.text.shape("Jump to #${channels[active_idx].vlist.item_count}", mosaic_text.FontSpec.sans(13.0, 600), scale, 180.0)
         rt.ui.set_visual(nodes.bottom_btn, mosaic_widgets.Visual {
             fill: .Some(.Solid(pal.surface0)),
             hover_fill: .Some(.Solid(pal.surface1)),
@@ -386,8 +400,8 @@ priv fn run_chat() -> u8 needs {
         })
         rt.ui.set_shaped_text(nodes.theme_btn, mosaic_render.TextRun { paint: .Solid(pal.crust), glyphs: move th_sh.glyphs }, th_sh.size)
 
-        let (vis_start, vis_end) = vlist.visible_range(scroll.offset_y, vp_rect.height, 2)
-        let hdr_txt = "${channel_name(tabs.active)}   •   ${vlist.item_count} messages   •   Rendering rows ${vis_start + 1}..${vis_end} (${vis_end - vis_start} live)"
+        let (vis_start, vis_end) = channels[active_idx].vlist.visible_range(channels[active_idx].scroll.offset_y, vp_rect.height, 2)
+        let hdr_txt = "${channel_name(tabs.active)}   •   ${channels[active_idx].vlist.item_count} messages   •   Rendering rows ${vis_start + 1}..${vis_end} (${vis_end - vis_start} live)"
         let hdr_sh = rt.text.shape(hdr_txt, mosaic_text.FontSpec.sans(15.0, 700), scale, 880.0)
         rt.ui.set_visual(nodes.header, mosaic_widgets.Visual {
             fill: .Some(.Solid(pal.mantle)),
@@ -440,17 +454,17 @@ priv fn run_chat() -> u8 needs {
         // Paint ONLY the visible rows of the 100,000-message VirtualList inside viewport clip.
         scene.push_clip(mosaic_render.ClipShape { rect: vp_rect })
         for row in vis_start..vis_end {
-            let ry = vp_rect.y + 12.0 + vlist.row_y(row) - scroll.offset_y
-            let rh = vlist.row_height(row)
+            let ry = vp_rect.y + 12.0 + channels[active_idx].vlist.row_y(row) - channels[active_idx].scroll.offset_y
+            let rh = channels[active_idx].vlist.row_height(row)
             let card = mosaic_core.Rect.new(vp_rect.x + 18.0, ry, std.f32.max(vp_rect.width - 42.0, 120.0), rh)
             let is_user = row >= INITIAL_MESSAGES
             let author = if is_user {
-                sent[row - INITIAL_MESSAGES].author
+                channels[active_idx].sent[row - INITIAL_MESSAGES].author
             } else {
                 author_for_row(row)
             }
             let body = if is_user {
-                sent[row - INITIAL_MESSAGES].body
+                channels[active_idx].sent[row - INITIAL_MESSAGES].body
             } else {
                 message_body_for_row(tabs.active, row)
             }
@@ -480,15 +494,42 @@ priv fn run_chat() -> u8 needs {
                 card.width - 28.0,
             )
         }
-        scroll.paint_scrollbar(vp_rect, pal.overlay0.with_alpha(0.65), mut scene)
+        channels[active_idx].scroll.paint_scrollbar(vp_rect, pal.overlay0.with_alpha(0.65), mut scene)
         scene.pop_clip()
 
         // Paint retained sidebar, header, and frosted Liquid Glass composer bar.
         rt.ui.paint(nodes.root, mut scene)
-        rt.present(mut scene)
+        let _ = rt.present(mut scene)
         continue()
     }
 
     mosaic_runtime.Runtime.close(move rt)
     0
+}
+
+test "R-EX-02 a multi-scalar IME commit replaces the selection in one edit" {
+    let buffer = mosaic_widgets.EditBuffer.from_str("old")
+    buffer.select_all()
+    buffer.set_preedit("にほん")
+    insert_commit(mut buffer, 26085, .Some("日本"))
+    assert buffer.to_str() == "日本" && buffer.preedit.is_empty()
+    assert buffer.undo() && buffer.to_str() == "old"
+}
+
+test "R-EX-01 switching tabs isolates history, message count and scroll" {
+    let tabs = mosaic_widgets.Tabs.new(["a", "b", "c"], 1)
+    let channels = [new_channel(), new_channel(), new_channel()]
+    let composer = mosaic_widgets.EditBuffer.from_str("only in b")
+    send_message(mut channels[tabs.active], mut composer)
+    channels[tabs.active].scroll.jump_to(45.0)
+    assert composer.to_str().is_empty()
+    for other in [0u64, 2u64] {
+        assert tabs.select(other)
+        assert channels[tabs.active].sent.is_empty() && channels[tabs.active].vlist.item_count == INITIAL_MESSAGES
+        channels[tabs.active].scroll.jump_to(100.0)
+    }
+    assert tabs.select(1)
+    assert channels[tabs.active].sent[0].body == "only in b"
+    assert channels[tabs.active].vlist.item_count == INITIAL_MESSAGES + 1
+    assert channels[tabs.active].scroll.offset_y == 45.0
 }

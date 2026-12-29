@@ -496,6 +496,11 @@ priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
     0
 }
 
+priv fn insert_commit(mut buffer: mosaic_widgets.EditBuffer, codepoint: u32, text: Option<str>) {
+    buffer.clear_preedit()
+    if text is .Some(commit) { buffer.insert_str(commit) } else { buffer.insert_char(codepoint) }
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
         run_playground()
@@ -510,52 +515,18 @@ priv fn run_playground() -> u8 needs {
     mosaic_text.TextSys,
 } {
     let max_frames = parse_max_frames()
-    let win = try {
-        mosaic_platform.Window.open(
+    let rt = try {
+        mosaic_runtime.Runtime.open(
             c"Mosaic Blood — Liquid Glass Optics Playground",
             mosaic_platform.WindowConfig { width: 1280, height: 800, resizable: true },
         )?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("glass_demo: failed to open window: $e")
+            std.sys.Stdio.eprintln("glass_demo: failed to start runtime: $e")
             return 1
         }
     }
-
-    let metrics = win.metrics()
-    let surface = try { win.surface()? } catch {
-        e => {
-            mosaic_platform.Window.close(move win)
-            std.sys.Stdio.eprintln("glass_demo: failed to acquire native surface: $e")
-            return 1
-        }
-    }
-
-    let renderer = try {
-        mosaic_render_wgpu.WgpuRenderer.for_surface(
-            surface,
-            metrics.physical_width,
-            metrics.physical_height,
-        )?
-    } catch {
-        e => {
-            mosaic_platform.Window.close(move win)
-            std.sys.Stdio.eprintln("glass_demo: failed to initialize wgpu renderer: $e")
-            return 1
-        }
-    }
-
-    let text_eng = try { mosaic_text.TextEngine.new()? } catch {
-        e => {
-            mosaic_render_wgpu.WgpuRenderer.close(move renderer)
-            mosaic_platform.Window.close(move win)
-            std.sys.Stdio.eprintln("glass_demo: failed to initialize text engine: $e")
-            return 1
-        }
-    }
-
-    let ui = mosaic_widgets.UiTree.new()
-    let nodes = build_playground(mut ui)
+    let nodes = build_playground(mut rt.ui)
 
     // Defaults tuned for unmistakable, crystal-clear Liquid Glass refraction!
     let sliders = [
@@ -581,51 +552,34 @@ priv fn run_playground() -> u8 needs {
     let dragging_lens = false
     let drag_offset = mosaic_core.VEC2_ZERO
 
-    let last_scale = metrics.scale
+    let last_scale = rt.metrics.scale
     let labels_dirty = true
-    let uploaded_cal_tex = false
-
-    let start_ns = mosaic_platform.now_ns()
-    let prev_ns = start_ns
-    let frames: u64 = 0
-    let running = true
-
+    let upload_cal_tex = true
     loop () {
-        if !running {
-            break
-        }
-        if max_frames > 0 && frames >= max_frames {
-            break
-        }
-
-        loop () {
-            let .Some(ev) = mosaic_platform.poll_event() else { break }
+        if !rt.running || (max_frames > 0 && rt.clock.frame_count >= max_frames) { break }
+        let event = rt.wait_event_if_idle(true)
+        while event is .Some(ev) {
             match ev {
-                .Quit => {
-                    running = false
-                }
-                .Resized { logical, physical_width, physical_height, scale } => {
-                    metrics.logical_width = logical.width
-                    metrics.logical_height = logical.height
-                    metrics.physical_width = physical_width
-                    metrics.physical_height = physical_height
-                    metrics.scale = scale
-                    renderer.resize(physical_width, physical_height)
-                    if std.f32.abs(scale - last_scale) > 0.01 {
-                        last_scale = scale
-                        labels_dirty = true
+                .FocusChanged { focused: false } => {
+                    let _ = rt.ui.dispatch_input(nodes.root, .PointerCancel, rt.viewport_size())
+                    dragging_lens = false
+                    if active_slider >= 0 {
+                        sliders[active_slider.to_u64()].dragging = false
+                        active_slider = -1
                     }
+                    edit_buf.clear_preedit()
+                    labels_dirty = true
                 }
                 .PointerMove { pos } => {
                     pointer = pos
-                    let _ = ui.dispatch_pointer_move(nodes.root, pos)
+                    let _ = rt.ui.dispatch_pointer_move(nodes.root, pos)
                     if dragging_lens {
-                        let sr = ui.layout_rect(nodes.stage)
+                        let sr = rt.ui.layout_rect(nodes.stage)
                         lens_target_x = pos.x - sr.x - drag_offset.x
                         lens_target_y = pos.y - sr.y - drag_offset.y
                     } else if active_slider >= 0 && active_slider < 6 {
                         let idx = active_slider.to_u64()
-                        let tr = ui.layout_rect(nodes.slider_tracks[idx])
+                        let tr = rt.ui.layout_rect(nodes.slider_tracks[idx])
                         if sliders[idx].set_from_x(tr, pos.x) {
                             labels_dirty = true
                         }
@@ -633,24 +587,24 @@ priv fn run_playground() -> u8 needs {
                 }
                 .PointerDown { pos, button } => {
                     pointer = pos
-                    let out = ui.dispatch_pointer_down(nodes.root, pos, button)
-                    let now_input_focused = ui.is_focused(nodes.input_box)
+                    let out = rt.ui.dispatch_pointer_down(nodes.root, pos, button)
+                    let now_input_focused = rt.ui.is_focused(nodes.input_box)
                     if now_input_focused != text_input_active {
                         text_input_active = now_input_focused
-                        win.set_text_input(text_input_active)
+                        rt.window.set_text_input(text_input_active)
                         labels_dirty = true
                     }
                     if button == 1 && out.consumed {
-                        if ui.captured_element() == .Some(nodes.glass_lens) {
-                            let lr = ui.layout_rect(nodes.glass_lens)
+                        if rt.ui.captured_element() == .Some(nodes.glass_lens) {
+                            let lr = rt.ui.layout_rect(nodes.glass_lens)
                             dragging_lens = true
                             drag_offset = mosaic_core.Vec2.new(pos.x - lr.x, pos.y - lr.y)
                         } else {
                             for i in 0..6 {
-                                if ui.captured_element() == .Some(nodes.slider_tracks[i]) {
+                                if rt.ui.captured_element() == .Some(nodes.slider_tracks[i]) {
                                     active_slider = i.to_i64()
                                     sliders[i].dragging = true
-                                    let tr = ui.layout_rect(nodes.slider_tracks[i])
+                                    let tr = rt.ui.layout_rect(nodes.slider_tracks[i])
                                     if sliders[i].set_from_x(tr, pos.x) {
                                         labels_dirty = true
                                     }
@@ -668,7 +622,7 @@ priv fn run_playground() -> u8 needs {
                             active_slider = -1
                         }
                     }
-                    let out = ui.dispatch_pointer_up(nodes.root, pos, button)
+                    let out = rt.ui.dispatch_pointer_up(nodes.root, pos, button)
                     if out.clicked is .Some(cid) {
                         if cid == nodes.toggle_btn {
                             grid_toggle.flip()
@@ -688,20 +642,24 @@ priv fn run_playground() -> u8 needs {
                         labels_dirty = true
                     }
                 }
-                .TextChar { codepoint } => {
+                .TextChar { codepoint, payload } => {
                     if text_input_active {
-                        edit_buf.insert_char(codepoint)
+                        insert_commit(mut edit_buf, codepoint, mosaic_platform.event_text(payload))
                         labels_dirty = true
                     }
+                }
+                .TextEditing { payload, .. } => if text_input_active {
+                    edit_buf.set_preedit(mosaic_platform.event_text(payload) ?? "")
+                    labels_dirty = true
                 }
                 .KeyDown { keycode, scancode: _, mods, repeat: _ } => {
                     if keycode == 27 {
                         if text_input_active {
                             text_input_active = false
-                            win.set_text_input(false)
+                            rt.window.set_text_input(false)
                             labels_dirty = true
                         } else {
-                            running = false
+                            rt.running = false
                         }
                     } else if text_input_active {
                         if keycode == 8 {
@@ -719,22 +677,20 @@ priv fn run_playground() -> u8 needs {
                         profile_idx = (profile_idx + 1) % 5
                     } else if keycode == 9 {
                         let shift = (mods & 3) != 0
-                        let _ = ui.dispatch_tab(nodes.root, shift)
+                        let _ = rt.ui.dispatch_tab(nodes.root, shift)
                     }
                 }
                 _ => {}
             }
-            continue()
+            event = rt.poll_event()
         }
-
-        if !running {
-            break
+        if !rt.running { break }
+        let dt = rt.begin_frame()
+        let elapsed_s = rt.clock.elapsed_s
+        if rt.metrics.scale != last_scale {
+            last_scale = rt.metrics.scale
+            labels_dirty = true
         }
-
-        let now_ns = mosaic_platform.now_ns()
-        let dt = std.f32.clamp(((now_ns - prev_ns).to_f64() / 1_000_000_000.0).to_f32(), 0.001, 0.05)
-        prev_ns = now_ns
-        let elapsed_s = ((now_ns - start_ns).to_f64() / 1_000_000_000.0).to_f32()
 
         // Step spring physics for draggable lens position, hover/press magnification, and toggle thumb.
         let pos_spring = if dragging_lens { mosaic_core.Spring.with(0.10, 0.92) } else { mosaic_core.Spring.snappy() }
@@ -742,7 +698,7 @@ priv fn run_playground() -> u8 needs {
         lens_y.step(pos_spring, lens_target_y, dt)
         let target_scale = if dragging_lens {
             1.22
-        } else if ui.is_hovered(nodes.glass_lens) {
+        } else if rt.ui.is_hovered(nodes.glass_lens) {
             1.12
         } else {
             1.05
@@ -750,18 +706,18 @@ priv fn run_playground() -> u8 needs {
         lens_scale.step(mosaic_core.Spring.snappy(), target_scale, dt)
         let _ = grid_toggle.step(dt)
 
-        ui.set_style(nodes.glass_lens, mosaic_layout.Style {
+        rt.ui.set_style(nodes.glass_lens, mosaic_layout.Style {
             width: .Px(380.0),
             height: .Px(230.0),
             inset_x: .Some(lens_x.value),
             inset_y: .Some(lens_y.value),
         })
 
-        let logical = metrics.logical_size()
-        ui.compute_layout(nodes.root, logical)
+        let logical = rt.viewport_size()
+        rt.ui.compute_layout_with_safe_area(nodes.root, logical, rt.metrics.safe_area())
 
         if labels_dirty {
-            sync_panel_labels(mut ui, mut text_eng, nodes, sliders, edit_buf, text_input_active, last_scale)
+            sync_panel_labels(mut rt.ui, mut rt.text, nodes, sliders, edit_buf, text_input_active, last_scale)
             labels_dirty = false
         }
 
@@ -769,7 +725,7 @@ priv fn run_playground() -> u8 needs {
         let accent = mosaic_core.Color.from_hex(0x38bdf8)
         let focus_ring = mosaic_render.Stroke.inset(accent, 2.0)
 
-        ui.set_visual(nodes.glass_lens, mosaic_widgets.Visual {
+        rt.ui.set_visual(nodes.glass_lens, mosaic_widgets.Visual {
             radii: mosaic_render.CornerRadii.all(52.0),
             exps: mosaic_render.CornerExponents.all(2.8),
             shadows: [
@@ -828,7 +784,7 @@ priv fn run_playground() -> u8 needs {
             }),
         })
 
-        ui.set_visual(nodes.panel, mosaic_widgets.Visual {
+        rt.ui.set_visual(nodes.panel, mosaic_widgets.Visual {
             fill: .Some(.Solid(mosaic_core.Color.from_hex(0x111827).with_alpha(0.94))),
             radii: mosaic_render.CornerRadii.all(24.0),
             strokes: [mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.14), 1.0)],
@@ -843,7 +799,7 @@ priv fn run_playground() -> u8 needs {
 
         for i in 0..5 {
             let sel = profile_idx == i.to_i64()
-            ui.set_visual(nodes.prof_btns[i], mosaic_widgets.Visual {
+            rt.ui.set_visual(nodes.prof_btns[i], mosaic_widgets.Visual {
                 fill: .Some(.Solid(if sel { accent.with_alpha(0.85) } else { mosaic_core.COLOR_WHITE.with_alpha(0.10) })),
                 hover_fill: .Some(.Solid(if sel { accent } else { mosaic_core.COLOR_WHITE.with_alpha(0.20) })),
                 press_fill: .Some(.Solid(accent.with_alpha(0.65))),
@@ -854,7 +810,7 @@ priv fn run_playground() -> u8 needs {
             })
         }
 
-        ui.set_visual(nodes.input_box, mosaic_widgets.Visual {
+        rt.ui.set_visual(nodes.input_box, mosaic_widgets.Visual {
             fill: .Some(.Solid(mosaic_core.Color.from_hex(0x0b1120))),
             hover_fill: .Some(.Solid(mosaic_core.Color.from_hex(0x131d36))),
             radii: mosaic_render.CornerRadii.all(12.0),
@@ -868,38 +824,34 @@ priv fn run_playground() -> u8 needs {
         })
 
         let scene = mosaic_render.Scene.new(mosaic_core.Color.from_hex(0x070b14))
-        if !uploaded_cal_tex {
+        if upload_cal_tex {
             scene.push_image_upload(build_calibration_texture())
-            uploaded_cal_tex = true
         }
-        let stage_rect = ui.layout_rect(nodes.stage)
+        let stage_rect = rt.ui.layout_rect(nodes.stage)
         paint_stage_backdrop(
             stage_rect,
             grid_toggle.on,
             elapsed_s,
-            mut text_eng,
+            mut rt.text,
             last_scale,
             edit_buf.to_str(),
             mut scene,
         )
-        text_eng.flush_uploads(mut scene)
-        ui.paint(nodes.root, mut scene)
+        rt.ui.paint(nodes.root, mut scene)
 
         // Paint interactive slider tracks/thumbs and spring toggle thumb over the inspector panel.
         for i in 0..6 {
-            let tr = ui.layout_rect(nodes.slider_tracks[i])
-            sliders[i].paint(tr, accent, ui.is_hovered(nodes.slider_tracks[i]), mut scene)
+            let tr = rt.ui.layout_rect(nodes.slider_tracks[i])
+            sliders[i].paint(tr, accent, rt.ui.is_hovered(nodes.slider_tracks[i]), mut scene)
         }
-        grid_toggle.paint(ui.layout_rect(nodes.toggle_btn), accent, mut scene)
+        grid_toggle.paint(rt.ui.layout_rect(nodes.toggle_btn), accent, mut scene)
 
-        let _ = renderer.render_surface(scene, logical, metrics.scale)
-        frames = frames + 1
+        let _ = rt.present(mut scene)
+        upload_cal_tex = rt.take_missing_images().contains(1001)
         continue()
     }
 
-    mosaic_text.TextEngine.close(move text_eng)
-    mosaic_render_wgpu.WgpuRenderer.close(move renderer)
-    mosaic_platform.Window.close(move win)
+    mosaic_runtime.Runtime.close(move rt)
     0
 }
 
@@ -932,4 +884,13 @@ test "liquid glass playground paints optical displacement, refraction, sliders, 
         assert flat.shapes.len() > 20
         mosaic_text.TextEngine.close(move text_eng)
     }
+}
+
+test "R-EX-02 a multi-scalar IME commit replaces the selection in one edit" {
+    let buffer = mosaic_widgets.EditBuffer.from_str("old")
+    buffer.select_all()
+    buffer.set_preedit("にほん")
+    insert_commit(mut buffer, 26085, .Some("日本"))
+    assert buffer.to_str() == "日本" && buffer.preedit.is_empty()
+    assert buffer.undo() && buffer.to_str() == "old"
 }
