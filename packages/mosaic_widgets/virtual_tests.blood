@@ -113,3 +113,43 @@ test "virtual list agrees with summed rows under random edits" (seed: u64, mut t
         assert_matches_rows(vl, heights, scroll, tape.pick(300).to_f32() + 1.0, tape.pick(4))
     }
 }
+
+test "tooltip content follows its element while the pointer rests" {
+    let tt = TooltipState.new(0.010)
+    let id = ElementId { index: 1, gen: 1 }
+    let _ = tt.step(.Some(id), .Some("first"), 0.100)
+    assert tt.visible && tt.text == "first"
+    for _ in 0..60 { let _ = tt.step(.Some(id), .Some("first"), 0.100) }
+    assert !tt.step(.Some(id), .Some("first"), 0.100)
+    let shown = tt.opacity.value
+
+    // A change asks for a frame but restarts neither the delay nor the fade.
+    assert tt.step(.Some(id), .Some("second"), 0.001)
+    assert tt.visible && tt.text == "second" && tt.opacity.value == shown
+    assert !tt.step(.Some(id), .Some("second"), 0.001)
+}
+
+test "tooltip detail can appear, change, and go away on the same element" {
+    let tt = TooltipState.new(0.010)
+    let id = ElementId { index: 1, gen: 1 }
+    let _ = tt.step_rich(.Some(id), .Some("Save"), "", 0.100)
+    assert tt.title.is_empty() && tt.detail.is_empty()
+    let _ = tt.step_rich(.Some(id), .Some("Save"), "Ctrl+S", 0.100)
+    assert tt.title == "Save" && tt.detail == "Ctrl+S"
+    let _ = tt.step_rich(.Some(id), .Some("Save as"), "Ctrl+Shift+S", 0.100)
+    assert tt.text == "Save as" && tt.title == "Save as" && tt.detail == "Ctrl+Shift+S"
+    let _ = tt.step_rich(.Some(id), .Some("Save as"), "", 0.100)
+    assert tt.visible && tt.text == "Save as" && tt.title.is_empty() && tt.detail.is_empty()
+}
+
+test "tooltip content changed during the delay does not restart it, and empty content hides it" {
+    let tt = TooltipState.new(0.30)
+    let id = ElementId { index: 1, gen: 1 }
+    assert tt.step(.Some(id), .Some("first"), 0.20)
+    let _ = tt.step(.Some(id), .Some("second"), 0.20)
+    assert tt.visible && tt.text == "second"
+    let _ = tt.step(.Some(id), .Some(""), 0.016)
+    assert !tt.visible
+    // The bubble fades out with the words it had.
+    assert tt.text == "second" && tt.opacity.value > 0.0
+}

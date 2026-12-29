@@ -160,29 +160,42 @@ pub fn TooltipState.new(delay_s: f32) -> TooltipState {
     TooltipState { delay_s: std.f32.max(delay_s, 0.0) }
 }
 
-/// Advances the tooltip hover timer and fade spring; returns `true` while animating/counting.
+/// Advances the hover timer and fade of a single-line tooltip. Returns `true` while another
+/// frame is needed: the delay is running, the bubble is fading, or its shown content changed.
 pub fn TooltipState.step(
     mut tt: TooltipState,
     hovered: Option<ElementId>,
     tooltip_text: Option<str>,
     dt: f32,
 ) -> bool {
-    let active = match (hovered, tooltip_text) {
-        (.Some(id), .Some(txt)) => {
+    tt.step_rich(hovered, tooltip_text, "", dt)
+}
+
+/// Like `step`, for elements whose tooltip may have a second line. An empty `detail` gives a
+/// plain tooltip, and an empty `title` gives none. New content for the same element replaces the
+/// old at once and leaves the delay and fade alone.
+pub fn TooltipState.step_rich(
+    mut tt: TooltipState,
+    hovered: Option<ElementId>,
+    title: Option<str>,
+    detail: str,
+    dt: f32,
+) -> bool {
+    let active = match (hovered, title) {
+        (.Some(id), .Some(text)) if !text.is_empty() => {
             if tt.target != .Some(id) {
                 tt.target = .Some(id)
-                tt.text = txt.clone()
-                tt.title = ""
-                tt.detail = ""
-                tt.hover_elapsed = dt
-                tt.visible = tt.hover_elapsed >= tt.delay_s
-            } else {
-                tt.hover_elapsed = tt.hover_elapsed + dt
-                if tt.hover_elapsed >= tt.delay_s {
-                    tt.visible = true
-                }
+                tt.hover_elapsed = 0.0
             }
-            !tt.visible
+            tt.hover_elapsed += dt
+            tt.visible = tt.hover_elapsed >= tt.delay_s
+            let changed = tt.text != text || tt.detail != detail
+            if changed {
+                tt.text = text.clone()
+                tt.title = if detail.is_empty() { "" } else { text.clone() }
+                tt.detail = detail.clone()
+            }
+            changed || !tt.visible
         }
         _ => {
             tt.target = .None
@@ -201,24 +214,6 @@ pub fn TooltipState.step(
         true
     }
     active || animating
-}
-
-/// Like `step`, for elements whose tooltip may have a second line. An empty `detail` gives a
-/// plain tooltip.
-pub fn TooltipState.step_rich(
-    mut tt: TooltipState,
-    hovered: Option<ElementId>,
-    title: Option<str>,
-    detail: str,
-    dt: f32,
-) -> bool {
-    let before = tt.target
-    let busy = tt.step(hovered, title, dt)
-    if tt.target is .Some(_) && tt.target != before && !detail.is_empty() {
-        tt.title = tt.text.clone()
-        tt.detail = detail.clone()
-    }
-    busy
 }
 
 /// Computes the on-screen tooltip bubble rect anchored to `anchor_rect`.
