@@ -1,0 +1,113 @@
+/// Tests for accessibility diffs, JSON export, and assistive-technology actions.
+namespace mosaic_widgets
+
+priv fn only(events: Vec<UiEvent>, want: UiEvent) -> bool {
+    events.len() == 1 && events[0] == want
+}
+
+test "accessibility diff reports added, updated, and removed nodes" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.row())
+    let a = ui.button(mosaic_layout.Style.fixed(80.0, 30.0), Visual.none())
+    let b = ui.button(mosaic_layout.Style.fixed(80.0, 30.0), Visual.none())
+    ui.set_accessibility(a, .Button, "Save")
+    ui.set_children(root, [a, b])
+    let vp = mosaic_core.Size.new(400.0, 300.0)
+    ui.compute_layout(root, vp)
+
+    let first = ui.build_accessibility_tree(root)
+    let initial = diff_accessibility_trees(AccessibilityTree.empty(), first)
+    assert initial.added.len() == 3 && initial.updated.is_empty() && initial.removed.is_empty()
+    assert initial.focused is .None
+
+    let same = diff_accessibility_trees(first, ui.build_accessibility_tree(root))
+    assert same.added.is_empty() && same.updated.is_empty() && same.removed.is_empty()
+
+    ui.set_accessibility(a, .Button, "Saved")
+    ui.set_focused(.Some(a))
+    ui.remove_element(b)
+    ui.compute_layout(root, vp)
+    let next = diff_accessibility_trees(first, ui.build_accessibility_tree(root))
+    // The root lost a child and `a` changed its name and focus.
+    assert next.added.is_empty() && next.updated.len() == 2
+    assert next.removed == [b.index]
+    assert next.focused == .Some(a.index)
+}
+
+test "a recycled element index counts as removed and added" {
+    let old = ElementId { index: 4, gen: 1 }
+    let recycled = ElementId { index: 4, gen: 2 }
+    let node = AccessibilityNode {
+        id: old, role: .Button, label: "A", bounds: mosaic_core.RECT_ZERO, focused: false, children: [],
+    }
+    let swapped = node.clone()
+    swapped.id = recycled
+    let prev = AccessibilityTree { root: old, focused: .None, nodes: [move node] }
+    let next = AccessibilityTree { root: recycled, focused: .None, nodes: [move swapped] }
+    let diff = diff_accessibility_trees(prev, next)
+    assert diff.added.len() == 1 && diff.updated.is_empty()
+    assert diff.removed == [old.index]
+}
+
+test "accessibility JSON escapes labels and includes only set states" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.row())
+    let slider = ui.mount_slider(0.0, 10.0, 1.0, 4.0, mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(100.0, 20.0))
+    ui.set_accessibility(slider, .Slider, "Say \"hi\"")
+    ui.set_children(root, [slider])
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+    ui.set_focused(.Some(slider))
+    let json = ui.build_accessibility_tree(root).to_json()
+    assert json.starts_with("{\"root\":${root.index},\"focused\":${slider.index},\"nodes\":[")
+    assert json.contains("\"role\":\"slider\",\"label\":\"Say \\\"hi\\\"\"")
+    assert json.contains("\"focused\":true") && json.contains("\"value\":4")
+    assert !json.contains("\"toggled\"") && !json.contains("\"disabled\"")
+    assert (try std.json.Value.parse(json)).ok() is .Some(_)
+}
+
+test "accessibility actions drive widgets and report the same events as input" {
+    let ui = UiTree.new()
+    let ink = mosaic_core.COLOR_WHITE
+    let size = mosaic_layout.Style.fixed(100.0, 24.0)
+    let root = ui.container(mosaic_layout.Style.col())
+    let btn = ui.button(size.clone(), Visual.none())
+    let toggle = ui.mount_toggle(false, ink, size.clone())
+    let slider = ui.mount_slider(0.0, 10.0, 2.0, 4.0, ink, size.clone())
+    let stepper = ui.mount_stepper(0.0, 3.0, 1.0, 3.0, ink, ink, ink, ink, size.clone())
+    let input = ui.mount_text_input("", "", false, ink, ink, ink, ink, ink, size.clone())
+    ui.set_children(root, [btn, toggle, slider, stepper, input])
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+
+    assert only(ui.dispatch_a11y_action(root, .Click(btn)), .Click(btn))
+    assert only(ui.dispatch_a11y_action(root, .Click(toggle)), .ChangedBool { id: toggle, value: true })
+    assert ui.toggle_on(toggle)
+
+    assert only(ui.dispatch_a11y_action(root, .Increment(slider)), .ChangedF32 { id: slider, value: 6.0 })
+    assert only(ui.dispatch_a11y_action(root, .SetValue { id: slider, value: "2.9" }), .ChangedF32 { id: slider, value: 2.0 })
+    assert ui.dispatch_a11y_action(root, .SetValue { id: slider, value: "loud" }).is_empty()
+    // Already at its maximum.
+    assert ui.dispatch_a11y_action(root, .Increment(stepper)).is_empty()
+    assert only(ui.dispatch_a11y_action(root, .Decrement(stepper)), .ChangedF32 { id: stepper, value: 2.0 })
+
+    let typed = ui.dispatch_a11y_action(root, .SetValue { id: input, value: "hello" })
+    assert only(typed, .ChangedText { id: input, text: "hello" })
+    assert ui.text_input_str(input) == "hello"
+    assert ui.dispatch_a11y_action(root, .Focus(input)).is_empty()
+    assert ui.focused_element() == .Some(input)
+
+    ui.set_disabled(btn, true)
+    assert ui.dispatch_a11y_action(root, .Click(btn)).is_empty()
+}
+
+test "scroll into view reveals an element below the fold" {
+    let ui = UiTree.new()
+    let view = ui.mount_scroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style { direction: .Col, width: .Px(100.0), height: .Px(100.0) })
+    let rows: Vec<ElementId> = []
+    for _ in 0..10 { rows.push(ui.container(mosaic_layout.Style.fixed(80.0, 40.0))) }
+    let last = rows[9]
+    ui.set_children(view, move rows)
+    ui.compute_layout(view, mosaic_core.Size.new(100.0, 100.0))
+    assert ui.dispatch_a11y_action(view, .ScrollIntoView(last)).is_empty()
+    for _ in 0..200 { let _ = ui.tick(0.016) }
+    assert ui.scroll_offset_y(view) > 100.0
+}

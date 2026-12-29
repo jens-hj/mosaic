@@ -114,6 +114,7 @@ typedef struct MosaicWgpuCtx {
     WGPURenderPipeline mask_combine_add_pipeline;
     WGPURenderPipeline mask_combine_sub_pipeline;
     WGPURenderPipeline mask_combine_intersect_pipeline;
+    WGPURenderPipeline mask_combine_exclude_pipeline;
     WGPURenderPipeline masked_layer_pipeline;
     WGPURenderPipeline blit_clear_pipeline;
     WGPURenderPipeline blit_blend_pipeline;
@@ -121,6 +122,8 @@ typedef struct MosaicWgpuCtx {
     DynamicBackdropSlot dyn_backdrops[MOSAIC_DYN_BACKDROP_CAP];
     uint64_t dyn_clock;
     MosaicFrameTimings last_timings;
+    uint64_t last_flatten_us;
+    uint64_t last_culled_count;
 
     /* R8Unorm shelf-packed glyph atlas. */
     WGPUTexture atlas_tex;
@@ -169,6 +172,10 @@ typedef struct MosaicWgpuCtx {
     WGPUTexture snapshot_tex;
     WGPUTextureView snapshot_view;
     WGPUBindGroup snapshot_bg;
+    /* Snapshot shared by a run of `.Behind` siblings; allocated on first use. */
+    WGPUTexture behind_tex;
+    WGPUTextureView behind_view;
+    WGPUBindGroup behind_bg;
 
     /* Pooled offscreen isolation layer targets (depth 0..MOSAIC_MAX_LAYERS-1). */
     WGPUTexture layer_tex[MOSAIC_MAX_LAYERS];
@@ -488,6 +495,9 @@ static void release_offscreen(MosaicWgpuCtx *ctx) {
     if (ctx->snapshot_bg) { wgpuBindGroupRelease(ctx->snapshot_bg); ctx->snapshot_bg = NULL; }
     if (ctx->snapshot_view) { wgpuTextureViewRelease(ctx->snapshot_view); ctx->snapshot_view = NULL; }
     if (ctx->snapshot_tex) { wgpuTextureRelease(ctx->snapshot_tex); ctx->snapshot_tex = NULL; }
+    if (ctx->behind_bg) { wgpuBindGroupRelease(ctx->behind_bg); ctx->behind_bg = NULL; }
+    if (ctx->behind_view) { wgpuTextureViewRelease(ctx->behind_view); ctx->behind_view = NULL; }
+    if (ctx->behind_tex) { wgpuTextureRelease(ctx->behind_tex); ctx->behind_tex = NULL; }
     for (int d = 0; d < MOSAIC_MAX_LAYERS; d++) {
         if (ctx->layer_bg[d]) { wgpuBindGroupRelease(ctx->layer_bg[d]); ctx->layer_bg[d] = NULL; }
         if (ctx->layer_view[d]) { wgpuTextureViewRelease(ctx->layer_view[d]); ctx->layer_view[d] = NULL; }
@@ -543,6 +553,23 @@ static void ensure_offscreen(MosaicWgpuCtx *ctx, uint32_t w, uint32_t h) {
 
     ctx->offscreen_w = w;
     ctx->offscreen_h = h;
+}
+
+static void ensure_behind_snapshot(MosaicWgpuCtx *ctx) {
+    if (ctx->behind_tex) return;
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.label = sv("mosaic_behind_snapshot");
+    td.dimension = WGPUTextureDimension_2D;
+    td.size.width = ctx->offscreen_w;
+    td.size.height = ctx->offscreen_h;
+    td.size.depthOrArrayLayers = 1;
+    td.mipLevelCount = 1;
+    td.sampleCount = 1;
+    td.format = ctx->format;
+    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    ctx->behind_tex = wgpuDeviceCreateTexture(ctx->device, &td);
+    ctx->behind_view = wgpuTextureCreateView(ctx->behind_tex, NULL);
+    ctx->behind_bg = make_tex_bg(ctx, ctx->behind_view);
 }
 
 static void ensure_layer_target(MosaicWgpuCtx *ctx, int depth, uint32_t w, uint32_t h) {
@@ -1268,6 +1295,13 @@ static int init_pipelines(
         bs_int.color.dstFactor = WGPUBlendFactor_Zero;
         bs_int.alpha = bs_int.color;
 
+        /* src * (1 - dst) + dst * (1 - src) == |src - dst| for binary coverage. */
+        WGPUBlendState bs_xor = {0};
+        bs_xor.color.operation = WGPUBlendOperation_Add;
+        bs_xor.color.srcFactor = WGPUBlendFactor_OneMinusDstAlpha;
+        bs_xor.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+        bs_xor.alpha = bs_xor.color;
+
         WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT;
         ct.format = WGPUTextureFormat_RGBA8Unorm;
         ct.writeMask = WGPUColorWriteMask_All;
@@ -1300,6 +1334,10 @@ static int init_pipelines(
         ct.blend = &bs_int;
         rpd.label = sv("mosaic_mask_combine_intersect");
         ctx->mask_combine_intersect_pipeline = wgpuDeviceCreateRenderPipeline(ctx->device, &rpd);
+
+        ct.blend = &bs_xor;
+        rpd.label = sv("mosaic_mask_combine_exclude");
+        ctx->mask_combine_exclude_pipeline = wgpuDeviceCreateRenderPipeline(ctx->device, &rpd);
 
         wgpuPipelineLayoutRelease(pl);
         wgpuShaderModuleRelease(mod);
@@ -1400,7 +1438,8 @@ static int init_pipelines(
            ctx->backdrop_contour_pipeline && ctx->backdrop_adjacent_pipeline &&
            ctx->layer_pipeline && ctx->mask_paint_pipeline && ctx->mask_image_pipeline &&
            ctx->mask_combine_add_pipeline && ctx->mask_combine_sub_pipeline &&
-           ctx->mask_combine_intersect_pipeline && ctx->masked_layer_pipeline &&
+           ctx->mask_combine_intersect_pipeline && ctx->mask_combine_exclude_pipeline &&
+           ctx->masked_layer_pipeline &&
            ctx->blit_clear_pipeline && ctx->blit_blend_pipeline;
 }
 
@@ -1675,6 +1714,7 @@ void mosaic_wgpu_destroy(uint64_t handle) {
     if (ctx->mask_combine_add_pipeline) wgpuRenderPipelineRelease(ctx->mask_combine_add_pipeline);
     if (ctx->mask_combine_sub_pipeline) wgpuRenderPipelineRelease(ctx->mask_combine_sub_pipeline);
     if (ctx->mask_combine_intersect_pipeline) wgpuRenderPipelineRelease(ctx->mask_combine_intersect_pipeline);
+    if (ctx->mask_combine_exclude_pipeline) wgpuRenderPipelineRelease(ctx->mask_combine_exclude_pipeline);
     if (ctx->masked_layer_pipeline) wgpuRenderPipelineRelease(ctx->masked_layer_pipeline);
     if (ctx->blit_clear_pipeline) wgpuRenderPipelineRelease(ctx->blit_clear_pipeline);
     if (ctx->blit_blend_pipeline) wgpuRenderPipelineRelease(ctx->blit_blend_pipeline);
@@ -1791,10 +1831,30 @@ static WGPURenderPipeline select_backdrop_pipeline(MosaicWgpuCtx *ctx, float kki
     return ctx->backdrop_pipeline;
 }
 
-static uint64_t monotonic_us(void) {
+static uint64_t monotonic_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t monotonic_us(void) {
+    return monotonic_ns() / 1000ULL;
+}
+
+uint64_t mosaic_wgpu_now_us(void) {
+    return monotonic_us();
+}
+
+void mosaic_wgpu_note_flatten(uint64_t handle, uint64_t start_us, uint64_t culled_count) {
+    if (handle == 0) return;
+    MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
+    ctx->last_flatten_us = monotonic_us() - start_us;
+    ctx->last_culled_count = culled_count;
+}
+
+uint64_t mosaic_wgpu_last_flatten_us(uint64_t handle) {
+    if (handle == 0) return 0;
+    return ((MosaicWgpuCtx *)(uintptr_t)handle)->last_flatten_us;
 }
 
 static int blur_level_for_sigma(float sigma_phys) {
@@ -1818,6 +1878,9 @@ static int32_t encode_frame_impl(
     const MosaicFrameDesc *frame
 ) {
     uint64_t t_start_us = monotonic_us();
+    /* Per-stage CPU time. Accumulated in ns so short batches do not round away. */
+    uint64_t shapes_ns = 0, glyphs_ns = 0, backdrops_ns = 0, masks_ns = 0;
+    uint64_t t_stage = monotonic_ns();
     /* 1. One-time glyph atlas and image texture uploads. */
     if (frame->glyph_upload_count > 0 && frame->glyph_uploads && frame->glyph_upload_pixels) {
         for (uint32_t i = 0; i < frame->glyph_upload_count; i++) {
@@ -1828,6 +1891,7 @@ static int32_t encode_frame_impl(
             }
         }
     }
+    glyphs_ns += monotonic_ns() - t_stage;
     if (frame->image_upload_count > 0 && frame->image_uploads && frame->image_upload_pixels) {
         for (uint32_t i = 0; i < frame->image_upload_count; i++) {
             MosaicTextureUploadHeaderGpu h = frame->image_uploads[i];
@@ -1849,6 +1913,7 @@ static int32_t encode_frame_impl(
     wgpuQueueWriteBuffer(ctx->queue, ctx->uniform_buf, 0, &u, sizeof(u));
 
     /* 2. Upload grow-only shape, path_points, glyph, image, layer, and paint buffers. */
+    t_stage = monotonic_ns();
     size_t shape_bytes = (size_t)frame->shape_count * sizeof(MosaicShapeInstanceGpu);
     ensure_buffer(ctx->device, &ctx->shape_buf, &ctx->shape_cap, shape_bytes,
                   WGPUBufferUsage_Vertex, "mosaic_shapes");
@@ -1862,6 +1927,8 @@ static int32_t encode_frame_impl(
     if (frame->path_point_count > 0 && frame->path_points) {
         wgpuQueueWriteBuffer(ctx->queue, ctx->path_points_buf, 0, frame->path_points, pt_bytes);
     }
+    shapes_ns += monotonic_ns() - t_stage;
+    t_stage = monotonic_ns();
 
     if (frame->glyph_count > 0 && frame->glyphs) {
         if (ctx->glyph_cpu_cap < frame->glyph_count) {
@@ -1908,6 +1975,7 @@ static int32_t encode_frame_impl(
                       WGPUBufferUsage_Vertex, "mosaic_glyphs");
         wgpuQueueWriteBuffer(ctx->queue, ctx->glyph_buf, 0, ctx->glyph_cpu_scratch, glyph_bytes);
     }
+    glyphs_ns += monotonic_ns() - t_stage;
 
     if (frame->image_count > 0 && frame->images) {
         if (ctx->image_cpu_cap < frame->image_count) {
@@ -1945,6 +2013,7 @@ static int32_t encode_frame_impl(
         wgpuQueueWriteBuffer(ctx->queue, ctx->layer_inst_buf, 0, frame->layers, lbytes);
     }
 
+    t_stage = monotonic_ns();
     if (frame->mask_op_count > 0 && frame->mask_ops) {
         size_t mbytes = (size_t)frame->mask_op_count * sizeof(MaskInstGpu);
         ensure_buffer(ctx->device, &ctx->mask_inst_buf, &ctx->mask_inst_cap, mbytes,
@@ -1969,6 +2038,8 @@ static int32_t encode_frame_impl(
             free(tmp);
         }
     }
+
+    masks_ns += monotonic_ns() - t_stage;
 
     size_t layer_bytes = (size_t)frame->paint_layer_count * sizeof(MosaicPaintLayerGpu);
     paint_changed |= ensure_buffer(ctx->device, &ctx->paint_layer_buf, &ctx->paint_layer_cap,
@@ -2019,6 +2090,7 @@ static int32_t encode_frame_impl(
     if (use_offscreen) {
         ensure_offscreen(ctx, phys_w, phys_h);
     }
+    t_stage = monotonic_ns();
     if (has_backdrops) {
 
         size_t bd_bytes = (size_t)frame->backdrop_count * sizeof(MosaicBackdropParamsGpu);
@@ -2131,6 +2203,7 @@ static int32_t encode_frame_impl(
         wgpuQueueWriteBuffer(ctx->queue, ctx->backdrop_buf, 0, patched_backdrops, bd_bytes);
         wgpuQueueWriteBuffer(ctx->queue, ctx->blur_inst_buf, 0, blur_insts, blur_bytes);
     }
+    backdrops_ns += monotonic_ns() - t_stage;
 
     WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx->device, &ced);
@@ -2159,9 +2232,11 @@ static int32_t encode_frame_impl(
     }
 
     int stack_depth = 0;
+    int behind_ready = 0;
     uint32_t bi = 0;
     while (bi < frame->batch_count) {
         MosaicDrawBatchGpu b = frame->batches[bi];
+        uint64_t t_batch = monotonic_ns();
         if (b.kind == 0 || b.kind == 2 || b.kind == 3) {
             WGPUColor clear_v = (stack_depth == 0)
                 ? root_clear_col
@@ -2181,6 +2256,7 @@ static int32_t encode_frame_impl(
             while (bi < frame->batch_count &&
                    (frame->batches[bi].kind == 0 || frame->batches[bi].kind == 2 || frame->batches[bi].kind == 3)) {
                 MosaicDrawBatchGpu cur = frame->batches[bi];
+                uint64_t t_draw = monotonic_ns();
                 if (cur.kind == 0 && cur.count > 0 && ctx->shape_buf) {
                     WGPURenderPipeline sp = ctx->shape_pipeline;
                     if (cur.pad == 1 && ctx->solid_box_pipeline) {
@@ -2222,6 +2298,8 @@ static int32_t encode_frame_impl(
                         wgpuRenderPassEncoderDraw(rp, 6, 1, 0, 0);
                     }
                 }
+                if (cur.kind == 0) shapes_ns += monotonic_ns() - t_draw;
+                else if (cur.kind == 2) glyphs_ns += monotonic_ns() - t_draw;
                 bi++;
             }
 
@@ -2317,6 +2395,7 @@ static int32_t encode_frame_impl(
                             WGPURenderPipeline comb = ctx->mask_combine_add_pipeline;
                             if (op->composite == 1) comb = ctx->mask_combine_sub_pipeline;
                             else if (op->composite == 2) comb = ctx->mask_combine_intersect_pipeline;
+                            else if (op->composite == 3) comb = ctx->mask_combine_exclude_pipeline;
                             if (comb) {
                                 WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
                                 ca.view = ctx->mask_accum_view;
@@ -2406,21 +2485,32 @@ static int32_t encode_frame_impl(
                 target_cleared[stack_depth] = 1;
             }
 
+            /* A `.Behind` run keeps its own snapshot, so `.Parent` passes between siblings
+               cannot overwrite it, and later siblings never see earlier ones. */
+            int behind = (b.pad & MOSAIC_BACKDROP_BEHIND) != 0;
+            if (behind) ensure_behind_snapshot(ctx);
+            int reuse = behind && behind_ready && (b.pad & MOSAIC_BACKDROP_REUSE) != 0;
+            WGPUTexture snap_tex = behind ? ctx->behind_tex : ctx->snapshot_tex;
+            WGPUBindGroup snap_bg = behind ? ctx->behind_bg : ctx->snapshot_bg;
+
             WGPUTexelCopyTextureInfo src_tex = {0};
             src_tex.texture = target_tex_stack[stack_depth] ? target_tex_stack[stack_depth] : ctx->canvas_tex;
             WGPUTexelCopyTextureInfo dst_tex = {0};
-            dst_tex.texture = ctx->snapshot_tex;
+            dst_tex.texture = snap_tex;
             WGPUExtent3D copy_ext = { phys_w, phys_h, 1 };
-            wgpuCommandEncoderCopyTextureToTexture(enc, &src_tex, &dst_tex, &copy_ext);
+            if (!reuse) {
+                wgpuCommandEncoderCopyTextureToTexture(enc, &src_tex, &dst_tex, &copy_ext);
+                if (behind) behind_ready = 1;
+            }
 
             int lvl = bd_levels[b.start];
-            WGPUBindGroup source_bg = ctx->snapshot_bg;
+            WGPUBindGroup source_bg = snap_bg;
 
             if (lvl >= 0) {
                 uint64_t off_ds = (uint64_t)(b.start * 3u) * sizeof(BlurInstanceGpu);
                 uint64_t off_h = (uint64_t)(b.start * 3u + 1u) * sizeof(BlurInstanceGpu);
                 uint64_t off_v = (uint64_t)(b.start * 3u + 2u) * sizeof(BlurInstanceGpu);
-                WGPUBindGroup h_src_bg = ctx->snapshot_bg;
+                WGPUBindGroup h_src_bg = snap_bg;
 
                 if (lvl >= 2 && ctx->downsample_pipeline) {
                     WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
@@ -2433,7 +2523,7 @@ static int32_t encode_frame_impl(
                     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
                     wgpuRenderPassEncoderSetPipeline(rp, ctx->downsample_pipeline);
                     wgpuRenderPassEncoderSetBindGroup(rp, 0, ctx->uniform_bg, 0, NULL);
-                    wgpuRenderPassEncoderSetBindGroup(rp, 1, ctx->snapshot_bg, 0, NULL);
+                    wgpuRenderPassEncoderSetBindGroup(rp, 1, snap_bg, 0, NULL);
                     wgpuRenderPassEncoderSetVertexBuffer(rp, 0, ctx->blur_inst_buf, off_ds, sizeof(BlurInstanceGpu));
                     wgpuRenderPassEncoderDraw(rp, 6, 1, 0, 0);
                     wgpuRenderPassEncoderEnd(rp);
@@ -2613,6 +2703,8 @@ static int32_t encode_frame_impl(
         } else {
             bi++;
         }
+        if (b.kind == 1 || b.kind == 6 || b.kind == 7) backdrops_ns += monotonic_ns() - t_batch;
+        else if (b.kind == 4 || b.kind == 5) masks_ns += monotonic_ns() - t_batch;
     }
 
     if (!target_cleared[0]) {
@@ -2664,6 +2756,11 @@ static int32_t encode_frame_impl(
     ctx->last_timings.glyph_count = frame->glyph_count;
     ctx->last_timings.backdrop_count = frame->backdrop_count;
     ctx->last_timings.batch_count = frame->batch_count;
+    ctx->last_timings.shapes_us = shapes_ns / 1000ULL;
+    ctx->last_timings.glyphs_us = glyphs_ns / 1000ULL;
+    ctx->last_timings.backdrops_us = backdrops_ns / 1000ULL;
+    ctx->last_timings.masks_us = masks_ns / 1000ULL;
+    ctx->last_timings.culled_count = ctx->last_culled_count;
     return 1;
 }
 

@@ -1,0 +1,141 @@
+/// Tests for the performance HUD state and the widget-tree inspector.
+namespace mosaic_runtime
+
+test "HUD averages start at the first frame, move gradually, and skip pauses" {
+    let hud = PerfHudState {}
+    hud.record_frame(0.020)
+    assert std.f32.abs(hud.frame_ms_ema - 20.0) < 0.01
+    assert std.f32.abs(hud.fps_ema - 50.0) < 0.05
+    hud.record_frame(0.010)
+    assert std.f32.abs(hud.frame_ms_ema - 19.0) < 0.01
+    let before = hud.frame_ms_ema
+    hud.record_frame(2.0)
+    hud.record_frame(0.0)
+    assert hud.frame_ms_ema == before
+    for _ in 0..200 { hud.record_frame(0.010) }
+    assert std.f32.abs(hud.fps_ema - 100.0) < 0.5
+}
+
+test "HUD rows show the GPU stages and the environment switch is strict" {
+    let hud = PerfHudState {
+        cpu_layout_us: 120,
+        timings: mosaic_render_wgpu.FrameTimings { glyphs_us: 34, culled_count: 5 },
+        element_count: 9,
+    }
+    let rows = hud_rows(hud)
+    assert rows[0].label == "Layout" && rows[0].value == "120 µs"
+    assert rows[4].label == "  Glyphs" && rows[4].value == "34 µs"
+    assert rows[9].value == "5" && rows[10].value == "9"
+    assert hud_requested(.Some("1")) && hud_requested(.Some("true"))
+    assert !hud_requested(.Some("0")) && !hud_requested(.Some("")) && !hud_requested(.None)
+    assert fixed1(16.66) == "16.7" && fixed1(-2.5) == "-2.5" && fixed1(0.0) == "0.0"
+}
+
+test "developer tool shortcuts need both modifiers except F12" {
+    assert dev_tool_shortcut(112, 3) is .Some(.Hud)
+    assert dev_tool_shortcut(80, 3) is .Some(.Hud)
+    assert dev_tool_shortcut(105, 3) is .Some(.Inspector)
+    assert dev_tool_shortcut(1073741893, 0) is .Some(.Inspector)
+    assert dev_tool_shortcut(112, 2) is .None
+    assert dev_tool_shortcut(105, 1) is .None
+}
+
+@derive(Copy)
+priv struct InspectorFixture {
+    root: mosaic_widgets.ElementId
+    card: mosaic_widgets.ElementId
+    button: mosaic_widgets.ElementId
+    vp: mosaic_core.Size
+}
+
+/// A 200x100 card with an 80x30 button in its corner, at the top left of an 800x600 window.
+priv fn inspector_fixture(mut ui: mosaic_widgets.UiTree) -> InspectorFixture {
+    let vp = mosaic_core.Size.new(800.0, 600.0)
+    let root = ui.container(mosaic_layout.Style.stack())
+    let card = ui.container(mosaic_layout.Style.fixed(200.0, 100.0))
+    let button = ui.button(mosaic_layout.Style.fixed(80.0, 30.0), mosaic_widgets.Visual.none())
+    ui.set_key(card, "card")
+    ui.set_children(card, [button])
+    ui.set_children(root, [card])
+    ui.compute_layout(root, vp)
+    InspectorFixture { root, card, button, vp }
+}
+
+test "inspector snapshot lists the tree in order with depth, key, and kind" {
+    let ui = mosaic_widgets.UiTree.new()
+    let f = inspector_fixture(mut ui)
+    ui.set_visible(f.button, false)
+    let rows = collect_inspector_rows(ui, f.root)
+    assert rows.len() == 3
+    assert rows[0].id == f.root && rows[0].depth == 0
+    assert rows[1].id == f.card && rows[1].depth == 1 && rows[1].key == "card"
+    assert rows[2].id == f.button && rows[2].depth == 2 && rows[2].kind_label == "Button"
+    assert !rows[2].visible
+    assert rows[1].rect.width == 200.0 && rows[1].rect.height == 100.0
+}
+
+test "picking selects the element under the pointer without clicking it" {
+    let ui = mosaic_widgets.UiTree.new()
+    let f = inspector_fixture(mut ui)
+    let st = InspectorState { visible: true, picking: true }
+    st.refresh(ui, f.root, f.vp)
+    let p = ui.layout_rect(f.button).center()
+    assert st.handle_input(mut ui, f.root, .PointerMove(p), f.vp)
+    assert st.hovered == .Some(f.button)
+    assert st.handle_input(mut ui, f.root, .PointerDown { pos: p, button: 1 }, f.vp)
+    assert st.selected == .Some(f.button) && !st.picking
+    assert ui.captured_element() is .None
+    // The release belongs to the pick, and later input goes to the app again.
+    assert st.handle_input(mut ui, f.root, .PointerUp { pos: p, button: 1 }, f.vp)
+    assert !st.handle_input(mut ui, f.root, .PointerDown { pos: p, button: 1 }, f.vp)
+
+    st.picking = true
+    assert st.handle_input(mut ui, f.root, .KeyDown { keycode: 27, mods: 0, repeat: false }, f.vp)
+    assert !st.picking
+}
+
+test "the inspector drawer selects rows and toggles the selected element" {
+    let ui = mosaic_widgets.UiTree.new()
+    let f = inspector_fixture(mut ui)
+    let st = InspectorState { visible: true }
+    st.refresh(ui, f.root, f.vp)
+    let at = inspector_layout(f.vp)
+    let second_row = mosaic_core.Point.new(at.list.x + 40.0, at.list.y + INSPECTOR_ROW * 1.5)
+    assert st.handle_input(mut ui, f.root, .PointerDown { pos: second_row, button: 1 }, f.vp)
+    assert st.selected == .Some(f.card)
+    assert st.handle_input(mut ui, f.root, .PointerDown { pos: at.hide.center(), button: 1 }, f.vp)
+    st.refresh(ui, f.root, f.vp)
+    assert !st.nodes[1].visible
+    assert st.handle_input(mut ui, f.root, .PointerDown { pos: at.bounds.center(), button: 1 }, f.vp)
+    assert st.show_bounds
+    assert st.handle_input(mut ui, f.root, .PointerDown { pos: at.pick.center(), button: 1 }, f.vp)
+    assert st.picking
+
+    ui.remove_element(f.card)
+    st.refresh(ui, f.root, f.vp)
+    assert st.selected is .None && st.nodes.len() == 1
+
+    assert st.handle_input(mut ui, f.root, .PointerDown { pos: at.close.center(), button: 1 }, f.vp)
+    assert !st.visible
+    assert st.handle_input(mut ui, f.root, .PointerUp { pos: at.close.center(), button: 1 }, f.vp)
+    assert !st.handle_input(mut ui, f.root, .PointerMove(at.list.center()), f.vp)
+}
+
+test "the inspector list scrolls within its content" {
+    let ui = mosaic_widgets.UiTree.new()
+    let vp = mosaic_core.Size.new(800.0, 600.0)
+    let root = ui.container(mosaic_layout.Style.col())
+    let kids: Vec<mosaic_widgets.ElementId> = []
+    for _ in 0..60 { kids.push(ui.container(mosaic_layout.Style.fixed(10.0, 4.0))) }
+    ui.set_children(root, move kids)
+    ui.compute_layout(root, vp)
+    let st = InspectorState { visible: true }
+    st.refresh(ui, root, vp)
+    let list = inspector_layout(vp).list
+    assert st.handle_input(mut ui, root, .PointerMove(list.center()), vp)
+    let wheel: mosaic_widgets.UiInput = .MouseWheel { pos: mosaic_core.POINT_ZERO, delta_x: 0.0, delta_y: -1.0 }
+    assert st.handle_input(mut ui, root, wheel, vp)
+    assert st.scroll_y == INSPECTOR_WHEEL_STEP
+    for _ in 0..100 { let _ = st.handle_input(mut ui, root, wheel, vp) }
+    assert st.scroll_y == 61.0 * INSPECTOR_ROW - list.height
+}

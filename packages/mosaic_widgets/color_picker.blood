@@ -1,0 +1,333 @@
+/// HSL color picker: a saturation/lightness square, hue and alpha bars, a swatch, and a hex label.
+namespace mosaic_widgets
+
+/// No part of the picker is being dragged.
+pub const PICKER_PART_NONE: u8 = 0
+/// The saturation (x) and lightness (y) square.
+pub const PICKER_PART_SQUARE: u8 = 1
+pub const PICKER_PART_HUE: u8 = 2
+pub const PICKER_PART_ALPHA: u8 = 3
+
+priv const PICKER_GAP: f32 = 10.0
+priv const PICKER_BAR: f32 = 12.0
+priv const PICKER_FOOTER: f32 = 24.0
+
+/// Picker value in sRGB HSL. Hue and saturation survive a trip through black, white, or gray.
+@derive(Copy, Eq)
+pub struct ColorPickerState {
+    /// Degrees, `0.0..=360.0`.
+    pub h: f32 = 0.0
+    pub s: f32 = 1.0
+    pub l: f32 = 0.5
+    pub a: f32 = 1.0
+    /// One of `PICKER_PART_*`.
+    pub dragging_part: u8 = 0
+}
+
+/// On-screen parts of a picker filling one rect.
+@derive(Copy, Eq)
+pub struct ColorPickerParts {
+    pub square: mosaic_core.Rect
+    pub hue: mosaic_core.Rect
+    pub alpha: mosaic_core.Rect
+    pub swatch: mosaic_core.Rect
+}
+
+priv fn srgb_channel(c: f32) -> f32 {
+    std.f32.clamp(mosaic_core.linear_to_srgb(c), 0.0, 1.0)
+}
+
+pub fn ColorPickerState.from_color(c: mosaic_core.Color) -> ColorPickerState {
+    let r = srgb_channel(c.r)
+    let g = srgb_channel(c.g)
+    let b = srgb_channel(c.b)
+    let hi = std.f32.max(r, std.f32.max(g, b))
+    let lo = std.f32.min(r, std.f32.min(g, b))
+    let l = (hi + lo) * 0.5
+    let a = std.f32.clamp(c.a, 0.0, 1.0)
+    let chroma = hi - lo
+    if chroma < 1e-5 { return ColorPickerState { h: 0.0, s: 0.0, l, a } }
+    let sector = if hi == r {
+        (g - b) / chroma
+    } else if hi == g {
+        (b - r) / chroma + 2.0
+    } else {
+        (r - g) / chroma + 4.0
+    }
+    let h = if sector < 0.0 { (sector + 6.0) * 60.0 } else { sector * 60.0 }
+    let s = std.f32.clamp(chroma / std.f32.max(1.0 - std.f32.abs(2.0 * l - 1.0), 1e-5), 0.0, 1.0)
+    ColorPickerState { h, s, l, a }
+}
+
+pub fn ColorPickerState.color(st: ColorPickerState) -> mosaic_core.Color {
+    mosaic_core.Color.from_hsl(st.h, st.s, st.l, std.f32.clamp(st.a, 0.0, 1.0))
+}
+
+priv fn push_hex_digit(mut out: str, digit: u32) {
+    std.text.push_scalar(mut out, if digit < 10 { 48 + digit } else { 55 + digit })
+}
+
+priv fn push_hex_byte(mut out: str, unit: f32) {
+    let v = std.f32.round(std.f32.clamp(unit, 0.0, 1.0) * 255.0).to_u32()
+    push_hex_digit(mut out, v / 16)
+    push_hex_digit(mut out, v % 16)
+}
+
+/// `#RRGGBB`, or `#RRGGBBAA` when not fully opaque.
+pub fn ColorPickerState.hex_string(st: ColorPickerState) -> str {
+    let c = st.color()
+    let out = "#"
+    push_hex_byte(mut out, srgb_channel(c.r))
+    push_hex_byte(mut out, srgb_channel(c.g))
+    push_hex_byte(mut out, srgb_channel(c.b))
+    if std.f32.round(c.a * 255.0) < 255.0 { push_hex_byte(mut out, c.a) }
+    out
+}
+
+/// Parses `#RRGGBB` or `#RRGGBBAA`. The `#` is optional.
+priv fn parse_hex_color(text: str) -> Option<mosaic_core.Color> {
+    let digits: u64 = 0
+    let value: u32 = 0
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u32()
+        if i == 0 && b == 35 { continue }
+        let digit: u32 = if b >= 48 && b <= 57 {
+            b - 48
+        } else if b >= 65 && b <= 70 {
+            b - 55
+        } else if b >= 97 && b <= 102 {
+            b - 87
+        } else {
+            return .None
+        }
+        digits = digits + 1
+        if digits > 8 { return .None }
+        value = (value << 4) | digit
+    }
+    if digits == 6 { return .Some(mosaic_core.Color.from_hex(value)) }
+    if digits == 8 { return .Some(mosaic_core.Color.from_hex_alpha(value)) }
+    .None
+}
+
+/// Splits `rect` into the square, both bars, and the swatch. The square takes the spare height.
+pub fn ColorPickerState.parts(rect: mosaic_core.Rect) -> ColorPickerParts {
+    let below = (PICKER_GAP + PICKER_BAR) * 2.0 + PICKER_GAP + PICKER_FOOTER
+    let square = mosaic_core.Rect.new(rect.x, rect.y, rect.width, std.f32.max(rect.height - below, 16.0))
+    let hue = mosaic_core.Rect.new(rect.x, square.max_y() + PICKER_GAP, rect.width, PICKER_BAR)
+    let alpha = mosaic_core.Rect.new(rect.x, hue.max_y() + PICKER_GAP, rect.width, PICKER_BAR)
+    let swatch = mosaic_core.Rect.new(rect.x, alpha.max_y() + PICKER_GAP, PICKER_FOOTER, PICKER_FOOTER)
+    ColorPickerParts { square, hue, alpha, swatch }
+}
+
+/// Grabs the part under `pos` and moves its value there. Returns `true` when the color changed.
+pub fn ColorPickerState.begin_drag(mut st: ColorPickerState, rect: mosaic_core.Rect, pos: mosaic_core.Point) -> bool {
+    let parts = ColorPickerState.parts(rect)
+    // Thin bars get a forgiving hit area.
+    st.dragging_part = if parts.square.contains(pos) {
+        PICKER_PART_SQUARE
+    } else if parts.hue.expand(4.0).contains(pos) {
+        PICKER_PART_HUE
+    } else if parts.alpha.expand(4.0).contains(pos) {
+        PICKER_PART_ALPHA
+    } else {
+        PICKER_PART_NONE
+    }
+    st.update_drag(rect, pos)
+}
+
+/// Moves the grabbed part to `pos`, clamped to its track. Returns `true` when the color changed.
+pub fn ColorPickerState.update_drag(mut st: ColorPickerState, rect: mosaic_core.Rect, pos: mosaic_core.Point) -> bool {
+    let before = st
+    let parts = ColorPickerState.parts(rect)
+    let tx = std.f32.clamp((pos.x - rect.x) / std.f32.max(rect.width, 1.0), 0.0, 1.0)
+    if st.dragging_part == PICKER_PART_SQUARE {
+        st.s = tx
+        st.l = 1.0 - std.f32.clamp((pos.y - parts.square.y) / parts.square.height, 0.0, 1.0)
+    } else if st.dragging_part == PICKER_PART_HUE {
+        st.h = tx * 360.0
+    } else if st.dragging_part == PICKER_PART_ALPHA {
+        st.a = tx
+    }
+    st != before
+}
+
+pub fn ColorPickerState.end_drag(mut st: ColorPickerState) {
+    st.dragging_part = PICKER_PART_NONE
+}
+
+/// Arrow keys move saturation and lightness by 2%, or hue by 5 degrees with Shift held.
+priv fn picker_key(mut st: ColorPickerState, keycode: u32, shift: bool) -> bool {
+    let dx: f32 = if keycode == 1073741903 { 1.0 } else if keycode == 1073741904 { -1.0 } else { 0.0 }
+    let dy: f32 = if keycode == 1073741906 { 1.0 } else if keycode == 1073741905 { -1.0 } else { 0.0 }
+    if dx == 0.0 && dy == 0.0 { return false }
+    if shift {
+        st.h = std.f32.clamp(st.h + (dx + dy) * 5.0, 0.0, 360.0)
+    } else {
+        st.s = std.f32.clamp(st.s + dx * 0.02, 0.0, 1.0)
+        st.l = std.f32.clamp(st.l + dy * 0.02, 0.0, 1.0)
+    }
+    true
+}
+
+priv fn gradient_box(
+    rect: mosaic_core.Rect,
+    radius: f32,
+    angle_deg: f32,
+    move stops: Vec<mosaic_render.ColorStop>,
+) -> mosaic_render.Shape {
+    // sRGB interpolation is what makes HSL ramps straight lines.
+    let paint: mosaic_render.Paint = .LinearGradientAngle { angle_deg, stops: move stops, space: .Srgb }
+    mosaic_render.Shape {
+        rect,
+        radii: mosaic_render.CornerRadii.all(radius),
+        fill: .Some(paint.resolve_in_rect(rect, false)),
+    }
+}
+
+priv fn paint_picker_thumb(
+    center: mosaic_core.Point,
+    color: mosaic_core.Color,
+    mut scene: mosaic_render.Scene,
+) {
+    let r: f32 = 7.0
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.from_center_half(center, r, r),
+        radii: mosaic_render.CornerRadii.all(r),
+        fill: .Some(.Solid(color)),
+        strokes: [mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE, 2.0)],
+        shadows: [mosaic_render.Shadow {
+            color: mosaic_core.COLOR_BLACK.with_alpha(0.45),
+            offset: mosaic_core.Vec2.new(0.0, 1.0),
+            blur: 4.0,
+        }],
+    })
+}
+
+/// Light and dark squares that show through translucent colors.
+priv fn paint_checker(rect: mosaic_core.Rect, radius: f32, mut scene: mosaic_render.Scene) {
+    scene.push_clip(mosaic_render.ClipShape { rect, radii: mosaic_render.CornerRadii.all(radius) })
+    scene.push_shape(mosaic_render.Shape.rect_solid(rect, mosaic_core.Color.from_hex(0xf2f2f2)))
+    let cell = std.f32.max(rect.height * 0.5, 4.0)
+    let columns = std.num.min(std.f32.ceil(rect.width / cell).to_u64(), 256)
+    let dark = mosaic_core.Color.from_hex(0xbfbfbf)
+    for i in 0..columns {
+        let y = if i % 2 == 0 { rect.y } else { rect.y + cell }
+        scene.push_shape(mosaic_render.Shape.rect_solid(mosaic_core.Rect.new(rect.x + i.to_f32() * cell, y, cell, cell), dark))
+    }
+    scene.pop_clip()
+}
+
+/// Paints everything but the hex label, which needs text shaping. `ink` colors the outlines.
+pub fn ColorPickerState.paint(
+    st: ColorPickerState,
+    rect: mosaic_core.Rect,
+    ink: mosaic_core.Color,
+    mut scene: mosaic_render.Scene,
+) {
+    if rect.is_empty() { return }
+    let parts = ColorPickerState.parts(rect)
+    let current = st.color()
+    let solid = current.with_alpha(1.0)
+    let pure = mosaic_core.Color.from_hsl(st.h, 1.0, 0.5, 1.0)
+    let outline = ink.with_alpha(0.22)
+
+    // Saturation runs left to right at half lightness, then white and black cover it vertically.
+    scene.push_shape(gradient_box(parts.square, 8.0, 0.0, [
+        mosaic_render.ColorStop.new(0.0, mosaic_core.Color.from_srgb(0.5, 0.5, 0.5, 1.0)),
+        mosaic_render.ColorStop.new(1.0, pure),
+    ]))
+    let shade = gradient_box(parts.square, 8.0, 90.0, [
+        mosaic_render.ColorStop.new(0.0, mosaic_core.COLOR_WHITE),
+        mosaic_render.ColorStop.new(0.5, mosaic_core.COLOR_WHITE.with_alpha(0.0)),
+        mosaic_render.ColorStop.new(0.5, mosaic_core.COLOR_BLACK.with_alpha(0.0)),
+        mosaic_render.ColorStop.new(1.0, mosaic_core.COLOR_BLACK),
+    ])
+    shade.strokes = [mosaic_render.Stroke.inset(outline, 1.0)]
+    scene.push_shape(move shade)
+    paint_picker_thumb(
+        mosaic_core.Point.new(
+            parts.square.x + st.s * parts.square.width,
+            parts.square.y + (1.0 - st.l) * parts.square.height,
+        ),
+        solid,
+        mut scene,
+    )
+
+    let rainbow: Vec<mosaic_render.ColorStop> = []
+    for i in 0..7 {
+        let t = i.to_f32() / 6.0
+        rainbow.push(mosaic_render.ColorStop.new(t, mosaic_core.Color.from_hsl(t * 360.0, 1.0, 0.5, 1.0)))
+    }
+    scene.push_shape(gradient_box(parts.hue, PICKER_BAR * 0.5, 0.0, move rainbow))
+    paint_picker_thumb(
+        mosaic_core.Point.new(parts.hue.x + st.h / 360.0 * parts.hue.width, parts.hue.center().y),
+        pure,
+        mut scene,
+    )
+
+    paint_checker(parts.alpha, PICKER_BAR * 0.5, mut scene)
+    scene.push_shape(gradient_box(parts.alpha, PICKER_BAR * 0.5, 0.0, [
+        mosaic_render.ColorStop.new(0.0, solid.with_alpha(0.0)),
+        mosaic_render.ColorStop.new(1.0, solid),
+    ]))
+    paint_picker_thumb(
+        mosaic_core.Point.new(parts.alpha.x + st.a * parts.alpha.width, parts.alpha.center().y),
+        solid,
+        mut scene,
+    )
+
+    paint_checker(parts.swatch, 6.0, mut scene)
+    scene.push_shape(mosaic_render.Shape {
+        rect: parts.swatch,
+        radii: mosaic_render.CornerRadii.all(6.0),
+        fill: .Some(.Solid(current)),
+        strokes: [mosaic_render.Stroke.inset(outline, 1.0)],
+    })
+}
+
+/// Mounts an interactive color picker that emits `UiEvent.ChangedColor`. About 220x220 fits well.
+/// Its hex label and outlines use the inherited text color.
+pub fn UiTree.mount_color_picker(
+    mut ui: UiTree,
+    initial: mosaic_core.Color,
+    move style: mosaic_layout.Style,
+) -> ElementId {
+    let id = ui.add_element(move style, Visual.none(), INTERACTION_BUTTON)
+    let state = ColorPickerState.from_color(initial)
+    ui.elements[id.index.to_u64()].widget = .ColorPicker { state }
+    ui.set_cursor(id, .Pointer)
+    ui.set_accessibility(id, .ColorWell, state.hex_string())
+    id
+}
+
+/// Current color of a mounted picker, or transparent when `id` is not one.
+pub fn UiTree.color_picker_color(ui: UiTree, id: ElementId) -> mosaic_core.Color {
+    if !ui.alive(id) { return mosaic_core.COLOR_TRANSPARENT }
+    match ui.elements[id.index.to_u64()].widget {
+        .ColorPicker { state } => state.color(),
+        _ => mosaic_core.COLOR_TRANSPARENT,
+    }
+}
+
+/// Changes a picker's color without emitting an event. Ignored while the user is dragging.
+/// A gray keeps the picker's current hue.
+pub fn UiTree.set_color_picker(mut ui: UiTree, id: ElementId, color: mosaic_core.Color) {
+    if !ui.alive(id) { return }
+    if ui.elements[id.index.to_u64()].widget is .ColorPicker { state } {
+        if state.dragging_part != PICKER_PART_NONE { return }
+        let next = ColorPickerState.from_color(color)
+        if next.s == 0.0 { next.h = state.h }
+        put_color_picker(mut ui, id, next)
+    }
+}
+
+/// Stores the state. The accessible name follows the hex value until the app sets its own.
+priv fn put_color_picker(mut ui: UiTree, id: ElementId, state: ColorPickerState) {
+    let idx = id.index.to_u64()
+    if ui.elements[idx].widget is .ColorPicker { state: old } {
+        if ui.elements[idx].a11y_label == old.hex_string() { ui.elements[idx].a11y_label = state.hex_string() }
+    }
+    ui.elements[idx].widget = .ColorPicker { state }
+    ui.dirty = true
+}

@@ -23,6 +23,12 @@ const PAINT_ANGULAR: u32 = 3
 const PAINT_DIAMOND: u32 = 4
 const PAINT_MESH: u32 = 5
 
+/// `DrawBatchGpu.pad` bits on backdrop batches (kind `1`), matching `mosaic_wgpu.c`.
+/// Sample the shared snapshot taken before the current run of `.Behind` siblings.
+const BACKDROP_BEHIND: u32 = 1
+/// That snapshot is already current, so skip the copy.
+const BACKDROP_REUSE: u32 = 2
+
 @overflow(wrap)
 priv fn fnv1a_str(s: str) -> u64 {
     let h: u64 = 14695981039346656037
@@ -120,7 +126,7 @@ pub struct MaskOpGpu {
     pub color: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
     /// Nonzero cached image texture key selects `mask_image.wgsl`; `0` selects `mask_paint.wgsl`.
     pub image_key: u64 = 0
-    /// `0` = Add, `1` = Subtract, `2` = Intersect.
+    /// `MaskComposite.code`: `0` = Add, `1` = Subtract, `2` = Intersect, `3` = Exclude.
     pub composite: u32 = 0
     /// Bit 0 = inverted.
     pub flags: u32 = 0
@@ -205,6 +211,7 @@ pub struct BackdropParamsGpu {
 /// Ordered draw batch in painter order:
 /// `0` = shapes, `1` = backdrop, `2` = glyphs, `3` = image, `4` = push layer, `5` = pop layer,
 /// `6` = push foreground backdrop layer, `7` = pop & filter foreground backdrop layer.
+/// `pad` is the pipeline variant for shapes and the `BACKDROP_*` bits for backdrops.
 @repr(C)
 @derive(Copy, Eq)
 pub struct DrawBatchGpu {
@@ -241,6 +248,12 @@ pub struct FlattenedScene {
     priv clip_stack: Vec<Option<mosaic_render.ClipShape>>
     priv layer_stack: Vec<u32>
     priv fg_backdrop_stack: Vec<u32>
+    /// Outlines of the `.Behind` siblings sharing the current snapshot; empty when no run is open.
+    priv behind_rects: Vec<mosaic_core.Rect>
+    /// Target depth that snapshot was taken at (at most one entry).
+    priv behind_depth: Vec<u32>
+    /// Draws culled by the last flatten (one entry; a bare counter here breaks `WgpuRenderer.close`).
+    priv culled_draws: Vec<u64>
 }
 
 pub fn FlattenedScene.new() -> FlattenedScene {
@@ -263,6 +276,23 @@ pub fn FlattenedScene.new() -> FlattenedScene {
         clip_stack: [],
         layer_stack: [],
         fg_backdrop_stack: [],
+        behind_rects: [],
+        behind_depth: [],
+        culled_draws: [],
+    }
+}
+
+/// Shapes, text runs, images, and backdrops the last flatten dropped because nothing of them
+/// could show inside the viewport or the active clip.
+pub fn FlattenedScene.culled_count(f: FlattenedScene) -> u64 {
+    if f.culled_draws.is_empty() { 0 } else { f.culled_draws[0] }
+}
+
+priv fn FlattenedScene.note_culled(mut f: FlattenedScene) {
+    if f.culled_draws.is_empty() {
+        f.culled_draws.push(1)
+    } else {
+        f.culled_draws[0] = f.culled_draws[0] + 1
     }
 }
 
@@ -460,6 +490,78 @@ priv fn FlattenedScene.active_clip(f: FlattenedScene) -> Option<mosaic_render.Cl
     }
 }
 
+priv fn rects_disjoint(a: mosaic_core.Rect, b: mosaic_core.Rect) -> bool {
+    a.max_x() <= b.x || b.max_x() <= a.x || a.max_y() <= b.y || b.max_y() <= a.y
+}
+
+/// Whether a draw covering `bounds` cannot show: outside the viewport, or outside the active clip.
+/// An inverted clip keeps its outside, so it never culls.
+priv fn FlattenedScene.is_culled(
+    f: FlattenedScene,
+    bounds: mosaic_core.Rect,
+    viewport: Option<mosaic_core.Rect>,
+) -> bool {
+    if viewport is .Some(vp) {
+        if rects_disjoint(bounds, vp) {
+            return true
+        }
+    }
+    match f.active_clip() {
+        .Some(clip) => !clip.inverted && rects_disjoint(bounds, clip.paint_bounds()),
+        .None => false,
+    }
+}
+
+priv fn FlattenedScene.target_depth(f: FlattenedScene) -> u32 {
+    (f.layer_stack.len() + f.fg_backdrop_stack.len()).to_u32()
+}
+
+priv fn FlattenedScene.end_behind_run(mut f: FlattenedScene) {
+    f.behind_rects.clear()
+    f.behind_depth.clear()
+}
+
+/// Drops a `.Behind` snapshot taken inside a target that has just been composited away.
+priv fn FlattenedScene.leave_target(mut f: FlattenedScene) {
+    if !f.behind_depth.is_empty() && f.behind_depth[0] > f.target_depth() {
+        f.end_behind_run()
+    }
+}
+
+/// Chooses the snapshot a backdrop batch reads and returns its `BACKDROP_*` bits.
+///
+/// Consecutive `.Behind` backdrops on one target share the snapshot taken for the first. A
+/// `.Parent` backdrop within one of their outlines is that card's own content (or a later pass of
+/// its filter chain) and leaves the run open; any other `.Parent` backdrop on the target ends it.
+priv fn FlattenedScene.backdrop_source_bits(mut f: FlattenedScene, bd: mosaic_render.BackdropFilter) -> u32 {
+    let depth = f.target_depth()
+    let open = !f.behind_depth.is_empty() && f.behind_depth[0] == depth
+    if bd.sample is .Behind {
+        if !open {
+            f.end_behind_run()
+            f.behind_depth.push(depth)
+        }
+        f.behind_rects.push(bd.rect)
+        return if open { BACKDROP_BEHIND | BACKDROP_REUSE } else { BACKDROP_BEHIND }
+    }
+    if open {
+        let nested = false
+        for r in f.behind_rects {
+            if bd.rect.x >= r.x - 0.5
+                && bd.rect.y >= r.y - 0.5
+                && bd.rect.max_x() <= r.max_x() + 0.5
+                && bd.rect.max_y() <= r.max_y() + 0.5
+            {
+                nested = true
+            }
+        }
+        if !nested {
+            f.end_behind_run()
+        }
+    }
+    0
+}
+
 priv fn FlattenedScene.has_inverted_clip(f: FlattenedScene) -> bool {
     match f.active_clip() {
         .Some(clip) => clip.inverted,
@@ -565,14 +667,34 @@ priv fn pack_light_slots(light: mosaic_render.Light) -> [[f32; 4]; 4] {
 
 /// Flattens `scene` into reusable GPU arrays without allocating new buffers when capacity suffices.
 pub fn FlattenedScene.flatten_scaled(mut f: FlattenedScene, scene: mosaic_render.Scene, scale: f32) {
-    f.flatten_with_scale(scene, if scale > 0.0 { scale } else { 1.0 })
+    f.flatten_with_scale(scene, if scale > 0.0 { scale } else { 1.0 }, .None)
+}
+
+/// Like `flatten_scaled`, also culling every draw that misses the logical `viewport` at the origin.
+pub fn FlattenedScene.flatten_in_viewport(
+    mut f: FlattenedScene,
+    scene: mosaic_render.Scene,
+    scale: f32,
+    viewport: mosaic_core.Size,
+) {
+    let vp: Option<mosaic_core.Rect> = if viewport.is_empty() {
+        .None
+    } else {
+        .Some(mosaic_core.Rect.new(0.0, 0.0, viewport.width, viewport.height))
+    }
+    f.flatten_with_scale(scene, if scale > 0.0 { scale } else { 1.0 }, vp)
 }
 
 pub fn FlattenedScene.flatten(mut f: FlattenedScene, scene: mosaic_render.Scene) {
-    f.flatten_with_scale(scene, 1.0)
+    f.flatten_with_scale(scene, 1.0, .None)
 }
 
-priv fn FlattenedScene.flatten_with_scale(mut f: FlattenedScene, scene: mosaic_render.Scene, scale: f32) {
+priv fn FlattenedScene.flatten_with_scale(
+    mut f: FlattenedScene,
+    scene: mosaic_render.Scene,
+    scale: f32,
+    viewport: Option<mosaic_core.Rect>,
+) {
     f.shapes.clear()
     f.path_points.clear()
     f.glyphs.clear()
@@ -591,6 +713,8 @@ priv fn FlattenedScene.flatten_with_scale(mut f: FlattenedScene, scene: mosaic_r
     f.clip_stack.clear()
     f.layer_stack.clear()
     f.fg_backdrop_stack.clear()
+    f.end_behind_run()
+    f.culled_draws.clear()
 
     // Ensure at least 1 dummy point so the `path_points` storage buffer is always non-empty.
     f.path_points.push(PathPointGpu {})
@@ -679,11 +803,7 @@ priv fn FlattenedScene.flatten_with_scale(mut f: FlattenedScene, scene: mosaic_r
                     // Multi-mask or image-mask -> mask_paint/mask_image + mask_combine + masked_layer pipeline.
                     let op_start = f.mask_ops.len().to_u32()
                     for m in all_masks {
-                        let comp_code: u32 = match m.composite {
-                            .Add => 0,
-                            .Subtract => 1,
-                            .Intersect => 2,
-                        }
+                        let comp_code = m.composite.code()
                         let lum: f32 = if m.mode is .Luminance { 1.0 } else { 0.0 }
                         let opac = std.f32.clamp(m.opacity, 0.0, 1.0)
                         let flags: u32 = if m.inverted { 1 } else { 0 }
@@ -724,35 +844,46 @@ priv fn FlattenedScene.flatten_with_scale(mut f: FlattenedScene, scene: mosaic_r
                 if !f.layer_stack.is_empty() {
                     let lidx = f.layer_stack.pop() ?? 0
                     f.batches.push(DrawBatchGpu { kind: 5, start: lidx, count: 1, pad: 0 })
+                    f.leave_target()
                 }
             }
             .Shape(sh) => {
-                f.flatten_shape(sh)
+                f.flatten_shape(sh, viewport)
             }
             .Text(run) => {
-                f.flatten_text(run, scale)
+                f.flatten_text(run, scale, viewport)
             }
             .Image(img) => {
-                f.flatten_image(img)
+                f.flatten_image(img, viewport)
             }
             .Backdrop(bd) => {
-                f.flatten_backdrop(bd, false)
+                f.flatten_backdrop(bd, false, viewport)
             }
             .PushForegroundBackdrop(bd) => {
-                f.flatten_backdrop(bd, true)
+                f.flatten_backdrop(bd, true, viewport)
             }
             .PopForegroundBackdrop => {
                 if !f.fg_backdrop_stack.is_empty() {
                     let bidx = f.fg_backdrop_stack.pop() ?? 0
                     f.batches.push(DrawBatchGpu { kind: 7, start: bidx, count: 1, pad: 0 })
+                    f.leave_target()
                 }
             }
         }
     }
 }
 
-priv fn FlattenedScene.flatten_text(mut f: FlattenedScene, run: mosaic_render.TextRun, sc: f32) {
-    if f.is_clipped_out() || run.glyphs.is_empty() {
+priv fn FlattenedScene.flatten_text(
+    mut f: FlattenedScene,
+    run: mosaic_render.TextRun,
+    sc: f32,
+    viewport: Option<mosaic_core.Rect>,
+) {
+    let .Some(bounds) = run.paint_bounds() else {
+        return
+    }
+    if f.is_clipped_out() || f.is_culled(bounds, viewport) {
+        f.note_culled()
         return
     }
     let ep = f.encode_paint(run.paint)
@@ -780,12 +911,17 @@ priv fn FlattenedScene.flatten_text(mut f: FlattenedScene, run: mosaic_render.Te
     }
 }
 
-priv fn FlattenedScene.flatten_image(mut f: FlattenedScene, img: mosaic_render.ImageDraw) {
-    if f.is_clipped_out() {
-        return
-    }
+priv fn FlattenedScene.flatten_image(
+    mut f: FlattenedScene,
+    img: mosaic_render.ImageDraw,
+    viewport: Option<mosaic_core.Rect>,
+) {
     let half = img.rect.half_size()
     if half.x <= 0.0 || half.y <= 0.0 {
+        return
+    }
+    if f.is_clipped_out() || f.is_culled(img.paint_bounds(), viewport) {
+        f.note_culled()
         return
     }
     let center = img.rect.center()
@@ -800,13 +936,18 @@ priv fn FlattenedScene.flatten_image(mut f: FlattenedScene, img: mosaic_render.I
     f.push_image_draw(move g)
 }
 
-priv fn FlattenedScene.flatten_shape(mut f: FlattenedScene, sh: mosaic_render.Shape) {
-    if f.is_clipped_out() {
-        return
-    }
+priv fn FlattenedScene.flatten_shape(
+    mut f: FlattenedScene,
+    sh: mosaic_render.Shape,
+    viewport: Option<mosaic_core.Rect>,
+) {
     let center = sh.rect.center()
     let half = sh.rect.half_size()
     if half.x <= 0.0 || half.y <= 0.0 {
+        return
+    }
+    if f.is_clipped_out() || f.is_culled(sh.paint_bounds(), viewport) {
+        f.note_culled()
         return
     }
     let (sin_r, cos_r) = std.f32.sin_cos(sh.rotation)
@@ -954,13 +1095,53 @@ priv fn FlattenedScene.flatten_shape(mut f: FlattenedScene, sh: mosaic_render.Sh
     }
 }
 
-priv fn FlattenedScene.flatten_backdrop(mut f: FlattenedScene, bd: mosaic_render.BackdropFilter, foreground: bool) {
-    if !foreground && f.is_clipped_out() {
+/// Tint and border painted over a filtered backdrop, as an ordinary shape.
+priv fn FlattenedScene.flatten_backdrop_trim(
+    mut f: FlattenedScene,
+    bd: mosaic_render.BackdropFilter,
+    viewport: Option<mosaic_core.Rect>,
+) {
+    if bd.tint is .None && bd.border is .None {
         return
     }
+    let strokes: Vec<mosaic_render.Stroke> = []
+    if bd.border is .Some(st) {
+        strokes.push(st.clone())
+    }
+    let fill: Option<mosaic_render.Paint> = match bd.tint {
+        .Some(c) => .Some(.Solid(c)),
+        .None => .None,
+    }
+    f.flatten_shape(mosaic_render.Shape {
+        rect: bd.rect,
+        radii: bd.radii,
+        exps: bd.exps,
+        rotation: bd.rotation,
+        fill: move fill,
+        strokes: move strokes,
+    }, viewport)
+}
+
+priv fn FlattenedScene.flatten_backdrop(
+    mut f: FlattenedScene,
+    bd: mosaic_render.BackdropFilter,
+    foreground: bool,
+    viewport: Option<mosaic_core.Rect>,
+) {
     let center = bd.rect.center()
     let half = bd.rect.half_size()
     if half.x <= 0.0 || half.y <= 0.0 {
+        return
+    }
+    // A foreground group still has to open its target to stay balanced with its pop.
+    if !foreground && f.is_clipped_out() {
+        f.note_culled()
+        return
+    }
+    if !foreground && f.is_culled(bd.paint_bounds(), viewport) {
+        f.note_culled()
+        // An outset border can still reach in from just outside.
+        f.flatten_backdrop_trim(bd, viewport)
         return
     }
     let (sin_r, cos_r) = std.f32.sin_cos(bd.rotation)
@@ -991,6 +1172,20 @@ priv fn FlattenedScene.flatten_backdrop(mut f: FlattenedScene, bd: mosaic_render
             _ => .None,
         },
         .None => .None,
+    }
+    // Both programs read the shared uniform slots, and a custom surface claims the one holding the
+    // displacement preset's code. Restate the preset as a program that does not need it.
+    if disp_amp > 0.0 && disp_code > 0.5 && custom_disp_prog is .None && custom_surf_prog is .Some(_) {
+        let direction = if disp_code < 1.5 { "-p.normal" } else { "p.normal" }
+        custom_disp_prog = .Some(mosaic_render.FieldProgram {
+            code: "$direction * pow(clamp(1.0 + p.sdf / max(uniforms[0].x, 1e-4), 0.0, 1.0), max(uniforms[0].y, 0.01))",
+            uniforms: [
+                [disp_width, disp_power, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ],
+        })
     }
     let custom_kernel_spec: Option<mosaic_render.SamplingKernel> = match bd.optical_kernel {
         .Custom { kernel, strength: _ } => .Some(kernel.clone()),
@@ -1095,26 +1290,7 @@ priv fn FlattenedScene.flatten_backdrop(mut f: FlattenedScene, bd: mosaic_render
         f.batches.push(DrawBatchGpu { kind: 6, start: bidx, count: 1, pad: 0 })
         return
     }
-    f.batches.push(DrawBatchGpu { kind: 1, start: bidx, count: 1, pad: 0 })
-
-    let has_tint = bd.tint is .Some(_)
-    let has_border = bd.border is .Some(_)
-    if has_tint || has_border {
-        let strokes: Vec<mosaic_render.Stroke> = []
-        if bd.border is .Some(st) {
-            strokes.push(st.clone())
-        }
-        let fill: Option<mosaic_render.Paint> = match bd.tint {
-            .Some(c) => .Some(.Solid(c)),
-            .None => .None,
-        }
-        f.flatten_shape(mosaic_render.Shape {
-            rect: bd.rect,
-            radii: bd.radii,
-            exps: bd.exps,
-            rotation: bd.rotation,
-            fill: move fill,
-            strokes: move strokes,
-        })
-    }
+    let source_bits = f.backdrop_source_bits(bd)
+    f.batches.push(DrawBatchGpu { kind: 1, start: bidx, count: 1, pad: source_bits })
+    f.flatten_backdrop_trim(bd, viewport)
 }

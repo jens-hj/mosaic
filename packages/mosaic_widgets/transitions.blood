@@ -368,6 +368,7 @@ priv fn neutral_backdrop(bf: mosaic_render.BackdropFilter) -> mosaic_render.Back
         lights: move lights,
         tint: .Some((bf.tint ?? mosaic_core.COLOR_TRANSPARENT).with_alpha(0.0)),
         border: move border,
+        sample: bf.sample,
     }
 }
 
@@ -408,6 +409,8 @@ priv fn mix_backdrop(
         lights: mix_lights(a.lights, b.lights, t),
         tint,
         border: move border,
+        // The source is not interpolable, so the target's applies from the first frame.
+        sample: b.sample,
     }
 }
 
@@ -766,8 +769,14 @@ priv fn dim_with(d: mosaic_layout.Dimension, v: f32) -> mosaic_layout.Dimension 
     }
 }
 
+/// Whether the backdrop replaces the element's own fill and strokes. A `.Foreground` backdrop
+/// filters them instead.
+priv fn is_glass(visual: Visual) -> bool {
+    if visual.backdrop is .Some(bd) { !(bd.sample is .Foreground) } else { false }
+}
+
 priv fn initial_anim_state(style: mosaic_layout.Style, visual: Visual) -> ElementAnimState {
-    let glass = visual.backdrop is .Some(_)
+    let glass = is_glass(visual)
     let (mode, color) = if glass { (0u8, mosaic_core.COLOR_TRANSPARENT) } else { paint_mode(visual.fill) }
     ElementAnimState {
         anim_opacity: mosaic_core.AnimatedF32.at(visual.opacity),
@@ -1015,7 +1024,7 @@ priv fn restage_layout(mut ui: UiTree, id: ElementId, which: LaneStep) {
 /// Fill the element is heading for: press, then hover, then base. Glass surfaces have no fill.
 priv fn fill_target(ui: UiTree, id: ElementId) -> (u8, mosaic_core.Color) {
     let idx = id.index.to_u64()
-    if ui.elements[idx].visual.backdrop is .Some(_) {
+    if is_glass(ui.elements[idx].visual) {
         return (0u8, mosaic_core.COLOR_TRANSPARENT)
     }
     if ui.elements[idx].visual.press_fill is .Some(_) && ui.is_pressed(id) {
@@ -1040,6 +1049,7 @@ priv fn sync_fill_lane(mut ui: UiTree, id: ElementId) {
     }
     retarget_color(mut ui.elements[idx].anim.anim_fill, color, tr)
     ui.elements[idx].anim.fill_mode = mode
+    touch_surface(mut ui, idx)
     refresh_animating(mut ui, id)
 }
 
@@ -1066,7 +1076,7 @@ priv fn sync_visual_lanes(mut ui: UiTree, id: ElementId) {
         let tr = lane_transition(ui, id, .Exponents)
         retarget_quad(mut ui.elements[idx].anim.anim_exps, exps, tr)
     }
-    let glass = ui.elements[idx].visual.backdrop is .Some(_)
+    let glass = is_glass(ui.elements[idx].visual)
     let strokes: Vec<mosaic_render.Stroke> = if glass { [] } else { ui.elements[idx].visual.strokes.clone() }
     if ui.elements[idx].anim.anim_strokes.to != strokes {
         let tr = lane_transition(ui, id, .Strokes)
@@ -1084,6 +1094,7 @@ priv fn sync_visual_lanes(mut ui: UiTree, id: ElementId) {
     }
     sync_fill_lane(mut ui, id)
     refresh_animating(mut ui, id)
+    touch_surface(mut ui, idx)
 }
 
 /// Retargets the font lanes to the element's own text style. A newly set value snaps, because
@@ -1127,13 +1138,20 @@ priv fn displayed_font_color(ui: UiTree, id: ElementId) -> mosaic_core.Color {
     mosaic_core.COLOR_WHITE
 }
 
+/// Retargets the fill after a hover or press change. Gradient fills have no lane, so the cached
+/// surface shape is dropped even when the lane target did not move.
+priv fn sync_pointer_fill(mut ui: UiTree, id: ElementId) {
+    sync_fill_lane(mut ui, id)
+    if ui.alive(id) { touch_surface(mut ui, id.index.to_u64()) }
+}
+
 /// Moves the hover target and lets both affected elements animate their fill.
 priv fn change_hovered(mut ui: UiTree, next: Option<ElementId>) {
     let prev = ui.hovered
     if prev == next { return }
     ui.hovered = next
-    if prev is .Some(p) { sync_fill_lane(mut ui, p) }
-    if next is .Some(n) { sync_fill_lane(mut ui, n) }
+    if prev is .Some(p) { sync_pointer_fill(mut ui, p) }
+    if next is .Some(n) { sync_pointer_fill(mut ui, n) }
 }
 
 /// Moves pointer capture and lets both affected elements animate their press fill.
@@ -1141,8 +1159,8 @@ priv fn change_captured(mut ui: UiTree, next: Option<ElementId>) {
     let prev = ui.captured
     if prev == next { return }
     ui.captured = next
-    if prev is .Some(p) { sync_fill_lane(mut ui, p) }
-    if next is .Some(n) { sync_fill_lane(mut ui, n) }
+    if prev is .Some(p) { sync_pointer_fill(mut ui, p) }
+    if next is .Some(n) { sync_pointer_fill(mut ui, n) }
 }
 
 /// Advances every animating element. Returns `true` while anything moved.
@@ -1156,6 +1174,7 @@ priv fn tick_lanes(mut ui: UiTree, dt: f32) -> bool {
         if step.any {
             active = true
             ui.dirty = true
+            touch_surface(mut ui, i)
         }
         if step.moved { apply_translate(mut ui, id) }
         restage_layout(mut ui, id, step)
@@ -1466,4 +1485,5 @@ priv fn restore_anim_state(mut ui: UiTree, id: ElementId, old: ElementAnimState)
     restage_layout(mut ui, id, which)
     apply_translate(mut ui, id)
     refresh_animating(mut ui, id)
+    touch_surface(mut ui, idx)
 }

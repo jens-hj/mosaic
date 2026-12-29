@@ -141,6 +141,38 @@ pub fn ReactiveGraph.new() -> ReactiveGraph {
     }
 }
 
+/// Callback-free arena for retaining element scopes across host calls.
+/// Only graphs without derived computations or effects can be suspended.
+pub struct StoredScopes {
+    priv scopes: Vec<ScopeSlot>
+    priv free_scopes: Vec<u32>
+    priv scope_stack: Vec<ScopeId>
+    priv states: Vec<StateSlot>
+    priv free_states: Vec<u32>
+    priv version: u64
+    priv dirty_flag: bool
+}
+
+pub fn ReactiveGraph.into_scopes(move g: ReactiveGraph) -> StoredScopes {
+    assert g.deriveds.is_empty() && g.effects.is_empty() && g.batch_depth == 0
+    StoredScopes {
+        scopes: move g.scopes, free_scopes: move g.free_scopes, scope_stack: move g.scope_stack,
+        states: move g.states, free_states: move g.free_states, version: g.version, dirty_flag: g.dirty_flag,
+    }
+}
+
+pub fn StoredScopes.resume(move s: StoredScopes) -> ReactiveGraph {
+    let g = ReactiveGraph.new()
+    g.scopes = move s.scopes
+    g.free_scopes = move s.free_scopes
+    g.scope_stack = move s.scope_stack
+    g.states = move s.states
+    g.free_states = move s.free_states
+    g.version = s.version
+    g.dirty_flag = s.dirty_flag
+    move g
+}
+
 /// Monotonic revision counter bumped whenever any `State` changes.
 pub fn ReactiveGraph.version(g: ReactiveGraph) -> u64 {
     g.version

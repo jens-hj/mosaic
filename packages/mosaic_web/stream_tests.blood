@@ -1,0 +1,138 @@
+namespace mosaic_web
+
+priv fn opcodes(stream: WebCommandStream) -> Vec<f32> {
+    let ops: Vec<f32> = []
+    let i: u64 = 0
+    while i < stream.words.len() {
+        let n = stream.words[i + 1].to_u64()
+        if n < 2 || n > stream.words.len() - i { return [] }
+        ops.push(stream.words[i])
+        i += n
+    }
+    ops
+}
+
+test "web shape preserves asymmetric corners, gradient stops, stroke offset and shadow" {
+    let scene = mosaic_render.Scene.overlay()
+    scene.push_shape(mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(5.0, 6.0, 200.0, 90.0),
+        radii: mosaic_render.CornerRadii.new(1.0, 2.0, 3.0, 4.0),
+        exps: mosaic_render.CORNER_EXPS_SQUIRCLE, rotation: 0.25,
+        fill: .Some(.LinearGradient {
+            from: mosaic_core.Point.new(9.0, 11.0), to: mosaic_core.Point.new(41.0, 55.0),
+            space: .Linear, extend: .Reflect, stops: [
+                mosaic_render.ColorStop.new(0.0, mosaic_core.COLOR_BLACK),
+                mosaic_render.ColorStop.new(0.4, mosaic_core.COLOR_WHITE),
+                mosaic_render.ColorStop.new(1.0, mosaic_core.COLOR_TRANSPARENT),
+            ],
+        }),
+        strokes: [mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE, 2.0)],
+        shadows: [mosaic_render.Shadow {
+            color: mosaic_core.COLOR_BLACK, offset: mosaic_core.Vec2.new(-3.0, 8.0), blur: 4.0,
+        }],
+    })
+    let stream = WebSceneEncoder.new().encode(scene)
+    assert opcodes(stream) == [OP_SHAPE]
+    let w = stream.words
+    assert w[6] == 1.0 && w[9] == 4.0 && w[10] == 4.0 && w[14] == 0.25
+    assert w[16] == 2.0 && w[17] == 9.0 && w[20] == 55.0
+    assert w[21] == 2.0 && w[22] == 2.0 && w[23] == 3.0
+    assert w[29] == 0.4 && w[30] == 1.0
+    assert w[39] == 1.0 && w[40] == 2.0 && w[41] == -1.0
+    assert w[48] == 1.0 && w[49] == -3.0 && w[50] == 8.0 && w[51] == 4.0
+}
+
+test "web scene nests clips, layers, background and foreground glass in painter order" {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_WHITE)
+    let rect = mosaic_core.Rect.new(10.0, 20.0, 80.0, 90.0)
+    let glass = mosaic_render.BackdropFilter {
+        rect, blur_sigma: 6.5, gloss: 0.75,
+        refraction: .Some(mosaic_render.Refraction { bezel: 12.0, thickness: 20.0, index: 1.5, dispersion: 0.5 }),
+        tint: .Some(mosaic_core.COLOR_BLACK), border: .Some(mosaic_render.Stroke.solid(mosaic_core.COLOR_WHITE, 1.0)),
+    }
+    scene.push_clip(mosaic_render.ClipShape { rect, rotation: 0.5, inverted: true })
+    scene.push_layer(mosaic_render.LayerDesc { opacity: 0.25, bounds: .Some(rect) })
+    scene.push_backdrop(glass.clone())
+    scene.push_foreground_backdrop(move glass)
+    scene.pop_foreground_backdrop()
+    scene.pop_layer()
+    scene.pop_clip()
+    let stream = WebSceneEncoder.new().encode(scene)
+    assert opcodes(stream) == [OP_CLEAR, OP_PUSH_CLIP, OP_PUSH_LAYER, OP_BACKDROP,
+        OP_PUSH_FOREGROUND, OP_POP_FOREGROUND, OP_POP_LAYER, OP_POP_CLIP]
+    let w = stream.words
+    assert w[20] == 0.5 && w[21] == 1.0
+    assert w[24] == 0.25 && w[25] == 1.0 && w[26] == 10.0
+    assert w[45] == 6.5 && w[46] == 12.0 && w[47] == 20.0 && w[48] == 1.5 && w[49] == 0.5
+    assert w[51] == 0.75 && w[55] == 1.0 && w[60] == 1.0
+}
+
+test "web text spans use UTF-8 byte offsets and preserve per-run font metadata" {
+    let e = WebSceneEncoder.new()
+    let scene = mosaic_render.Scene.overlay()
+    let style = mosaic_widgets.ResolvedTextStyle { font_family: "mono", font_size: 17.0, font_weight: 550 }
+    scene.push_text(e.text_run(1, mosaic_core.Point.new(2.0, 4.0), WebText { text: "é🍒", style: style.clone() }))
+    scene.push_text(e.text_run(2, mosaic_core.POINT_ZERO, WebText { text: "日本", style: move style }))
+    let stream = e.encode(scene)
+    assert opcodes(stream) == [OP_TEXT, OP_TEXT]
+    let text = std.text.from_utf8_slice(stream.text_pool.view_of())?
+    assert text == "é🍒mono日本mono"
+    let w = stream.words
+    assert w[2] == 2.0 && w[3] == 4.0 && w[4] == 17.0 && w[5] == 550.0
+    assert w[10] == 0.0 && w[11] == 6.0
+    let second = w[1].to_u64()
+    assert w[second + 10] == 10.0 && w[second + 11] == 6.0
+}
+
+test "web uploads and image draws retain all 64 key bits and glyph rectangles" {
+    let scene = mosaic_render.Scene.overlay()
+    let key: u64 = 0xfedcba9876543210
+    let rect = mosaic_core.Rect.new(3.0, 5.0, 9.0, 11.0)
+    scene.push_image_upload(mosaic_render.ImageUpload { key, width: 1, height: 1, rgba: [31, 42, 63, 255] })
+    scene.push_glyph_upload(mosaic_render.GlyphUpload { key: 9, width: 1, height: 1, pixels: [128] })
+    scene.push_image(mosaic_render.ImageDraw { key, rect, rotation: 0.125 })
+    scene.push_text(mosaic_render.TextRun { glyphs: [mosaic_render.PositionedGlyph { key: 9, rect }] })
+    let stream = WebSceneEncoder.new().encode(scene)
+    assert opcodes(stream) == [OP_IMAGE_UPLOAD, OP_GLYPH_UPLOAD, OP_IMAGE, OP_TEXT]
+    assert stream.pixels == [31, 42, 63, 255, 128]
+    let w = stream.words
+    assert w[34] == 12816.0 && w[37] == 65244.0 && w[46] == 0.125
+    assert w[w.len() - 1] == 11.0
+}
+
+test "web app routes input through retained widgets, emits cursor, IME and typed text" {
+    let ui = mosaic_widgets.UiTree.new()
+    let p = mosaic_core.Theme.dark().palette
+    let root = ui.container(mosaic_layout.Style {})
+    let field = ui.mount_text_input("", "Write", false, p.base, p.border, p.accent, p.text, p.subtext0,
+        mosaic_layout.Style { height: .Px(48.0) })
+    ui.set_children(root, [field])
+    let h = WebAppHost.from_tree(move ui, root, 320.0, 200.0)
+    let first = h.tick_and_encode(0.0)
+    assert !first.wants_text_input
+    assert opcodes(first.stream).contains(OP_TEXT)
+    assert h.push_pointer_move(24.0, 22.0)
+    assert h.push_pointer_down(24.0, 22.0, 1)
+    assert h.push_pointer_up(24.0, 22.0, 1)
+    let focus = h.tick_and_encode(0.016)
+    assert focus.cursor == "text" && focus.wants_text_input && focus.ime_caret.height > 0.0
+    assert h.push_preedit("候")
+    assert h.ui.text_input_str(field) == ""
+    assert h.push_text_input("Åβ")
+    h.push_resize(480.0, 240.0, 2.0)
+    h.push_theme(false)
+    h.push_route("#/docs/intro")
+    let frame = h.tick_and_encode(0.016)
+    assert frame.route == "/docs/intro" && h.router.can_back()
+    assert h.dpr == 2.0 && h.ui.layout_rect(field).width == 480.0
+    assert frame.ime_caret.x > focus.ime_caret.x && frame.needs_redraw
+    assert frame.stream.words[2] != first.stream.words[2]
+    let pool = std.text.from_utf8_slice(frame.stream.text_pool.view_of())?
+    assert pool.contains("Åβ")
+    assert h.push_key_down(8, 0)
+    assert h.held_keys.contains(8) && h.push_key_up(8)
+    assert h.ui.text_input_str(field) == "Å"
+    assert !h.push_wheel(300.0, 180.0, 0.0, -1.0)
+    let _ = h.push_pointer_down(300.0, 180.0, 1)
+    assert !h.tick_and_encode(0.016).wants_text_input
+}

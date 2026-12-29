@@ -33,31 +33,32 @@ struct Params {
 };
 
 // The bounds as two triangles, so only texels inside them are shaded.
-var<private> CORNERS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
-    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
-    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
-);
+fn quad_corner(vi: u32) -> vec2<f32> {
+    let right = vi == 1u || vi == 2u || vi == 4u;
+    let bottom = vi == 2u || vi == 4u || vi == 5u;
+    return select(vec2<f32>(0.0), vec2<f32>(1.0), vec2<bool>(right, bottom));
+}
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, params: Params) -> VsOut {
-    let corner = CORNERS[vi];
+    let corner = quad_corner(vi);
     let dims = u.viewport * u.scale;
     let lo = select(vec2<f32>(0.0), max(params.opacity_min.yz * u.scale, vec2<f32>(0.0)), params.opacity_min.w > 0.5);
     let hi = select(dims, min(params.max.xy * u.scale, dims), params.opacity_min.w > 0.5);
     let pixel = lo + corner * (hi - lo);
     let ndc = (pixel - u.region.xy * u.scale) / (u.region.zw * u.scale) * 2.0 - vec2(1.0);
-    var out: VsOut;
-    out.pos = vec4(ndc.x, -ndc.y, 0.0, 1.0);
-    out.opacity = params.opacity_min.x;
-    out.source_origin = params.max.zw;
-    out.mask_bounds = params.mask_bounds;
-    out.mask_params = params.mask_params;
-    out.mask_color = params.mask_color;
-    out.outline_bounds = params.outline_bounds;
-    out.outline_radii = params.outline_radii;
-    out.outline_exps = params.outline_exps;
-    out.outline_rotation = params.outline_rotation;
-    return out;
+    return VsOut(
+        vec4(ndc.x, -ndc.y, 0.0, 1.0),
+        params.opacity_min.x,
+        params.outline_bounds,
+        params.outline_radii,
+        params.outline_exps,
+        params.outline_rotation,
+        params.max.zw,
+        params.mask_bounds,
+        params.mask_params,
+        params.mask_color,
+    );
 }
 
 fn pnorm(v: vec2<f32>, n: f32) -> f32 {

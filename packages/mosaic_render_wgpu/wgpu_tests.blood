@@ -435,3 +435,210 @@ test "nested clip intersection, empty-clip culling, and inverted clip parity on 
     assert bd_wgsl.contains("hi = max(hi, lo);")
     assert bd_wgsl.contains("select(clip_d_raw, -clip_d_raw, params.clip_rotation.z > 1.5)")
 }
+
+priv fn glass_at(x: f32, width: f32, sample: mosaic_render.BackdropSample) -> mosaic_render.BackdropFilter {
+    mosaic_render.BackdropFilter { rect: mosaic_core.Rect.new(x, 10.0, width, 60.0), sample }
+}
+
+priv fn white_box(x: f32, y: f32, width: f32, height: f32) -> mosaic_render.Shape {
+    mosaic_render.Shape.rect_solid(mosaic_core.Rect.new(x, y, width, height), mosaic_core.COLOR_WHITE)
+}
+
+/// `pad` source bits of every backdrop batch, in painter order.
+priv fn backdrop_bits(flat: FlattenedScene) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for b in flat.batches {
+        if b.kind == 1 {
+            out.push(b.pad)
+        }
+    }
+    out
+}
+
+test "consecutive Behind backdrops share one snapshot across their own content" {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    scene.push_backdrop(glass_at(0.0, 80.0, .Behind))
+    // Content of the first card, including a nested glass control, leaves the run open.
+    scene.push_shape(white_box(10.0, 20.0, 20.0, 20.0))
+    scene.push_backdrop(glass_at(20.0, 30.0, .Parent))
+    scene.push_backdrop(glass_at(90.0, 80.0, .Behind))
+    // An unrelated Parent backdrop ends it, so the next sibling takes a fresh snapshot.
+    scene.push_backdrop(glass_at(300.0, 80.0, .Parent))
+    scene.push_backdrop(glass_at(400.0, 80.0, .Behind))
+
+    let flat = FlattenedScene.new()
+    flat.flatten(scene)
+    let bits = backdrop_bits(flat)
+    assert bits.len() == 5
+    assert bits[0] == BACKDROP_BEHIND
+    assert bits[1] == 0
+    assert bits[2] == (BACKDROP_BEHIND | BACKDROP_REUSE)
+    assert bits[3] == 0
+    assert bits[4] == BACKDROP_BEHIND
+
+    // No run survives into the next frame.
+    flat.flatten(scene)
+    assert backdrop_bits(flat)[0] == BACKDROP_BEHIND
+}
+
+test "Behind snapshots belong to the target they were taken from" {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    scene.push_backdrop(glass_at(0.0, 80.0, .Behind))
+    // An empty layer does not disturb the parent's run.
+    scene.push_layer(mosaic_render.LayerDesc { opacity: 0.5 })
+    scene.pop_layer()
+    scene.push_backdrop(glass_at(90.0, 80.0, .Behind))
+    // A Behind backdrop inside a layer replaces the snapshot, so the parent must take a new one.
+    scene.push_layer(mosaic_render.LayerDesc { opacity: 0.5 })
+    scene.push_backdrop(glass_at(180.0, 80.0, .Behind))
+    scene.pop_layer()
+    scene.push_backdrop(glass_at(270.0, 80.0, .Behind))
+
+    let flat = FlattenedScene.new()
+    flat.flatten(scene)
+    let bits = backdrop_bits(flat)
+    assert bits.len() == 4
+    assert bits[0] == BACKDROP_BEHIND
+    assert bits[1] == (BACKDROP_BEHIND | BACKDROP_REUSE)
+    assert bits[2] == BACKDROP_BEHIND
+    assert bits[3] == BACKDROP_BEHIND
+}
+
+test "multi-pass filter chains keep a Behind run open for the next sibling" {
+    let chain = mosaic_render.FilterChain.new()
+        .refract(mosaic_render.Refraction {}, 0.5, [])
+        .blur(3.0)
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    for i in 0..2 {
+        scene.push_filter_chain(
+            mosaic_core.Rect.new(i.to_f32() * 90.0, 10.0, 80.0, 60.0),
+            mosaic_render.CornerRadii.all(12.0),
+            mosaic_render.CORNER_EXPS_CIRCULAR,
+            0.0,
+            chain,
+            .Some(mosaic_core.COLOR_WHITE.with_alpha(0.1)),
+            .None,
+            .Behind,
+        )
+    }
+    let flat = FlattenedScene.new()
+    flat.flatten(scene)
+    let bits = backdrop_bits(flat)
+    assert bits.len() == 4
+    assert bits[0] == BACKDROP_BEHIND && bits[1] == 0
+    assert bits[2] == (BACKDROP_BEHIND | BACKDROP_REUSE) && bits[3] == 0
+    // One tint per card, painted after its last pass.
+    assert flat.shapes.len() == 2
+}
+
+test "MaskComposite.Exclude reaches the mask-combine pass as opcode 3" {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    scene.push_layer(mosaic_render.LayerDesc {
+        masks: [
+            mosaic_render.MaskSpec { bounds: mosaic_core.Rect.new(0.0, 0.0, 60.0, 60.0) },
+            mosaic_render.MaskSpec { bounds: mosaic_core.Rect.new(30.0, 0.0, 60.0, 60.0), composite: .Exclude },
+        ],
+    })
+    scene.pop_layer()
+    let flat = FlattenedScene.new()
+    flat.flatten(scene)
+    assert flat.mask_ops.len() == 2
+    assert flat.mask_ops[0].composite == 0
+    assert flat.mask_ops[1].composite == 3
+
+    // The shader only fetches the incoming mask; `mosaic_wgpu.c` picks the operator as blend state.
+    let wgsl = mask_combine_shader_source()
+    assert wgsl.contains("fn fs_main")
+    assert wgsl.contains("textureLoad(source_tex")
+}
+
+test "draws outside the viewport or the active clip are culled and counted" {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    // Visible.
+    scene.push_shape(white_box(10.0, 10.0, 40.0, 40.0))
+    // Off the right edge.
+    scene.push_shape(white_box(300.0, 10.0, 40.0, 40.0))
+    scene.push_image(mosaic_render.ImageDraw { key: 7, rect: mosaic_core.Rect.new(10.0, -80.0, 40.0, 40.0) })
+    scene.push_text(mosaic_render.TextRun {
+        origin: mosaic_core.Point.new(10.0, 400.0),
+        glyphs: [mosaic_render.PositionedGlyph { key: 1, rect: mosaic_core.Rect.new(0.0, 0.0, 10.0, 10.0) }],
+    })
+    scene.push_backdrop(glass_at(400.0, 80.0, .Parent))
+    // Off-screen itself, but its shadow reaches back in.
+    let shadowed = white_box(210.0, 10.0, 40.0, 40.0)
+    shadowed.fill = .None
+    shadowed.shadows = [
+        mosaic_render.Shadow {
+            color: mosaic_core.COLOR_WHITE,
+            offset: mosaic_core.Vec2.new(-20.0, 0.0),
+            blur: 4.0,
+        },
+    ]
+    scene.push_shape(move shadowed)
+    // On screen but outside the clip, then the same box under an inverted clip.
+    scene.push_clip(mosaic_render.ClipShape { rect: mosaic_core.Rect.new(0.0, 0.0, 60.0, 60.0) })
+    scene.push_shape(white_box(100.0, 10.0, 20.0, 20.0))
+    scene.pop_clip()
+    scene.push_clip(mosaic_render.ClipShape { rect: mosaic_core.Rect.new(0.0, 0.0, 60.0, 60.0), inverted: true })
+    scene.push_shape(white_box(100.0, 10.0, 20.0, 20.0))
+    scene.pop_clip()
+
+    let flat = FlattenedScene.new()
+    flat.flatten_in_viewport(scene, 1.0, mosaic_core.Size.new(200.0, 100.0))
+    assert flat.culled_count() == 5
+    assert flat.shapes.len() == 3
+    assert flat.images.is_empty()
+    assert flat.glyphs.is_empty()
+    assert flat.backdrops.is_empty()
+
+    // Without a viewport only the clip culls, and the count starts over each frame.
+    flat.flatten(scene)
+    assert flat.culled_count() == 1
+    assert flat.shapes.len() == 4
+    assert flat.images.len() == 1 && flat.glyphs.len() == 1 && flat.backdrops.len() == 1
+}
+
+test "culling honours stroke outset and rotation" {
+    let viewport = mosaic_core.Size.new(100.0, 100.0)
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    // Fill ends 10px short of the viewport; the 30px stroke does not.
+    let stroked = white_box(-50.0, 10.0, 40.0, 40.0)
+    stroked.strokes = [mosaic_render.Stroke.solid(mosaic_core.COLOR_WHITE, 30.0)]
+    scene.push_shape(move stroked)
+    // A thin bar above the viewport swings into it when turned upright.
+    let bar = white_box(10.0, -30.0, 80.0, 10.0)
+    bar.rotation = std.f32.PI * 0.5
+    scene.push_shape(move bar)
+    // The same bar left flat is gone.
+    scene.push_shape(white_box(10.0, -30.0, 80.0, 10.0))
+
+    let flat = FlattenedScene.new()
+    flat.flatten_in_viewport(scene, 1.0, viewport)
+    assert flat.culled_count() == 1
+    assert flat.shapes.len() == 3
+}
+
+test "a custom surface program keeps the displacement preset working in the same pass" {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    scene.push_backdrop(mosaic_render.BackdropFilter {
+        rect: mosaic_core.Rect.new(0.0, 0.0, 80.0, 60.0),
+        displacement: .Some(mosaic_render.Displacement { kind: .Inward, amplitude: 9.0, width: 14.0, power: 2.0 }),
+        refraction: .Some(mosaic_render.Refraction { profile: mosaic_render.SurfaceProfile.quartic_bezier(0.75, 0.9) }),
+    })
+    let flat = FlattenedScene.new()
+    flat.flatten(scene)
+    assert flat.dynamic_backdrops.len() == 1
+    assert flat.dynamic_backdrops[0].wgsl.contains("return (-p.normal * pow(")
+    let p = flat.backdrops[0].uniform0
+    assert std.f32.abs(p[0] - 14.0) < 1e-4 && std.f32.abs(p[1] - 2.0) < 1e-4
+    // The curve's first two heights share the slot.
+    assert p[2] == 0.0 && std.f32.abs(p[3] - 0.75) < 1e-4
+}
+
+test "FrameTimings starts empty and matches MosaicFrameTimings in size" {
+    let t = FrameTimings {}
+    assert t.shape_count == 0 && t.glyph_count == 0 && t.backdrop_count == 0
+    assert t.shapes_us == 0 && t.glyphs_us == 0 && t.backdrops_us == 0 && t.masks_us == 0
+    assert t.culled_count == 0
+    assert std.mem.size_of<FrameTimings>() == 64
+}

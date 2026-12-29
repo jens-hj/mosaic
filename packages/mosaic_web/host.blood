@@ -1,0 +1,219 @@
+/// Retained browser host. All event and layout coordinates are logical pixels.
+namespace mosaic_web
+
+pub struct WebFrameOutput {
+    pub stream: WebCommandStream
+    pub cursor: str
+    pub wants_text_input: bool
+    pub ime_caret: mosaic_core.Rect
+    pub route: str
+    pub needs_redraw: bool
+}
+
+pub struct WebAppHost {
+    pub ui: mosaic_widgets.UiTree
+    pub root: mosaic_widgets.ElementId
+    pub router: mosaic_core.Router
+    pub design: mosaic_core.DesignSystem
+    pub viewport: mosaic_core.Size
+    pub dpr: f32 = 1.0
+    pub held_keys: Set<u32>
+    pub events: Vec<mosaic_widgets.UiEvent> = []
+    priv encoder: WebSceneEncoder
+    priv demo: Option<DemoControls> = .None
+}
+
+@derive(Copy)
+priv struct DemoControls {
+    title: mosaic_widgets.ElementId
+    caption: mosaic_widgets.ElementId
+    input: mosaic_widgets.ElementId
+    slider: mosaic_widgets.ElementId
+    lens: mosaic_widgets.ElementId
+}
+
+pub fn WebAppHost.from_tree(
+    move ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId, width: f32, height: f32,
+) -> WebAppHost {
+    let size = mosaic_core.Size.new(width, height)
+    ui.compute_layout(root, size)
+    WebAppHost {
+        ui: move ui, root, viewport: size, router: mosaic_core.Router.new("/"),
+        design: mosaic_core.DesignSystem.from_theme(mosaic_core.Theme.dark()),
+        held_keys: Set.new(), encoder: WebSceneEncoder.new(),
+    }
+}
+
+/// Default interactive view used by the browser exports.
+pub fn WebAppHost.new(width: f32, height: f32) -> WebAppHost {
+    let ui = mosaic_widgets.UiTree.new()
+    let p = mosaic_core.Theme.dark().palette
+    let root = ui.container(mosaic_layout.Style {
+        padding: mosaic_core.Edges.all(24.0), align: .Center, justify: .Center, gap: 14.0,
+    })
+    let title = ui.mount_label("Mosaic", mosaic_layout.Style { max_width: 540.0, height: .Px(44.0) },
+        mosaic_widgets.InheritedTextStyle { font_size: .Some(32.0), font_weight: .Some(700) })
+    ui.set_text_options(title, mosaic_widgets.TextOptions { max_lines: 1, ellipsis: true })
+    let preview = ui.add_element(
+        mosaic_layout.Style { direction: .Stack, place: .Some(.Center), max_width: 540.0, height: .Px(216.0) },
+        mosaic_widgets.Visual.card(.LinearGradientAngle {
+            angle_deg: 30.0, stops: [
+                mosaic_render.ColorStop.new(0.0, p.accent_secondary),
+                mosaic_render.ColorStop.new(0.5, p.accent),
+                mosaic_render.ColorStop.new(1.0, p.success),
+            ],
+        }, 22.0), mosaic_widgets.INTERACTION_NONE,
+    )
+    let lens = ui.container(mosaic_layout.Style { width: .Pct(65.0), height: .Pct(58.0) })
+    ui.set_children(preview, [lens])
+    let caption = ui.mount_label("Glass blur", mosaic_layout.Style { max_width: 540.0, height: .Px(22.0) },
+        mosaic_widgets.InheritedTextStyle { font_weight: .Some(600) })
+    let slider = ui.mount_slider_styled(0.0, 20.0, 1.0, 6.0, p.accent, p.overlay0, p.accent,
+        6.0, 9.0, mosaic_layout.Style { max_width: 540.0, height: .Px(32.0) })
+    let input = ui.mount_text_input("", "Type a title", false, p.surface0, p.border_strong, p.accent,
+        p.text, p.subtext0, mosaic_layout.Style { max_width: 540.0, height: .Px(44.0) })
+    ui.set_text_style(input, mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace") })
+    ui.set_children(root, [title, preview, caption, slider, input])
+    let host = WebAppHost.from_tree(move ui, root, width, height)
+    host.demo = .Some(DemoControls { title, caption, input, slider, lens })
+    host.push_theme(true)
+    update_demo(mut host)
+    host
+}
+
+priv fn update_demo(mut h: WebAppHost) {
+    let .Some(d) = h.demo else { return }
+    let text = h.ui.text_input_str(d.input)
+    let route = h.router.current()
+    let fallback = if route == "/" { "Mosaic" } else { route.clone() }
+    h.ui.set_text(d.title, if text.is_empty() { fallback } else { text })
+    let blur = h.ui.slider_value(d.slider)
+    h.ui.set_text(d.caption, "Glass blur   ${blur.to_u32()} px")
+    h.ui.set_visual(d.lens, mosaic_widgets.Visual {
+        radii: mosaic_render.CornerRadii.all(36.0),
+        backdrop: .Some(mosaic_render.BackdropFilter {
+            rect: mosaic_core.RECT_ZERO, blur_sigma: blur,
+            refraction: .Some(mosaic_render.Refraction { bezel: 32.0, thickness: 46.0, dispersion: 0.6 }),
+            tint: .Some(mosaic_core.COLOR_WHITE.with_alpha(0.13)),
+            border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.5), 1.0)),
+        }),
+    })
+}
+
+priv fn dispatch(mut h: WebAppHost, move input: mosaic_widgets.UiInput) -> bool {
+    let (consumed, events) = h.ui.dispatch_input(h.root, input, h.viewport)
+    if !events.is_empty() {
+        update_demo(mut h)
+        h.events.append_move(move events)
+    }
+    consumed
+}
+
+pub fn WebAppHost.push_pointer_move(mut h: WebAppHost, x: f32, y: f32) -> bool {
+    let pos = mosaic_core.Point.new(x, y)
+    let consumed = dispatch(mut h, .PointerMove(pos))
+    if h.ui.dragging_text_input() is .Some(id) {
+        if h.ui.focused_text_input_hit_info() is .Some(info) {
+            h.ui.drag_text_input(id, text_hit(info, pos).caret)
+        }
+    }
+    consumed
+}
+
+pub fn WebAppHost.push_pointer_down(mut h: WebAppHost, x: f32, y: f32, button: u32) -> bool {
+    let pos = mosaic_core.Point.new(x, y)
+    let consumed = dispatch(mut h, .PointerDown { pos, button })
+    if button == 1 && h.ui.focused_text_input_hit_info() is .Some(info) {
+        if info.rect.contains(pos) {
+            let count = h.ui.last_press_count()
+            h.ui.press_text_input(info.id, text_hit(info, pos), count)
+        }
+    }
+    consumed
+}
+
+pub fn WebAppHost.push_pointer_up(mut h: WebAppHost, x: f32, y: f32, button: u32) -> bool {
+    dispatch(mut h, .PointerUp { pos: mosaic_core.Point.new(x, y), button })
+}
+
+/// Wheel deltas use the same signed line units as UiInput.
+pub fn WebAppHost.push_wheel(mut h: WebAppHost, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+    dispatch(mut h, .MouseWheel { pos: mosaic_core.Point.new(x, y), delta_x: dx, delta_y: dy })
+}
+
+pub fn WebAppHost.push_key_down(mut h: WebAppHost, keycode: u32, mods: u32) -> bool {
+    let repeat = !h.held_keys.insert(keycode)
+    dispatch(mut h, .KeyDown { keycode, mods, repeat })
+}
+
+/// UiInput only sends key presses to widgets. Keep the release state for repeat detection.
+pub fn WebAppHost.push_key_up(mut h: WebAppHost, keycode: u32) -> bool {
+    h.held_keys.remove(keycode)
+}
+
+pub fn WebAppHost.push_text_input(mut h: WebAppHost, value: str) -> bool {
+    dispatch(mut h, .TextInput(value.clone()))
+}
+
+pub fn WebAppHost.push_preedit(mut h: WebAppHost, value: str) -> bool {
+    dispatch(mut h, .ImePreedit(value.clone()))
+}
+
+pub fn WebAppHost.push_resize(mut h: WebAppHost, w: f32, height: f32, dpr: f32) {
+    h.viewport = mosaic_core.Size.new(std.f32.max(w, 1.0), std.f32.max(height, 1.0))
+    h.dpr = std.f32.max(dpr, 0.1)
+    h.ui.compute_layout(h.root, h.viewport)
+}
+
+pub fn WebAppHost.push_theme(mut h: WebAppHost, dark: bool) {
+    let theme = if dark { mosaic_core.Theme.dark() } else { mosaic_core.Theme.light() }
+    h.design.install_theme(theme)
+    if h.demo is .Some(d) {
+        h.ui.set_text_color(d.title, theme.palette.text)
+        h.ui.set_text_color(d.caption, theme.palette.subtext1)
+    }
+}
+
+pub fn WebAppHost.push_route(mut h: WebAppHost, hash: str) {
+    let path = if hash.starts_with("#") { hash[1..hash.len()].clone() } else { hash.clone() }
+    h.router.navigate(if path.is_empty() { "/" } else { path })
+    update_demo(mut h)
+}
+
+priv fn css_cursor(ui: mosaic_widgets.UiTree) -> str {
+    let edges = ui.active_resize_edges()
+    let nw = mosaic_widgets.RESIZE_EDGE_LEFT | mosaic_widgets.RESIZE_EDGE_TOP
+    let se = mosaic_widgets.RESIZE_EDGE_RIGHT | mosaic_widgets.RESIZE_EDGE_BOTTOM
+    let ne = mosaic_widgets.RESIZE_EDGE_RIGHT | mosaic_widgets.RESIZE_EDGE_TOP
+    let sw = mosaic_widgets.RESIZE_EDGE_LEFT | mosaic_widgets.RESIZE_EDGE_BOTTOM
+    if (edges & nw) == nw || (edges & se) == se { return "nwse-resize" }
+    if (edges & ne) == ne || (edges & sw) == sw { return "nesw-resize" }
+    match ui.active_cursor() {
+        .Default => "default",
+        .Pointer => "pointer",
+        .Text => "text",
+        .Grab => "grab",
+        .Grabbing => "grabbing",
+        .ResizeH => "ew-resize",
+        .ResizeV => "ns-resize",
+        .NotAllowed => "not-allowed",
+    }
+}
+
+pub fn WebAppHost.tick_and_encode(mut h: WebAppHost, dt: f32) -> WebFrameOutput {
+    let active = h.ui.tick(std.f32.max(dt, 0.0))
+    let base = h.design.color_token("base")
+    let scene = mosaic_render.Scene.new(h.design.resolve_color(base))
+    layout_and_paint(mut h, mut scene)
+    let area = h.ui.focused_text_input_area()
+    let caret = match area {
+        .Some((r, dx)) => mosaic_core.Rect.new(r.x + dx, r.y, 1.5, r.height),
+        .None => mosaic_core.RECT_ZERO,
+    }
+    let _ = h.ui.take_dirty()
+    WebFrameOutput {
+        stream: h.encoder.encode(scene), cursor: css_cursor(h.ui),
+        wants_text_input: area.is_some(), ime_caret: caret, route: h.router.current(),
+        needs_redraw: active || area.is_some(),
+    }
+}

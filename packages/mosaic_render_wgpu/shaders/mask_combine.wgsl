@@ -21,10 +21,11 @@ struct Params {
 };
 
 // The bounds as two triangles, so only texels inside them are shaded.
-var<private> CORNERS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
-    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
-    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
-);
+fn quad_corner(vi: u32) -> vec2<f32> {
+    let right = vi == 1u || vi == 2u || vi == 4u;
+    let bottom = vi == 2u || vi == 4u || vi == 5u;
+    return select(vec2<f32>(0.0), vec2<f32>(1.0), vec2<bool>(right, bottom));
+}
 
 struct Out {
     @builtin(position) pos: vec4<f32>,
@@ -33,16 +34,13 @@ struct Out {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, params: Params) -> Out {
-    let corner = CORNERS[vi];
+    let corner = quad_corner(vi);
     let dims = u.viewport * u.scale;
     let lo = select(vec2<f32>(0.0), max(params.opacity_min.yz * u.scale, vec2<f32>(0.0)), params.opacity_min.w > 0.5);
     let hi = select(dims, min(params.max.xy * u.scale, dims), params.opacity_min.w > 0.5);
     let pixel = lo + corner * (hi - lo);
     let ndc = (pixel - u.region.xy * u.scale) / (u.region.zw * u.scale) * 2.0 - vec2<f32>(1.0);
-    var out: Out;
-    out.pos = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
-    out.source_origin = params.max.zw;
-    return out;
+    return Out(vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0), params.max.zw);
 }
 
 @fragment

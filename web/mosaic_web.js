@@ -282,7 +282,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 `;
 
-async function initWebGpu(canvas) {
+export async function initWebGpu(canvas) {
     if (typeof navigator === "undefined" || !navigator.gpu) return null;
     const adapter = await navigator.gpu.requestAdapter();
     if (!adapter) return null;
@@ -345,7 +345,7 @@ async function initWebGpu(canvas) {
         offW = w; offH = h;
         const usageRT = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC;
         canvasTex = device.createTexture({ size: [w, h], format, usage: usageRT });
-        snapTex = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        snapTex = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
         blurTex0 = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
         blurTex1 = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
     };
@@ -359,14 +359,15 @@ async function initWebGpu(canvas) {
     });
 
     return {
-        render(view, count, w, h, dpr, darkMode) {
+        destroy() { device.destroy(); },
+        render(view, count, w, h, dpr, darkMode, composite = null) {
             ensureTargets(canvas.width, canvas.height);
             device.queue.writeBuffer(uniformBuf, 0, new Float32Array([w, h, dpr, 0]));
             if (count > 0) {
                 device.queue.writeBuffer(cmdBuf, 0, view.subarray(0, count * FLOATS_PER_CMD));
             }
 
-            const clear = darkMode ? { r: 0.013, g: 0.013, b: 0.027, a: 1 } : { r: 0.87, g: 0.89, b: 0.92, a: 1 };
+            const clear = composite ? { r: 0, g: 0, b: 0, a: 0 } : darkMode ? { r: 0.013, g: 0.013, b: 0.027, a: 1 } : { r: 0.87, g: 0.89, b: 0.92, a: 1 };
             const enc = device.createCommandEncoder();
             let cleared = false;
 
@@ -388,7 +389,12 @@ async function initWebGpu(canvas) {
                     pass.draw(6, 1, 0, i);
                     pass.end();
                 } else {
-                    enc.copyTextureToTexture({ texture: canvasTex }, { texture: snapTex }, [offW, offH]);
+                    if (composite?.source) {
+                        device.queue.copyExternalImageToTexture(
+                            { source: composite.source }, { texture: snapTex, premultipliedAlpha: true }, [offW, offH]);
+                    } else {
+                        enc.copyTextureToTexture({ texture: canvasTex }, { texture: snapTex }, [offW, offH]);
+                    }
                     let sampleView = snapTex.createView();
                     const blurSigma = view[base + 16] * dpr;
                     if (blurSigma > 0.25) {
@@ -477,10 +483,12 @@ async function initWebGpu(canvas) {
     };
 }
 
-export async function mountMosaicWeb(canvas, wasmUrl = "../build/mosaic_web.wasm") {
-    const resp = await fetch(wasmUrl);
-    const bytes = await resp.arrayBuffer();
-    const { instance } = await WebAssembly.instantiate(bytes, {});
+export async function mountMosaicWeb(canvas, wasmUrl = "../build/mosaic_web.wasm", instance = null) {
+    if (!instance) {
+        const resp = await fetch(wasmUrl);
+        const bytes = await resp.arrayBuffer();
+        ({ instance } = await WebAssembly.instantiate(bytes, {}));
+    }
     const exp = instance.exports;
     if (typeof exp.__wasm_call_ctors === "function") {
         exp.__wasm_call_ctors();

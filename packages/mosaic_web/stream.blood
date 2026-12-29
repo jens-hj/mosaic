@@ -1,0 +1,321 @@
+/// Variable-length records in painter order. Each starts with [opcode, word_count]
+/// including the header. All coordinates are CSS pixels, colors are linear RGBA.
+/// See web/mosaic_host.js for the matching reader. The legacy stream is independent.
+namespace mosaic_web
+
+pub const OP_CLEAR: f32 = 1.0
+pub const OP_SHAPE: f32 = 2.0
+pub const OP_TEXT: f32 = 3.0
+pub const OP_PUSH_CLIP: f32 = 4.0
+pub const OP_POP_CLIP: f32 = 5.0
+pub const OP_PUSH_LAYER: f32 = 6.0
+pub const OP_POP_LAYER: f32 = 7.0
+pub const OP_BACKDROP: f32 = 8.0
+pub const OP_IMAGE: f32 = 9.0
+pub const OP_PUSH_FOREGROUND: f32 = 10.0
+pub const OP_POP_FOREGROUND: f32 = 11.0
+pub const OP_IMAGE_UPLOAD: f32 = 12.0
+pub const OP_GLYPH_UPLOAD: f32 = 13.0
+
+pub struct WebCommandStream {
+    pub words: Vec<f32> = []
+    pub text_pool: Vec<u8> = []
+    pub pixels: Vec<u8> = []
+}
+
+pub struct WebText {
+    pub text: str
+    pub style: mosaic_widgets.ResolvedTextStyle
+    pub max_width: f32 = 0.0
+    pub align: u8 = 0
+    pub max_lines: u32 = 0
+    pub ellipsis: bool = false
+    pub decoration: u8 = 0
+}
+
+/// TextRun holds glyphs only. Retain the source at shaping time and carry a
+/// single marker through UiTree.paint so clips, layers and scroll offsets survive.
+pub struct WebSceneEncoder {
+    priv labels: Map<u64, WebText>
+}
+
+pub fn WebSceneEncoder.new() -> WebSceneEncoder {
+    WebSceneEncoder { labels: Map.new() }
+}
+
+pub fn WebSceneEncoder.text_run(
+    mut e: WebSceneEncoder, key: u64, origin: mosaic_core.Point, move label: WebText,
+) -> mosaic_render.TextRun {
+    let color = label.style.font_color
+    e.labels.insert(key, move label)
+    mosaic_render.TextRun {
+        origin, paint: .Solid(color),
+        glyphs: [mosaic_render.PositionedGlyph { key, rect: mosaic_core.Rect.new(0.0, 0.0, -1.0, 0.0) }],
+    }
+}
+
+priv fn WebCommandStream.begin(mut s: WebCommandStream, op: f32) -> u64 {
+    let start = s.words.len()
+    s.words.push(op)
+    s.words.push(0.0)
+    start
+}
+
+priv fn WebCommandStream.finish(mut s: WebCommandStream, start: u64) {
+    let size = s.words.len() - start
+    s.words[start + 1] = size.to_f32()
+}
+
+priv fn WebCommandStream.quad(mut s: WebCommandStream, a: f32, b: f32, c: f32, d: f32) {
+    s.words.push(a)
+    s.words.push(b)
+    s.words.push(c)
+    s.words.push(d)
+}
+
+priv fn WebCommandStream.rect(mut s: WebCommandStream, r: mosaic_core.Rect) {
+    s.quad(r.x, r.y, r.width, r.height)
+}
+
+priv fn WebCommandStream.color(mut s: WebCommandStream, c: mosaic_core.Color) {
+    s.quad(c.r, c.g, c.b, c.a)
+}
+
+priv fn WebCommandStream.outline(
+    mut s: WebCommandStream, rect: mosaic_core.Rect, r: mosaic_render.CornerRadii,
+    exps: mosaic_render.CornerExponents, rotation: f32,
+) {
+    s.rect(rect)
+    s.quad(r.tl, r.tr, r.br, r.bl)
+    s.quad(exps.tl, exps.tr, exps.br, exps.bl)
+    s.words.push(rotation)
+}
+
+// Four exact 16-bit limbs, low first. Never pass a texture key through a JS Number.
+priv fn WebCommandStream.key(mut s: WebCommandStream, key: u64) {
+    s.quad((key & 65535).to_f32(), ((key >> 16) & 65535).to_f32(),
+        ((key >> 32) & 65535).to_f32(), (key >> 48).to_f32())
+}
+
+priv fn WebCommandStream.string_span(mut s: WebCommandStream, value: str) {
+    s.words.push(s.text_pool.len().to_f32())
+    s.words.push(value.len().to_f32())
+    for i in 0..value.len() { s.text_pool.push(value.byte(i)) }
+}
+
+priv fn WebCommandStream.ramp(
+    mut s: WebCommandStream, stops: Vec<mosaic_render.ColorStop>, space: mosaic_render.InterpSpace,
+    extend: mosaic_render.ExtendMode,
+) {
+    s.words.push(space.code().to_f32())
+    s.words.push(extend.code().to_f32())
+    s.words.push(stops.len().to_f32())
+    for stop in stops {
+        s.words.push(stop.offset)
+        s.color(stop.color)
+    }
+}
+
+priv fn WebCommandStream.paint(mut s: WebCommandStream, p: mosaic_render.Paint) {
+    match p {
+        .Solid(c) => {
+            s.words.push(1.0)
+            s.color(c)
+        }
+        .LinearGradient { from, to, stops, space, extend } => {
+            s.words.push(2.0)
+            s.quad(from.x, from.y, to.x, to.y)
+            s.ramp(stops, space, extend)
+        }
+        .LinearGradientAngle { angle_deg, stops, space, extend } => {
+            s.words.push(3.0)
+            s.quad(angle_deg, 0.0, 0.0, 0.0)
+            s.ramp(stops, space, extend)
+        }
+        .RadialGradient { center, radius, stops, space, extend } => {
+            s.words.push(4.0)
+            s.quad(center.x, center.y, radius.x, radius.y)
+            s.ramp(stops, space, extend)
+        }
+        .AngularGradient { center, from_angle, stops, space } => {
+            s.words.push(5.0)
+            s.quad(center.x, center.y, from_angle, 0.0)
+            s.ramp(stops, space, .Pad)
+        }
+        .DiamondGradient { center, half_size, stops, space, extend } => {
+            s.words.push(6.0)
+            s.quad(center.x, center.y, half_size.x, half_size.y)
+            s.ramp(stops, space, extend)
+        }
+        .MeshGradient { origin, size, cols, rows, colors, space } => {
+            s.words.push(7.0)
+            s.quad(origin.x, origin.y, size.width, size.height)
+            s.quad(cols.to_f32(), rows.to_f32(), space.code().to_f32(), colors.len().to_f32())
+            for c in colors { s.color(c) }
+        }
+        .Stack { layers } => {
+            s.words.push(8.0)
+            s.words.push(layers.len().to_f32())
+            for layer in layers {
+                s.words.push(layer.blend.flag().to_f32())
+                s.paint(layer.paint)
+            }
+        }
+    }
+}
+
+priv fn WebCommandStream.stroke(mut s: WebCommandStream, st: mosaic_render.Stroke) {
+    s.words.push(st.width)
+    s.words.push(st.offset)
+    s.words.push(st.edge_mask.to_f32())
+    s.paint(st.paint)
+}
+
+priv fn WebCommandStream.shape(mut s: WebCommandStream, sh: mosaic_render.Shape) {
+    let start = s.begin(OP_SHAPE)
+    s.outline(sh.rect, sh.radii, sh.exps, sh.rotation)
+    match sh.geometry {
+        .Box => s.words.push(0.0),
+        .Ellipse { start_angle, sweep, cap } => s.quad(1.0, start_angle, sweep, cap.code()),
+        .Path { points, closed, cap, join, miter_limit } => {
+            s.quad(2.0, if closed { 1.0 } else { 0.0 }, cap.code(), join.code())
+            s.words.push(miter_limit)
+            s.words.push(points.len().to_f32())
+            for pt in points {
+                s.words.push(pt.x)
+                s.words.push(pt.y)
+            }
+        }
+    }
+    if sh.fill is .Some(fill) { s.paint(fill) } else { s.words.push(0.0) }
+    s.words.push(sh.strokes.len().to_f32())
+    for st in sh.strokes { s.stroke(st) }
+    s.words.push(sh.shadows.len().to_f32())
+    for shadow in sh.shadows {
+        s.quad(shadow.offset.x, shadow.offset.y, shadow.blur, shadow.spread)
+        s.color(shadow.color)
+    }
+    s.finish(start)
+}
+
+priv fn WebCommandStream.backdrop(mut s: WebCommandStream, op: f32, bd: mosaic_render.BackdropFilter) {
+    let start = s.begin(op)
+    s.outline(bd.rect, bd.radii, bd.exps, bd.rotation)
+    s.words.push(bd.blur_sigma)
+    if bd.refraction is .Some(r) {
+        s.quad(r.bezel, r.thickness, r.index, r.dispersion)
+        s.words.push(r.profile.code())
+    } else {
+        s.quad(0.0, 0.0, 1.0, 0.0)
+        s.words.push(0.0)
+    }
+    s.words.push(bd.gloss)
+    s.color(bd.tint ?? mosaic_core.COLOR_TRANSPARENT)
+    s.quad(bd.scale, bd.translate.x, bd.translate.y, bd.spectral_aberration)
+    if bd.border is .Some(border) { s.stroke(border) }
+    s.finish(start)
+}
+
+priv fn WebCommandStream.mask(mut s: WebCommandStream, mask: mosaic_render.MaskSpec) {
+    s.rect(mask.bounds)
+    s.key(mask.image_key)
+    s.rect(mask.image_uv)
+    let composite = mask.composite.code().to_f32()
+    s.quad(mask.opacity, if mask.inverted { 1.0 } else { 0.0 },
+        if mask.mode == .Luminance { 1.0 } else { 0.0 }, composite)
+    s.paint(mask.paint)
+}
+
+priv fn WebCommandStream.push_layer(mut s: WebCommandStream, layer: mosaic_render.LayerDesc) {
+    let start = s.begin(OP_PUSH_LAYER)
+    s.words.push(layer.opacity)
+    s.words.push(if layer.bounds.is_some() { 1.0 } else { 0.0 })
+    s.rect(layer.bounds ?? mosaic_core.RECT_ZERO)
+    if layer.mask is .Some(mask) { s.mask(mask) }
+    for mask in layer.masks { s.mask(mask) }
+    s.finish(start)
+}
+
+priv fn WebCommandStream.text(mut s: WebCommandStream, e: WebSceneEncoder, run: mosaic_render.TextRun) {
+    let start = s.begin(OP_TEXT)
+    let label: Option<WebText> = if run.glyphs.len() == 1 && run.glyphs[0].rect.width == -1.0 {
+        e.labels.lookup(run.glyphs[0].key)
+    } else { .None }
+    let is_glyph_run = label.is_none()
+    let spec = label ?? WebText { text: "", style: mosaic_widgets.ResolvedTextStyle {} }
+    let color = match run.paint { .Solid(c) => c, _ => spec.style.font_color }
+    s.quad(run.origin.x, run.origin.y, spec.style.font_size, spec.style.font_weight.to_f32())
+    s.color(color)
+    s.string_span(spec.text)
+    s.words.push(run.rotation)
+    s.string_span(spec.style.font_family)
+    s.quad(if spec.style.font_italic { 1.0 } else { 0.0 }, spec.style.letter_spacing,
+        spec.max_width, spec.align.to_f32())
+    s.words.push(spec.max_lines.to_f32())
+    s.words.push(if spec.ellipsis { 1.0 } else { 0.0 })
+    s.words.push(spec.decoration.to_f32())
+    s.paint(run.paint)
+    if is_glyph_run {
+        for g in run.glyphs {
+            s.key(g.key)
+            s.rect(g.rect)
+        }
+    }
+    s.finish(start)
+}
+
+priv fn WebCommandStream.upload(
+    mut s: WebCommandStream, op: f32, key: u64, width: u32, height: u32, bytes: Vec<u8>,
+) {
+    let start = s.begin(op)
+    s.key(key)
+    s.words.push(width.to_f32())
+    s.words.push(height.to_f32())
+    s.key(s.pixels.len())
+    s.key(bytes.len())
+    s.pixels.append_copy(bytes)
+    s.finish(start)
+}
+
+pub fn WebSceneEncoder.encode(e: WebSceneEncoder, scene: mosaic_render.Scene) -> WebCommandStream {
+    let s = WebCommandStream {}
+    if scene.load is .Clear(c) {
+        let start = s.begin(OP_CLEAR)
+        s.color(c)
+        s.finish(start)
+    }
+    for img in scene.image_uploads { s.upload(OP_IMAGE_UPLOAD, img.key, img.width, img.height, img.rgba) }
+    for g in scene.glyph_uploads { s.upload(OP_GLYPH_UPLOAD, g.key, g.width, g.height, g.pixels) }
+    for cmd in scene.commands {
+        match cmd {
+            .Shape(sh) => s.shape(sh),
+            .Text(run) => s.text(e, run),
+            .PushClip(c) => {
+                let start = s.begin(OP_PUSH_CLIP)
+                s.outline(c.rect, c.radii, c.exps, c.rotation)
+                s.words.push(if c.inverted { 1.0 } else { 0.0 })
+                s.finish(start)
+            }
+            .PopClip => s.quiet(OP_POP_CLIP),
+            .PushLayer(layer) => s.push_layer(layer),
+            .PopLayer => s.quiet(OP_POP_LAYER),
+            .Backdrop(bd) => s.backdrop(OP_BACKDROP, bd),
+            .PushForegroundBackdrop(bd) => s.backdrop(OP_PUSH_FOREGROUND, bd),
+            .PopForegroundBackdrop => s.quiet(OP_POP_FOREGROUND),
+            .Image(img) => {
+                let start = s.begin(OP_IMAGE)
+                s.key(img.key)
+                s.rect(img.rect)
+                s.rect(img.uv)
+                s.words.push(img.rotation)
+                s.finish(start)
+            }
+        }
+    }
+    s
+}
+
+priv fn WebCommandStream.quiet(mut s: WebCommandStream, op: f32) {
+    s.words.push(op)
+    s.words.push(2.0)
+}

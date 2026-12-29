@@ -61,16 +61,16 @@ struct VsOut {
 };
 
 // The bounds as two triangles, so only texels inside them are shaded.
-var<private> CORNERS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
-    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
-    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
-);
+fn quad_corner(vi: u32) -> vec2<f32> {
+    let right = vi == 1u || vi == 2u || vi == 4u;
+    let bottom = vi == 2u || vi == 4u || vi == 5u;
+    return select(vec2<f32>(0.0), vec2<f32>(1.0), vec2<bool>(right, bottom));
+}
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) params_index: u32) -> VsOut {
     let params = params_buffer[params_index];
-    let corner = CORNERS[vi];
-    var out: VsOut;
+    let corner = quad_corner(vi);
     // Rasterize only the rotated outline's conservative AABB. The source halo
     // is sampled outside this box, but only pixels inside the mask are output.
     let c = abs(params.rotation.x);
@@ -88,11 +88,9 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) params_index
         hi = min(hi, params.clip_bounds.xy + clip_extent + vec2<f32>(1.0 / u.scale));
     }
     hi = max(hi, lo);
-    out.world = lo + corner * (hi - lo);
-    let ndc = out.world / u.viewport * 2.0 - vec2<f32>(1.0);
-    out.pos = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
-    out.params_index = params_index;
-    return out;
+    let world = lo + corner * (hi - lo);
+    let ndc = world / u.viewport * 2.0 - vec2<f32>(1.0);
+    return VsOut(vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0), world, params_index);
 }
 
 fn pnorm(v: vec2<f32>, n: f32) -> f32 {
@@ -263,11 +261,11 @@ struct FieldContext {
     normal: vec2<f32>,
 };
 
-fn displacement_field(p: FieldContext, uniforms: array<vec4<f32>, 4>) -> vec2<f32> {
+fn displacement_field(p: FieldContext, uniforms: mat4x4<f32>) -> vec2<f32> {
     return vec2<f32>(0.0); // FIELD_EXPRESSION
 }
 
-fn surface_program(x: f32, uniforms: array<vec4<f32>, 4>) -> f32 {
+fn surface_program(x: f32, uniforms: mat4x4<f32>) -> f32 {
     return 0.0; // SURFACE_EXPRESSION
 }
 
@@ -321,7 +319,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (in_bezel) {
         var slope = 0.0;
         if (params.refraction.w > 5.5) {
-            let surface_uniforms = array<vec4<f32>, 4>(
+            let surface_uniforms = mat4x4<f32>(
                 vec4<f32>(params.uniform0.zw, 0.0, 0.0),
                 vec4<f32>(params.uniform1.zw, 0.0, 0.0),
                 vec4<f32>(params.uniform2.zw, 0.0, 0.0),
@@ -378,7 +376,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (params.displacement.x > 0.0) {
         let normal = normalize(grad_d);
         let p = FieldContext(in.world / u.viewport, local, half_size * 2.0, d, normal);
-        let uniforms = array<vec4<f32>, 4>(params.uniform0, params.uniform1, params.uniform2, params.uniform3);
+        let uniforms = mat4x4<f32>(params.uniform0, params.uniform1, params.uniform2, params.uniform3);
         let raw = displacement_field(p, uniforms);
         let magnitude = length(raw);
         field_offset = select(raw, raw / magnitude, magnitude > 1.0) * params.displacement.x;
@@ -439,10 +437,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let count = u32(params.lighting.x);
         for (var i = 0u; i < 4u; i = i + 1u) {
             if (i >= count) { break; }
-            let a = params.lights[i * 4u];
-            let b = params.lights[i * 4u + 1u];
-            let energy = params.lights[i * 4u + 2u];
-            let shape = params.lights[i * 4u + 3u];
+            let a = params_buffer[in.params_index].lights[i * 4u];
+            let b = params_buffer[in.params_index].lights[i * 4u + 1u];
+            let energy = params_buffer[in.params_index].lights[i * 4u + 2u];
+            let shape = params_buffer[in.params_index].lights[i * 4u + 3u];
             var light_dir = vec3<f32>(0.0, 0.0, 1.0);
             var attenuation = 1.0;
             if (a.w < 0.5) {

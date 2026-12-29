@@ -95,10 +95,11 @@ struct VsOut {
 };
 
 // A padded unit quad (two triangles) expanded per instance.
-var<private> CORNERS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
-    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
-    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
-);
+fn quad_corner(vi: u32) -> vec2<f32> {
+    let right = vi == 1u || vi == 2u || vi == 4u;
+    let bottom = vi == 2u || vi == 4u || vi == 5u;
+    return select(vec2<f32>(-1.0), vec2<f32>(1.0), vec2<bool>(right, bottom));
+}
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
@@ -107,7 +108,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
     let padding = inst.rot_misc.w;
 
     // Local coordinate, expanded so AA feather / stroke outset / shadow blur fit.
-    let local = CORNERS[vi] * (half_size + vec2<f32>(padding, padding));
+    let local = quad_corner(vi) * (half_size + vec2<f32>(padding, padding));
 
     // Rotate local -> world about the shape center.
     let c = inst.rot_misc.x;
@@ -125,24 +126,24 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
         1.0 - (wp.y - u.region.y) / u.region.w * 2.0,
     );
 
-    var out: VsOut;
-    out.pos = vec4<f32>(ndc, 0.0, 1.0);
-    out.local = local;
-    out.world = world;
-    out.half_size = half_size;
-    out.radii = inst.radii;
-    out.exps = inst.exps;
-    out.color = inst.color;
-    out.params = inst.params;
-    out.rot_misc = inst.rot_misc;
-    out.clip_bounds = inst.clip_bounds;
-    out.clip_radii = inst.clip_radii;
-    out.clip_exps = inst.clip_exps;
-    out.clip_rot = inst.clip_rot;
-    out.spill_a = inst.spill_a;
-    out.spill_b = inst.spill_b;
-    out.spill_aux = inst.spill_aux;
-    return out;
+    return VsOut(
+        vec4<f32>(ndc, 0.0, 1.0),
+        local,
+        world,
+        half_size,
+        inst.radii,
+        inst.exps,
+        inst.color,
+        inst.params,
+        inst.rot_misc,
+        inst.clip_bounds,
+        inst.clip_radii,
+        inst.clip_exps,
+        inst.clip_rot,
+        inst.spill_a,
+        inst.spill_b,
+        inst.spill_aux,
+    );
 }
 
 // Whether a corner exponent is the circular n = 2 — `CornerExponents::CIRCULAR`,

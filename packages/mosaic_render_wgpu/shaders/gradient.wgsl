@@ -293,7 +293,7 @@ fn paint_mesh(layer: PaintLayer, p: vec2<f32>) -> vec4<f32> {
     let x0 = i32(base.x);
     let y0 = i32(base.y);
 
-    var rows4: array<vec4<f32>, 4>;
+    var rows4: mat4x4<f32>;
     for (var j = 0; j < 4; j = j + 1) {
         let y = y0 - 1 + j;
         rows4[j] = paint_spline(

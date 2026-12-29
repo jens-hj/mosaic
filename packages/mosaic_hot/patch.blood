@@ -1,0 +1,144 @@
+namespace mosaic_hot
+
+@derive(Eq)
+pub enum HotPatchKind {
+    Unchanged
+    StyleOnly { changed_lines: u64 }
+    TemplateReload
+    Invalid { line: u64, message: str }
+}
+
+/// A validated candidate. No caller needs to parse edited source a second time.
+pub struct HotPatchPlan {
+    pub kind: HotPatchKind
+    pub document: Option<mosaic_syntax.Document>
+}
+
+// Whitelist visual and layout properties. Unknown properties, component
+// arguments, identity, data bindings and handlers are structural by default.
+priv fn style_attr(name: str) -> bool {
+    match name {
+        "w" | "width" | "h" | "height" | "min_w" | "max_w" | "max_width" | "min_h" | "max_h"
+        | "margin" | "pad" | "padding" | "pad_x" | "pad_y" | "gap" | "row_gap" | "col_gap"
+        | "cols" | "rows" | "inset_x" | "inset_y" | "inset_right" | "inset_bottom"
+        | "align" | "align_self" | "justify" | "place" | "wrap" | "z" | "z_index" | "shrink"
+        | "translate" | "aspect_ratio" | "bg" | "fill" | "radius" | "opacity" | "clip" | "rotate"
+        | "blur" | "refract" | "displace" | "gloss" | "sample" | "light" | "shadow" | "stroke"
+        | "transition" | "cursor" | "scale" | "font_size" | "font_weight" | "font_family"
+        | "color" | "italic" | "size" | "placeholder_color" | "accent" | "track" | "thumb"
+        | "border" | "track_off" | "knob" | "grad_from" | "grad_to" | "grad_angle"
+        | "border_left" | "border_right" | "border_top" | "border_bottom" | "ellipsis" => true,
+        _ => false,
+    }
+}
+
+priv fn structural_attrs(attrs: Vec<mosaic_syntax.Attr>) -> Vec<mosaic_syntax.Attr> {
+    let out: Vec<mosaic_syntax.Attr> = []
+    for a in attrs {
+        if !style_attr(a.name) { out.push(a.clone()) }
+    }
+    out
+}
+
+priv fn structure(nodes: Vec<mosaic_syntax.Node>, doc: mosaic_syntax.Document) -> Vec<mosaic_syntax.Node> {
+    let out: Vec<mosaic_syntax.Node> = []
+    for n in nodes {
+        match n {
+            .Element { tag, text_arg, attrs, handlers, state_blocks: _, children, args, classes: _ } => {
+                let kept = structural_attrs(attrs)
+                for comp in doc.components {
+                    if comp.name == tag {
+                        kept = attrs.clone()
+                        break
+                    }
+                }
+                out.push(.Element {
+                    tag: tag.clone(), text_arg: text_arg.clone(), attrs: move kept,
+                    handlers: handlers.clone(), state_blocks: [], args: args.clone(),
+                    children: structure(children, doc),
+                })
+            }
+            .If { cond, then_nodes, else_nodes } => out.push(.If {
+                cond: cond.clone(), then_nodes: structure(then_nodes, doc), else_nodes: structure(else_nodes, doc),
+            }),
+            .ForRange { var_name, start, end, body } => out.push(.ForRange {
+                var_name: var_name.clone(), start: start.clone(), end: end.clone(), body: structure(body, doc),
+            }),
+            .ForEach { var_name, index_name, collection, body } => out.push(.ForEach {
+                var_name: var_name.clone(), index_name: index_name.clone(),
+                collection: collection.clone(), body: structure(body, doc),
+            }),
+            .ChildrenSlot => out.push(.ChildrenSlot),
+        }
+    }
+    out
+}
+
+priv fn same_template(a: mosaic_syntax.Document, b: mosaic_syntax.Document) -> bool {
+    if a.states != b.states || a.derived != b.derived || a.components.len() != b.components.len() {
+        return false
+    }
+    for i in 0..a.components.len() {
+        let x = a.components[i]
+        let y = b.components[i]
+        if x.name != y.name || x.params != y.params || structure(x.body, a) != structure(y.body, b) {
+            return false
+        }
+    }
+    structure(a.roots, a) == structure(b.roots, b)
+}
+
+priv fn changed_line_count(before: str, after: str) -> u64 {
+    let a = before.lines()
+    let b = after.lines()
+    let common = std.num.min(a.len(), b.len())
+    let suffix: u64 = 0
+    while suffix < common && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1
+    }
+    let count = std.num.max(a.len(), b.len()) - common
+    for i in 0..(common - suffix) {
+        if a[i] != b[i] { count += 1 }
+    }
+    count
+}
+
+priv fn diagnostic_line(src: str, message: str) -> u64 {
+    // The validator quotes offending names but doesn't retain source spans.
+    let parts = message.split("'")
+    if parts.len() > 2 {
+        let lines = src.lines()
+        for i in 0..lines.len() {
+            if lines[i].contains(parts[1]) { return i + 1 }
+        }
+    }
+    1
+}
+
+pub fn HotPatchPlan.prepare(prev_src: str, prev: Option<mosaic_syntax.Document>, next_src: str) -> HotPatchPlan {
+    let doc = try { mosaic_syntax.parse(next_src)? } catch {
+        mosaic_syntax.ParseError { line, message, col: _ } => {
+            return HotPatchPlan {
+                kind: .Invalid { line: line.to_u64(), message: message.clone() }, document: .None,
+            }
+        }
+    }
+    let diagnostics = mosaic_syntax.validate_document(doc)
+    if !diagnostics.is_empty() {
+        let msg = diagnostics[0].message.clone()
+        return HotPatchPlan {
+            kind: .Invalid { line: diagnostic_line(next_src, msg), message: move msg }, document: .None,
+        }
+    }
+    let kind: HotPatchKind = match prev {
+        .Some(old) if old == doc => .Unchanged,
+        .Some(old) if same_template(old, doc) => .StyleOnly { changed_lines: changed_line_count(prev_src, next_src) },
+        _ => .TemplateReload,
+    }
+    HotPatchPlan { kind, document: .Some(move doc) }
+}
+
+pub fn plan_hot_patch(prev_src: str, next_src: str) -> HotPatchKind {
+    let prev = (try mosaic_syntax.parse(prev_src)).ok()
+    HotPatchPlan.prepare(prev_src, prev, next_src).kind
+}

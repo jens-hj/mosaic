@@ -1,0 +1,139 @@
+/// Tests for backdrop sampling, filter chains, and surface shape reuse in `UiTree.paint`.
+namespace mosaic_widgets
+
+priv fn sampled_glass(sample: mosaic_render.BackdropSample) -> mosaic_render.BackdropFilter {
+    let bf = glass_filter()
+    bf.sample = sample
+    bf
+}
+
+priv fn painted(ui: UiTree, root: ElementId) -> mosaic_render.Scene {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    ui.paint(root, mut scene)
+    scene
+}
+
+/// Mounts one button that fills a 400x300 viewport.
+priv fn mount_one(mut ui: UiTree, move visual: Visual) -> ElementId {
+    let id = ui.button(mosaic_layout.Style.fixed(400.0, 300.0), move visual)
+    ui.compute_layout(id, mosaic_core.Size.new(400.0, 300.0))
+    id
+}
+
+/// Fill of the first solid shape in the scene.
+priv fn first_fill(scene: mosaic_render.Scene) -> mosaic_core.Color {
+    for cmd in scene.commands {
+        if cmd is .Shape(sh) && sh.fill is .Some(.Solid(c)) { return c }
+    }
+    mosaic_core.COLOR_TRANSPARENT
+}
+
+test "the backdrop sample source reaches the scene and survives transitions" {
+    let ui = UiTree.new()
+    let id = mount_one(mut ui, Visual { backdrop: .Some(sampled_glass(.Behind)) })
+    let scene = painted(ui, id)
+    let behind = for cmd in scene.commands {
+        if cmd is .Backdrop(bf) { break bf.sample is .Behind }
+    } else {
+        false
+    }
+    assert behind
+    assert neutral_backdrop(sampled_glass(.Behind)).sample is .Behind
+    assert mix_backdrop(glass_filter(), sampled_glass(.Behind), 0.5).sample is .Behind
+
+    ui.set_transition(id, ElementTransition { filters: .Some(half_second()) })
+    ui.set_visual(id, Visual {})
+    let _ = ui.tick(0.25)
+    let halfway = painted(ui, id)
+    let fading = for cmd in halfway.commands {
+        if cmd is .Backdrop(bf) { break bf.sample is .Behind }
+    } else {
+        false
+    }
+    assert fading
+}
+
+test "a foreground backdrop wraps the element's own content" {
+    let ui = UiTree.new()
+    let id = mount_one(mut ui, Visual {
+        fill: .Some(.Solid(mosaic_core.COLOR_WHITE)),
+        backdrop: .Some(sampled_glass(.Foreground)),
+    })
+    let scene = painted(ui, id)
+    assert scene.commands.len() == 3
+    assert scene.commands[0] is .PushForegroundBackdrop(_)
+    assert scene.commands[1] is .Shape(_)
+    assert scene.commands[2] is .PopForegroundBackdrop
+}
+
+test "filter chains paint below the fill, or around the content when sampling the foreground" {
+    let ui = UiTree.new()
+    let chain = mosaic_render.FilterChain.new().blur(8.0)
+    let id = mount_one(mut ui, Visual {
+        fill: .Some(.Solid(mosaic_core.COLOR_WHITE)),
+        filter_chain: .Some(chain.clone()),
+        filter_sample: .Behind,
+    })
+    let below = painted(ui, id)
+    assert below.commands.len() == 2
+    assert below.commands[1] is .Shape(_)
+    assert count_backdrops(below) == 1
+
+    ui.set_visual(id, Visual {
+        fill: .Some(.Solid(mosaic_core.COLOR_WHITE)),
+        filter_chain: .Some(chain.clone()),
+        filter_sample: .Foreground,
+    })
+    let around = painted(ui, id)
+    assert around.commands.len() == 3
+    assert around.commands[0] is .PushForegroundBackdrop(_)
+    assert around.commands[2] is .PopForegroundBackdrop
+}
+
+test "unchanged elements reuse their cached surface shape" {
+    let ui = UiTree.new()
+    let red = mosaic_core.Color.rgb(1.0, 0.0, 0.0)
+    let green = mosaic_core.Color.rgb(0.0, 1.0, 0.0)
+    let id = mount_one(mut ui, Visual.card(.Solid(red), 8.0))
+    assert ui.refresh_shape_cache() == 1
+    assert ui.refresh_shape_cache() == 0
+
+    // A doctored cache entry shows that `paint` really reads it.
+    let idx = id.index.to_u64()
+    ui.elements[idx].cached_shape = .Some(mosaic_render.Shape.rect_solid(ui.layout_rect(id), green))
+    assert first_fill(painted(ui, id)) == green
+    ui.set_visual(id, Visual.card(.Solid(red), 8.0))
+    assert first_fill(painted(ui, id)) == red
+}
+
+test "layout, hover, focus, and transitions invalidate the cached surface shape" {
+    let ui = UiTree.new()
+    let red = mosaic_core.Color.rgb(1.0, 0.0, 0.0)
+    let green = mosaic_core.Color.rgb(0.0, 1.0, 0.0)
+    let look = Visual {
+        fill: .Some(.Solid(red)),
+        hover_fill: .Some(.Solid(green)),
+        focus_stroke: .Some(mosaic_render.Stroke.solid(green, 2.0)),
+    }
+    let id = mount_one(mut ui, move look)
+    let _ = ui.refresh_shape_cache()
+
+    let _ = ui.dispatch_pointer_move(id, mosaic_core.Point.new(20.0, 20.0))
+    assert first_fill(painted(ui, id)) == green
+    assert ui.refresh_shape_cache() == 1
+
+    let _ = ui.dispatch_tab(id, false)
+    assert ui.refresh_shape_cache() == 1
+    assert ui.refresh_shape_cache() == 0
+
+    ui.compute_layout(id, mosaic_core.Size.new(320.0, 200.0))
+    assert ui.refresh_shape_cache() == 1
+
+    ui.set_transition(id, ElementTransition { radii: .Some(half_second()) })
+    ui.set_visual(id, Visual.card(.Solid(green), 20.0))
+    let _ = ui.tick(0.25)
+    // Still moving, so it is left to `paint`.
+    assert ui.refresh_shape_cache() == 0
+    let _ = ui.tick(0.3)
+    assert ui.refresh_shape_cache() == 1
+}

@@ -56,16 +56,17 @@ struct VsOut {
 };
 
 // Unit quad corners in [-1, 1]; t01 maps them to [0, 1] for UV interpolation.
-var<private> CORNERS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
-    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
-    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
-);
+fn quad_corner(vi: u32) -> vec2<f32> {
+    let right = vi == 1u || vi == 2u || vi == 4u;
+    let bottom = vi == 2u || vi == 4u || vi == 5u;
+    return select(vec2<f32>(-1.0), vec2<f32>(1.0), vec2<bool>(right, bottom));
+}
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
     let center = inst.bounds.xy;
     let half_size = inst.bounds.zw;
-    let corner = CORNERS[vi];
+    let corner = quad_corner(vi);
     let local = corner * half_size;
     let world = center + vec2<f32>(
         inst.quad_rot.x * local.x - inst.quad_rot.y * local.y,
@@ -85,17 +86,17 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
         1.0 - (world.y - u.region.y) / u.region.w * 2.0,
     );
 
-    var out: VsOut;
-    out.pos = vec4<f32>(ndc, 0.0, 1.0);
-    out.uv = uv;
-    out.world = world;
-    out.color = inst.color;
-    out.paint = inst.paint;
-    out.clip_bounds = inst.clip_bounds;
-    out.clip_radii = inst.clip_radii;
-    out.clip_exps = inst.clip_exps;
-    out.clip_rot = inst.clip_rot;
-    return out;
+    return VsOut(
+        vec4<f32>(ndc, 0.0, 1.0),
+        uv,
+        world,
+        inst.color,
+        inst.paint,
+        inst.clip_bounds,
+        inst.clip_radii,
+        inst.clip_exps,
+        inst.clip_rot,
+    );
 }
 
 // --- Clip SDF (duplicated from shape.wgsl; WGSL has no include) -------------

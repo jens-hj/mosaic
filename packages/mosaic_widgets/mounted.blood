@@ -73,6 +73,9 @@ pub enum WidgetKind {
     }
     Modal { state: ModalState, scrim: mosaic_core.Color }
     Popover { state: PopoverState, content_size: mosaic_core.Size }
+    ColorPicker { state: ColorPickerState }
+    /// Texture `key`, fitted by `compute_object_fit`.
+    Image { key: u64, natural_size: mosaic_core.Size, fit: ObjectFit }
 }
 
 /// Typed semantic UI event produced by `UiTree.dispatch_input`.
@@ -99,6 +102,7 @@ pub enum UiEvent {
     ResizeEnd { id: ElementId, edge_mask: u8, delta: mosaic_core.Vec2 }
     /// Secondary (right) button pressed over `id`.
     SecondaryClick { id: ElementId, pos: mosaic_core.Point }
+    ChangedColor { id: ElementId, color: mosaic_core.Color }
 }
 
 /// Snapshot of live focus, edit buffers, scroll offsets, animations, and drags for state preservation across view rebuilds.
@@ -258,11 +262,7 @@ pub fn UiTree.mount_slider_styled(
     }
     ui.set_cursor(id, .Pointer)
     ui.set_accessibility(id, .Slider, "Slider")
-    ui.set_accessibility_state(id, AccessibilityState {
-        value_num: .Some(sl.value),
-        min_num: .Some(sl.min),
-        max_num: .Some(sl.max),
-    })
+    ui.set_accessibility_state(id, slider_a11y(sl))
     id
 }
 
@@ -632,6 +632,10 @@ pub fn UiTree.mount_popover(
 // Mounted widget state getters & setters
 // ---------------------------------------------------------------------------
 
+priv fn slider_a11y(s: Slider) -> AccessibilityState {
+    AccessibilityState { value_num: .Some(s.value), min_num: .Some(s.min), max_num: .Some(s.max) }
+}
+
 pub fn UiTree.slider_value(ui: UiTree, id: ElementId) -> f32 {
     if !ui.alive(id) { return 0.0 }
     match ui.elements[id.index.to_u64()].widget {
@@ -648,6 +652,7 @@ pub fn UiTree.set_slider_value(mut ui: UiTree, id: ElementId, value: f32) {
         let next = state
         next.value = std.f32.clamp(value, next.min, next.max)
         ui.elements[idx].widget = .Slider { state: next, accent, track, thumb, track_h, thumb_r }
+        ui.set_accessibility_state(id, slider_a11y(next))
         ui.dirty = true
     }
 }
@@ -1702,6 +1707,107 @@ priv fn UiTree.sync_split_children(mut ui: UiTree, id: ElementId, sp: SplitPaneS
     ui.layout.set_style(ui.elements[c1.index.to_u64()].layout_node, move s1)
 }
 
+/// Runs the click behavior of `cid`. `pos` picks the pressed segment of steppers and tabs.
+priv fn activate_widget(mut ui: UiTree, cid: ElementId, pos: mosaic_core.Point, mut events: Vec<UiEvent>) {
+    let idx = cid.index.to_u64()
+    let rect = ui.layout_rect(cid)
+    match ui.elements[idx].widget {
+        .Toggle { state, accent, track_off, knob, border } => {
+            let next = state
+            next.flip()
+            let on = next.on
+            ui.elements[idx].widget = .Toggle { state: next, accent, track_off, knob, border }
+            ui.set_accessibility_state(cid, AccessibilityState { toggled: .Some(on) })
+            events.push(.ChangedBool { id: cid, value: on })
+        }
+        .Stepper { value, min, max, step, bg, border, accent, text_color } => {
+            let rel = pos.x - rect.x
+            let third = rect.width / 3.0
+            let next_val = if rel < third {
+                std.f32.clamp(value - step, min, max)
+            } else if rel > rect.width - third {
+                std.f32.clamp(value + step, min, max)
+            } else {
+                value
+            }
+            if std.f32.abs(next_val - value) > 1e-5 {
+                ui.elements[idx].widget = .Stepper {
+                    value: next_val,
+                    min,
+                    max,
+                    step,
+                    bg,
+                    border,
+                    accent,
+                    text_color,
+                }
+                ui.set_accessibility_state(cid, AccessibilityState {
+                    value_num: .Some(next_val),
+                    min_num: .Some(min),
+                    max_num: .Some(max),
+                })
+                events.push(.ChangedF32 { id: cid, value: next_val })
+                ui.dirty = true
+            }
+        }
+        .Checkbox { state, accent, border } => {
+            let next = state
+            next.toggle()
+            let chk = next.checked
+            ui.elements[idx].widget = .Checkbox { state: next, accent, border }
+            ui.set_accessibility_state(cid, AccessibilityState { toggled: .Some(chk) })
+            events.push(.ChangedBool { id: cid, value: chk })
+        }
+        .Radio { group_id, index, selected: _, accent: _, border: _ } => {
+            ui.select_radio_in_group(group_id, cid)
+            events.push(.ChangedIndex { id: cid, index })
+        }
+        .Tabs { state, accent, surface, text_color, muted_color } => {
+            let n = state.labels.len()
+            if n > 0 && rect.width > 0.0 {
+                let seg_w = rect.width / n.to_f32()
+                let rel = std.f32.clamp(pos.x - rect.x, 0.0, rect.width - 0.1)
+                let seg = std.num.min(std.f32.floor(rel / seg_w).to_u64(), n - 1)
+                let next = Tabs {
+                    labels: state.labels.clone(),
+                    active: state.active,
+                    indicator: state.indicator,
+                }
+                if next.select(seg) {
+                    events.push(.ChangedIndex { id: cid, index: seg })
+                }
+                ui.elements[idx].widget = .Tabs { state: move next, accent, surface, text_color, muted_color }
+            }
+        }
+        .Select { state, bg, border, accent, text_color } => {
+            let next = SelectState {
+                options: state.options.clone(),
+                selected: state.selected,
+                highlighted: state.highlighted,
+                open: state.open,
+                item_height: state.item_height,
+                opacity: state.opacity,
+            }
+            next.toggle()
+            ui.elements[idx].widget = .Select { state: move next, bg, border, accent, text_color }
+            ui.dirty = true
+        }
+        .Popover { state, content_size } => {
+            let next = state
+            next.toggle()
+            ui.elements[idx].widget = .Popover { state: next, content_size }
+            events.push(.Click(cid))
+            ui.dirty = true
+        }
+        .TextInput { .. } => {}
+        .CodeEditor { .. } => {}
+        .Modal { .. } => {}
+        _ => {
+            events.push(.Click(cid))
+        }
+    }
+}
+
 /// Dispatches any platform input event through `UiTree` and all mounted interactive widgets,
 /// returning `(consumed, events)`.
 pub fn UiTree.dispatch_input(
@@ -1726,14 +1832,18 @@ pub fn UiTree.dispatch_input(
                         let next = state
                         if next.dragging && next.set_from_x_styled(rect, pos.x, thumb_r) {
                             events.push(.ChangedF32 { id: cid, value: next.value })
-                            ui.set_accessibility_state(cid, AccessibilityState {
-                                value_num: .Some(next.value),
-                                min_num: .Some(next.min),
-                                max_num: .Some(next.max),
-                            })
+                            ui.set_accessibility_state(cid, slider_a11y(next))
                             ui.dirty = true
                         }
                         ui.elements[idx].widget = .Slider { state: next, accent, track, thumb, track_h, thumb_r }
+                        return (true, move events)
+                    }
+                    .ColorPicker { state } => {
+                        let next = state
+                        if next.update_drag(rect, pos) {
+                            put_color_picker(mut ui, cid, next)
+                            events.push(.ChangedColor { id: cid, color: next.color() })
+                        }
                         return (true, move events)
                     }
                     .ScrollView { state, .. } => {
@@ -1896,9 +2006,16 @@ pub fn UiTree.dispatch_input(
                             next.dragging = true
                             if next.set_from_x_styled(rect, pos.x, thumb_r) {
                                 events.push(.ChangedF32 { id: cid, value: next.value })
+                                ui.set_accessibility_state(cid, slider_a11y(next))
                             }
                             ui.elements[idx].widget = .Slider { state: next, accent, track, thumb, track_h, thumb_r }
                             ui.dirty = true
+                        }
+                        .ColorPicker { state } => {
+                            let next = state
+                            let changed = next.begin_drag(rect, pos)
+                            put_color_picker(mut ui, cid, next)
+                            if changed { events.push(.ChangedColor { id: cid, color: next.color() }) }
                         }
                         .ScrollView { state, idle_timer, .. } => {
                             let next = state
@@ -2001,6 +2118,12 @@ pub fn UiTree.dispatch_input(
                             ui.elements[idx].widget = .Slider { state: next, accent, track, thumb, track_h, thumb_r }
                             return (true, move events)
                         }
+                        .ColorPicker { state } => {
+                            let next = state
+                            next.end_drag()
+                            put_color_picker(mut ui, cid, next)
+                            return (true, move events)
+                        }
                         .ScrollView { state, idle_timer, .. } => {
                             let next = state
                             next.end_thumb_drag()
@@ -2048,103 +2171,7 @@ pub fn UiTree.dispatch_input(
                 }
 
                 if out.clicked is .Some(cid) && ui.alive(cid) {
-                    let idx = cid.index.to_u64()
-                    let rect = ui.layout_rect(cid)
-                    match ui.elements[idx].widget {
-                        .Toggle { state, accent, track_off, knob, border } => {
-                            let next = state
-                            next.flip()
-                            let on = next.on
-                            ui.elements[idx].widget = .Toggle { state: next, accent, track_off, knob, border }
-                            ui.set_accessibility_state(cid, AccessibilityState { toggled: .Some(on) })
-                            events.push(.ChangedBool { id: cid, value: on })
-                        }
-                        .Stepper { value, min, max, step, bg, border, accent, text_color } => {
-                            let rel = pos.x - rect.x
-                            let third = rect.width / 3.0
-                            let next_val = if rel < third {
-                                std.f32.clamp(value - step, min, max)
-                            } else if rel > rect.width - third {
-                                std.f32.clamp(value + step, min, max)
-                            } else {
-                                value
-                            }
-                            if std.f32.abs(next_val - value) > 1e-5 {
-                                ui.elements[idx].widget = .Stepper {
-                                    value: next_val,
-                                    min,
-                                    max,
-                                    step,
-                                    bg,
-                                    border,
-                                    accent,
-                                    text_color,
-                                }
-                                ui.set_accessibility_state(cid, AccessibilityState {
-                                    value_num: .Some(next_val),
-                                    min_num: .Some(min),
-                                    max_num: .Some(max),
-                                })
-                                events.push(.ChangedF32 { id: cid, value: next_val })
-                                ui.dirty = true
-                            }
-                        }
-                        .Checkbox { state, accent, border } => {
-                            let next = state
-                            next.toggle()
-                            let chk = next.checked
-                            ui.elements[idx].widget = .Checkbox { state: next, accent, border }
-                            ui.set_accessibility_state(cid, AccessibilityState { toggled: .Some(chk) })
-                            events.push(.ChangedBool { id: cid, value: chk })
-                        }
-                        .Radio { group_id, index, selected: _, accent: _, border: _ } => {
-                            ui.select_radio_in_group(group_id, cid)
-                            events.push(.ChangedIndex { id: cid, index })
-                        }
-                        .Tabs { state, accent, surface, text_color, muted_color } => {
-                            let n = state.labels.len()
-                            if n > 0 && rect.width > 0.0 {
-                                let seg_w = rect.width / n.to_f32()
-                                let rel = std.f32.clamp(pos.x - rect.x, 0.0, rect.width - 0.1)
-                                let seg = std.num.min(std.f32.floor(rel / seg_w).to_u64(), n - 1)
-                                let next = Tabs {
-                                    labels: state.labels.clone(),
-                                    active: state.active,
-                                    indicator: state.indicator,
-                                }
-                                if next.select(seg) {
-                                    events.push(.ChangedIndex { id: cid, index: seg })
-                                }
-                                ui.elements[idx].widget = .Tabs { state: move next, accent, surface, text_color, muted_color }
-                            }
-                        }
-                        .Select { state, bg, border, accent, text_color } => {
-                            let next = SelectState {
-                                options: state.options.clone(),
-                                selected: state.selected,
-                                highlighted: state.highlighted,
-                                open: state.open,
-                                item_height: state.item_height,
-                                opacity: state.opacity,
-                            }
-                            next.toggle()
-                            ui.elements[idx].widget = .Select { state: move next, bg, border, accent, text_color }
-                            ui.dirty = true
-                        }
-                        .Popover { state, content_size } => {
-                            let next = state
-                            next.toggle()
-                            ui.elements[idx].widget = .Popover { state: next, content_size }
-                            events.push(.Click(cid))
-                            ui.dirty = true
-                        }
-                        .TextInput { .. } => {}
-                        .CodeEditor { .. } => {}
-                        .Modal { .. } => {}
-                        _ => {
-                            events.push(.Click(cid))
-                        }
-                    }
+                    activate_widget(mut ui, cid, pos, mut events)
                 }
             }
             (out.consumed, move events)
@@ -2518,8 +2545,19 @@ pub fn UiTree.dispatch_input(
                         let dir: f32 = if keycode == 1073741903 { 1.0 } else { -1.0 }
                         next.value = std.f32.clamp(next.value + dir * inc, next.min, next.max)
                         ui.elements[fidx].widget = .Slider { state: next, accent, track, thumb, track_h, thumb_r }
+                        ui.set_accessibility_state(fid, slider_a11y(next))
                         events.push(.ChangedF32 { id: fid, value: next.value })
                         ui.dirty = true
+                        return (true, move events)
+                    }
+                }
+                .ColorPicker { state } => {
+                    let next = state
+                    if picker_key(mut next, keycode, shift) {
+                        if next != state {
+                            put_color_picker(mut ui, fid, next)
+                            events.push(.ChangedColor { id: fid, color: next.color() })
+                        }
                         return (true, move events)
                     }
                 }
@@ -2858,6 +2896,28 @@ pub fn UiTree.paint_widget(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mu
         }
         .Modal { .. } => {}
         .Popover { .. } => {}
+        .ColorPicker { state } => {
+            let ink = displayed_font_color(ui, id)
+            state.paint(rect, ink, mut scene)
+            if ui.focus_visible(id) {
+                scene.push_shape(mosaic_render.Shape {
+                    rect: ColorPickerState.parts(rect).square.expand(3.0),
+                    radii: mosaic_render.CornerRadii.all(11.0),
+                    strokes: [mosaic_render.Stroke.solid(ink, 1.8)],
+                })
+            }
+        }
+        .Image { key, natural_size, fit } => {
+            let (dst, uv) = compute_object_fit(rect, natural_size, fit)
+            let rotation = ui.elements[idx].anim.anim_rot.current
+            let outline = mosaic_render.ClipShape {
+                rect,
+                radii: quad_radii(ui.elements[idx].anim.anim_radii.current),
+                exps: quad_exps(ui.elements[idx].anim.anim_exps.current),
+                rotation,
+            }
+            paint_fitted_image(mosaic_render.ImageDraw { key, rect: dst, uv, rotation }, outline, mut scene)
+        }
     }
     if ui.focus_visible(id) && widget_focus_accent(ui.elements[idx].widget) is .Some(accent) {
         scene.push_shape(mosaic_render.Shape {
@@ -3159,6 +3219,21 @@ pub fn UiTree.collect_widget_text_draws(
                     })
                 }
             }
+        }
+        .ColorPicker { state } => {
+            let swatch = ColorPickerState.parts(rect).swatch
+            out.push(WidgetTextDraw {
+                id: root,
+                origin: mosaic_core.Point.new(swatch.max_x() + 10.0, swatch.center().y - 8.0),
+                text: state.hex_string(),
+                font_size: 13.0,
+                font_weight: 600,
+                color: displayed_font_color(ui, root),
+                max_width: std.f32.max(rect.max_x() - swatch.max_x() - 10.0, 20.0),
+                centered: false,
+                overlay: false,
+                monospace: true,
+            })
         }
         _ => {}
     }

@@ -1,0 +1,101 @@
+namespace mosaic_hot
+
+test "hot snapshots preserve tags, float bits and escaped UTF-8" {
+    let a = HotStateStore.new()
+    a.set_int("n", -9223372036854775807)
+    a.set_float("fraction", -0.125)
+    a.set_bool("flag", true)
+    a.set_color("accent", 0xff778899)
+    a.set_str("quoted\"key", "Æ\nβ\\🍐")
+    a.set_json("items", "[1,\"two\"]")
+    let encoded = a.encode_snapshot()
+    let b = decode_snapshot(encoded)
+    assert b.get_or_init_int("n", 0) == -9223372036854775807
+    assert b.get_or_init_float("fraction", 1.0) == -0.125
+    assert b.get_or_init_bool("flag", false)
+    assert b.get_or_init_color("accent", 0) == 0xff778899
+    assert b.get_or_init_str("quoted\"key", "") == "Æ\nβ\\🍐"
+    assert b.get_or_init_json("items", "") == "[1,\"two\"]"
+    assert b.encode_snapshot() == encoded
+    assert decode_snapshot("{").values.len() == 0
+}
+
+test "hot adoption drops old keys and preserves defaults across type changes" {
+    let a = HotStateStore.new()
+    a.set_int("count", 41)
+    a.set_str("old", "gone")
+    a.set_str("same_payload", "[]")
+    let b = HotStateStore.new()
+    assert b.get_or_init_int("count", 0) == 0
+    b.set_json("same_payload", "[2]")
+    b.set_bool("new", true)
+    assert adopt_into(a, mut b) == 1
+    assert b.get_or_init_int("count", 0) == 41
+    assert b.get_or_init_json("same_payload", "") == "[2]"
+    assert !b.values.contains("old")
+    assert b.get_or_init_bool("new", false)
+    assert b.get_or_init_float("count", 3.25) == 3.25
+    assert a.get_or_init_int("count", 0) == 41
+}
+
+test "hot plans distinguish trivia, inline and named styles, text, handlers and invalid source" {
+    let src = "row {\n el bg: #ff0000\n}"
+    assert plan_hot_patch(src, "row { el bg: #ff0000 } // comment") == .Unchanged
+    assert plan_hot_patch(src, "row {\n el bg: #00ff00 radius: 5\n}") == .StyleOnly { changed_lines: 1 }
+    assert plan_hot_patch("style Card { pad: 3 } el #Card", "style Card { pad: 5 } el #Card") is .StyleOnly { .. }
+    assert plan_hot_patch(src, "row { el el }") == .TemplateReload
+    assert plan_hot_patch("text \"x\"", "text \"y\"") == .TemplateReload
+    assert plan_hot_patch("button @click: save", "button @click: clear") == .TemplateReload
+    let bad = plan_hot_patch(src, "row {\n el bg: }")
+    if bad is .Invalid { line, message } {
+        assert line == 2
+        assert !message.is_empty()
+    } else { assert false }
+}
+
+test "hot session retains last good tree and state through diagnostics and recovers" {
+    provide { HotSys } {
+        let s = HotSession.new("view.mosaic")
+        let src = "$$state n = 1\n$$state old = true\nrow { el }"
+        assert s.apply_source(src) == .Reloaded { generation: 1, adopted_keys: 0 }
+        let root = s.root
+        s.state.set_int("n", 42)
+        assert s.apply_source("row {\n el bg: }") is .Error(_)
+        assert s.last_good_src == src && s.generation == 1 && s.root == root
+        if s.last_error is .Some(err) {
+            assert err.path == "view.mosaic" && err.line == 2 && err.generation == 2
+        } else { assert false }
+        assert s.apply_source("row { unknown_widget }") is .Error(_)
+        assert s.state.get_or_init_int("n", 0) == 42
+        assert s.apply_source(src) == .Idle && s.last_error.is_none()
+        assert s.apply_source("row {") is .Error(_)
+        assert s.apply_source("$$state n = 9\ncol { el }") == .Reloaded { generation: 2, adopted_keys: 1 }
+        assert s.last_error.is_none() && !s.state.values.contains("old")
+        assert s.state.get_or_init_int("n", 0) == 42
+        assert s.apply_source("$$state n = 9\ncol { el radius: 6 }") == .Reloaded { generation: 3, adopted_keys: 1 }
+        assert s.last_patch == .StyleOnly { changed_lines: 1 }
+    }
+}
+
+test "hot session polls initial source, idles and recovers after a broken save" {
+    provide { std.sys.Host, HotSys } {
+        let dir = std.r#test.TempDir.with_prefix("mosaic-session")?
+        let path = std.path.join(dir.path(), "live.mosaic")
+        let wrote = (try std.sys.write_text(path, "row {}")).is_ok()
+        let s = HotSession.new(path)
+        let first = s.poll_reload()
+        let idle = s.poll_reload()
+        let broke = (try std.sys.write_text(path, "row {")).is_ok()
+        s.watcher.last_mtime_ns = 1
+        let err = s.poll_reload()
+        let fixed = (try std.sys.write_text(path, "col {}")).is_ok()
+        s.watcher.last_mtime_ns = 1
+        let last = s.poll_reload()
+        std.r#test.TempDir.close(move dir)?
+        assert wrote && broke && fixed
+        assert first == .Reloaded { generation: 1, adopted_keys: 0 }
+        assert idle == .Idle && err is .Error(_)
+        assert last == .Reloaded { generation: 2, adopted_keys: 0 }
+        assert s.last_error.is_none() && s.last_good_src == "col {}"
+    }
+}

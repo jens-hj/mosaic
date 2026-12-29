@@ -1,0 +1,140 @@
+namespace mosaic_web
+
+// The browser shapes actual glyphs. Use a scalar grid for intrinsic size,
+// wrapping and hit tests, including during composition before the next paint.
+priv fn advance(style: mosaic_widgets.ResolvedTextStyle) -> f32 {
+    std.f32.max(style.font_size * 0.6 + style.letter_spacing, 1.0)
+}
+
+priv struct TextGrid {
+    size: mosaic_core.Size
+    carets: Vec<mosaic_core.Point>
+}
+
+priv fn measure(text: str, style: mosaic_widgets.ResolvedTextStyle, width: f32) -> TextGrid {
+    let step = advance(style)
+    let line = style.font_size * 1.35
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let widest: f32 = 0.0
+    let carets: Vec<mosaic_core.Point> = []
+    for c in text.chars() {
+        if c != 10 && width > 0.0 && x > 0.0 && x + step > width {
+            x = 0.0
+            y += line
+        }
+        carets.push(mosaic_core.Point.new(x, y))
+        if c == 10 {
+            x = 0.0
+            y += line
+        } else {
+            x += step
+            widest = std.f32.max(widest, x)
+        }
+    }
+    carets.push(mosaic_core.Point.new(x, y))
+    TextGrid { size: mosaic_core.Size.new(widest, y + line), carets: move carets }
+}
+
+priv fn text_hit(info: mosaic_widgets.TextInputHitInfo, pos: mosaic_core.Point) -> mosaic_widgets.TextPressPoint {
+    let grid = measure(info.text, info.style, if info.multiline { info.inner_width } else { 0.0 })
+    let step = advance(info.style)
+    let line = info.style.font_size * 1.35
+    let x = pos.x - info.origin.x
+    let y = pos.y - info.origin.y
+    let caret: u64 = 0
+    let cell: u64 = 0
+    for i in 0..grid.carets.len() {
+        let p = grid.carets[i]
+        if p.y > y { break }
+        if p.y + line <= y || p.x == 0.0 || p.x - step * 0.5 <= x { caret = i }
+        if p.y + line <= y || p.x == 0.0 || p.x <= x { cell = i }
+    }
+    mosaic_widgets.TextPressPoint { caret, cell }
+}
+
+priv fn sync_metrics(mut h: WebAppHost) {
+    let inputs: Vec<mosaic_widgets.TextInputMetricReq> = []
+    h.ui.collect_text_input_metric_reqs(h.root, mut inputs)
+    for req in inputs {
+        let grid = measure(req.text, req.style, if req.multiline { req.inner_width } else { 0.0 })
+        let last = grid.carets.len() - 1
+        let p = grid.carets[std.num.min(last, req.cursor)]
+        let line = req.style.font_size * 1.35
+        let start = std.num.min(req.sel_start, last)
+        let end = std.num.min(req.sel_end, last)
+        let visible = std.f32.max(req.inner_width - 2.0, 1.0)
+        let scroll = std.f32.clamp(req.prev_scroll_x, std.f32.max(p.x - visible, 0.0), p.x)
+        scroll = std.f32.min(scroll, std.f32.max(0.0, grid.size.width - visible))
+        h.ui.set_text_input_metrics(req.id, p.x, grid.carets[start].x, grid.carets[end].x,
+            if req.multiline { 0.0 } else { scroll }, line)
+        if req.multiline {
+            let caret = mosaic_core.Rect.new(p.x, p.y, 1.5, line)
+            let selection: Vec<mosaic_core.Rect> = []
+            for i in start..end {
+                let cell = grid.carets[i]
+                selection.push(mosaic_core.Rect.new(cell.x, cell.y, advance(req.style), line))
+            }
+            h.ui.set_text_input_layout(req.id, mosaic_widgets.TextInputLayout {
+                caret, selection: move selection, content_height: grid.size.height,
+                scroll_y: req.scroll_y_for(caret, grid.size.height),
+            })
+        }
+    }
+}
+
+priv fn apply_labels(mut h: WebAppHost, requests: Vec<mosaic_widgets.TextShapeReq>) {
+    for req in requests {
+        let grid = measure(req.text, req.style, if req.ellipsis { 0.0 } else { req.max_width })
+        let size = grid.size
+        if req.max_lines > 0 {
+            size.height = std.f32.min(size.height, req.style.font_size * 1.35 * req.max_lines.to_f32())
+        }
+        if req.max_width > 0.0 { size.width = std.f32.min(size.width, req.max_width) }
+        let run = h.encoder.text_run(req.id.index.to_u64(), mosaic_core.POINT_ZERO, WebText {
+            text: req.text.clone(), style: req.style.clone(), max_width: req.max_width,
+            align: req.align, max_lines: req.max_lines, ellipsis: req.ellipsis, decoration: req.decoration,
+        })
+        h.ui.set_shaped_text_decorated(req.id, move run, [], size, req.max_width, h.dpr)
+    }
+}
+
+priv fn layout_and_paint(mut h: WebAppHost, mut scene: mosaic_render.Scene) {
+    let pre: Vec<mosaic_widgets.TextShapeReq> = []
+    h.ui.collect_text_reqs(h.root, h.dpr, false, mut pre)
+    apply_labels(mut h, pre)
+    h.ui.compute_layout(h.root, h.viewport)
+    let post: Vec<mosaic_widgets.TextShapeReq> = []
+    h.ui.collect_text_reqs(h.root, h.dpr, true, mut post)
+    if !post.is_empty() {
+        apply_labels(mut h, post)
+        h.ui.compute_layout(h.root, h.viewport)
+    }
+    sync_metrics(mut h)
+    h.ui.clear_widget_text_runs(h.root)
+    let labels: Vec<mosaic_widgets.WidgetTextDraw> = []
+    h.ui.collect_widget_text_draws(h.root, h.viewport, mut labels)
+    let overlays: Vec<mosaic_widgets.ClippedTextRun> = []
+    for i in 0..labels.len() {
+        let w = labels[i]
+        let style = mosaic_widgets.ResolvedTextStyle {
+            font_family: if w.monospace { "monospace" } else { "sans-serif" },
+            font_size: w.font_size, font_weight: w.font_weight, font_color: w.color,
+        }
+        let origin = w.origin
+        if w.centered { origin.x -= measure(w.text, style, 0.0).size.width * 0.5 }
+        // Keep composite label slots disjoint from u32 element indices.
+        let run = h.encoder.text_run(4294967296 + i, origin,
+            WebText { text: w.text.clone(), style: move style, max_width: w.max_width })
+        let item = mosaic_widgets.ClippedTextRun { run: move run, clip_rect: w.clip_rect }
+        if w.overlay { overlays.push(move item) } else { h.ui.push_widget_text_run(w.id, move item) }
+    }
+    let _ = h.ui.refresh_shape_cache()
+    h.ui.paint(h.root, mut scene)
+    h.ui.paint_overlays(h.root, h.viewport, mut scene)
+    for item in overlays {
+        if item.clip_rect is .Some(r) { scene.push_clip(mosaic_render.ClipShape { rect: r }) }
+        scene.push_text(item.run.clone())
+        if item.clip_rect.is_some() { scene.pop_clip() }
+    }
+}

@@ -1,0 +1,146 @@
+/// Read-only introspection of a live `UiTree` for developer tools.
+namespace mosaic_widgets
+
+/// Everything a developer tool shows about one element.
+@derive(Eq)
+pub struct ElementInfo {
+    pub id: ElementId
+    pub key: str
+    /// Widget name, or what a plain element draws: `Text`, `Icon`, `Image`, `Button`, `Container`.
+    pub kind_label: str
+    /// On-screen rect, scroll offsets included.
+    pub rect: mosaic_core.Rect
+    pub visible: bool
+    pub disabled: bool
+    pub focused: bool
+    pub hovered: bool
+    pub focusable: bool
+    pub hit_testable: bool
+    /// Displayed opacity, mid-transition included.
+    pub opacity: f32
+    pub z_index: i32
+    pub overlay: bool
+    pub clip_children: bool
+    pub has_transition: bool
+    pub has_backdrop: bool
+    /// Text content as shown. Password inputs stay masked.
+    pub text: str
+}
+
+priv fn element_kind_label(ui: UiTree, idx: u64) -> str {
+    match ui.elements[idx].widget {
+        .None => {
+            if ui.elements[idx].text_content is .Some(_) || !ui.elements[idx].rich_spans.is_empty() { return "Text" }
+            if ui.elements[idx].visual.icon is .Some(_) { return "Icon" }
+            if ui.elements[idx].visual.image is .Some(_) { return "Image" }
+            if ui.elements[idx].focusable { "Button" } else { "Container" }
+        }
+        .Slider { .. } => "Slider",
+        .Toggle { .. } => "Toggle",
+        .Checkbox { .. } => "Checkbox",
+        .Radio { .. } => "Radio",
+        .Stepper { .. } => "Stepper",
+        .Progress { .. } => "Progress",
+        .Tabs { .. } => "Tabs",
+        .Select { .. } => "Select",
+        .TextInput { .. } => "TextInput",
+        .CodeEditor { .. } => "CodeEditor",
+        .ScrollView { .. } => "ScrollView",
+        .SplitPane { .. } => "SplitPane",
+        .ReorderList { .. } => "ReorderList",
+        .Modal { .. } => "Modal",
+        .Popover { .. } => "Popover",
+        .Image { .. } => "Image",
+        .ColorPicker { .. } => "ColorPicker",
+    }
+}
+
+priv fn element_text(ui: UiTree, idx: u64) -> str {
+    if ui.elements[idx].widget is .TextInput { buffer, .. } { return visible_input_text(ui, idx, buffer) }
+    if ui.elements[idx].text_content is .Some(text) { return text.clone() }
+    let out = ""
+    for span in ui.elements[idx].rich_spans { out.push(span.text) }
+    out
+}
+
+/// Describes `id`, or `.None` once it has been removed.
+pub fn UiTree.element_info(ui: UiTree, id: ElementId) -> Option<ElementInfo> {
+    if !ui.alive(id) { return .None }
+    let idx = id.index.to_u64()
+    let unset = ElementTransition {}
+    let animated = ui.elements[idx].animating || ui.elements[idx].transition != unset
+    .Some(ElementInfo {
+        id,
+        key: ui.elements[idx].key.clone(),
+        kind_label: element_kind_label(ui, idx),
+        rect: ui.layout_rect(id),
+        visible: ui.elements[idx].visible,
+        disabled: ui.elements[idx].disabled,
+        focused: ui.is_focused(id),
+        hovered: ui.is_hovered(id),
+        focusable: ui.elements[idx].focusable,
+        hit_testable: ui.elements[idx].hit_testable,
+        opacity: ui.elements[idx].anim.anim_opacity.current,
+        z_index: ui.elements[idx].z_index,
+        overlay: is_promoted(ui, idx),
+        clip_children: ui.elements[idx].visual.clip_children,
+        has_transition: animated,
+        has_backdrop: ui.elements[idx].visual.backdrop is .Some(_) || ui.elements[idx].visual.filter_chain is .Some(_),
+        text: element_text(ui, idx),
+    })
+}
+
+/// Live children of `id` in tree order.
+pub fn UiTree.children_of(ui: UiTree, id: ElementId) -> Vec<ElementId> {
+    let out: Vec<ElementId> = []
+    if !ui.alive(id) { return out }
+    for c in ui.elements[id.index.to_u64()].children {
+        if ui.alive(c) { out.push(c) }
+    }
+    out
+}
+
+/// Number of elements currently in memory, detached ones included.
+pub fn UiTree.live_element_count(ui: UiTree) -> u64 {
+    let n: u64 = 0
+    for i in 0..ui.elements.len() {
+        if ui.elements[i].alive { n = n + 1 }
+    }
+    n
+}
+
+/// Number of elements with a property transition, effect, or drag in motion.
+pub fn UiTree.active_animation_count(ui: UiTree) -> u64 {
+    let n: u64 = 0
+    for i in 0..ui.elements.len() {
+        if ui.elements[i].alive && ui.elements[i].animating { n = n + 1 }
+    }
+    n
+}
+
+priv fn pick_in(ui: UiTree, id: ElementId, pos: mosaic_core.Point) -> Option<ElementId> {
+    let idx = id.index.to_u64()
+    if !ui.elements[idx].visible { return .None }
+    let inside = ui.layout_rect(id).contains(pos)
+    if ui.elements[idx].visual.clip_children && !inside { return .None }
+    let kids = ui.children_of(id)
+    sort_by_z(ui, mut kids)
+    let n = kids.len()
+    for i in 0..n {
+        let c = kids[n - 1 - i]
+        if is_promoted(ui, c.index.to_u64()) { continue }
+        if pick_in(ui, c, pos) is .Some(found) { return .Some(found) }
+    }
+    if inside { .Some(id) } else { .None }
+}
+
+/// Topmost visible element painted at `pos`, whether or not it takes pointer input.
+pub fn UiTree.pick_element(ui: UiTree, root: ElementId, pos: mosaic_core.Point) -> Option<ElementId> {
+    if !ui.alive(root) { return .None }
+    let floating = promoted_in_paint_order(ui, root, false)
+    let n = floating.len()
+    for i in 0..n {
+        if pick_in(ui, floating[n - 1 - i], pos) is .Some(found) { return .Some(found) }
+    }
+    pick_in(ui, root, pos)
+}

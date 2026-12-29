@@ -24,21 +24,19 @@ struct Out {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, input: In) -> Out {
-    let corners = array<vec2<f32>, 6>(
-        vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0),
-        vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(1.0, 1.0),
-    );
-    let corner = corners[vi];
+    let right = vi == 1u || vi == 4u || vi == 5u;
+    let bottom = vi == 2u || vi == 3u || vi == 5u;
+    let corner = select(vec2<f32>(-1.0), vec2<f32>(1.0), vec2<bool>(right, bottom));
     let world = input.bounds.xy + corner * input.bounds.zw;
     let unit = corner * 0.5 + 0.5;
     let ndc = (world - u.region.xy) / u.region.zw * 2.0 - vec2(1.0);
-    var out: Out;
-    out.pos = vec4(ndc.x, -ndc.y, 0.0, 1.0);
-    out.uv = mix(input.uv.xy, input.uv.zw, unit);
-    out.world = world;
-    out.mask_bounds = input.mask_bounds;
-    out.params = input.params;
-    return out;
+    return Out(
+        vec4(ndc.x, -ndc.y, 0.0, 1.0),
+        mix(input.uv.xy, input.uv.zw, unit),
+        world,
+        input.mask_bounds,
+        input.params,
+    );
 }
 
 @fragment

@@ -141,6 +141,10 @@ pub struct TooltipState {
     pub hover_elapsed: f32 = 0.0
     pub target: Option<ElementId> = .None
     pub text: str = ""
+    /// Bold first line of a two-line tooltip. Empty for a plain one, which only has `text`.
+    pub title: str = ""
+    /// Muted second line: a hint, description, or shortcut.
+    pub detail: str = ""
     pub visible: bool = false
     pub placement: mosaic_layout.AnchorPlacement = mosaic_layout.AnchorPlacement {
         side: .Top,
@@ -168,6 +172,8 @@ pub fn TooltipState.step(
             if tt.target != .Some(id) {
                 tt.target = .Some(id)
                 tt.text = txt.clone()
+                tt.title = ""
+                tt.detail = ""
                 tt.hover_elapsed = dt
                 tt.visible = tt.hover_elapsed >= tt.delay_s
             } else {
@@ -195,6 +201,24 @@ pub fn TooltipState.step(
         true
     }
     active || animating
+}
+
+/// Like `step`, for elements whose tooltip may have a second line. An empty `detail` gives a
+/// plain tooltip.
+pub fn TooltipState.step_rich(
+    mut tt: TooltipState,
+    hovered: Option<ElementId>,
+    title: Option<str>,
+    detail: str,
+    dt: f32,
+) -> bool {
+    let before = tt.target
+    let busy = tt.step(hovered, title, dt)
+    if tt.target is .Some(_) && tt.target != before && !detail.is_empty() {
+        tt.title = tt.text.clone()
+        tt.detail = detail.clone()
+    }
+    busy
 }
 
 /// Computes the on-screen tooltip bubble rect anchored to `anchor_rect`.

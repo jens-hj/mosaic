@@ -26,10 +26,11 @@ struct VsOut {
 };
 
 // The target rectangle as two triangles, so only its own texels are shaded.
-var<private> CORNERS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
-    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
-    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
-);
+fn quad_corner(vi: u32) -> vec2<f32> {
+    let right = vi == 1u || vi == 2u || vi == 4u;
+    let bottom = vi == 2u || vi == 4u || vi == 5u;
+    return select(vec2<f32>(0.0), vec2<f32>(1.0), vec2<bool>(right, bottom));
+}
 
 @vertex
 fn vs_main(
@@ -43,24 +44,25 @@ fn vs_main(
         floor(vec2<f32>(textureDimensions(source)) / max(params.z, 1.0)),
         vec2<f32>(1.0),
     );
-    let pixel = rect.xy + CORNERS[vi] * (rect.zw - rect.xy);
-    var out: VsOut;
+    let pixel = rect.xy + quad_corner(vi) * (rect.zw - rect.xy);
     let ndc = pixel / dims * 2.0 - vec2<f32>(1.0);
-    out.pos = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
     let sigma = max(params.x, 0.0);
     let radius = min(i32(ceil(3.0 * sigma)), 24);
     var normalization = 1.0;
     for (var x = 1; x <= radius; x++) {
         normalization += 2.0 * gaussian_weight(f32(x), sigma);
     }
-    out.params = vec4<f32>(params.xyz, normalization);
-    var weights: array<f32, 6>;
+    var near: vec4<f32>;
+    var far: vec4<f32>;
     for (var x = 1; x <= min(radius, 6); x++) {
-        weights[x - 1] = gaussian_weight(f32(x), sigma) / normalization;
+        let weight = gaussian_weight(f32(x), sigma) / normalization;
+        if (x <= 4) {
+            near[x - 1] = weight;
+        } else {
+            far[x - 5] = weight;
+        }
     }
-    out.near = vec4<f32>(weights[0], weights[1], weights[2], weights[3]);
-    out.far = vec4<f32>(weights[4], weights[5], 0.0, 0.0);
-    return out;
+    return VsOut(vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0), vec4<f32>(params.xyz, normalization), near, far);
 }
 
 // The mean of the `size` x `size` source block whose top-left texel corner is

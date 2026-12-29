@@ -1,0 +1,90 @@
+/// Tests for image fitting, rich tooltips, and tree introspection.
+namespace mosaic_widgets
+
+test "object fit places wide images in a square box" {
+    let box = mosaic_core.Rect.new(10.0, 20.0, 100.0, 100.0)
+    let wide = mosaic_core.Size.new(400.0, 200.0)
+    let full = mosaic_core.Rect.new(0.0, 0.0, 1.0, 1.0)
+
+    let (fill, fill_uv) = compute_object_fit(box, wide, .Fill)
+    assert fill == box && fill_uv == full
+    let (contain, contain_uv) = compute_object_fit(box, wide, .Contain)
+    assert contain == mosaic_core.Rect.new(10.0, 45.0, 100.0, 50.0) && contain_uv == full
+    let (cover, cover_uv) = compute_object_fit(box, wide, .Cover)
+    assert cover == box && cover_uv == mosaic_core.Rect.new(0.25, 0.0, 0.5, 1.0)
+    let (down, _) = compute_object_fit(box, wide, .ScaleDown)
+    assert down == contain
+}
+
+test "scale down never enlarges and empty sizes fall back to the container" {
+    let box = mosaic_core.Rect.new(0.0, 0.0, 100.0, 100.0)
+    let small = mosaic_core.Size.new(20.0, 10.0)
+    let (down, _) = compute_object_fit(box, small, .ScaleDown)
+    assert down == mosaic_core.Rect.new(40.0, 45.0, 20.0, 10.0)
+    let (grown, _) = compute_object_fit(box, small, .Contain)
+    assert grown == mosaic_core.Rect.new(0.0, 25.0, 100.0, 50.0)
+    let (fallback, _) = compute_object_fit(box, mosaic_core.Size.new(0.0, 10.0), .Cover)
+    assert fallback == box
+}
+
+test "a mounted image paints its fitted quad inside the rounded clip" {
+    let ui = UiTree.new()
+    let radii = mosaic_render.CornerRadii.all(12.0)
+    let id = ui.mount_image(7, mosaic_core.Size.new(400.0, 200.0), .Cover, radii, mosaic_layout.Style.fixed(100.0, 100.0))
+    ui.compute_layout(id, mosaic_core.Size.new(100.0, 100.0))
+    let scene = painted(ui, id)
+    assert scene.commands.len() == 3
+    assert scene.commands[0] is .PushClip(_)
+    let uv = for cmd in scene.commands {
+        if cmd is .Image(img) && img.key == 7 { break img.uv }
+    } else {
+        mosaic_core.RECT_ZERO
+    }
+    assert uv == mosaic_core.Rect.new(0.25, 0.0, 0.5, 1.0)
+}
+
+test "rich tooltips carry a title and detail while plain ones stay single-line" {
+    let ui = UiTree.new()
+    let id = mount_one(mut ui, Visual.none())
+    let _ = ui.dispatch_pointer_move(id, mosaic_core.Point.new(5.0, 5.0))
+    ui.set_rich_tooltip(id, "Save", "Ctrl+S")
+    assert ui.hovered_tooltip() == .Some("Save") && ui.hovered_tooltip_detail() == "Ctrl+S"
+
+    let tip = TooltipState.new(0.0)
+    let _ = tip.step_rich(ui.hovered_element(), ui.hovered_tooltip(), ui.hovered_tooltip_detail(), 0.016)
+    assert tip.visible && tip.text == "Save" && tip.title == "Save" && tip.detail == "Ctrl+S"
+
+    ui.set_tooltip(id, .Some("Plain"))
+    assert ui.hovered_tooltip_detail().is_empty()
+    let _ = tip.step(.None, .None, 0.016)
+    let _ = tip.step(ui.hovered_element(), ui.hovered_tooltip(), 0.016)
+    assert tip.text == "Plain" && tip.title.is_empty() && tip.detail.is_empty()
+}
+
+test "elements can be described, counted, and picked without being interactive" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let label = ui.container(mosaic_layout.Style.fixed(50.0, 20.0))
+    ui.set_key(label, "title")
+    ui.set_text(label, "Hello")
+    ui.set_children(root, [label])
+    ui.compute_layout(root, mosaic_core.Size.new(200.0, 100.0))
+
+    let inside = ui.layout_rect(label).center()
+    assert ui.hit_test(root, inside) is .None
+    assert ui.pick_element(root, inside) == .Some(label)
+    assert ui.pick_element(root, mosaic_core.Point.new(195.0, 95.0)) == .Some(root)
+    ui.set_visible(label, false)
+    assert ui.pick_element(root, inside) == .Some(root)
+
+    let .Some(info) = ui.element_info(label) else {
+        assert false
+        return
+    }
+    assert info.key == "title" && info.kind_label == "Text" && info.text == "Hello"
+    assert !info.visible && info.opacity == 1.0
+    assert ui.children_of(root) == [label]
+    assert ui.live_element_count() == 2 && ui.active_animation_count() == 0
+    ui.remove_element(label)
+    assert ui.element_info(label) is .None
+}

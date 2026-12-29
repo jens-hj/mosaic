@@ -130,6 +130,12 @@ pub linear struct Runtime {
     pub dark_mode: bool
     pub theme_blend: mosaic_core.AnimatedF32
     pub needs_redraw: bool
+    /// Performance HUD. Toggle with Ctrl+Shift+P or `set_hud_visible`.
+    pub hud: PerfHudState
+    /// Widget-tree inspector. Toggle with F12, Ctrl+Shift+I, or `set_inspector_visible`.
+    pub inspector: InspectorState
+    /// Snapshot that the next `sync_accessibility` is compared with.
+    priv prev_a11y: mosaic_widgets.AccessibilityTree
     /// `theme_blend` value that `design` was last filled from.
     priv design_blend: f32
     priv current_cursor: mosaic_platform.CursorKind
@@ -210,6 +216,9 @@ pub fn Runtime.open(
         dark_mode,
         theme_blend: mosaic_core.AnimatedF32.at(blend),
         needs_redraw: true,
+        hud: PerfHudState {},
+        inspector: InspectorState {},
+        prev_a11y: mosaic_widgets.AccessibilityTree.empty(),
         design_blend: blend,
         current_cursor: .Default,
         text_input_active: false,
@@ -246,6 +255,9 @@ pub fn Runtime.close(move r: Runtime) needs {
         dark_mode: _,
         theme_blend: _,
         needs_redraw: _,
+        hud: _,
+        inspector: _,
+        prev_a11y: _,
         design_blend: _,
         current_cursor: _,
         text_input_active: _,
@@ -548,6 +560,7 @@ pub fn Runtime.layout_and_paint(
     let _ = r.ui.flush_reactive(mut r.reactive)
     let _ = r.reactive.take_dirty()
     r.sync_text_input_mode()
+    let layout_start = mosaic_platform.now_ns()
     let vp = r.viewport_size()
     let safe = scaled_safe_area(r.metrics.safe_area(), r.ui_scale)
     let scale = r.effective_scale()
@@ -579,6 +592,7 @@ pub fn Runtime.layout_and_paint(
     if rewrapped || !post_reqs.is_empty() {
         r.ui.compute_layout_with_safe_area(root, vp, safe)
     }
+    r.hud.cpu_layout_us = (mosaic_platform.now_ns() - layout_start) / 1000
 
     // 4. Shape non-overlay composite widget text + TextInput metrics BEFORE painting so all
     //    composite widget text obeys parent ScrollView/Modal clips and z-order!
@@ -615,6 +629,7 @@ pub fn Runtime.layout_and_paint(
     r.text.flush_uploads(mut scene)
 
     // 5. Paint retained UiTree + mounted widgets + painter-order composite widget text.
+    let _ = r.ui.refresh_shape_cache()
     r.ui.paint(root, mut scene)
 
     // 6. Paint floating overlays (`Select` dropdowns) above everything.
@@ -646,8 +661,17 @@ pub fn Runtime.layout_and_paint(
     // 7. Paint hover-delay Tooltip bubble on top if active.
     if r.tooltip.opacity.value > 0.02 && !r.tooltip.text.is_empty() {
         if r.tooltip.target is .Some(tid) && r.ui.alive(tid) {
-            let spec = mosaic_text.FontSpec.sans(12.0, 600)
+            // A two-line tooltip sets its title bolder than the usual single line.
+            let rich = !r.tooltip.detail.is_empty()
+            let spec = mosaic_text.FontSpec.sans(12.0, if rich { 700 } else { 600 })
+            let detail_spec = mosaic_text.FontSpec.sans(11.0, 500)
             let tsz = r.text.measure(r.tooltip.text, spec, scale, 260.0)
+            let title_h = tsz.height
+            if rich {
+                let dsz = r.text.measure(r.tooltip.detail, detail_spec, scale, 260.0)
+                tsz.width = std.f32.max(tsz.width, dsz.width)
+                tsz.height = title_h + 2.0 + dsz.height
+            }
             let bubble = r.tooltip.bubble_rect(r.ui.layout_rect(tid), tsz, vp)
             let th = r.theme()
             let op = std.f32.clamp(r.tooltip.opacity.value, 0.0, 1.0)
@@ -675,11 +699,26 @@ pub fn Runtime.layout_and_paint(
                 scale,
                 260.0,
             )
+            if rich {
+                let _ = r.text.draw_text(
+                    mut scene,
+                    r.tooltip.detail,
+                    mosaic_core.Point.new(bubble.x + 10.0, bubble.y + 8.0 + title_h),
+                    detail_spec,
+                    .Solid(th.palette.subtext0),
+                    scale,
+                    260.0,
+                )
+            }
             if op < 0.999 {
                 scene.pop_layer()
             }
         }
     }
+
+    // 8. Developer tools above everything else.
+    paint_inspector(mut r, root, mut scene)
+    paint_hud(mut r, mut scene)
 }
 
 // Platform events carry SDL_Keymod. UiInput uses shift = 1 and control/command = 2.
@@ -755,11 +794,29 @@ pub fn Runtime.dispatch_ui_event(
         }),
         .KeyDown { keycode, scancode: _, mods, repeat } => {
             let flags = widget_modifiers(mods)
+            if dev_tool_shortcut(keycode, flags) is .Some(tool) {
+                if repeat { return [] }
+                match tool {
+                    .Hud => {
+                        let show = !r.hud.visible
+                        r.set_hud_visible(show)
+                    }
+                    .Inspector => {
+                        let show = !r.inspector.visible
+                        r.set_inspector_visible(show)
+                    }
+                }
+                return []
+            }
             if r.zoom_shortcuts && zoom_shortcut(r.ui_scale, keycode, flags) is .Some(scale) {
                 r.set_ui_scale(scale)
                 return []
             }
             let key: mosaic_widgets.UiInput = .KeyDown { keycode, mods: flags, repeat }
+            if r.inspector.handle_input(mut r.ui, root, key, vp) {
+                r.needs_redraw = true
+                return []
+            }
             if r.ui.dispatch_find_input(root, key, vp) {
                 r.needs_redraw = true
                 r.sync_text_input_mode()
@@ -820,6 +877,11 @@ pub fn Runtime.dispatch_ui_event(
                 }
                 _ => {}
             }
+            if !(inp is .KeyDown { .. }) && r.inspector.handle_input(mut r.ui, root, inp, vp) {
+                r.needs_redraw = true
+                r.sync_cursor_from_ui()
+                return []
+            }
             if ev is .TouchMove { .. } && inp is .PointerMove(pos) && r.primary_touch is .Some(finger) {
                 if r.ui.drag_scroll_touch(finger.start, pos) is .Some(scrolled) {
                     r.needs_redraw = true
@@ -842,6 +904,18 @@ pub fn Runtime.dispatch_ui_event(
     r.sync_cursor_from_ui()
     r.sync_text_input_mode()
     events
+}
+
+/// Rebuilds the accessibility tree and returns what changed since the previous call. The first
+/// call reports every node as added.
+pub fn Runtime.sync_accessibility(
+    mut r: Runtime,
+    root: mosaic_widgets.ElementId,
+) -> mosaic_widgets.AccessibilityDiff {
+    let next = r.ui.build_accessibility_tree(root)
+    let diff = mosaic_widgets.diff_accessibility_trees(r.prev_a11y, next)
+    r.prev_a11y = move next
+    diff
 }
 
 /// Returns GPU frame encoding metrics from the last presented frame.
@@ -954,7 +1028,9 @@ pub fn Runtime.wait_event_if_idle(mut r: Runtime, animating: bool) -> Option<mos
 /// Returns `(dt, any_builtin_animation_active)`.
 pub fn Runtime.tick_frame(mut r: Runtime) -> (f32, bool) needs { mosaic_platform.PlatformSys } {
     let now = mosaic_platform.now_ns()
-    let dt = std.f32.clamp(((now - r.prev_ns).to_f64() / 1_000_000_000.0).to_f32(), 0.001, 0.05)
+    let since_last = ((now - r.prev_ns).to_f64() / 1_000_000_000.0).to_f32()
+    r.hud.record_frame(since_last)
+    let dt = std.f32.clamp(since_last, 0.001, 0.05)
     r.prev_ns = now
     r.clock.dt = dt
     r.clock.elapsed_s = ((now - r.start_ns).to_f64() / 1_000_000_000.0).to_f32()
@@ -965,7 +1041,8 @@ pub fn Runtime.tick_frame(mut r: Runtime) -> (f32, bool) needs { mosaic_platform
     }
     let a2 = r.themes.step(dt)
     let a3 = r.ui.tick(dt)
-    let a4 = r.tooltip.step(r.ui.hovered_element(), r.ui.hovered_tooltip(), dt)
+    let detail = r.ui.hovered_tooltip_detail()
+    let a4 = r.tooltip.step_rich(r.ui.hovered_element(), r.ui.hovered_tooltip(), detail, dt)
     let active = a1 || a2 || a3 || a4
     if active {
         r.needs_redraw = true
@@ -985,6 +1062,10 @@ pub fn Runtime.present(mut r: Runtime, mut scene: mosaic_render.Scene) needs {
 } {
     r.text.flush_uploads(mut scene)
     let _ = r.renderer.render_surface(scene, r.viewport_size(), r.effective_scale())
+    if r.hud.visible {
+        r.hud.timings = r.renderer.last_timings()
+        r.hud.cpu_flatten_us = r.renderer.last_flatten_us()
+    }
     r.clock.frame_count = r.clock.frame_count + 1
     r.needs_redraw = false
     let _ = r.ui.take_dirty()

@@ -86,7 +86,7 @@ typedef struct MosaicMaskOpGpu {
     float params[4];
     float color[4];
     uint64_t image_key;
-    uint32_t composite; /* 0=Add, 1=Subtract, 2=Intersect */
+    uint32_t composite; /* 0=Add, 1=Subtract, 2=Intersect, 3=Exclude */
     uint32_t flags;     /* bit 0 = inverted */
 } MosaicMaskOpGpu;
 
@@ -109,6 +109,12 @@ typedef struct MosaicFrameTimings {
     uint32_t glyph_count;
     uint32_t backdrop_count;
     uint32_t batch_count;
+    /* CPU time spent uploading and recording each stage. */
+    uint64_t shapes_us;
+    uint64_t glyphs_us;
+    uint64_t backdrops_us;
+    uint64_t masks_us;
+    uint64_t culled_count;
 } MosaicFrameTimings;
 
 typedef struct MosaicPaintLayerGpu {
@@ -152,11 +158,16 @@ typedef struct MosaicBackdropParamsGpu {
     float lights[16][4];
 } MosaicBackdropParamsGpu;
 
+/* `pad` bits on backdrop batches. */
+#define MOSAIC_BACKDROP_BEHIND 1u /* sample the snapshot shared by a run of `.Behind` siblings */
+#define MOSAIC_BACKDROP_REUSE 2u  /* that snapshot is already current: skip the copy */
+
 typedef struct MosaicDrawBatchGpu {
-    uint32_t kind; /* 0=shapes, 1=backdrop, 2=glyphs, 3=image, 4=push_layer, 5=pop_layer */
+    uint32_t kind; /* 0=shapes, 1=backdrop, 2=glyphs, 3=image, 4=push_layer, 5=pop_layer,
+                      6=push_foreground_backdrop, 7=pop_foreground_backdrop */
     uint32_t start;
     uint32_t count;
-    uint32_t pad;
+    uint32_t pad; /* shapes: pipeline variant; backdrop: MOSAIC_BACKDROP_* bits */
 } MosaicDrawBatchGpu;
 
 typedef struct MosaicFrameDesc {
@@ -254,6 +265,10 @@ void mosaic_wgpu_resize(uint64_t handle, uint32_t phys_width, uint32_t phys_heig
 /* Compiles (or returns cached LRU slot for) a custom WGSL backdrop shader; returns 10+slot or 0 on error. */
 uint32_t mosaic_wgpu_compile_backdrop(uint64_t handle, uint64_t key_hash, const char *wgsl);
 void mosaic_wgpu_last_timings(uint64_t handle, MosaicFrameTimings *out);
+uint64_t mosaic_wgpu_now_us(void);
+/* Records scene flattening that began at `start_us` (from `mosaic_wgpu_now_us`) for the next frame. */
+void mosaic_wgpu_note_flatten(uint64_t handle, uint64_t start_us, uint64_t culled_count);
+uint64_t mosaic_wgpu_last_flatten_us(uint64_t handle);
 
 int32_t mosaic_wgpu_render_surface(
     uint64_t handle,

@@ -1,0 +1,76 @@
+/// Tests for `ColorPicker` conversions, dragging, keyboard, and mounting.
+namespace mosaic_widgets
+
+test "color picker converts between linear color, HSL, and hex" {
+    let st = ColorPickerState.from_color(mosaic_core.Color.from_hex(0x3b82f6))
+    assert std.f32.abs(st.h - 217.2) < 0.5
+    assert near(st.s, 0.912) && near(st.l, 0.598)
+    assert st.hex_string() == "#3B82F6"
+    st.a = 0.5
+    assert st.hex_string() == "#3B82F680"
+
+    let gray = ColorPickerState.from_color(mosaic_core.Color.from_hex(0x808080))
+    assert gray.s == 0.0 && gray.hex_string() == "#808080"
+    assert ColorPickerState.from_color(mosaic_core.COLOR_BLACK).hex_string() == "#000000"
+    assert ColorPickerState.from_color(mosaic_core.COLOR_WHITE).hex_string() == "#FFFFFF"
+}
+
+test "hex colors parse with and without alpha and reject anything else" {
+    assert parse_hex_color("#3b82F6") == .Some(mosaic_core.Color.from_hex(0x3b82f6))
+    assert parse_hex_color("3B82F680") == .Some(mosaic_core.Color.from_hex_alpha(0x3b82f680))
+    assert parse_hex_color("#fff") is .None
+    assert parse_hex_color("#12345g") is .None
+    assert parse_hex_color("#1234567890") is .None
+    assert parse_hex_color("") is .None
+}
+
+test "dragging each part changes only its own channels and clamps outside" {
+    let rect = mosaic_core.Rect.new(0.0, 0.0, 200.0, 220.0)
+    let parts = ColorPickerState.parts(rect)
+    let st = ColorPickerState { h: 120.0, s: 0.2, l: 0.2, a: 1.0 }
+    assert st.begin_drag(rect, parts.square.center())
+    assert st.dragging_part == PICKER_PART_SQUARE
+    assert near(st.s, 0.5) && near(st.l, 0.5) && st.h == 120.0
+    assert st.update_drag(rect, mosaic_core.Point.new(900.0, -50.0))
+    assert st.s == 1.0 && st.l == 1.0
+    st.end_drag()
+    assert !st.update_drag(rect, parts.square.center())
+
+    assert st.begin_drag(rect, parts.hue.center())
+    assert near(st.h, 180.0) && st.s == 1.0
+    assert st.begin_drag(rect, parts.alpha.center())
+    assert near(st.a, 0.5) && near(st.h, 180.0)
+    // The footer is not draggable.
+    assert !st.begin_drag(rect, parts.swatch.center())
+    assert st.dragging_part == PICKER_PART_NONE
+}
+
+test "a mounted color picker emits its color for pointer, keyboard, and accessibility input" {
+    let ui = UiTree.new()
+    let start = mosaic_core.Color.from_hex(0x3b82f6)
+    let id = ui.mount_color_picker(start, mosaic_layout.Style.fixed(200.0, 220.0))
+    let vp = mosaic_core.Size.new(400.0, 300.0)
+    ui.compute_layout(id, vp)
+    let parts = ColorPickerState.parts(ui.layout_rect(id))
+
+    let c = parts.hue.center()
+    let down = press(mut ui, id, c.x, c.y)
+    assert only(down, .ChangedColor { id, color: ui.color_picker_color(id) })
+    let moved = drag_to(mut ui, id, parts.hue.x, c.y)
+    assert only(moved, .ChangedColor { id, color: ui.color_picker_color(id) })
+    // The app cannot fight an active drag.
+    ui.set_color_picker(id, mosaic_core.COLOR_WHITE)
+    assert ui.color_picker_color(id) != mosaic_core.COLOR_WHITE
+    assert release(mut ui, id, parts.hue.x, c.y).is_empty()
+
+    let before = ui.color_picker_color(id)
+    let (consumed, keyed) = ui.dispatch_input(id, .KeyDown { keycode: 1073741905, mods: 0, repeat: false }, vp)
+    assert consumed && keyed.len() == 1
+    assert ui.color_picker_color(id) != before
+
+    let set = ui.dispatch_a11y_action(id, .SetValue { id, value: "#00FF00" })
+    assert only(set, .ChangedColor { id, color: mosaic_core.Color.from_hex(0x00ff00) })
+    let labels: Vec<WidgetTextDraw> = []
+    ui.collect_widget_text_draws(id, vp, mut labels)
+    assert labels.len() == 1 && labels[0].text == "#00FF00"
+}

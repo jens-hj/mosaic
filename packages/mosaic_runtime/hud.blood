@@ -1,0 +1,143 @@
+/// Built-in performance HUD, toggled with Ctrl+Shift+P.
+namespace mosaic_runtime
+
+priv const HUD_WIDTH: f32 = 224.0
+priv const HUD_MARGIN: f32 = 12.0
+priv const HUD_PADDING: f32 = 12.0
+priv const HUD_HEADER: f32 = 26.0
+priv const HUD_ROW: f32 = 16.0
+/// Weight of the newest frame in the moving averages.
+priv const HUD_EMA_WEIGHT: f32 = 0.1
+
+/// Live frame statistics. All times come from the last presented frame.
+///
+/// The HUD does not force redraws, so in a demand-driven app the numbers stand still while idle.
+@derive(Eq)
+pub struct PerfHudState {
+    pub visible: bool = false
+    /// Moving averages over consecutive frames. `0.0` until two frames ran back to back.
+    pub fps_ema: f32 = 0.0
+    pub frame_ms_ema: f32 = 0.0
+    /// Text shaping and layout.
+    pub cpu_layout_us: u64 = 0
+    /// Lowering of the scene into GPU buffers.
+    pub cpu_flatten_us: u64 = 0
+    pub timings: mosaic_render_wgpu.FrameTimings = mosaic_render_wgpu.FrameTimings {}
+    pub element_count: u64 = 0
+    pub active_anims: u64 = 0
+}
+
+/// Adds one frame interval to the averages. Intervals too short to be a frame (the clock restarts
+/// after an idle wait) or longer than a quarter second (a pause) are left out.
+pub fn PerfHudState.record_frame(mut h: PerfHudState, dt_s: f32) {
+    if !std.f32.is_finite(dt_s) || dt_s < 0.0005 || dt_s > 0.25 { return }
+    let ms = dt_s * 1000.0
+    h.frame_ms_ema = if h.frame_ms_ema <= 0.0 { ms } else { std.f32.lerp(h.frame_ms_ema, ms, HUD_EMA_WEIGHT) }
+    h.fps_ema = 1000.0 / h.frame_ms_ema
+}
+
+/// Whether the value of the `MOSAIC_HUD` environment variable asks for the HUD at startup:
+/// `rt.set_hud_visible(mosaic_runtime.hud_requested(std.sys.Env.var("MOSAIC_HUD")))`.
+pub fn hud_requested(value: Option<str>) -> bool {
+    let .Some(v) = value else { return false }
+    v == "1" || v == "true"
+}
+
+/// `v` with one decimal.
+priv fn fixed1(v: f32) -> str {
+    let tenths = std.f32.round(std.f32.abs(v) * 10.0).to_u64()
+    let sign = if v < 0.0 && tenths > 0 { "-" } else { "" }
+    "${sign}${tenths / 10}.${tenths % 10}"
+}
+
+/// One `label  value` line of a developer panel.
+priv struct ToolRow {
+    label: str
+    value: str
+}
+
+priv fn hud_rows(h: PerfHudState) -> Vec<ToolRow> {
+    let t = h.timings
+    [
+        ToolRow { label: "Layout", value: "${h.cpu_layout_us} µs" },
+        ToolRow { label: "Flatten", value: "${h.cpu_flatten_us} µs" },
+        ToolRow { label: "Encode", value: "${t.encode_us} µs" },
+        ToolRow { label: "  Shapes", value: "${t.shapes_us} µs" },
+        ToolRow { label: "  Glyphs", value: "${t.glyphs_us} µs" },
+        ToolRow { label: "  Backdrops", value: "${t.backdrops_us} µs" },
+        ToolRow { label: "  Masks", value: "${t.masks_us} µs" },
+        ToolRow { label: "Batches", value: "${t.batch_count}" },
+        ToolRow { label: "Shapes / glyphs", value: "${t.shape_count} / ${t.glyph_count}" },
+        ToolRow { label: "Culled", value: "${t.culled_count}" },
+        ToolRow { label: "Elements", value: "${h.element_count}" },
+        ToolRow { label: "Animating", value: "${h.active_anims}" },
+    ]
+}
+
+/// Shows or hides the performance HUD.
+pub fn Runtime.set_hud_visible(mut r: Runtime, visible: bool) {
+    if r.hud.visible == visible { return }
+    r.hud.visible = visible
+    r.needs_redraw = true
+}
+
+pub fn Runtime.hud_visible(r: Runtime) -> bool {
+    r.hud.visible
+}
+
+priv fn paint_hud(mut r: Runtime, mut scene: mosaic_render.Scene) needs { mosaic_text.TextSys } {
+    if !r.hud.visible { return }
+    r.hud.element_count = r.ui.live_element_count()
+    r.hud.active_anims = r.ui.active_animation_count()
+    let palette = r.theme().palette
+    let scale = r.effective_scale()
+    let vp = r.viewport_size()
+    let rows = hud_rows(r.hud)
+    let height = HUD_PADDING * 2.0 + HUD_HEADER + rows.len().to_f32() * HUD_ROW
+    // Beside the inspector rather than under it.
+    let right = if r.inspector.visible { inspector_panel(vp).x } else { vp.width }
+    let card = mosaic_core.Rect.new(right - HUD_WIDTH - HUD_MARGIN, HUD_MARGIN, HUD_WIDTH, height)
+    let radii = mosaic_render.CornerRadii.all(12.0)
+    scene.push_shape(mosaic_render.Shape {
+        rect: card,
+        radii,
+        shadows: [mosaic_render.Shadow {
+            color: mosaic_core.COLOR_BLACK.with_alpha(0.35),
+            offset: mosaic_core.Vec2.new(0.0, 6.0),
+            blur: 18.0,
+        }],
+    })
+    scene.push_backdrop(mosaic_render.BackdropFilter { rect: card, radii, blur_sigma: 14.0, gloss: 0.0 })
+    scene.push_shape(mosaic_render.Shape {
+        rect: card,
+        radii,
+        fill: .Some(.Solid(palette.crust.with_alpha(0.72))),
+        strokes: [mosaic_render.Stroke.inset(palette.border, 1.0)],
+    })
+
+    let left = card.x + HUD_PADDING
+    let edge = card.max_x() - HUD_PADDING
+    let top = card.y + HUD_PADDING
+    let measured = r.hud.frame_ms_ema > 0.0
+    let fps = if measured { "${std.f32.round(r.hud.fps_ema).to_u64()} fps" } else { "-- fps" }
+    let frame = if measured { "${fixed1(r.hud.frame_ms_ema)} ms" } else { "-- ms" }
+    // A 60 Hz frame is 16.7 ms and a 30 Hz one 33.3 ms.
+    let grade = if r.hud.frame_ms_ema <= 17.5 {
+        palette.success
+    } else if r.hud.frame_ms_ema <= 34.0 {
+        palette.warning
+    } else {
+        palette.danger
+    }
+    let big = mosaic_text.FontSpec.mono(15.0, 700)
+    let small = mosaic_text.FontSpec.mono(11.0, 500)
+    let _ = r.text.draw_text(mut scene, fps, mosaic_core.Point.new(left, top), big, .Solid(grade), scale, 0.0)
+    let frame_w = r.text.measure(frame, small, scale, 0.0).width
+    let _ = r.text.draw_text(mut scene, frame, mosaic_core.Point.new(edge - frame_w, top + 3.0), small, .Solid(palette.text), scale, 0.0)
+    for i in 0..rows.len() {
+        let y = top + HUD_HEADER + i.to_f32() * HUD_ROW
+        let _ = r.text.draw_text(mut scene, rows[i].label, mosaic_core.Point.new(left, y), small, .Solid(palette.subtext0), scale, 0.0)
+        let w = r.text.measure(rows[i].value, small, scale, 0.0).width
+        let _ = r.text.draw_text(mut scene, rows[i].value, mosaic_core.Point.new(edge - w, y), small, .Solid(palette.text), scale, 0.0)
+    }
+}

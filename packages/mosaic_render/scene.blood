@@ -10,6 +10,9 @@ pub const SPOT_PENUMBRA: f32 = 0.25
 pub const REFRACTION_DISPERSION_SPREAD: f32 = 0.25
 pub const DEFAULT_MITER_LIMIT: f32 = 4.0
 
+/// Logical-pixel margin kept around `paint_bounds` for antialiasing and physical-pixel snapping.
+pub const PAINT_AA_PAD: f32 = 2.0
+
 /// Per-corner border radii in logical pixels: top-left, top-right, bottom-right, bottom-left.
 @derive(Copy, Eq)
 pub struct CornerRadii {
@@ -464,6 +467,31 @@ pub fn SurfaceProfile.code(p: SurfaceProfile) -> f32 {
     }
 }
 
+/// Quartic Bezier over the bezel; heights arrive as uniforms, so every curve shares one pipeline.
+const QUARTIC_BEZIER_WGSL: str = "uniforms[0].x*(1.0-x)*(1.0-x)*(1.0-x)*(1.0-x)+4.0*uniforms[0].y*x*(1.0-x)*(1.0-x)*(1.0-x)+6.0*uniforms[1].x*x*x*(1.0-x)*(1.0-x)+4.0*uniforms[1].y*x*x*x*(1.0-x)+uniforms[2].x*x*x*x*x"
+
+/// Quartic Bezier height curve through five evenly spaced control heights across the bezel.
+///
+/// The first and last heights set the rim and the plateau; repeating either endpoint makes the
+/// surface flat there. `[1, 1, 0.5, 0, 0]` is a smooth cove, `[0, 1, 1, 1, 1]` a steep dome.
+pub fn SurfaceProfile.quartic_bezier_heights(heights: [f32; 5]) -> SurfaceProfile {
+    .Program(FieldProgram {
+        code: QUARTIC_BEZIER_WGSL.clone(),
+        uniforms: [
+            [heights[0], heights[1], 0.0, 0.0],
+            [heights[2], heights[3], 0.0, 0.0],
+            [heights[4], 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ],
+    })
+}
+
+/// Quartic Bezier rising from the rim (`0`) to a flat plateau (`1`), shaped by the two inner
+/// control heights: `quartic_bezier_heights([0, c1, c2, 1, 1])`.
+pub fn SurfaceProfile.quartic_bezier(c1: f32, c2: f32) -> SurfaceProfile {
+    SurfaceProfile.quartic_bezier_heights([0.0, c1, c2, 1.0, 1.0])
+}
+
 /// Light geometry kind for Liquid Glass bezel highlights and shape light spill.
 @derive(Copy, Eq)
 pub enum LightKind {
@@ -603,6 +631,18 @@ pub enum OpticalKernel {
     Custom { kernel: SamplingKernel, strength: f32 }
 }
 
+/// Which already-painted pixels a backdrop filter reads.
+@derive(Copy, Eq)
+pub enum BackdropSample {
+    /// Everything painted beneath, siblings included.
+    Parent
+    /// The target as it stood before this run of `.Behind` siblings began, so neighbouring glass
+    /// cards each lens the page rather than each other.
+    Behind
+    /// The group painted between `PushForegroundBackdrop` and `PopForegroundBackdrop`.
+    Foreground
+}
+
 /// Offscreen backdrop filter pass: Gaussian frosted blur + scale/translate +
 /// procedural displacement + Snell Liquid Glass refraction + optical sampling kernels + bezel lights.
 @derive(Eq)
@@ -624,6 +664,178 @@ pub struct BackdropFilter {
     pub lights: Vec<Light> = []
     pub tint: Option<mosaic_core.Color> = .None
     pub border: Option<Stroke> = .None
+    /// Source pixels for this pass. `.Foreground` only takes effect through `push_foreground_backdrop`.
+    pub sample: BackdropSample = .Parent
+}
+
+/// One ordered backdrop operation in a `FilterChain`.
+@derive(Eq)
+pub enum FilterOp {
+    Blur { sigma: f32 }
+    Scale { factor: f32 }
+    Translate { offset: mosaic_core.Vec2 }
+    Displace(Displacement)
+    Refract { refraction: Refraction, gloss: f32, lights: Vec<Light> }
+    Sample { kernel: OpticalKernel }
+}
+
+// Order in which `backdrop.wgsl` applies its stages within one pass. An operation can join the
+// current pass only when its stage has not been passed yet.
+const STAGE_IDENTITY: u32 = 0
+const STAGE_BLUR: u32 = 1
+const STAGE_AFFINE: u32 = 2
+const STAGE_DISPLACE: u32 = 3
+const STAGE_REFRACT: u32 = 4
+const STAGE_SAMPLE: u32 = 5
+
+/// Shader stage running `op`, or `STAGE_IDENTITY` when it changes nothing.
+priv fn FilterOp.stage(op: FilterOp) -> u32 {
+    match op {
+        .Blur { sigma } => if sigma > 0.0 { STAGE_BLUR } else { STAGE_IDENTITY },
+        .Scale { factor } => if factor > 0.0 && factor != 1.0 { STAGE_AFFINE } else { STAGE_IDENTITY },
+        .Translate { offset } => if offset.x != 0.0 || offset.y != 0.0 { STAGE_AFFINE } else { STAGE_IDENTITY },
+        .Displace(d) => if d.amplitude > 0.0 && (d.kind.code() > 0.0 || d.custom_program is .Some(_)) {
+            STAGE_DISPLACE
+        } else {
+            STAGE_IDENTITY
+        },
+        .Refract { .. } => STAGE_REFRACT,
+        .Sample { kernel } => match kernel {
+            .None => STAGE_IDENTITY,
+            _ => STAGE_SAMPLE,
+        },
+    }
+}
+
+/// Whether an operation at `stage` has to start a new pass after one at `prev`.
+/// Adjacent blurs merge by variance and adjacent affine operations compose; nothing else repeats.
+priv fn stage_starts_pass(prev: u32, stage: u32) -> bool {
+    prev == STAGE_IDENTITY || stage < prev || (stage == prev && stage > STAGE_AFFINE)
+}
+
+/// Ordered backdrop operations, lowered to as few `BackdropFilter` passes as their order allows.
+@derive(Eq)
+pub struct FilterChain {
+    pub ops: Vec<FilterOp> = []
+}
+
+pub fn FilterChain.new() -> FilterChain {
+    FilterChain { ops: [] }
+}
+
+/// Appends any operation; the named builders below cover the common cases.
+pub fn FilterChain.with_op(move c: FilterChain, move op: FilterOp) -> FilterChain {
+    let ops = c.ops.clone()
+    ops.push(move op)
+    FilterChain { ops: move ops }
+}
+
+pub fn FilterChain.blur(move c: FilterChain, sigma: f32) -> FilterChain {
+    FilterChain.with_op(move c, .Blur { sigma })
+}
+
+pub fn FilterChain.scale(move c: FilterChain, factor: f32) -> FilterChain {
+    FilterChain.with_op(move c, .Scale { factor })
+}
+
+pub fn FilterChain.translate(move c: FilterChain, dx: f32, dy: f32) -> FilterChain {
+    FilterChain.with_op(move c, .Translate { offset: mosaic_core.Vec2.new(dx, dy) })
+}
+
+pub fn FilterChain.displace(move c: FilterChain, d: Displacement) -> FilterChain {
+    FilterChain.with_op(move c, .Displace(d.clone()))
+}
+
+pub fn FilterChain.refract(move c: FilterChain, r: Refraction, gloss: f32, lights: Vec<Light>) -> FilterChain {
+    FilterChain.with_op(move c, .Refract { refraction: r.clone(), gloss, lights: lights.clone() })
+}
+
+pub fn FilterChain.sample(move c: FilterChain, k: OpticalKernel) -> FilterChain {
+    FilterChain.with_op(move c, .Sample { kernel: k.clone() })
+}
+
+/// Whether the chain has no operations. A chain of identities is not empty but has zero passes.
+pub fn FilterChain.is_empty(c: FilterChain) -> bool {
+    c.ops.is_empty()
+}
+
+/// Number of `BackdropFilter` passes the chain lowers to.
+pub fn FilterChain.pass_count(c: FilterChain) -> u64 {
+    let passes: u64 = 0
+    let prev = STAGE_IDENTITY
+    for op in c.ops {
+        let stage = op.stage()
+        if stage == STAGE_IDENTITY {
+            continue
+        }
+        if stage_starts_pass(prev, stage) {
+            passes = passes + 1
+        }
+        prev = stage
+    }
+    passes
+}
+
+/// Lowers the chain to ordered passes over one outline, dropping identity operations.
+///
+/// `tint` and `border` go on the last pass. Every pass after the first reads what the previous one
+/// wrote, so only the first keeps `.Behind`; `.Foreground` chains keep `.Foreground` throughout.
+/// Returns no passes when every operation is an identity.
+pub fn FilterChain.to_backdrop_filters(
+    c: FilterChain,
+    rect: mosaic_core.Rect,
+    radii: CornerRadii,
+    exps: CornerExponents,
+    rotation: f32,
+    tint: Option<mosaic_core.Color>,
+    border: Option<Stroke>,
+    sample: BackdropSample,
+) -> Vec<BackdropFilter> {
+    let out: Vec<BackdropFilter> = []
+    let foreground = sample is .Foreground
+    let prev = STAGE_IDENTITY
+    for op in c.ops {
+        let stage = op.stage()
+        if stage == STAGE_IDENTITY {
+            continue
+        }
+        if stage_starts_pass(prev, stage) {
+            let pass_sample: BackdropSample = if foreground || out.is_empty() { sample } else { .Parent }
+            out.push(BackdropFilter { rect, radii, exps, rotation, blur_sigma: 0.0, sample: pass_sample })
+        }
+        prev = stage
+        let last = out.len() - 1
+        match op {
+            .Blur { sigma } => {
+                let prior = out[last].blur_sigma
+                out[last].blur_sigma = std.f32.sqrt(prior * prior + sigma * sigma)
+            }
+            .Scale { factor } => {
+                out[last].scale = out[last].scale * factor
+                out[last].translate = out[last].translate.scale(factor)
+            }
+            .Translate { offset } => {
+                out[last].translate = out[last].translate.add(offset)
+            }
+            .Displace(d) => {
+                out[last].displacement = .Some(d.clone())
+            }
+            .Refract { refraction, gloss, lights } => {
+                out[last].refraction = .Some(refraction.clone())
+                out[last].gloss = gloss
+                out[last].lights = lights.clone()
+            }
+            .Sample { kernel } => {
+                out[last].optical_kernel = kernel.clone()
+            }
+        }
+    }
+    if !out.is_empty() {
+        let last = out.len() - 1
+        out[last].tint = tint
+        out[last].border = border.clone()
+    }
+    out
 }
 
 /// Analytical SDF clip shape applied inline in the fragment shader.
@@ -764,6 +976,18 @@ pub enum MaskComposite {
     Add
     Subtract
     Intersect
+    /// Keeps coverage present in exactly one side (`a + b - 2ab`).
+    Exclude
+}
+
+/// Composite operation code shared with `mosaic_wgpu.c`'s mask-combine pipelines.
+pub fn MaskComposite.code(c: MaskComposite) -> u32 {
+    match c {
+        .Add => 0,
+        .Subtract => 1,
+        .Intersect => 2,
+        .Exclude => 3,
+    }
 }
 
 /// One paint or image mask applied to an isolated layer (`analytic_layer.wgsl` or `mask_paint`/`mask_image` + `mask_combine` + `masked_layer`).
@@ -877,4 +1101,368 @@ pub fn Scene.push_glyph_upload(mut s: Scene, move upload: GlyphUpload) {
 
 pub fn Scene.push_image_upload(mut s: Scene, move upload: ImageUpload) {
     s.image_uploads.push(move upload)
+}
+
+/// Paints a glass outline filtered by `chain`, one pass per group of operations that can share one.
+///
+/// With `sample == .Foreground` this opens the group instead: draw the content next, then close it
+/// with `Scene.pop_filter_chain`. An identity chain only paints `tint` and `border`.
+pub fn Scene.push_filter_chain(
+    mut s: Scene,
+    rect: mosaic_core.Rect,
+    radii: CornerRadii,
+    exps: CornerExponents,
+    rotation: f32,
+    chain: FilterChain,
+    tint: Option<mosaic_core.Color>,
+    border: Option<Stroke>,
+    sample: BackdropSample,
+) {
+    let passes = chain.to_backdrop_filters(rect, radii, exps, rotation, tint, border, sample)
+    if sample is .Foreground {
+        // Innermost group filters first, so the last pass is opened first.
+        let n = passes.len()
+        for i in 0..n {
+            s.push_foreground_backdrop(passes[n - 1 - i].clone())
+        }
+        return
+    }
+    if passes.is_empty() {
+        if tint is .None && border is .None {
+            return
+        }
+        let strokes: Vec<Stroke> = []
+        if border is .Some(st) {
+            strokes.push(st.clone())
+        }
+        let fill: Option<Paint> = match tint {
+            .Some(c) => .Some(.Solid(c)),
+            .None => .None,
+        }
+        s.push_shape(Shape { rect, radii, exps, rotation, fill: move fill, strokes: move strokes })
+        return
+    }
+    for pass in move passes {
+        s.push_backdrop(move pass)
+    }
+}
+
+/// Closes a `.Foreground` group opened by `push_filter_chain` with the same `chain`.
+pub fn Scene.pop_filter_chain(mut s: Scene, chain: FilterChain) {
+    for _ in 0..chain.pass_count() {
+        s.pop_foreground_backdrop()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conservative paint bounds
+// ---------------------------------------------------------------------------
+
+priv fn rotated_aabb(center: mosaic_core.Point, half_w: f32, half_h: f32, rotation: f32) -> mosaic_core.Rect {
+    let (sn, cs) = std.f32.sin_cos(rotation)
+    let c = std.f32.abs(cs)
+    let s = std.f32.abs(sn)
+    mosaic_core.Rect.from_center_half(center, c * half_w + s * half_h, s * half_w + c * half_h)
+}
+
+/// Every pixel `sh` can touch: fill, stroke outset, shadow offset/spread/blur, light spill, and rotation.
+pub fn Shape.paint_bounds(sh: Shape) -> mosaic_core.Rect {
+    let center = sh.rect.center()
+    let half = sh.rect.half_size()
+    let is_box = sh.geometry is .Box
+    let pad: f32 = 0.0
+    for spill in sh.spills {
+        pad = std.f32.max(pad, spill.reach)
+    }
+    for stroke in sh.strokes {
+        if stroke.width > 0.0 && stroke.edge_mask != 0 {
+            pad = std.f32.max(pad, stroke.offset + stroke.width * 0.5)
+        }
+    }
+    pad = pad + PAINT_AA_PAD
+    let bounds = rotated_aabb(center, half.x + pad, half.y + pad, sh.rotation)
+    for shadow in sh.shadows {
+        // Boxes spread by resizing, so a negative spread shrinks them; other outlines only grow.
+        let grow = if is_box { shadow.spread } else { std.f32.max(shadow.spread, 0.0) }
+        let blur = std.f32.max(shadow.blur, 0.0) + PAINT_AA_PAD
+        bounds = bounds.union(rotated_aabb(
+            center.add(shadow.offset),
+            std.f32.max(half.x + grow, 0.5) + blur,
+            std.f32.max(half.y + grow, 0.5) + blur,
+            sh.rotation,
+        ))
+    }
+    bounds
+}
+
+/// Bounds of every visible glyph, or `.None` when the run draws nothing.
+pub fn TextRun.paint_bounds(run: TextRun) -> Option<mosaic_core.Rect> {
+    let bounds = mosaic_core.RECT_ZERO
+    for g in run.glyphs {
+        if g.rect.is_empty() {
+            continue
+        }
+        let center = mosaic_core.Point.new(
+            run.origin.x + g.rect.x + g.rect.width * 0.5,
+            run.origin.y + g.rect.y + g.rect.height * 0.5,
+        )
+        bounds = bounds.union(rotated_aabb(
+            center,
+            g.rect.width * 0.5 + PAINT_AA_PAD,
+            g.rect.height * 0.5 + PAINT_AA_PAD,
+            run.rotation,
+        ))
+    }
+    if bounds.is_empty() { .None } else { .Some(bounds) }
+}
+
+pub fn ImageDraw.paint_bounds(img: ImageDraw) -> mosaic_core.Rect {
+    let half = img.rect.half_size()
+    rotated_aabb(img.rect.center(), half.x + PAINT_AA_PAD, half.y + PAINT_AA_PAD, img.rotation)
+}
+
+/// Pixels the filter pass itself writes. Its tint and border are bounded as an ordinary shape.
+pub fn BackdropFilter.paint_bounds(bd: BackdropFilter) -> mosaic_core.Rect {
+    let half = bd.rect.half_size()
+    rotated_aabb(bd.rect.center(), half.x + PAINT_AA_PAD, half.y + PAINT_AA_PAD, bd.rotation)
+}
+
+/// Axis-aligned box around the clip outline, ignoring `inverted`.
+pub fn ClipShape.paint_bounds(clip: ClipShape) -> mosaic_core.Rect {
+    let half = clip.rect.half_size()
+    rotated_aabb(clip.rect.center(), half.x, half.y, clip.rotation)
+}
+
+// ---------------------------------------------------------------------------
+// Polyline corner rounding
+// ---------------------------------------------------------------------------
+
+/// Distance the facets of a rounded corner may stray from the true curve when chosen automatically.
+const CORNER_FLATNESS: f32 = 0.25
+const MAX_CORNER_FACETS: u32 = 64
+
+priv fn push_rounded_corner(
+    mut out: Vec<mosaic_core.Point>,
+    prev: mosaic_core.Point,
+    v: mosaic_core.Point,
+    next: mosaic_core.Point,
+    radius: f32,
+    segments: u32,
+) {
+    let leg_in = v.sub(prev)
+    let leg_out = next.sub(v)
+    let len_in = leg_in.length()
+    let len_out = leg_out.length()
+    if len_in <= 1e-6 || len_out <= 1e-6 {
+        out.push(v)
+        return
+    }
+    let into = leg_in.scale(1.0 / len_in)
+    let away = leg_out.scale(1.0 / len_out)
+    let cross = into.x * away.y - into.y * away.x
+    let turn_sin = std.f32.abs(cross)
+    let turn_cos = std.f32.clamp(into.dot(away), -1.0, 1.0)
+    // A straight run (or an exact reversal) has no corner to round.
+    if turn_sin < 1e-4 {
+        out.push(v)
+        return
+    }
+    // `r * tan(turn / 2)`: how far back along each edge the arc starts, at most half of either
+    // edge so neighbouring corners never run through each other.
+    let want = radius * (1.0 - turn_cos) / turn_sin
+    let fit = std.f32.min(0.5 * std.f32.min(len_in, len_out) / want, 1.0)
+    let inset = radius * fit * (1.0 - turn_cos)
+    let side: f32 = if cross < 0.0 { -1.0 } else { 1.0 }
+    let n0 = mosaic_core.Vec2.new(into.y * side, -into.x * side)
+    let n1 = mosaic_core.Vec2.new(away.y * side, -away.x * side)
+    let det = turn_sin * turn_sin
+    let facets = if segments == 0 {
+        std.f32.clamp(std.f32.ceil(std.f32.sqrt(want * fit * 1.6931 / CORNER_FLATNESS)), 2.0, 16.0).to_u32()
+    } else if segments > MAX_CORNER_FACETS {
+        MAX_CORNER_FACETS
+    } else {
+        segments
+    }
+    for i in 0..(facets + 1) {
+        let phi = std.f32.PI * 0.5 * i.to_f32() / facets.to_f32()
+        let (sn, cs) = std.f32.sin_cos(phi)
+        // Signed distances to the two edge lines, solved back into the sheared corner frame.
+        let s0 = inset * (cs - 1.0)
+        let s1 = inset * (sn - 1.0)
+        let a = (s0 - turn_cos * s1) / det
+        let b = (s1 - turn_cos * s0) / det
+        out.push(v.add(n0.scale(a)).add(n1.scale(b)))
+    }
+}
+
+/// Replaces every sharp vertex of a polyline (or polygon when `closed`) with a tangent arc.
+///
+/// `radius` is exact at right angles and shrinks where an edge is too short for it. `segments` is
+/// the number of facets per corner; `0` picks enough for a smooth curve at the corner's size.
+pub fn round_polyline_corners(
+    points: Vec<mosaic_core.Point>,
+    radius: f32,
+    closed: bool,
+    segments: u32,
+) -> Vec<mosaic_core.Point> {
+    let count = points.len()
+    if count < 3 || radius <= 0.0 {
+        return points.clone()
+    }
+    let out: Vec<mosaic_core.Point> = Vec.with_capacity(count * 4)
+    for k in 0..count {
+        let v = points[k]
+        if !closed && (k == 0 || k == count - 1) {
+            out.push(v)
+        } else {
+            push_rounded_corner(mut out, points[(k + count - 1) % count], v, points[(k + 1) % count], radius, segments)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Path arrowheads
+// ---------------------------------------------------------------------------
+
+/// Arrowheads on the ends of an open `Geometry.Path`.
+@derive(Copy, Eq)
+pub struct MarkerSpec {
+    pub start: bool = false
+    pub end: bool = true
+    /// Distance from the tip back to the base, in logical pixels.
+    pub length: f32 = 10.0
+    /// Width of the base, in logical pixels.
+    pub width: f32 = 7.0
+}
+
+@derive(Copy, Eq)
+priv struct PathEnd {
+    tip: mosaic_core.Point
+    /// Unit heading pointing out of the path.
+    heading: mosaic_core.Vec2
+}
+
+/// Tip and outward heading of one end, looking past doubled points.
+priv fn path_end(points: Vec<mosaic_core.Point>, at_start: bool) -> Option<PathEnd> {
+    let n = points.len()
+    if n < 2 {
+        return .None
+    }
+    let tip = if at_start { points[0] } else { points[n - 1] }
+    for i in 1..n {
+        let behind = if at_start { points[i] } else { points[n - 1 - i] }
+        let leg = tip.sub(behind)
+        let len = leg.length()
+        if len > 1e-4 {
+            return .Some(PathEnd { tip, heading: leg.scale(1.0 / len) })
+        }
+    }
+    .None
+}
+
+/// Shortens one end of a polyline by `distance`, walking over as many segments as it takes.
+priv fn pull_back(points: Vec<mosaic_core.Point>, at_start: bool, distance: f32) -> Vec<mosaic_core.Point> {
+    let n = points.len()
+    let left = distance
+    for k in 1..n {
+        let from = if at_start { points[k - 1] } else { points[n - k] }
+        let to = if at_start { points[k] } else { points[n - 1 - k] }
+        let len = from.distance_to(to)
+        if len > left {
+            let cut = from.lerp(to, left / len)
+            let out: Vec<mosaic_core.Point> = Vec.with_capacity(n)
+            if at_start {
+                out.push(cut)
+                for j in k..n {
+                    out.push(points[j])
+                }
+            } else {
+                for j in 0..(n - k) {
+                    out.push(points[j])
+                }
+                out.push(cut)
+            }
+            return out
+        }
+        left = left - len
+    }
+    points.clone()
+}
+
+/// Filled triangle with its apex on `end.tip`; `end` is relative to `center` before `rotation`.
+priv fn arrowhead(
+    center: mosaic_core.Point,
+    rotation: f32,
+    end: PathEnd,
+    markers: MarkerSpec,
+    color: mosaic_core.Color,
+) -> Shape {
+    let (sn, cs) = std.f32.sin_cos(rotation)
+    let tip = mosaic_core.Point.new(
+        center.x + cs * end.tip.x - sn * end.tip.y,
+        center.y + sn * end.tip.x + cs * end.tip.y,
+    )
+    let hx = cs * end.heading.x - sn * end.heading.y
+    let hy = sn * end.heading.x + cs * end.heading.y
+    let half_w = markers.width * 0.5
+    let base = mosaic_core.Point.new(tip.x - hx * markers.length, tip.y - hy * markers.length)
+    let left = mosaic_core.Point.new(base.x - hy * half_w, base.y + hx * half_w)
+    let right = mosaic_core.Point.new(base.x + hy * half_w, base.y - hx * half_w)
+    let x0 = std.f32.min(tip.x, std.f32.min(left.x, right.x))
+    let y0 = std.f32.min(tip.y, std.f32.min(left.y, right.y))
+    let x1 = std.f32.max(tip.x, std.f32.max(left.x, right.x))
+    let y1 = std.f32.max(tip.y, std.f32.max(left.y, right.y))
+    let rect = mosaic_core.Rect.new(x0, y0, x1 - x0, y1 - y0)
+    let mid = rect.center()
+    Shape {
+        rect,
+        geometry: .Path {
+            points: [
+                mosaic_core.Point.new(tip.x - mid.x, tip.y - mid.y),
+                mosaic_core.Point.new(left.x - mid.x, left.y - mid.y),
+                mosaic_core.Point.new(right.x - mid.x, right.y - mid.y),
+            ],
+            closed: true,
+        },
+        fill: .Some(.Solid(color)),
+    }
+}
+
+/// Pushes `shape`, then a filled `color` arrowhead on each requested end of its path.
+///
+/// Each tip lands exactly on the path's endpoint, and the line under it is pulled back so its
+/// stroke never shows past the point. Closed paths and other geometries have no ends to mark.
+pub fn Scene.push_path_with_markers(mut s: Scene, shape: Shape, markers: MarkerSpec, color: mosaic_core.Color) {
+    let line = shape.clone()
+    let heads: Vec<Shape> = []
+    if shape.geometry is .Path { points, closed, cap, join, miter_limit } {
+        if !closed && markers.length > 0.0 && markers.width > 0.0 {
+            let center = shape.rect.center()
+            let total: f32 = 0.0
+            for i in 1..points.len() {
+                total = total + points[i].distance_to(points[i - 1])
+            }
+            // Stop inside the triangle, and keep some line even when the path is shorter than it.
+            let trim = std.f32.min(markers.length * 0.8, total * 0.4)
+            let trimmed = points.clone()
+            if markers.start {
+                if path_end(points, true) is .Some(e) {
+                    heads.push(arrowhead(center, shape.rotation, e, markers, color))
+                    trimmed = pull_back(trimmed, true, trim)
+                }
+            }
+            if markers.end {
+                if path_end(points, false) is .Some(e) {
+                    heads.push(arrowhead(center, shape.rotation, e, markers, color))
+                    trimmed = pull_back(trimmed, false, trim)
+                }
+            }
+            line.geometry = .Path { points: move trimmed, closed, cap, join, miter_limit }
+        }
+    }
+    s.push_shape(move line)
+    for head in move heads {
+        s.push_shape(move head)
+    }
 }

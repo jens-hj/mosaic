@@ -85,6 +85,11 @@ pub struct Visual {
     pub shadows: Vec<mosaic_render.Shadow> = []
     /// Optional Liquid Glass backdrop whose `rect` tracks this element's computed layout rect.
     pub backdrop: Option<mosaic_render.BackdropFilter> = .None
+    /// Optional ordered filter stack over the element's outline, painted above `backdrop` and
+    /// below `fill`. With `filter_sample == .Foreground` it filters the element's own content.
+    pub filter_chain: Option<mosaic_render.FilterChain> = .None
+    /// Source pixels of the first `filter_chain` pass.
+    pub filter_sample: mosaic_render.BackdropSample = .Parent
     /// Optional image texture painted inside this element's layout rect.
     pub image: Option<mosaic_render.ImageDraw> = .None
     /// Optional vector SVG icon painted inside this element's layout rect.
@@ -171,6 +176,8 @@ priv struct ElementNode {
     visible: bool
     cursor: ElementCursor
     tooltip: Option<str>
+    /// Secondary tooltip line shown under a bold `tooltip` title. Empty for plain tooltips.
+    tooltip_detail: str
     z_index: i32
     transition: ElementTransition
     inherited_transition: Option<ElementTransition>
@@ -191,6 +198,15 @@ priv struct ElementNode {
     a11y_role: AccessibilityRole
     a11y_label: str
     a11y_state: AccessibilityState
+    /// Bumped whenever the resolved surface shape may differ. Starts at 1.
+    visual_epoch: u64
+    /// Resolved fill, strokes, and shadows, or `.None` when there is nothing to draw. Valid while
+    /// `cached_visual_epoch`, `cached_rect`, and `cached_focus_ring` all match the element.
+    cached_shape: Option<mosaic_render.Shape>
+    cached_rect: mosaic_core.Rect
+    /// `0` means nothing has been cached yet.
+    cached_visual_epoch: u64
+    cached_focus_ring: bool
 }
 
 /// Retained UI tree owning reactive scopes, incremental layout, pointer state, transitions, and focus.
@@ -354,6 +370,7 @@ pub fn UiTree.add_element(
         visible: true,
         cursor: if interaction.focusable { .Pointer } else { .Default },
         tooltip: .None,
+        tooltip_detail: "",
         z_index: z,
         transition: ElementTransition {},
         inherited_transition: .None,
@@ -371,6 +388,11 @@ pub fn UiTree.add_element(
         a11y_role: if interaction.focusable { .Button } else { .Group },
         a11y_label: "",
         a11y_state: AccessibilityState {},
+        visual_epoch: 1,
+        cached_shape: .None,
+        cached_rect: mosaic_core.RECT_ZERO,
+        cached_visual_epoch: 0,
+        cached_focus_ring: false,
     }
     if reused is .Some(idx) {
         ui.elements[idx.to_u64()] = move node
@@ -469,6 +491,10 @@ priv fn UiTree.dispose_subtree(mut ui: UiTree, id: ElementId) {
     ui.elements[idx].exiting = false
     ui.elements[idx].overlay = false
     ui.elements[idx].lifted = false
+    ui.elements[idx].tooltip = .None
+    ui.elements[idx].tooltip_detail = ""
+    ui.elements[idx].cached_shape = .None
+    ui.elements[idx].cached_visual_epoch = 0
     ui.free_list.push(id.index)
 }
 
@@ -584,6 +610,8 @@ pub fn UiTree.set_fill(mut ui: UiTree, id: ElementId, move fill: Option<mosaic_r
     }
     ui.elements[id.index.to_u64()].visual.fill = move fill
     sync_fill_lane(mut ui, id)
+    // A gradient replaced by another gradient leaves the solid lane untouched.
+    touch_surface(mut ui, id.index.to_u64())
     ui.dirty = true
 }
 
@@ -685,6 +713,22 @@ pub fn UiTree.active_cursor(ui: UiTree) -> ElementCursor {
 pub fn UiTree.set_tooltip(mut ui: UiTree, id: ElementId, text: Option<str>) {
     if !ui.alive(id) { return }
     ui.elements[id.index.to_u64()].tooltip = text.clone()
+    ui.elements[id.index.to_u64()].tooltip_detail = ""
+}
+
+/// Attaches a two-line tooltip: a bold `title` over a muted `detail` such as a hint or shortcut.
+/// `set_tooltip` replaces it with a plain one.
+pub fn UiTree.set_rich_tooltip(mut ui: UiTree, id: ElementId, title: str, detail: str) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].tooltip = .Some(title.clone())
+    ui.elements[id.index.to_u64()].tooltip_detail = detail.clone()
+}
+
+/// Second line of the hovered element's tooltip, or `""` when it has none.
+pub fn UiTree.hovered_tooltip_detail(ui: UiTree) -> str {
+    let .Some(id) = ui.hovered else { return "" }
+    if !ui.alive(id) { return "" }
+    ui.elements[id.index.to_u64()].tooltip_detail.clone()
 }
 
 pub fn UiTree.hovered_tooltip(ui: UiTree) -> Option<str> {
@@ -1239,6 +1283,92 @@ priv fn displayed_text_paint(ui: UiTree, id: ElementId, run: mosaic_render.TextR
     run.paint.clone()
 }
 
+/// Marks the element's resolved surface shape as stale.
+priv fn touch_surface(mut ui: UiTree, idx: u64) {
+    ui.elements[idx].visual_epoch = ui.elements[idx].visual_epoch + 1
+}
+
+priv fn shows_focus_ring(ui: UiTree, id: ElementId) -> bool {
+    ui.elements[id.index.to_u64()].visual.focus_stroke is .Some(_) && ui.focus_visible(id)
+}
+
+priv fn surface_cache_valid(ui: UiTree, id: ElementId, rect: mosaic_core.Rect) -> bool {
+    let idx = id.index.to_u64()
+    ui.elements[idx].cached_visual_epoch == ui.elements[idx].visual_epoch
+        && ui.elements[idx].cached_rect == rect
+        && ui.elements[idx].cached_focus_ring == shows_focus_ring(ui, id)
+}
+
+/// Resolves the element's animated fill, strokes, focus ring, and shadows into one drawable shape,
+/// or `.None` when there is nothing to draw. Over glass, only a surface that is still crossfading
+/// (or a focus ring) leaves anything, and the shadows are painted below the glass instead.
+priv fn resolve_surface(ui: UiTree, id: ElementId, rect: mosaic_core.Rect) -> Option<mosaic_render.Shape> {
+    let idx = id.index.to_u64()
+    let filtered = ui.elements[idx].anim.anim_backdrop.current is .Some(_)
+        || ui.elements[idx].visual.filter_chain is .Some(_)
+    let shadows: Vec<mosaic_render.Shadow> = if filtered {
+        []
+    } else {
+        ui.elements[idx].anim.anim_shadow.current.clone()
+    }
+    let lane_fill = ui.elements[idx].anim.anim_fill.current
+    let active_fill: Option<mosaic_render.Paint> = if ui.elements[idx].anim.fill_mode == 2 {
+        if ui.is_pressed(id) && ui.elements[idx].visual.press_fill is .Some(pf) {
+            .Some(pf.clone())
+        } else if ui.is_hovered(id) && ui.elements[idx].visual.hover_fill is .Some(hf) {
+            .Some(hf.clone())
+        } else {
+            ui.elements[idx].visual.fill.clone()
+        }
+    } else if ui.elements[idx].anim.fill_mode == 1 || lane_fill.a > 0.0005 {
+        .Some(.Solid(lane_fill))
+    } else {
+        .None
+    }
+    let fill: Option<mosaic_render.Paint> = match active_fill {
+        .Some(p) => .Some(p.resolve_in_rect(rect, true)),
+        .None => .None,
+    }
+    let strokes = ui.elements[idx].anim.anim_strokes.current.clone()
+    if shows_focus_ring(ui, id) {
+        if ui.elements[idx].visual.focus_stroke is .Some(fs) { strokes.push(fs.clone()) }
+    }
+    for si in 0..strokes.len() {
+        strokes[si].paint = strokes[si].paint.resolve_in_rect(rect, true)
+    }
+    if fill is .None && strokes.is_empty() && shadows.is_empty() { return .None }
+    .Some(mosaic_render.Shape {
+        rect,
+        radii: quad_radii(ui.elements[idx].anim.anim_radii.current),
+        exps: quad_exps(ui.elements[idx].anim.anim_exps.current),
+        rotation: ui.elements[idx].anim.anim_rot.current,
+        fill: move fill,
+        strokes: move strokes,
+        shadows: move shadows,
+    })
+}
+
+/// Resolves the surface shape of every visible element whose look, rect, or focus ring changed, so
+/// `UiTree.paint` can reuse the others. Returns how many were resolved. Animating elements change
+/// every frame and are left to `paint`. Optional: without it `paint` resolves each shape itself.
+pub fn UiTree.refresh_shape_cache(mut ui: UiTree) -> u64 {
+    let resolved: u64 = 0
+    for i in 0..ui.elements.len() {
+        if !ui.elements[i].alive || !ui.elements[i].visible || ui.elements[i].animating { continue }
+        let id = ElementId { index: i.to_u32(), gen: ui.elements[i].gen }
+        let rect = ui.layout_rect(id)
+        if surface_cache_valid(ui, id, rect) { continue }
+        let shape = resolve_surface(ui, id, rect)
+        let ring = shows_focus_ring(ui, id)
+        ui.elements[i].cached_shape = move shape
+        ui.elements[i].cached_rect = rect
+        ui.elements[i].cached_focus_ring = ring
+        ui.elements[i].cached_visual_epoch = ui.elements[i].visual_epoch
+        resolved = resolved + 1
+    }
+    resolved
+}
+
 /// Emits shapes, Liquid Glass backdrops, SVG icons, shaped text runs, masks, and clips in exact painter order.
 /// Promoted overlay descendants are left to `UiTree.paint_overlays`.
 pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene) {
@@ -1255,7 +1385,6 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     vis.radii = quad_radii(ui.elements[idx].anim.anim_radii.current)
     vis.exps = quad_exps(ui.elements[idx].anim.anim_exps.current)
     vis.rotation = ui.elements[idx].anim.anim_rot.current
-    vis.strokes = ui.elements[idx].anim.anim_strokes.current.clone()
     vis.shadows = ui.elements[idx].anim.anim_shadow.current.clone()
     vis.backdrop = ui.elements[idx].anim.anim_backdrop.current.clone()
     if slide_active(ui, idx) {
@@ -1277,8 +1406,10 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
         })
     }
 
-    // 1. Optional Liquid Glass backdrop (shadows first if any, then backdrop pass).
-    if vis.backdrop is .Some(bd) {
+    // 1. Optional Liquid Glass backdrop and filter chain (shadows first if any, then the passes).
+    // A `.Foreground` filter opens a group here that closes after the element's content.
+    let foreground_backdrop = false
+    if vis.backdrop is .Some(_) || vis.filter_chain is .Some(_) {
         if !vis.shadows.is_empty() {
             scene.push_shape(mosaic_render.Shape {
                 rect,
@@ -1288,6 +1419,8 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
                 shadows: vis.shadows.clone(),
             })
         }
+    }
+    if vis.backdrop is .Some(bd) {
         let positioned = mosaic_render.BackdropFilter {
             rect,
             radii: vis.radii,
@@ -1304,48 +1437,33 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
             lights: bd.lights.clone(),
             tint: bd.tint,
             border: bd.border.clone(),
+            sample: bd.sample,
         }
-        scene.push_backdrop(move positioned)
+        if bd.sample is .Foreground {
+            foreground_backdrop = true
+            scene.push_foreground_backdrop(move positioned)
+        } else {
+            scene.push_backdrop(move positioned)
+        }
+    }
+    if vis.filter_chain is .Some(chain) {
+        scene.push_filter_chain(
+            rect,
+            vis.radii,
+            vis.exps,
+            vis.rotation,
+            chain,
+            .None,
+            .None,
+            vis.filter_sample,
+        )
     }
 
-    // 2. SDF shape with animated fill, strokes, and focus ring. Over a backdrop, only a surface
-    // that is still crossfading into or out of glass (or a focus ring) leaves anything to draw.
-    let surface_shadows: Vec<mosaic_render.Shadow> = if vis.backdrop is .Some(_) { [] } else { vis.shadows.clone() }
-    let lane_fill = ui.elements[idx].anim.anim_fill.current
-    let active_fill: Option<mosaic_render.Paint> = if ui.elements[idx].anim.fill_mode == 2 {
-        if ui.is_pressed(root) && vis.press_fill is .Some(pf) {
-            .Some(pf.clone())
-        } else if ui.is_hovered(root) && vis.hover_fill is .Some(hf) {
-            .Some(hf.clone())
-        } else {
-            vis.fill.clone()
-        }
-    } else if ui.elements[idx].anim.fill_mode == 1 || lane_fill.a > 0.0005 {
-        .Some(.Solid(lane_fill))
-    } else {
-        .None
-    }
-    let resolved_fill: Option<mosaic_render.Paint> = match active_fill {
-        .Some(p) => .Some(p.resolve_in_rect(rect, true)),
-        .None => .None,
-    }
-    let strokes = vis.strokes.clone()
-    if ui.focus_visible(root) && vis.focus_stroke is .Some(fs) {
-        strokes.push(fs.clone())
-    }
-    for si in 0..strokes.len() {
-        strokes[si].paint = strokes[si].paint.resolve_in_rect(rect, true)
-    }
-    if resolved_fill is .Some(_) || !strokes.is_empty() || !surface_shadows.is_empty() {
-        scene.push_shape(mosaic_render.Shape {
-            rect,
-            radii: vis.radii,
-            exps: vis.exps,
-            rotation: vis.rotation,
-            fill: move resolved_fill,
-            strokes: move strokes,
-            shadows: move surface_shadows,
-        })
+    // 2. SDF shape with animated fill, strokes, and focus ring, reused while nothing changed.
+    if surface_cache_valid(ui, root, rect) {
+        if ui.elements[idx].cached_shape is .Some(sh) { scene.push_shape(sh.clone()) }
+    } else if resolve_surface(ui, root, rect) is .Some(sh) {
+        scene.push_shape(move sh)
     }
 
     // 2b. Optional image texture anchored to the element's layout rect.
@@ -1528,6 +1646,12 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     // 4b. ScrollView overlay scrollbar painted above clipped children.
     ui.paint_widget_after_children(root, rect, mut scene)
 
+    if vis.filter_chain is .Some(chain) && vis.filter_sample is .Foreground {
+        scene.pop_filter_chain(chain)
+    }
+    if foreground_backdrop {
+        scene.pop_foreground_backdrop()
+    }
     if has_layer {
         scene.pop_layer()
     }

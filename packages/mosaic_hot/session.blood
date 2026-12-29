@@ -1,0 +1,160 @@
+namespace mosaic_hot
+
+@derive(Eq)
+pub enum HotReloadEvent {
+    Idle
+    Reloaded { generation: u64, adopted_keys: u64 }
+    Error(mosaic_hot.session.HotError)
+}
+
+pub struct HotSession {
+    pub watcher: FileWatcher
+    pub state: HotStateStore
+    pub generation: u64 = 0
+    pub last_error: Option<mosaic_hot.session.HotError> = .None
+    pub last_good_src: str = ""
+    pub last_patch: HotPatchKind = .Unchanged
+    pub document: Option<mosaic_syntax.Document> = .None
+    pub ui: mosaic_widgets.UiTree
+    pub root: Option<mosaic_widgets.ElementId> = .None
+    priv first_poll: bool = true
+}
+
+/// First poll reads even an existing, unchanged file.
+pub fn HotSession.new(path: str) -> HotSession needs { HotSys } {
+    HotSession {
+        watcher: FileWatcher.new(path),
+        state: HotStateStore.new(),
+        ui: mosaic_widgets.UiTree.new(),
+    }
+}
+
+/// A compiler can also report a failed candidate before handing it to apply_source.
+pub fn HotSession.report_error(mut s: HotSession, line: u64, message: str) -> HotReloadEvent {
+    let err = mosaic_hot.session.HotError {
+        path: s.watcher.path.clone(), line, message: message.clone(), generation: s.generation + 1,
+    }
+    s.last_error = .Some(err.clone())
+    .Error(move err)
+}
+
+priv fn literal_json(e: mosaic_syntax.Expr) -> Option<str> {
+    match e {
+        .Str(t) => .Some(std.json.encode(t)),
+        .Num { value, .. } => .Some(std.json.encode(value)),
+        .Bool(b) => .Some(std.json.encode(b)),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for item in items {
+                let .Some(part) = literal_json(item) else { return .None }
+                parts.push(move part)
+            }
+            let body = std.text.join(parts, ",")
+            .Some("[$body]")
+        }
+        _ => .None,
+    }
+}
+
+// Match the evaluator's distinction between integral and fractional literals.
+// Leave computed expressions to eval_into_ui so they retain DSL semantics.
+priv fn declared_defaults(doc: mosaic_syntax.Document) -> HotStateStore {
+    let store = HotStateStore.new()
+    for st in doc.states {
+        match st.initial {
+            .Num { value, .. } => {
+                let whole = std.f32.round(value)
+                if std.f32.abs(whole - value) < 1e-4 && std.f32.abs(whole) < 9.223372e18 {
+                    store.set_int(st.name, whole.to_i64())
+                } else {
+                    store.set_float(st.name, value)
+                }
+            }
+            .Str(t) => store.set_str(st.name, t),
+            .Bool(b) => store.set_bool(st.name, b),
+            .Color(rgb, alpha) => store.set_color(st.name, (rgb << 8) | alpha.to_u32()),
+            .List { .. } => {
+                if literal_json(st.initial) is .Some(json) { store.set_json(st.name, json) }
+            }
+            _ => {}
+        }
+    }
+    store
+}
+
+priv fn eval_json(v: std.json.Value) -> mosaic_syntax.EvalValue {
+    if v.as_bool() is .Some(b) { return .Bool(b) }
+    if v.as_i64() is .Some(i) { return .Int(i) }
+    if v.as_f64() is .Some(f) { return .Float(f.to_f32()) }
+    if v.is_array() {
+        let out: Vec<mosaic_syntax.EvalValue> = []
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(item) { out.push(eval_json(item)) }
+        }
+        return .List(move out)
+    }
+    .Text(v.as_str() ?? "")
+}
+
+pub fn HotStateStore.eval_env(store: HotStateStore) -> mosaic_syntax.EvalEnv {
+    let env = mosaic_syntax.EvalEnv.new()
+    for key in store.values.keys_view() {
+        let .Some(v) = store.values.lookup(key) else { continue }
+        match v {
+            .Int(i) => env.set_i64(key, i),
+            .Float(f) => env.set(key, .Float(f)),
+            .Str(t) => env.set_str(key, t),
+            .Bool(b) => env.set_bool(key, b),
+            .Color(c) => env.set(key, .Color(mosaic_core.Color.from_hex_alpha(c))),
+            .Json(t) => {
+                if (try std.json.Value.parse(t)).ok() is .Some(value) {
+                    env.set(key, eval_json(value))
+                }
+            }
+        }
+    }
+    env
+}
+
+/// Parse, validate and build off to the side. Only publish a complete candidate.
+/// Reverting to the current document dismisses an overlay without a spurious generation.
+pub fn HotSession.apply_source(mut s: HotSession, src: str) -> HotReloadEvent {
+    let plan = HotPatchPlan.prepare(s.last_good_src, s.document, src)
+    if plan.kind is .Invalid { line, message } { return s.report_error(line, message) }
+    let .Some(doc) = plan.document else { return s.report_error(1, "Missing document") }
+    if plan.kind is .Unchanged {
+        s.last_error = .None
+        s.last_good_src = src.clone()
+        s.last_patch = .Unchanged
+        return .Idle
+    }
+    let next = if plan.kind is .StyleOnly { .. } { s.state.clone() } else { declared_defaults(doc) }
+    let adopted_keys = if plan.kind is .StyleOnly { .. } { next.values.len() } else { adopt_into(s.state, mut next) }
+    let candidate = mosaic_widgets.UiTree.new()
+    let root = mosaic_syntax.eval_into_ui(doc, next.eval_env(), mut candidate)
+    if s.root is .Some(old) {
+        candidate.restore_state(root, s.ui.capture_state(old))
+    }
+    s.ui = move candidate
+    s.root = .Some(root)
+    s.state = move next
+    s.document = .Some(move doc)
+    s.last_patch = plan.kind.clone()
+    s.last_good_src = src.clone()
+    s.last_error = .None
+    s.generation += 1
+    .Reloaded { generation: s.generation, adopted_keys }
+}
+
+pub fn HotSession.poll_reload(mut s: HotSession) -> HotReloadEvent needs { HotSys, std.sys.Fs } {
+    let changed = s.watcher.poll_changed()
+    if !s.first_poll && !changed {
+        if s.watcher.last_mtime_ns == 0 || file_mtime_ns(s.watcher.path) != 0 { return .Idle }
+        // A removed file may reappear with precisely its original timestamp.
+        s.watcher.last_mtime_ns = 0
+    }
+    s.first_poll = false
+    let src: Option<str> = try std.sys.Fs.read_text(s.watcher.path)
+    let .Some(text) = src else { return s.report_error(1, "Could not read UTF-8 source") }
+    s.apply_source(text)
+}

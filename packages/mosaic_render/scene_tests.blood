@@ -156,3 +156,290 @@ test "ClipShape.intersect handles overlapping, nested, disjoint, and merged corn
         assert std.f32.abs(c.radii.br - 10.0) < 1e-3
     }
 }
+
+priv fn lower_chain(chain: FilterChain, sample: BackdropSample) -> Vec<BackdropFilter> {
+    chain.to_backdrop_filters(
+        mosaic_core.Rect.new(10.0, 20.0, 200.0, 100.0),
+        CornerRadii.all(24.0),
+        CORNER_EXPS_SQUIRCLE,
+        0.25,
+        .Some(mosaic_core.COLOR_WHITE.with_alpha(0.1)),
+        .Some(Stroke.inset(mosaic_core.COLOR_WHITE, 1.0)),
+        sample,
+    )
+}
+
+test "FilterChain coalesces compatible operations into one pass" {
+    let chain = FilterChain.new()
+        .blur(3.0)
+        .blur(4.0)
+        .translate(2.0, 1.0)
+        .scale(2.0)
+        .translate(1.0, 0.0)
+        .displace(Displacement { kind: .Outward, amplitude: 9.0 })
+        .refract(Refraction { bezel: 12.0 }, 0.7, [Light { kind: .Directional { angle: 0.5, elevation: 0.8 } }])
+        .sample(.TangentAberration(0.9))
+    assert !chain.is_empty()
+    assert chain.pass_count() == 1
+
+    let passes = lower_chain(chain, .Behind)
+    assert passes.len() == 1
+    // Sequential Gaussians add variances: sqrt(3^2 + 4^2).
+    assert std.f32.abs(passes[0].blur_sigma - 5.0) < 1e-4
+    // Scaling carries the translation before it along: (2, 1) * 2 + (1, 0).
+    assert std.f32.abs(passes[0].scale - 2.0) < 1e-4
+    assert std.f32.abs(passes[0].translate.x - 5.0) < 1e-4
+    assert std.f32.abs(passes[0].translate.y - 2.0) < 1e-4
+    assert passes[0].displacement is .Some(_)
+    assert passes[0].refraction is .Some(_)
+    assert std.f32.abs(passes[0].gloss - 0.7) < 1e-4
+    assert passes[0].lights.len() == 1
+    assert passes[0].optical_kernel is .TangentAberration(_)
+    assert passes[0].sample == .Behind
+    assert passes[0].tint is .Some(_)
+    assert passes[0].border is .Some(_)
+}
+
+test "FilterChain splits into ordered passes when an operation cannot be fused" {
+    let chain = FilterChain.new()
+        .blur(6.0)
+        .displace(Displacement { amplitude: 9.0 })
+        .refract(Refraction { bezel: 12.0 }, 0.5, [])
+        .blur(2.0)
+    assert chain.pass_count() == 2
+    let passes = lower_chain(chain, .Behind)
+    assert passes.len() == 2
+    assert std.f32.abs(passes[0].blur_sigma - 6.0) < 1e-4
+    assert passes[0].displacement is .Some(_)
+    assert passes[0].refraction is .Some(_)
+    // The trailing blur reads the first pass's output, and only the last pass is trimmed.
+    assert std.f32.abs(passes[1].blur_sigma - 2.0) < 1e-4
+    assert passes[1].displacement is .None
+    assert passes[1].refraction is .None
+    assert passes[0].sample == .Behind && passes[1].sample == .Parent
+    assert passes[0].tint is .None && passes[0].border is .None
+    assert passes[1].tint is .Some(_) && passes[1].border is .Some(_)
+
+    // Two refractions never share a pass, and a pass without a blur does not inherit the default.
+    let twice = FilterChain.new().refract(Refraction {}, 0.5, []).refract(Refraction {}, 0.5, [])
+    let two = lower_chain(twice, .Parent)
+    assert two.len() == 2
+    assert two[0].blur_sigma == 0.0 && two[1].blur_sigma == 0.0
+}
+
+test "identity FilterChain operations produce no passes but keep tint and border" {
+    let chain = FilterChain.new().blur(0.0).scale(1.0).translate(0.0, 0.0).sample(.None)
+    assert FilterChain.new().is_empty()
+    assert !chain.is_empty()
+    assert chain.pass_count() == 0
+    assert lower_chain(chain, .Parent).is_empty()
+
+    let scene = Scene.new(mosaic_core.COLOR_BLACK)
+    let rect = mosaic_core.Rect.new(0.0, 0.0, 40.0, 40.0)
+    scene.push_filter_chain(rect, CORNER_RADII_ZERO, CORNER_EXPS_CIRCULAR, 0.0, chain, .None, .None, .Parent)
+    assert scene.commands.is_empty()
+    scene.push_filter_chain(
+        rect,
+        CORNER_RADII_ZERO,
+        CORNER_EXPS_CIRCULAR,
+        0.0,
+        chain,
+        .Some(mosaic_core.COLOR_WHITE),
+        .None,
+        .Parent,
+    )
+    assert scene.commands.len() == 1
+    assert scene.commands[0] is .Shape(_)
+}
+
+test "foreground FilterChain nests its passes so the first operation filters first" {
+    let chain = FilterChain.new().refract(Refraction {}, 0.5, []).blur(3.0)
+    let scene = Scene.new(mosaic_core.COLOR_BLACK)
+    scene.push_filter_chain(
+        mosaic_core.Rect.new(0.0, 0.0, 40.0, 40.0),
+        CORNER_RADII_ZERO,
+        CORNER_EXPS_CIRCULAR,
+        0.0,
+        chain,
+        .None,
+        .None,
+        .Foreground,
+    )
+    scene.push_shape(Shape.rect_solid(mosaic_core.Rect.new(5.0, 5.0, 10.0, 10.0), mosaic_core.COLOR_WHITE))
+    scene.pop_filter_chain(chain)
+
+    assert scene.commands.len() == 5
+    if scene.commands[0] is .PushForegroundBackdrop(outer) {
+        assert std.f32.abs(outer.blur_sigma - 3.0) < 1e-4
+        assert outer.sample == .Foreground
+    } else {
+        assert false
+    }
+    if scene.commands[1] is .PushForegroundBackdrop(inner) {
+        assert inner.refraction is .Some(_)
+    } else {
+        assert false
+    }
+    assert scene.commands[3] is .PopForegroundBackdrop
+    assert scene.commands[4] is .PopForegroundBackdrop
+}
+
+test "backdrops sample their parent by default and mask composites keep stable codes" {
+    let bd = BackdropFilter { rect: mosaic_core.RECT_ZERO }
+    assert bd.sample == .Parent
+    assert MaskComposite.Add.code() == 0
+    assert MaskComposite.Subtract.code() == 1
+    assert MaskComposite.Intersect.code() == 2
+    assert MaskComposite.Exclude.code() == 3
+}
+
+test "quartic_bezier carries its control heights as shared-shader uniforms" {
+    let dome = SurfaceProfile.quartic_bezier(0.75, 0.9)
+    let cove = SurfaceProfile.quartic_bezier_heights([1.0, 1.0, 0.5, 0.0, 0.0])
+    if dome is .Program(d) {
+        assert is_safe_wgsl_expr(d.code)
+        assert d.uniforms[0][0] == 0.0 && std.f32.abs(d.uniforms[0][1] - 0.75) < 1e-6
+        assert std.f32.abs(d.uniforms[1][0] - 0.9) < 1e-6 && d.uniforms[1][1] == 1.0
+        assert d.uniforms[2][0] == 1.0
+        if cove is .Program(c) {
+            // Same code, so animating the heights never compiles another pipeline.
+            assert c.code == d.code
+            assert c.uniforms[0][0] == 1.0 && c.uniforms[2][0] == 0.0
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "round_polyline_corners fillets right angles tangentially and clamps to half the short edge" {
+    let elbow: Vec<mosaic_core.Point> = [
+        mosaic_core.Point.new(0.0, 0.0),
+        mosaic_core.Point.new(100.0, 0.0),
+        mosaic_core.Point.new(100.0, 100.0),
+    ]
+    let arc = round_polyline_corners(elbow, 20.0, false, 8)
+    // Both endpoints survive, and the corner becomes 8 facets (9 points).
+    assert arc.len() == 11
+    assert arc[0] == elbow[0] && arc[10] == elbow[2]
+    assert arc[1].distance_to(mosaic_core.Point.new(80.0, 0.0)) < 1e-3
+    assert arc[9].distance_to(mosaic_core.Point.new(100.0, 20.0)) < 1e-3
+    let center = mosaic_core.Point.new(80.0, 20.0)
+    for i in 1..10 {
+        assert std.f32.abs(arc[i].distance_to(center) - 20.0) < 1e-2
+    }
+
+    // A radius larger than the shape stops halfway along each edge.
+    let square: Vec<mosaic_core.Point> = [
+        mosaic_core.Point.new(0.0, 0.0),
+        mosaic_core.Point.new(40.0, 0.0),
+        mosaic_core.Point.new(40.0, 40.0),
+        mosaic_core.Point.new(0.0, 40.0),
+    ]
+    let round = round_polyline_corners(square, 500.0, true, 4)
+    assert round.len() == 20
+    for p in round {
+        assert std.f32.abs(p.distance_to(mosaic_core.Point.new(20.0, 20.0)) - 20.0) < 1e-2
+    }
+
+    // Straight runs, zero radii, and automatic facet counts.
+    let straight: Vec<mosaic_core.Point> = [
+        mosaic_core.Point.new(0.0, 0.0),
+        mosaic_core.Point.new(10.0, 0.0),
+        mosaic_core.Point.new(20.0, 0.0),
+    ]
+    assert round_polyline_corners(straight, 5.0, false, 6).len() == 3
+    assert round_polyline_corners(elbow, 0.0, false, 6).len() == 3
+    assert round_polyline_corners(elbow, 20.0, false, 0).len() > 5
+}
+
+test "push_path_with_markers adds arrowheads aligned to the end tangents" {
+    // Center (50, 50): a horizontal line from (10, 50) to (90, 50).
+    let line = Shape {
+        rect: mosaic_core.Rect.new(0.0, 0.0, 100.0, 100.0),
+        geometry: .Path {
+            points: [mosaic_core.Point.new(-40.0, 0.0), mosaic_core.Point.new(40.0, 0.0)],
+        },
+        strokes: [Stroke.solid(mosaic_core.COLOR_WHITE, 2.0)],
+    }
+    let scene = Scene.new(mosaic_core.COLOR_BLACK)
+    scene.push_path_with_markers(line, MarkerSpec { start: true }, mosaic_core.COLOR_WHITE)
+    assert scene.commands.len() == 3
+
+    // The line is pulled back under both heads.
+    if scene.commands[0] is .Shape(sh) {
+        if sh.geometry is .Path { points, closed, .. } {
+            assert !closed && points.len() == 2
+            assert std.f32.abs(points[0].x + 32.0) < 1e-3
+            assert std.f32.abs(points[1].x - 32.0) < 1e-3
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // Start head: apex at x=10 pointing left. End head: apex at x=90 pointing right.
+    if scene.commands[1] is .Shape(sh) {
+        assert std.f32.abs(sh.rect.x - 10.0) < 1e-3 && std.f32.abs(sh.rect.max_x() - 20.0) < 1e-3
+    } else {
+        assert false
+    }
+    if scene.commands[2] is .Shape(sh) {
+        assert std.f32.abs(sh.rect.x - 80.0) < 1e-3 && std.f32.abs(sh.rect.max_x() - 90.0) < 1e-3
+        assert std.f32.abs(sh.rect.y - 46.5) < 1e-3 && std.f32.abs(sh.rect.height - 7.0) < 1e-3
+        assert sh.fill is .Some(_)
+        if sh.geometry is .Path { points, closed, .. } {
+            assert closed && points.len() == 3
+            assert std.f32.abs(points[0].x - 5.0) < 1e-3 && std.f32.abs(points[0].y) < 1e-3
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Rotation turns the head with the line: the end now sits at (50, 90), pointing down.
+    let turned = line.clone()
+    turned.rotation = std.f32.PI * 0.5
+    let rotated = Scene.new(mosaic_core.COLOR_BLACK)
+    rotated.push_path_with_markers(turned, MarkerSpec {}, mosaic_core.COLOR_WHITE)
+    assert rotated.commands.len() == 2
+    if rotated.commands[1] is .Shape(sh) {
+        assert std.f32.abs(sh.rect.max_y() - 90.0) < 1e-3 && std.f32.abs(sh.rect.y - 80.0) < 1e-3
+    } else {
+        assert false
+    }
+
+    // Shapes without ends are pushed unchanged.
+    let boxed = Shape.rect_solid(mosaic_core.Rect.new(0.0, 0.0, 10.0, 10.0), mosaic_core.COLOR_WHITE)
+    let plain = Scene.new(mosaic_core.COLOR_BLACK)
+    plain.push_path_with_markers(boxed, MarkerSpec { start: true }, mosaic_core.COLOR_WHITE)
+    assert plain.commands.len() == 1
+}
+
+test "Shape.paint_bounds covers strokes, shadows, spills, and rotation" {
+    let rect = mosaic_core.Rect.new(100.0, 100.0, 40.0, 20.0)
+    let plain = Shape.rect_solid(rect, mosaic_core.COLOR_WHITE)
+    let base = plain.paint_bounds()
+    assert std.f32.abs(base.x - (100.0 - PAINT_AA_PAD)) < 1e-3
+    assert std.f32.abs(base.max_x() - (140.0 + PAINT_AA_PAD)) < 1e-3
+
+    let shadowed = plain.clone()
+    shadowed.shadows = [
+        Shadow { color: mosaic_core.COLOR_BLACK, offset: mosaic_core.Vec2.new(0.0, 30.0), blur: 10.0, spread: 4.0 },
+    ]
+    assert std.f32.abs(shadowed.paint_bounds().max_y() - (120.0 + 30.0 + 10.0 + 4.0 + PAINT_AA_PAD)) < 1e-3
+
+    let stroked = plain.clone()
+    stroked.strokes = [Stroke.solid(mosaic_core.COLOR_WHITE, 12.0)]
+    assert std.f32.abs(stroked.paint_bounds().x - (100.0 - 6.0 - PAINT_AA_PAD)) < 1e-3
+
+    let lit = plain.clone()
+    lit.spills = [LightSpill { light: Light { kind: .Directional { angle: 0.0, elevation: 0.5 } }, reach: 30.0 }]
+    assert std.f32.abs(lit.paint_bounds().x - (100.0 - 30.0 - PAINT_AA_PAD)) < 1e-3
+
+    let turned = plain.clone()
+    turned.rotation = std.f32.PI * 0.5
+    assert std.f32.abs(turned.paint_bounds().height - (40.0 + 2.0 * PAINT_AA_PAD)) < 1e-2
+}

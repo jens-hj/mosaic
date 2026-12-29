@@ -9,7 +9,11 @@ pub enum RenderError {
     FrameFailed
 }
 
-/// CPU/GPU frame encoding metrics captured on each rendered frame.
+/// Counts and CPU encoding times captured on each rendered frame.
+///
+/// The `*_us` stage times cover buffer uploads and pass recording inside `encode_us`; shared work
+/// such as paint uploads and submission belongs to no stage. Scene flattening runs before
+/// `encode_us` starts and is reported by `WgpuRenderer.last_flatten_us`.
 @repr(C)
 @derive(Copy, Eq)
 pub struct FrameTimings {
@@ -18,6 +22,14 @@ pub struct FrameTimings {
     pub glyph_count: u32 = 0
     pub backdrop_count: u32 = 0
     pub batch_count: u32 = 0
+    pub shapes_us: u64 = 0
+    pub glyphs_us: u64 = 0
+    /// Backdrop filter passes, including foreground groups.
+    pub backdrops_us: u64 = 0
+    /// Isolation layers and their mask stacks.
+    pub masks_us: u64 = 0
+    /// Draws dropped for missing the viewport or the active clip.
+    pub culled_count: u64 = 0
 }
 
 pub extern service WgpuSys {
@@ -67,6 +79,9 @@ pub extern service WgpuSys {
     fn resize(handle: u64, phys_w: u32, phys_h: u32) = "mosaic_wgpu_resize"
     fn compile_backdrop(handle: u64, key_hash: u64, wgsl: std.ffi.CStr) -> u32 = "mosaic_wgpu_compile_backdrop"
     fn last_timings(handle: u64, mut out: FrameTimings) = "mosaic_wgpu_last_timings"
+    fn now_us() -> u64 = "mosaic_wgpu_now_us"
+    fn note_flatten(handle: u64, start_us: u64, culled_count: u64) = "mosaic_wgpu_note_flatten"
+    fn last_flatten_us(handle: u64) -> u64 = "mosaic_wgpu_last_flatten_us"
 
     fn render_surface(
         handle: u64,
@@ -327,6 +342,23 @@ pub fn WgpuRenderer.last_timings(r: WgpuRenderer) -> FrameTimings needs { WgpuSy
     out
 }
 
+/// CPU time spent flattening the most recent scene into GPU buffers, before `encode_us` begins.
+pub fn WgpuRenderer.last_flatten_us(r: WgpuRenderer) -> u64 needs { WgpuSys } {
+    WgpuSys.last_flatten_us(r.raw)
+}
+
+/// Flattens `scene` into the scratch buffers, recording the time taken and the draws culled.
+priv fn WgpuRenderer.flatten_scene(
+    mut r: WgpuRenderer,
+    scene: mosaic_render.Scene,
+    scale: f32,
+    viewport: mosaic_core.Size,
+) needs { WgpuSys } {
+    let start_us = WgpuSys.now_us()
+    r.scratch.flatten_in_viewport(scene, scale, viewport)
+    WgpuSys.note_flatten(r.raw, start_us, r.scratch.culled_count())
+}
+
 priv fn WgpuRenderer.resolve_dynamic_backdrops(mut r: WgpuRenderer) needs { WgpuSys } {
     for req in r.scratch.dynamic_backdrops {
         let slot = match r.dynamic_cache.lookup(req.key_hash) {
@@ -356,7 +388,7 @@ pub fn WgpuRenderer.render_surface(
     logical: mosaic_core.Size,
     scale: f32,
 ) -> bool needs { WgpuSys } {
-    r.scratch.flatten_scaled(scene, scale)
+    r.flatten_scene(scene, scale, logical)
     r.resolve_dynamic_backdrops()
     let (load_clear, clear) = match scene.load {
         .Clear(c) => (1u32, c),
@@ -413,7 +445,14 @@ pub fn WgpuRenderer.encode_into(
     logical: mosaic_core.Size,
     scale: f32,
 ) -> bool needs { WgpuSys } {
-    r.scratch.flatten_scaled(scene, scale)
+    // The target's own size decides what is visible, whatever `logical` the caller laid out for.
+    let s = if scale > 0.0 { scale } else { 1.0 }
+    let viewport = if phys_w > 0 && phys_h > 0 {
+        mosaic_core.Size.new(phys_w.to_f32() / s, phys_h.to_f32() / s)
+    } else {
+        logical
+    }
+    r.flatten_scene(scene, scale, viewport)
     r.resolve_dynamic_backdrops()
     let (load_clear, clear) = match scene.load {
         .Clear(c) => (1u32, c),

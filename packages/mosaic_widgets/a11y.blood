@@ -1,0 +1,335 @@
+/// Incremental accessibility updates, JSON export, and assistive-technology actions for `UiTree`.
+namespace mosaic_widgets
+
+/// Action requested by a screen reader, switch device, or test bridge.
+@derive(Eq)
+pub enum AccessibilityAction {
+    Click(ElementId)
+    Focus(ElementId)
+    /// Text for inputs, a number for sliders and steppers, an option label for selects and tabs,
+    /// `true` or `false` for switches and checkboxes, and `#RRGGBB[AA]` for color pickers.
+    SetValue { id: ElementId, value: str }
+    Increment(ElementId)
+    Decrement(ElementId)
+    ScrollIntoView(ElementId)
+}
+
+/// Difference between two accessibility snapshots, keyed by element index.
+///
+/// Apply `removed` before `added`: a recycled element index appears in both.
+@derive(Eq)
+pub struct AccessibilityDiff {
+    pub added: Vec<AccessibilityNode>
+    pub updated: Vec<AccessibilityNode>
+    pub removed: Vec<u32>
+    /// Focused element of the newer snapshot, whether or not focus moved.
+    pub focused: Option<u32>
+}
+
+/// Snapshot with no nodes, the starting point for incremental updates.
+pub fn AccessibilityTree.empty() -> AccessibilityTree {
+    AccessibilityTree { root: ElementId { index: 0, gen: 0 }, focused: .None, nodes: [] }
+}
+
+priv fn index_a11y_nodes(tree: AccessibilityTree) -> Map<u32, u64> {
+    let by_index: Map<u32, u64> = Map.new()
+    for i in 0..tree.nodes.len() {
+        by_index.insert(tree.nodes[i].id.index, i)
+    }
+    by_index
+}
+
+/// Nodes of `next` that are new or changed since `prev`, and the ones that are gone.
+pub fn diff_accessibility_trees(prev: AccessibilityTree, next: AccessibilityTree) -> AccessibilityDiff {
+    let before = index_a11y_nodes(prev)
+    let after = index_a11y_nodes(next)
+    let added: Vec<AccessibilityNode> = []
+    let updated: Vec<AccessibilityNode> = []
+    let removed: Vec<u32> = []
+    for i in 0..prev.nodes.len() {
+        let id = prev.nodes[i].id
+        let kept = if after.lookup(id.index) is .Some(j) { next.nodes[j].id == id } else { false }
+        if !kept { removed.push(id.index) }
+    }
+    for i in 0..next.nodes.len() {
+        let id = next.nodes[i].id
+        if before.lookup(id.index) is .Some(j) && prev.nodes[j].id == id {
+            if prev.nodes[j] != next.nodes[i] { updated.push(next.nodes[i].clone()) }
+        } else {
+            added.push(next.nodes[i].clone())
+        }
+    }
+    let focused: Option<u32> = if next.focused is .Some(f) { .Some(f.index) } else { .None }
+    AccessibilityDiff { added: move added, updated: move updated, removed: move removed, focused }
+}
+
+// ---------------------------------------------------------------------------
+// JSON export
+// ---------------------------------------------------------------------------
+
+priv fn a11y_role_name(role: AccessibilityRole) -> str {
+    match role {
+        .None => "none",
+        .Window => "window",
+        .Group => "group",
+        .Button => "button",
+        .Text => "text",
+        .TextInput => "textInput",
+        .Checkbox => "checkBox",
+        .RadioButton => "radioButton",
+        .Slider => "slider",
+        .Switch => "switch",
+        .List => "list",
+        .ListItem => "listItem",
+        .Tab => "tab",
+        .Dialog => "dialog",
+        .Image => "image",
+        .ColorWell => "colorWell",
+    }
+}
+
+/// JSON has no infinities or NaN, so those become `null`.
+priv fn push_json_num(mut out: str, v: f32) {
+    if std.f32.is_finite(v) { out.push("$v") } else { out.push("null") }
+}
+
+priv fn push_json_opt_num(mut out: str, name: str, v: Option<f32>) {
+    let .Some(n) = v else { return }
+    out.push(",\"$name\":")
+    push_json_num(mut out, n)
+}
+
+priv fn push_json_opt_bool(mut out: str, name: str, v: Option<bool>) {
+    let .Some(on) = v else { return }
+    let text = if on { "true" } else { "false" }
+    out.push(",\"$name\":$text")
+}
+
+priv fn push_a11y_node_json(mut out: str, n: AccessibilityNode) {
+    let role = a11y_role_name(n.role)
+    out.push("{\"id\":${n.id.index},\"role\":\"$role\",\"label\":")
+    out.push(std.json.encode(n.label))
+    out.push(",\"bounds\":{\"x\":")
+    push_json_num(mut out, n.bounds.x)
+    out.push(",\"y\":")
+    push_json_num(mut out, n.bounds.y)
+    out.push(",\"width\":")
+    push_json_num(mut out, n.bounds.width)
+    out.push(",\"height\":")
+    push_json_num(mut out, n.bounds.height)
+    out.push("}")
+    // States at their default are left out.
+    if n.focused { out.push(",\"focused\":true") }
+    if n.disabled { out.push(",\"disabled\":true") }
+    if n.selected { out.push(",\"selected\":true") }
+    push_json_opt_bool(mut out, "toggled", n.toggled)
+    push_json_opt_bool(mut out, "expanded", n.expanded)
+    push_json_opt_num(mut out, "value", n.value_num)
+    push_json_opt_num(mut out, "min", n.min_num)
+    push_json_opt_num(mut out, "max", n.max_num)
+    out.push(",\"children\":[")
+    for i in 0..n.children.len() {
+        if i > 0 { out.push(",") }
+        out.push("${n.children[i].index}")
+    }
+    out.push("]}")
+}
+
+/// Serializes the snapshot as `{"root":0,"focused":3,"nodes":[..]}` for OS and test bridges.
+/// Elements are identified by index, matching `AccessibilityDiff`.
+pub fn AccessibilityTree.to_json(tree: AccessibilityTree) -> str {
+    let out = "{\"root\":${tree.root.index},\"focused\":"
+    if tree.focused is .Some(f) { out.push("${f.index}") } else { out.push("null") }
+    out.push(",\"nodes\":[")
+    for i in 0..tree.nodes.len() {
+        if i > 0 { out.push(",") }
+        push_a11y_node_json(mut out, tree.nodes[i])
+    }
+    out.push("]}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+/// Whether a user could operate `id` right now: shown, enabled, and not behind an open modal.
+priv fn a11y_operable(ui: UiTree, root: ElementId, id: ElementId) -> bool {
+    if !ui.alive(id) || !in_subtree(ui, id, root) { return false }
+    for anc in ui.ancestors(id) {
+        let idx = anc.index.to_u64()
+        if !ui.elements[idx].visible || ui.elements[idx].disabled || ui.elements[idx].exiting { return false }
+    }
+    if ui.active_modal(root) is .Some(modal) { return in_subtree(ui, id, modal) }
+    true
+}
+
+priv fn a11y_focus(mut ui: UiTree, id: ElementId) {
+    if !ui.elements[id.index.to_u64()].focusable { return }
+    ui.set_focused(.Some(id))
+    ui.focus_via_keyboard = true
+}
+
+priv fn a11y_click(mut ui: UiTree, id: ElementId, mut events: Vec<UiEvent>) {
+    let idx = id.index.to_u64()
+    if !ui.elements[idx].hit_testable && !ui.elements[idx].focusable { return }
+    if takes_text(ui, id) {
+        a11y_focus(mut ui, id)
+        return
+    }
+    let positional = match ui.elements[idx].widget {
+        .Slider { .. } => true,
+        .Stepper { .. } => true,
+        .Tabs { .. } => true,
+        .ScrollView { .. } => true,
+        .SplitPane { .. } => true,
+        .ReorderList { .. } => true,
+        .ColorPicker { .. } => true,
+        _ => false,
+    }
+    // These react to where they are pressed, which an abstract click does not say.
+    if positional { return }
+    if ui.elements[idx].widget is .Modal { .. } {
+        ui.modal_set_open(id, false)
+        events.push(.Dismissed(id))
+        return
+    }
+    activate_widget(mut ui, id, ui.layout_rect(id).center(), mut events)
+    ui.dirty = true
+}
+
+/// Moves a slider or stepper to `value`, reporting only real changes.
+priv fn a11y_set_number(mut ui: UiTree, id: ElementId, value: f32, mut events: Vec<UiEvent>) {
+    if !std.f32.is_finite(value) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].widget is .Slider { state, .. } {
+        let before = state.value
+        let snapped = if state.step > 0.0 {
+            state.min + std.f32.round((value - state.min) / state.step) * state.step
+        } else {
+            value
+        }
+        ui.set_slider_value(id, snapped)
+        let now = ui.slider_value(id)
+        if now != before { events.push(.ChangedF32 { id, value: now }) }
+    } else if ui.elements[idx].widget is .Stepper { value: before, .. } {
+        ui.set_stepper_value(id, value)
+        let now = ui.stepper_value(id)
+        if now != before { events.push(.ChangedF32 { id, value: now }) }
+    }
+}
+
+priv fn a11y_select_tab(mut ui: UiTree, id: ElementId, tab: u64, mut events: Vec<UiEvent>) {
+    let idx = id.index.to_u64()
+    if ui.elements[idx].widget is .Tabs { state, accent, surface, text_color, muted_color } {
+        let next = state.clone()
+        if tab >= next.labels.len() || !next.select(tab) { return }
+        ui.elements[idx].widget = .Tabs { state: move next, accent, surface, text_color, muted_color }
+        ui.dirty = true
+        events.push(.ChangedIndex { id, index: tab })
+    }
+}
+
+/// Moves a value by one step in direction `dir` (`1.0` or `-1.0`).
+priv fn a11y_nudge(mut ui: UiTree, id: ElementId, dir: f32, mut events: Vec<UiEvent>) {
+    let idx = id.index.to_u64()
+    let target: Option<f32> = match ui.elements[idx].widget {
+        .Slider { state, .. } => {
+            let inc = if state.step > 0.0 { state.step } else { (state.max - state.min) * 0.05 }
+            .Some(state.value + dir * inc)
+        }
+        .Stepper { value, step, .. } => .Some(value + dir * step),
+        _ => .None,
+    }
+    if target is .Some(value) {
+        a11y_set_number(mut ui, id, value, mut events)
+        return
+    }
+    if ui.elements[idx].widget is .Tabs { state, .. } {
+        let active = state.active
+        if dir > 0.0 {
+            a11y_select_tab(mut ui, id, active + 1, mut events)
+        } else if active > 0 {
+            a11y_select_tab(mut ui, id, active - 1, mut events)
+        }
+    }
+}
+
+priv fn label_index(labels: Vec<str>, wanted: str) -> Option<u64> {
+    for i in 0..labels.len() {
+        if labels[i] == wanted { return .Some(i) }
+    }
+    .None
+}
+
+priv fn a11y_set_value(mut ui: UiTree, id: ElementId, value: str, mut events: Vec<UiEvent>) {
+    let idx = id.index.to_u64()
+    if ui.elements[idx].widget is .TextInput { .. } {
+        if ui.text_input_str(id) == value { return }
+        ui.set_text_input_str(id, value)
+        events.push(.ChangedText { id, text: value.clone() })
+    } else if ui.elements[idx].widget is .CodeEditor { .. } {
+        if ui.code_editor_text(id) == value { return }
+        ui.code_editor_set_text(id, value)
+        events.push(.ChangedText { id, text: value.clone() })
+    } else if ui.elements[idx].widget is .Select { state, bg, border, accent, text_color } {
+        let .Some(picked) = label_index(state.options, value) else { return }
+        let changed = picked != state.selected
+        let next = state.clone()
+        next.selected = picked
+        next.highlighted = picked
+        next.open = false
+        ui.elements[idx].widget = .Select { state: move next, bg, border, accent, text_color }
+        ui.set_text(id, value)
+        ui.dirty = true
+        if changed { events.push(.ChangedIndex { id, index: picked }) }
+    } else if ui.elements[idx].widget is .Tabs { state, .. } {
+        if label_index(state.labels, value) is .Some(tab) { a11y_select_tab(mut ui, id, tab, mut events) }
+    } else if ui.elements[idx].widget is .Toggle { .. } {
+        let on = value == "true"
+        if (!on && value != "false") || ui.toggle_on(id) == on { return }
+        ui.set_toggle_on(id, on)
+        events.push(.ChangedBool { id, value: on })
+    } else if ui.elements[idx].widget is .Checkbox { .. } {
+        let on = value == "true"
+        if (!on && value != "false") || ui.checkbox_checked(id) == on { return }
+        ui.set_checkbox_checked(id, on)
+        events.push(.ChangedBool { id, value: on })
+    } else if ui.elements[idx].widget is .ColorPicker { .. } {
+        let .Some(color) = parse_hex_color(value) else { return }
+        ui.set_color_picker(id, color)
+        events.push(.ChangedColor { id, color })
+    } else if (try std.num.parse_f64(value)).ok() is .Some(n) {
+        a11y_set_number(mut ui, id, n.to_f32(), mut events)
+    }
+}
+
+/// Performs `action` as if the user had, and returns the resulting events. Actions on hidden,
+/// disabled, or modal-blocked elements, and ones the element does not support, do nothing.
+pub fn UiTree.dispatch_a11y_action(mut ui: UiTree, root: ElementId, action: AccessibilityAction) -> Vec<UiEvent> {
+    let events: Vec<UiEvent> = []
+    match action {
+        .Click(id) => {
+            if a11y_operable(ui, root, id) { a11y_click(mut ui, id, mut events) }
+        }
+        .Focus(id) => {
+            if a11y_operable(ui, root, id) { a11y_focus(mut ui, id) }
+        }
+        .SetValue { id, value } => {
+            if a11y_operable(ui, root, id) { a11y_set_value(mut ui, id, value, mut events) }
+        }
+        .Increment(id) => {
+            if a11y_operable(ui, root, id) { a11y_nudge(mut ui, id, 1.0, mut events) }
+        }
+        .Decrement(id) => {
+            if a11y_operable(ui, root, id) { a11y_nudge(mut ui, id, -1.0, mut events) }
+        }
+        .ScrollIntoView(id) => {
+            if in_subtree(ui, id, root) {
+                ui.reveal_element(id)
+                ui.dirty = true
+            }
+        }
+    }
+    events
+}

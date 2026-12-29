@@ -1,0 +1,75 @@
+/// Fitting of images into element rects.
+namespace mosaic_widgets
+
+/// How an image of a different aspect ratio fills its box.
+@derive(Copy, Eq)
+pub enum ObjectFit {
+    /// Stretches to the box, ignoring the aspect ratio.
+    Fill
+    /// Shows the whole image, leaving empty bands.
+    Contain
+    /// Covers the whole box, cropping the overflow evenly.
+    Cover
+    /// `Contain`, but never larger than the natural size.
+    ScaleDown
+}
+
+priv const FULL_UV: mosaic_core.Rect = mosaic_core.Rect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+
+/// Returns the destination rect and the normalized UV sub-rect that place an image of size
+/// `natural` into `container`. Without a usable size the image simply fills the container.
+pub fn compute_object_fit(
+    container: mosaic_core.Rect,
+    natural: mosaic_core.Size,
+    fit: ObjectFit,
+) -> (mosaic_core.Rect, mosaic_core.Rect) {
+    if container.is_empty() || natural.is_empty() { return (container, FULL_UV) }
+    let sx = container.width / natural.width
+    let sy = container.height / natural.height
+    match fit {
+        .Fill => (container, FULL_UV),
+        .Contain => (scaled_centered(container, natural, std.f32.min(sx, sy)), FULL_UV),
+        .ScaleDown => (scaled_centered(container, natural, std.f32.min(std.f32.min(sx, sy), 1.0)), FULL_UV),
+        .Cover => {
+            let scale = std.f32.max(sx, sy)
+            let u = std.f32.min(sx / scale, 1.0)
+            let v = std.f32.min(sy / scale, 1.0)
+            (container, mosaic_core.Rect.new((1.0 - u) * 0.5, (1.0 - v) * 0.5, u, v))
+        }
+    }
+}
+
+priv fn scaled_centered(container: mosaic_core.Rect, natural: mosaic_core.Size, scale: f32) -> mosaic_core.Rect {
+    mosaic_core.Rect.from_center_half(
+        container.center(),
+        natural.width * scale * 0.5,
+        natural.height * scale * 0.5,
+    )
+}
+
+/// Mounts the uploaded texture `key`, fitted into the element and clipped to `radii`.
+/// `natural_size` is the image size in logical pixels.
+pub fn UiTree.mount_image(
+    mut ui: UiTree,
+    key: u64,
+    natural_size: mosaic_core.Size,
+    fit: ObjectFit,
+    radii: mosaic_render.CornerRadii,
+    move style: mosaic_layout.Style,
+) -> ElementId {
+    let id = ui.add_element(move style, Visual { radii }, INTERACTION_NONE)
+    ui.elements[id.index.to_u64()].widget = .Image { key, natural_size, fit }
+    ui.set_accessibility(id, .Image, "")
+    id
+}
+
+priv fn paint_fitted_image(
+    draw: mosaic_render.ImageDraw,
+    outline: mosaic_render.ClipShape,
+    mut scene: mosaic_render.Scene,
+) {
+    let rounded = outline.radii != mosaic_render.CORNER_RADII_ZERO
+    if rounded { scene.push_clip(outline) }
+    scene.push_image(draw)
+    if rounded { scene.pop_clip() }
+}

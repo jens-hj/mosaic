@@ -1,0 +1,230 @@
+/// Opaque u64 handles are JS BigInts. A single owner retains both the UiTree
+/// and the most recent frame, so resizing output buffers never replays input.
+namespace mosaic_web
+
+priv struct Browser {
+    host: WebAppHost
+    frame: WebCommandStream
+}
+
+priv struct StoredHost {
+    priv ui: mosaic_widgets.StoredTree
+    priv root: mosaic_widgets.ElementId
+    priv router: mosaic_core.Router
+    priv design: mosaic_core.DesignSystem
+    priv viewport: mosaic_core.Size
+    priv dpr: f32
+    priv held_keys: Set<u32>
+    priv events: Vec<mosaic_widgets.UiEvent>
+    priv encoder: WebSceneEncoder
+    priv demo: Option<DemoControls>
+}
+
+priv fn WebAppHost.suspend(move value: WebAppHost) -> StoredHost {
+    let WebAppHost {
+        ui, root, router, design, viewport, dpr, held_keys, events, encoder, demo,
+    } = value
+    let ui = mosaic_widgets.UiTree.suspend(move ui)
+    StoredHost {
+        ui, root, router, design, viewport, dpr, held_keys, events, encoder, demo,
+    }
+}
+
+priv fn StoredHost.resume(move value: StoredHost) -> WebAppHost {
+    let StoredHost {
+        ui, root, router, design, viewport, dpr, held_keys, events, encoder, demo,
+    } = value
+    let ui = mosaic_widgets.StoredTree.resume(move ui)
+    WebAppHost {
+        ui, root, router, design, viewport, dpr, held_keys, events, encoder, demo,
+    }
+}
+
+priv struct StoredBrowser {
+    host: StoredHost
+    frame: WebCommandStream
+}
+
+priv fn take_browser(handle: u64) -> Browser {
+    let b = std.hot.box_take<StoredBrowser>(handle)
+    Browser { host: StoredHost.resume(move b.host), frame: move b.frame }
+}
+
+priv fn put_browser(handle: u64, move b: Browser) {
+    std.hot.box_put(handle, StoredBrowser { host: WebAppHost.suspend(move b.host), frame: move b.frame })
+}
+
+@export("mosaic_web_create")
+pub fn mosaic_web_create(width: f32, height: f32) -> u64 {
+    std.hot.box_new(StoredBrowser { host: WebAppHost.suspend(WebAppHost.new(width, height)), frame: WebCommandStream {} })
+}
+
+@export("mosaic_web_destroy")
+pub fn mosaic_web_destroy(handle: u64) {
+    std.hot.box_drop<StoredBrowser>(handle)
+}
+
+@export("mosaic_web_push_pointer_move")
+pub fn mosaic_web_push_pointer_move(handle: u64, x: f32, y: f32) -> bool {
+    let b = take_browser(handle)
+    let used = b.host.push_pointer_move(x, y)
+    put_browser(handle, move b)
+    used
+}
+
+/// Return whether the textarea must be focused *inside* the current user gesture.
+@export("mosaic_web_push_pointer_down")
+pub fn mosaic_web_push_pointer_down(handle: u64, x: f32, y: f32, button: u32, seconds: f64) -> bool {
+    let b = take_browser(handle)
+    b.host.ui.set_input_time(seconds)
+    let _ = b.host.push_pointer_down(x, y, button)
+    let wants = b.host.ui.focused_is_text_input()
+    put_browser(handle, move b)
+    wants
+}
+
+@export("mosaic_web_push_pointer_up")
+pub fn mosaic_web_push_pointer_up(handle: u64, x: f32, y: f32, button: u32) -> bool {
+    let b = take_browser(handle)
+    let used = b.host.push_pointer_up(x, y, button)
+    put_browser(handle, move b)
+    used
+}
+
+@export("mosaic_web_push_wheel")
+pub fn mosaic_web_push_wheel(handle: u64, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+    let b = take_browser(handle)
+    let used = b.host.push_wheel(x, y, dx, dy)
+    put_browser(handle, move b)
+    used
+}
+
+@export("mosaic_web_push_key_down")
+pub fn mosaic_web_push_key_down(handle: u64, keycode: u32, mods: u32) -> bool {
+    let b = take_browser(handle)
+    let used = b.host.push_key_down(keycode, mods)
+    put_browser(handle, move b)
+    used
+}
+
+@export("mosaic_web_push_key_up")
+pub fn mosaic_web_push_key_up(handle: u64, keycode: u32) -> bool {
+    let b = take_browser(handle)
+    let used = b.host.push_key_up(keycode)
+    put_browser(handle, move b)
+    used
+}
+
+@export("mosaic_web_push_text_input")
+pub fn mosaic_web_push_text_input(handle: u64, bytes: [u8]) -> bool {
+    let .Some(value) = (try std.text.from_utf8_slice(bytes)).ok() else { return false }
+    let b = take_browser(handle)
+    let used = b.host.push_text_input(value)
+    put_browser(handle, move b)
+    used
+}
+
+@export("mosaic_web_push_preedit")
+pub fn mosaic_web_push_preedit(handle: u64, bytes: [u8]) -> bool {
+    let .Some(value) = (try std.text.from_utf8_slice(bytes)).ok() else { return false }
+    let b = take_browser(handle)
+    let used = b.host.push_preedit(value)
+    put_browser(handle, move b)
+    used
+}
+
+@export("mosaic_web_push_resize")
+pub fn mosaic_web_push_resize(handle: u64, width: f32, height: f32, dpr: f32) {
+    let b = take_browser(handle)
+    b.host.push_resize(width, height, dpr)
+    put_browser(handle, move b)
+}
+
+@export("mosaic_web_push_theme")
+pub fn mosaic_web_push_theme(handle: u64, dark: i32) {
+    let b = take_browser(handle)
+    b.host.push_theme(dark != 0)
+    put_browser(handle, move b)
+}
+
+@export("mosaic_web_push_route")
+pub fn mosaic_web_push_route(handle: u64, bytes: [u8]) {
+    let .Some(hash) = (try std.text.from_utf8_slice(bytes)).ok() else { return }
+    let b = take_browser(handle)
+    b.host.push_route(hash)
+    put_browser(handle, move b)
+}
+
+@export("mosaic_web_blur")
+pub fn mosaic_web_blur(handle: u64) {
+    let b = take_browser(handle)
+    b.host.held_keys.clear()
+    b.host.ui.set_focused(.None)
+    put_browser(handle, move b)
+}
+
+/// Metadata [word count, pool bytes, pixel bytes, cursor offset, route offset,
+/// wants IME, caret x/y/w/h, animate]. Cursor and route end at the next offset
+/// and the pool end respectively. Return false for a short metadata buffer.
+@export("mosaic_web_tick_and_encode")
+pub fn mosaic_web_tick_and_encode(handle: u64, dt: f32, mut meta: [f32]) -> bool {
+    if meta.len() < 11 { return false }
+    let b = take_browser(handle)
+    let frame = b.host.tick_and_encode(dt)
+    b.host.events.clear()
+    let _ = b.host.ui.take_resized_elements()
+    meta[0] = frame.stream.words.len().to_f32()
+    meta[2] = frame.stream.pixels.len().to_f32()
+    meta[3] = frame.stream.text_pool.len().to_f32()
+    for i in 0..frame.cursor.len() { frame.stream.text_pool.push(frame.cursor.byte(i)) }
+    meta[4] = frame.stream.text_pool.len().to_f32()
+    for i in 0..frame.route.len() { frame.stream.text_pool.push(frame.route.byte(i)) }
+    meta[1] = frame.stream.text_pool.len().to_f32()
+    meta[5] = if frame.wants_text_input { 1.0 } else { 0.0 }
+    meta[6] = frame.ime_caret.x
+    meta[7] = frame.ime_caret.y
+    meta[8] = frame.ime_caret.width
+    meta[9] = frame.ime_caret.height
+    meta[10] = if frame.needs_redraw { 1.0 } else { 0.0 }
+    b.frame = move frame.stream
+    put_browser(handle, move b)
+    true
+}
+
+@export("mosaic_web_copy_frame")
+pub fn mosaic_web_copy_frame(handle: u64, mut words: [f32], mut pool: [u8], mut pixels: [u8]) -> bool {
+    let b = take_browser(handle)
+    let fits = words.len() >= b.frame.words.len() && pool.len() >= b.frame.text_pool.len()
+        && pixels.len() >= b.frame.pixels.len()
+    if fits {
+        let _ = std.slice.copy_from(mut words, b.frame.words.view_of())
+        let _ = std.slice.copy_from(mut pool, b.frame.text_pool.view_of())
+        let _ = std.slice.copy_from(mut pixels, b.frame.pixels.view_of())
+    }
+    put_browser(handle, move b)
+    fits
+}
+
+/// Replace a running view only after validation. The empty string restores the demo.
+@export("mosaic_web_set_source")
+pub fn mosaic_web_set_source(handle: u64, bytes: [u8]) -> bool {
+    let .Some(src) = (try std.text.from_utf8_slice(bytes)).ok() else { return false }
+    let .Some(doc) = (try mosaic_syntax.parse(src)).ok() else { return false }
+    if !mosaic_syntax.validate_document(doc).is_empty() { return false }
+    let b = take_browser(handle)
+    let size = b.host.viewport
+    let next = if src.is_empty() {
+        WebAppHost.new(size.width, size.height)
+    } else {
+        let ui = mosaic_widgets.UiTree.new()
+        let root = mosaic_syntax.eval_into_ui(doc, mosaic_syntax.EvalEnv.new(), mut ui)
+        ui.restore_state(root, b.host.ui.capture_state(b.host.root))
+        WebAppHost.from_tree(move ui, root, size.width, size.height)
+    }
+    next.dpr = b.host.dpr
+    next.design = b.host.design.clone()
+    next.router = b.host.router.clone()
+    b.host = move next
+    put_browser(handle, move b)
+    true
+}
