@@ -114,3 +114,137 @@ test "CodeLang.from_path and highlight_code_lang highlight Rust, TOML, and Markd
     let has_c = for t in md_toks { if t.kind is .StringLit && t.text == "`code`" { break true } } else { false }
     assert has_h && has_b && has_c
 }
+
+/// The element whose accessible name is `label`, in a mounted Markdown tree.
+priv fn mounted_text(ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId, label: str) -> Option<mosaic_widgets.ElementId> {
+    for node in ui.build_accessibility_tree(root).nodes {
+        if node.role is .Text && node.label == label { return .Some(node.id) }
+    }
+    .None
+}
+
+test "R-MD-01 a mounted paragraph keeps bold, italic, strike, code and link styles" {
+    let ui = mosaic_widgets.UiTree.new()
+    let theme = MarkdownTheme.from_palette(mosaic_core.Palette.mocha())
+    let doc = parse_markdown("Plain **bold** *italic* ~~old~~ `code()` [site](https://mosaic.dev)")
+    let root = build_markdown_tree(doc, mut ui, theme)
+    let .Some(id) = mounted_text(ui, root, "Plain bold italic old code() site") else {
+        assert false
+        return
+    }
+    assert ui.text_of(id) == .Some("Plain bold italic old code() site")
+    let spans = ui.rich_text_of(id)
+    assert spans.len() == 10
+    assert spans[0].text == "Plain " && spans[0].spec == mosaic_text.FontSpec.sans(15.0, 400)
+    assert spans[0].color == theme.text && spans[0].background is .None
+    assert !spans[0].underline && !spans[0].strikethrough
+    assert spans[1].text == "bold" && spans[1].spec.weight == 700 && !spans[1].spec.italic
+    assert spans[3].text == "italic" && spans[3].spec.italic && spans[3].spec.weight == 400
+    assert spans[5].text == "old" && spans[5].strikethrough && !spans[5].underline
+    assert spans[7].text == "code()" && spans[7].spec.family == "monospace"
+    let .Some(chip) = spans[7].background else {
+        assert false
+        return
+    }
+    assert chip.color == theme.code_bg
+    assert spans[9].text == "site" && spans[9].underline && spans[9].color == theme.accent
+}
+
+test "every kind of text block mounts its inline styles" {
+    let ui = mosaic_widgets.UiTree.new()
+    let theme = MarkdownTheme.from_palette(mosaic_core.Palette.mocha())
+    let doc = parse_markdown("""
+# Title *one*
+
+> Quote *two*
+
+- Bullet *three*
+
+1. Number *four*
+
+| Head *five* |
+| --- |
+| Cell *six* |
+""")
+    let root = build_markdown_tree(doc, mut ui, theme)
+    let cases: Vec<(str, str, f32, u16)> = [
+        ("Title one", "one", 28.0, 800),
+        ("Quote two", "two", 15.0, 400),
+        ("Bullet three", "three", 14.5, 400),
+        ("Number four", "four", 14.5, 400),
+        ("Head five", "five", 13.0, 800),
+        ("Cell six", "six", 13.0, 400),
+    ]
+    for (label, word, size, weight) in cases {
+        let .Some(id) = mounted_text(ui, root, label) else {
+            assert false
+            return
+        }
+        let spans = ui.rich_text_of(id)
+        assert spans.len() == 2 && spans[1].text == word
+        assert !spans[0].spec.italic && spans[1].spec.italic
+        assert spans[0].spec.size == size && spans[1].spec.size == size
+        assert spans[0].spec.weight == weight && spans[1].spec.weight == weight
+    }
+}
+
+test "nested inline styles add up" {
+    let theme = MarkdownTheme.from_palette(mosaic_core.Palette.mocha())
+    let base = mosaic_text.InlineSpan { text: "", spec: mosaic_text.FontSpec.sans(15.0, 400), color: theme.text }
+    let spans = inlines_to_spans(
+        parse_inlines("**b *bi ~~bis~~*** [see **`x`**](u)"),
+        base,
+        theme,
+    )
+    assert spans.len() == 6
+    assert spans[0].text == "b " && spans[0].spec.weight == 700 && !spans[0].spec.italic
+    assert spans[1].text == "bi " && spans[1].spec.weight == 700 && spans[1].spec.italic
+    assert spans[2].text == "bis" && spans[2].spec.weight == 700 && spans[2].spec.italic && spans[2].strikethrough
+    assert spans[3].text == " " && spans[3] == mosaic_text.InlineSpan { text: " ", ..base.clone() }
+    assert spans[4].text == "see " && spans[4].underline && spans[4].color == theme.accent
+    assert spans[5].text == "x" && spans[5].spec.family == "monospace" && spans[5].spec.weight == 700
+    assert spans[5].underline && spans[5].color == theme.accent && spans[5].background is .Some(_)
+}
+
+test "emphasis markers pair across nesting and stay literal when unmatched" {
+    assert parse_inlines("*a **b** c*") == [
+        .Emphasis([.Text("a "), .Strong([.Text("b")]), .Text(" c")]),
+    ]
+    assert parse_inlines("***a***") == [.Emphasis([.Strong([.Text("a")])])]
+    assert parse_inlines("***a** b*") == [.Emphasis([.Strong([.Text("a")]), .Text(" b")])]
+    assert parse_inlines("*a**b**c*") == [
+        .Emphasis([.Text("a"), .Strong([.Text("b")]), .Text("c")]),
+    ]
+    assert parse_inlines("**a `**` b**") == [
+        .Strong([.Text("a "), .Code("**"), .Text(" b")]),
+    ]
+    assert parse_inlines("**Note:**å") == [.Strong([.Text("Note:")]), .Text("å")]
+    for plain in ["2 * 3 * 4", "**open", "a ~ b ~~~ c", "[x] and [y", ""] {
+        assert inlines_plain_text(parse_inlines(plain)) == plain
+    }
+    assert parse_inlines("[x] [*y*](u)") == [
+        .Text("[x] "),
+        .Link { label: [.Emphasis([.Text("y")])], url: "u" },
+    ]
+}
+
+test "emphasis nesting is bounded" {
+    let src = ""
+    for _ in 0..2_000 { src.push("*a ") }
+    src.push("b")
+    for _ in 0..2_000 { src.push(" a*") }
+    let level = parse_inlines(src)
+    let depth: u64 = 0
+    loop () {
+        let next: Option<Vec<Inline>> = for node in level {
+            if node is .Emphasis(inner) { break .Some(inner.clone()) }
+        } else {
+            .None
+        }
+        let .Some(inner) = next else { break }
+        level = inner
+        depth += 1
+        continue()
+    }
+    assert depth == MAX_INLINE_DEPTH
+}
