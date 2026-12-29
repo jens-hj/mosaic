@@ -127,14 +127,58 @@
             };
           };
 
+          accesskitVersion = "0.24.0";
+          accesskitC =
+            if system == "aarch64-linux" then
+              # Upstream publishes Linux binaries for x86_64 only.
+              pkgs.rustPlatform.buildRustPackage {
+                pname = "accesskit-c";
+                version = accesskitVersion;
+                src = pkgs.fetchFromGitHub {
+                  owner = "AccessKit";
+                  repo = "accesskit-c";
+                  tag = accesskitVersion;
+                  hash = "sha256-xGpvZ/KjQ+N8OciXluNNWGlFmtg1GYEmsaQrX5jcm98=";
+                };
+                cargoHash = "sha256-Gd3of5rAZxJjRgGhCNe+HKhRgJ5grOsQlr9d19Ryl+U=";
+                postInstall = ''
+                  install -Dm644 include/accesskit.h $out/include/accesskit.h
+                '';
+              }
+            else
+              pkgs.stdenvNoCC.mkDerivation {
+                pname = "accesskit-c";
+                version = accesskitVersion;
+                src = pkgs.fetchurl {
+                  url = "https://github.com/AccessKit/accesskit-c/releases/download/${accesskitVersion}/accesskit-c-${accesskitVersion}.zip";
+                  hash = "sha256-ZI2gHJZq2UrvkdFbOvP/sfmIwTc2hgi0QePKTpScwYY=";
+                };
+                nativeBuildInputs = [ pkgs.unzip ] ++ pkgs.lib.optionals isLinux [ pkgs.autoPatchelfHook ];
+                buildInputs = pkgs.lib.optionals isLinux [ pkgs.stdenv.cc.cc.lib ];
+                dontConfigure = true;
+                dontBuild = true;
+                installPhase = ''
+                  runHook preInstall
+                  install -Dm644 include/accesskit.h $out/include/accesskit.h
+                  mkdir -p $out/lib
+                  cp lib/${if isLinux then "linux/x86_64" else "macos/arm64"}/shared/libaccesskit.* $out/lib/
+                  runHook postInstall
+                '';
+              };
+
+          textLibs = with pkgs; [
+            freetype
+            harfbuzz
+            fontconfig
+            fribidi
+            libunibreak
+          ];
+
           linuxGuiLibs = with pkgs; [
             wayland
             wayland-protocols
             libxcb
             libxkbcommon
-            freetype
-            harfbuzz
-            fontconfig
             vulkan-loader
             dbus
           ];
@@ -142,19 +186,24 @@
           nativeLibs =
             [
               wgpuNative
+              accesskitC
               pkgs.sdl3
             ]
+            ++ textLibs
             ++ pkgs.lib.optionals isLinux linuxGuiLibs;
 
           includePaths =
             [
               "${wgpuNative}/include"
+              "${accesskitC}/include"
               "${pkgs.sdl3.dev}/include"
-            ]
-            ++ pkgs.lib.optionals isLinux [
               "${pkgs.freetype.dev}/include/freetype2"
               "${pkgs.harfbuzz.dev}/include/harfbuzz"
               "${pkgs.fontconfig.dev}/include"
+              "${pkgs.fribidi.dev}/include/fribidi"
+              "${pkgs.libunibreak}/include"
+            ]
+            ++ pkgs.lib.optionals isLinux [
               "${pkgs.wayland.dev}/include"
               "${pkgs.libxcb.dev}/include"
               "${pkgs.libxkbcommon.dev}/include"
@@ -166,6 +215,7 @@
           packages = {
             inherit blood;
             wgpu-native = wgpuNative;
+            accesskit-c = accesskitC;
           };
 
           devShells.default = pkgs.mkShell {
@@ -177,6 +227,14 @@
                 pkgs.pkg-config
                 pkgs.just
                 pkgs.git
+                pkgs.nodejs
+                pkgs.python3
+              ]
+              ++ pkgs.lib.optionals isLinux [
+                pkgs.xvfb-run
+                pkgs.xdotool
+                pkgs.at-spi2-core
+                pkgs.vulkan-validation-layers
               ]
               ++ nativeLibs;
 
@@ -189,6 +247,8 @@
               export CPATH="${pkgs.lib.concatStringsSep ":" includePaths}''${CPATH:+:$CPATH}"
               export LIBRARY_PATH="${pkgs.lib.makeLibraryPath nativeLibs}''${LIBRARY_PATH:+:$LIBRARY_PATH}"
               ${pkgs.lib.optionalString isLinux ''
+                export MOSAIC_LVP_ICD="${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.parsed.cpu.name}.json"
+                export MOSAIC_VVL_DIR="${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d"
                 export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath nativeLibs}"
                 export NIX_LDFLAGS="${pkgs.lib.concatMapStringsSep " " (p: "-rpath ${pkgs.lib.getLib p}/lib") nativeLibs}''${NIX_LDFLAGS:+ $NIX_LDFLAGS}"
               ''}

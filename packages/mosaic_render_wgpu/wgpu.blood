@@ -54,6 +54,29 @@ pub extern service WgpuSys {
         blit_wgsl: std.ffi.CStr,
     ) -> u64 = "mosaic_wgpu_create_for_surface"
 
+    fn create_headless(
+        phys_w: u32,
+        phys_h: u32,
+        shape_wgsl: std.ffi.CStr,
+        glyph_wgsl: std.ffi.CStr,
+        image_wgsl: std.ffi.CStr,
+        gaussian_wgsl: std.ffi.CStr,
+        backdrop_wgsl: std.ffi.CStr,
+        backdrop_spectral_wgsl: std.ffi.CStr,
+        backdrop_contour_wgsl: std.ffi.CStr,
+        backdrop_adjacent_wgsl: std.ffi.CStr,
+        layer_wgsl: std.ffi.CStr,
+        analytic_layer_wgsl: std.ffi.CStr,
+        mask_paint_wgsl: std.ffi.CStr,
+        mask_image_wgsl: std.ffi.CStr,
+        mask_combine_wgsl: std.ffi.CStr,
+        masked_layer_wgsl: std.ffi.CStr,
+        blit_wgsl: std.ffi.CStr,
+    ) -> u64 = "mosaic_wgpu_create_headless"
+
+    fn headless_view(handle: u64) -> u64 = "mosaic_wgpu_headless_view"
+    fn headless_read(handle: u64, @ptr mut out: [u8], len: u64) -> i32 = "mosaic_wgpu_headless_read"
+
     fn create_from_device(
         device_ptr: u64,
         queue_ptr: u64,
@@ -170,12 +193,37 @@ pub extern service WgpuSys {
 /// Linear GPU renderer handle: must be released via `WgpuRenderer.close(move r)`.
 pub linear struct WgpuRenderer {
     priv raw: u64
+    priv headless_size: (u32, u32)
     priv scratch: FlattenedScene
     priv dynamic_cache: Map<u64, u32>
 }
 
+@derive(Copy)
+priv enum RendererTarget {
+    Surface(mosaic_platform.SurfaceHandle)
+    Headless
+    Device { device: u64, queue: u64, format: u32 }
+}
+
 pub fn WgpuRenderer.for_surface(
     surface: mosaic_platform.SurfaceHandle,
+    phys_w: u32,
+    phys_h: u32,
+) -> WgpuRenderer needs { WgpuSys } fails { RenderError } {
+    open_renderer(.Surface(surface), phys_w, phys_h)?
+}
+
+/// Embeddable renderer constructor sharing an external `WGPUDevice` + `WGPUQueue`.
+pub fn WgpuRenderer.from_device(
+    device_ptr: u64,
+    queue_ptr: u64,
+    target_format: u32,
+) -> WgpuRenderer needs { WgpuSys } fails { RenderError } {
+    open_renderer(.Device { device: device_ptr, queue: queue_ptr, format: target_format }, 0, 0)?
+}
+
+priv fn open_renderer(
+    target: RendererTarget,
     phys_w: u32,
     phys_h: u32,
 ) -> WgpuRenderer needs { WgpuSys } fails { RenderError } {
@@ -225,110 +273,73 @@ pub fn WgpuRenderer.for_surface(
         let s_blit = try { std.ffi.CStr.from_str(blit_shader_source())? } catch {
             std.Malformed { .. } => fail .InvalidShaderSource
         }
-        WgpuSys.create_for_surface(
-            surface,
-            phys_w,
-            phys_h,
-            s_shape,
-            s_glyph,
-            s_image,
-            s_gauss,
-            s_backdrop,
-            s_spectral,
-            s_contour,
-            s_adjacent,
-            s_layer,
-            s_analytic,
-            s_mask_paint,
-            s_mask_image,
-            s_mask_combine,
-            s_masked_layer,
-            s_blit,
-        )
+        match target {
+            .Surface(surface) => WgpuSys.create_for_surface(
+                surface,
+                phys_w,
+                phys_h,
+                s_shape,
+                s_glyph,
+                s_image,
+                s_gauss,
+                s_backdrop,
+                s_spectral,
+                s_contour,
+                s_adjacent,
+                s_layer,
+                s_analytic,
+                s_mask_paint,
+                s_mask_image,
+                s_mask_combine,
+                s_masked_layer,
+                s_blit,
+            ),
+            .Headless => WgpuSys.create_headless(
+                phys_w,
+                phys_h,
+                s_shape,
+                s_glyph,
+                s_image,
+                s_gauss,
+                s_backdrop,
+                s_spectral,
+                s_contour,
+                s_adjacent,
+                s_layer,
+                s_analytic,
+                s_mask_paint,
+                s_mask_image,
+                s_mask_combine,
+                s_masked_layer,
+                s_blit,
+            ),
+            .Device { device, queue, format } => WgpuSys.create_from_device(
+                device,
+                queue,
+                format,
+                s_shape,
+                s_glyph,
+                s_image,
+                s_gauss,
+                s_backdrop,
+                s_spectral,
+                s_contour,
+                s_adjacent,
+                s_layer,
+                s_analytic,
+                s_mask_paint,
+                s_mask_image,
+                s_mask_combine,
+                s_masked_layer,
+                s_blit,
+            ),
+        }
     }
     if raw == 0 {
         fail .InitFailed
     }
-    WgpuRenderer { raw, scratch: FlattenedScene.new(), dynamic_cache: Map.new() }
-}
-
-/// Embeddable renderer constructor sharing an external `WGPUDevice` + `WGPUQueue`.
-pub fn WgpuRenderer.from_device(
-    device_ptr: u64,
-    queue_ptr: u64,
-    target_format: u32,
-) -> WgpuRenderer needs { WgpuSys } fails { RenderError } {
-    let raw = provide { std.mem.Arena } {
-        let s_shape = try { std.ffi.CStr.from_str(shape_shader_source())? } catch {
-            std.Malformed { .. } => fail .InvalidShaderSource
-        }
-        let s_glyph = try { std.ffi.CStr.from_str(glyph_shader_source())? } catch {
-            std.Malformed { .. } => fail .InvalidShaderSource
-        }
-        let s_image = try { std.ffi.CStr.from_str(image_shader_source())? } catch {
-            std.Malformed { .. } => fail .InvalidShaderSource
-        }
-        let s_gauss = try { std.ffi.CStr.from_str(gaussian_shader_source())? } catch {
-            std.Malformed { .. } => fail .InvalidShaderSource
-        }
-        let s_backdrop = try { std.ffi.CStr.from_str(backdrop_shader_source())? } catch {
-            std.Malformed { .. } => fail .InvalidShaderSource
-        }
-        let s_spectral = try { std.ffi.CStr.from_str(backdrop_spectral_shader_source())? } catch {
-            std.Malformed { .. } => fail .InvalidShaderSource
-        }
-        let s_contour = try { std.ffi.CStr.from_str(backdrop_contour_shader_source())? } catch {
-            std.Malformed { .. } => fail .InvalidShaderSource
-        }
-        let s_adjacent = try { std.ffi.CStr.from_str(backdrop_adjacent_shader_source())? } catch {
-            std.Malformed { .. } => fail .InvalidShaderSource
-        }
-        let s_layer = try { std.ffi.CStr.from_str(layer_shader_source())? } catch {
-            std.Malformed { .. } => fail .InvalidShaderSource
-        }
-        let s_analytic = try { std.ffi.CStr.from_str(analytic_layer_shader_source())? } catch {
-            std.Malformed { .. } => fail .InvalidShaderSource
-        }
-        let s_mask_paint = try { std.ffi.CStr.from_str(mask_paint_shader_source())? } catch {
-            std.Malformed { .. } => fail .InvalidShaderSource
-        }
-        let s_mask_image = try { std.ffi.CStr.from_str(mask_image_shader_source())? } catch {
-            std.Malformed { .. } => fail .InvalidShaderSource
-        }
-        let s_mask_combine = try { std.ffi.CStr.from_str(mask_combine_shader_source())? } catch {
-            std.Malformed { .. } => fail .InvalidShaderSource
-        }
-        let s_masked_layer = try { std.ffi.CStr.from_str(masked_layer_shader_source())? } catch {
-            std.Malformed { .. } => fail .InvalidShaderSource
-        }
-        let s_blit = try { std.ffi.CStr.from_str(blit_shader_source())? } catch {
-            std.Malformed { .. } => fail .InvalidShaderSource
-        }
-        WgpuSys.create_from_device(
-            device_ptr,
-            queue_ptr,
-            target_format,
-            s_shape,
-            s_glyph,
-            s_image,
-            s_gauss,
-            s_backdrop,
-            s_spectral,
-            s_contour,
-            s_adjacent,
-            s_layer,
-            s_analytic,
-            s_mask_paint,
-            s_mask_image,
-            s_mask_combine,
-            s_masked_layer,
-            s_blit,
-        )
-    }
-    if raw == 0 {
-        fail .InitFailed
-    }
-    WgpuRenderer { raw, scratch: FlattenedScene.new(), dynamic_cache: Map.new() }
+    let headless_size = if target is .Headless { (phys_w, phys_h) } else { (0u32, 0u32) }
+    WgpuRenderer { raw, headless_size, scratch: FlattenedScene.new(), dynamic_cache: Map.new() }
 }
 
 pub fn WgpuRenderer.resize(r: WgpuRenderer, phys_w: u32, phys_h: u32) needs { WgpuSys } {
@@ -504,6 +515,6 @@ pub fn WgpuRenderer.encode_into(
 }
 
 pub fn WgpuRenderer.close(move r: WgpuRenderer) needs { WgpuSys } {
-    let WgpuRenderer { raw, scratch: _, dynamic_cache: _ } = r
+    let WgpuRenderer { raw, headless_size: _, scratch: _, dynamic_cache: _ } = r
     WgpuSys.destroy(raw)
 }

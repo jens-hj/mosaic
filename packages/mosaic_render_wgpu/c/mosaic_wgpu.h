@@ -239,6 +239,31 @@ uint64_t mosaic_wgpu_create_for_surface(
     const char *blit_wgsl
 );
 
+uint64_t mosaic_wgpu_create_headless(
+    uint32_t phys_width,
+    uint32_t phys_height,
+    const char *shape_wgsl,
+    const char *glyph_wgsl,
+    const char *image_wgsl,
+    const char *gaussian_wgsl,
+    const char *backdrop_wgsl,
+    const char *backdrop_spectral_wgsl,
+    const char *backdrop_contour_wgsl,
+    const char *backdrop_adjacent_wgsl,
+    const char *layer_wgsl,
+    const char *analytic_layer_wgsl,
+    const char *mask_paint_wgsl,
+    const char *mask_image_wgsl,
+    const char *mask_combine_wgsl,
+    const char *masked_layer_wgsl,
+    const char *blit_wgsl
+);
+
+// Borrowed view, valid until the headless renderer is destroyed.
+uint64_t mosaic_wgpu_headless_view(uint64_t handle);
+// Write tightly packed, top-to-bottom RGBA8 pixels. Returns 0 on failure.
+int32_t mosaic_wgpu_headless_read(uint64_t handle, uint8_t *out, uint64_t len);
+
 uint64_t mosaic_wgpu_create_from_device(
     uint64_t device_ptr,
     uint64_t queue_ptr,

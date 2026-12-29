@@ -71,6 +71,8 @@ typedef struct ImageCacheEntry {
 typedef struct MosaicWgpuCtx {
     WGPUInstance instance;
     WGPUSurface surface;
+    WGPUTexture headless_tex;
+    WGPUTextureView headless_view;
     WGPUAdapter adapter;
     WGPUDevice device;
     WGPUQueue queue;
@@ -1492,6 +1494,82 @@ static WGPUSurface create_surface(WGPUInstance instance, const MosaicSurfaceHand
     return NULL;
 }
 
+// AllowProcessEvents callbacks are delivered by the thread pumping this instance.
+// On timeout the caller deliberately leaves userdata alive for a late callback.
+static int wait_for_callback(WGPUInstance instance, const int *done) {
+    uint64_t start = mosaic_wgpu_now_us();
+    while (!*done) {
+        wgpuInstanceProcessEvents(instance);
+        if (!*done && mosaic_wgpu_now_us() - start >= 10000000ULL) {
+            fprintf(stderr, "mosaic_wgpu: callback timed out\n");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Takes ownership of instance and (when present) surface, even on failure.
+static MosaicWgpuCtx *open_device(WGPUInstance instance, WGPUSurface surface, int force_fallback) {
+    MosaicWgpuCtx *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) {
+        if (surface) wgpuSurfaceRelease(surface);
+        wgpuInstanceRelease(instance);
+        return NULL;
+    }
+    ctx->owns_device = 1;
+    ctx->instance = instance;
+    ctx->surface = surface;
+
+    WGPURequestAdapterOptions aopt = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+    aopt.compatibleSurface = ctx->surface;
+    aopt.forceFallbackAdapter = force_fallback;
+    aopt.powerPreference = WGPUPowerPreference_HighPerformance;
+    AdapterResult *ares = calloc(1, sizeof(*ares));
+    if (!ares) goto fail;
+    WGPURequestAdapterCallbackInfo acb = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+    acb.mode = WGPUCallbackMode_AllowProcessEvents;
+    acb.callback = on_adapter;
+    acb.userdata1 = ares;
+    wgpuInstanceRequestAdapter(ctx->instance, &aopt, acb);
+    if (!wait_for_callback(instance, &ares->done)) goto fail;
+    ctx->adapter = ares->adapter;
+    free(ares);
+    if (!ctx->adapter) goto fail;
+    if (getenv("MOSAIC_WGPU_LOG") != NULL) {
+        WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+        if (wgpuAdapterGetInfo(ctx->adapter, &info) == WGPUStatus_Success) {
+            fprintf(stderr, "mosaic_wgpu: adapter=%.*s driver=%.*s backend=%u\n",
+                    (int)info.device.length, info.device.data ? info.device.data : "",
+                    (int)info.description.length, info.description.data ? info.description.data : "",
+                    (unsigned)info.backendType);
+            wgpuAdapterInfoFreeMembers(info);
+        }
+    }
+
+    WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
+    ddesc.label = sv("mosaic_device");
+    ddesc.uncapturedErrorCallbackInfo.callback = on_uncaptured_error;
+    DeviceResult *dres = calloc(1, sizeof(*dres));
+    if (!dres) goto fail;
+    WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
+    dcb.mode = WGPUCallbackMode_AllowProcessEvents;
+    dcb.callback = on_device;
+    dcb.userdata1 = dres;
+    wgpuAdapterRequestDevice(ctx->adapter, &ddesc, dcb);
+    if (!wait_for_callback(instance, &dres->done)) goto fail;
+    ctx->device = dres->device;
+    free(dres);
+    if (!ctx->device) goto fail;
+    ctx->queue = wgpuDeviceGetQueue(ctx->device);
+
+    if (!ctx->queue) goto fail;
+    return ctx;
+
+fail:
+    mosaic_wgpu_destroy((uint64_t)(uintptr_t)ctx);
+    return NULL;
+}
+
 uint64_t mosaic_wgpu_create_for_surface(
     const MosaicSurfaceHandle *surface,
     uint32_t phys_width,
@@ -1513,65 +1591,18 @@ uint64_t mosaic_wgpu_create_for_surface(
     const char *blit_wgsl
 ) {
     if (!surface || surface->kind == MOSAIC_SURFACE_NONE) return 0;
-    MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)calloc(1, sizeof(MosaicWgpuCtx));
+    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+    WGPUInstance instance = wgpuCreateInstance(&idesc);
+    if (!instance) return 0;
+    WGPUSurface target = create_surface(instance, surface);
+    if (!target) {
+        wgpuInstanceRelease(instance);
+        return 0;
+    }
+    MosaicWgpuCtx *ctx = open_device(instance, target, 0);
     if (!ctx) return 0;
-    ctx->owns_device = 1;
     ctx->phys_width = phys_width > 0 ? phys_width : 1;
     ctx->phys_height = phys_height > 0 ? phys_height : 1;
-
-    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
-    ctx->instance = wgpuCreateInstance(&idesc);
-    if (!ctx->instance) {
-        mosaic_wgpu_destroy((uint64_t)(uintptr_t)ctx);
-        return 0;
-    }
-
-    ctx->surface = create_surface(ctx->instance, surface);
-    if (!ctx->surface) {
-        mosaic_wgpu_destroy((uint64_t)(uintptr_t)ctx);
-        return 0;
-    }
-
-    WGPURequestAdapterOptions aopt = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
-    aopt.compatibleSurface = ctx->surface;
-    aopt.powerPreference = WGPUPowerPreference_HighPerformance;
-    AdapterResult ares = {0};
-    WGPURequestAdapterCallbackInfo acb = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
-    acb.mode = WGPUCallbackMode_AllowSpontaneous;
-    acb.callback = on_adapter;
-    acb.userdata1 = &ares;
-    wgpuInstanceRequestAdapter(ctx->instance, &aopt, acb);
-    if (!ares.adapter) {
-        mosaic_wgpu_destroy((uint64_t)(uintptr_t)ctx);
-        return 0;
-    }
-    ctx->adapter = ares.adapter;
-    if (getenv("MOSAIC_WGPU_LOG") != NULL) {
-        WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
-        if (wgpuAdapterGetInfo(ctx->adapter, &info) == WGPUStatus_Success) {
-            fprintf(stderr, "mosaic_wgpu: adapter=%.*s driver=%.*s backend=%u\n",
-                    (int)info.device.length, info.device.data ? info.device.data : "",
-                    (int)info.description.length, info.description.data ? info.description.data : "",
-                    (unsigned)info.backendType);
-            wgpuAdapterInfoFreeMembers(info);
-        }
-    }
-
-    WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
-    ddesc.label = sv("mosaic_device");
-    ddesc.uncapturedErrorCallbackInfo.callback = on_uncaptured_error;
-    DeviceResult dres = {0};
-    WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
-    dcb.mode = WGPUCallbackMode_AllowSpontaneous;
-    dcb.callback = on_device;
-    dcb.userdata1 = &dres;
-    wgpuAdapterRequestDevice(ctx->adapter, &ddesc, dcb);
-    if (!dres.device) {
-        mosaic_wgpu_destroy((uint64_t)(uintptr_t)ctx);
-        return 0;
-    }
-    ctx->device = dres.device;
-    ctx->queue = wgpuDeviceGetQueue(ctx->device);
 
     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
     wgpuSurfaceGetCapabilities(ctx->surface, ctx->adapter, &caps);
@@ -1621,6 +1652,66 @@ uint64_t mosaic_wgpu_create_for_surface(
     return (uint64_t)(uintptr_t)ctx;
 }
 
+uint64_t mosaic_wgpu_create_headless(
+    uint32_t phys_width,
+    uint32_t phys_height,
+    const char *shape_wgsl,
+    const char *glyph_wgsl,
+    const char *image_wgsl,
+    const char *gaussian_wgsl,
+    const char *backdrop_wgsl,
+    const char *backdrop_spectral_wgsl,
+    const char *backdrop_contour_wgsl,
+    const char *backdrop_adjacent_wgsl,
+    const char *layer_wgsl,
+    const char *analytic_layer_wgsl,
+    const char *mask_paint_wgsl,
+    const char *mask_image_wgsl,
+    const char *mask_combine_wgsl,
+    const char *masked_layer_wgsl,
+    const char *blit_wgsl
+) {
+    if (!phys_width || !phys_height) return 0;
+    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+    WGPUInstance instance = wgpuCreateInstance(&idesc);
+    if (!instance) return 0;
+    MosaicWgpuCtx *ctx = open_device(instance, NULL, 1);
+    if (!ctx) return 0;
+    WGPULimits limits = WGPU_LIMITS_INIT;
+    if (wgpuDeviceGetLimits(ctx->device, &limits) != WGPUStatus_Success ||
+        phys_width > limits.maxTextureDimension2D || phys_height > limits.maxTextureDimension2D ||
+        ((4ULL * phys_width + 255) & ~255ULL) * phys_height > limits.maxBufferSize) {
+        mosaic_wgpu_destroy((uint64_t)(uintptr_t)ctx);
+        return 0;
+    }
+    ctx->phys_width = phys_width;
+    ctx->phys_height = phys_height;
+    ctx->format = WGPUTextureFormat_BGRA8UnormSrgb;
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.label = sv("mosaic_headless");
+    td.dimension = WGPUTextureDimension_2D;
+    td.size = (WGPUExtent3D){phys_width, phys_height, 1};
+    td.format = ctx->format;
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
+    ctx->headless_tex = wgpuDeviceCreateTexture(ctx->device, &td);
+    if (ctx->headless_tex) ctx->headless_view = wgpuTextureCreateView(ctx->headless_tex, NULL);
+    if (!ctx->headless_view || !init_pipelines(ctx, shape_wgsl, glyph_wgsl, image_wgsl, gaussian_wgsl,
+                        backdrop_wgsl, backdrop_spectral_wgsl,
+                        backdrop_contour_wgsl, backdrop_adjacent_wgsl,
+                        layer_wgsl, analytic_layer_wgsl,
+                        mask_paint_wgsl, mask_image_wgsl,
+                        mask_combine_wgsl, masked_layer_wgsl, blit_wgsl)) {
+        mosaic_wgpu_destroy((uint64_t)(uintptr_t)ctx);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)ctx;
+}
+
+uint64_t mosaic_wgpu_headless_view(uint64_t handle) {
+    MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
+    return ctx ? (uint64_t)(uintptr_t)ctx->headless_view : 0;
+}
+
 uint64_t mosaic_wgpu_create_from_device(
     uint64_t device_ptr,
     uint64_t queue_ptr,
@@ -1663,6 +1754,8 @@ uint64_t mosaic_wgpu_create_from_device(
 void mosaic_wgpu_destroy(uint64_t handle) {
     if (handle == 0) return;
     MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
+    if (ctx->headless_view) wgpuTextureViewRelease(ctx->headless_view);
+    if (ctx->headless_tex) wgpuTextureRelease(ctx->headless_tex);
     release_offscreen(ctx);
     for (int i = 0; i < MOSAIC_IMAGE_CAP; i++) {
         if (ctx->images[i].occupied) {
@@ -1738,6 +1831,7 @@ void mosaic_wgpu_destroy(uint64_t handle) {
 void mosaic_wgpu_resize(uint64_t handle, uint32_t phys_width, uint32_t phys_height) {
     if (handle == 0) return;
     MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
+    if (!ctx->surface) return;
     ctx->phys_width = phys_width > 0 ? phys_width : 1;
     ctx->phys_height = phys_height > 0 ? phys_height : 1;
     configure_surface(ctx);
@@ -2772,25 +2866,20 @@ static void on_readback_map(WGPUMapAsyncStatus status, WGPUStringView msg, void 
     rd->done = 1;
 }
 
-static void maybe_dump_ppm(MosaicWgpuCtx *ctx, WGPUTexture src, uint32_t w, uint32_t h) {
-    static int dumped = 0;
-    const char *path = getenv("MOSAIC_DUMP_PPM");
-    if (!path || !path[0] || dumped || !src || w == 0 || h == 0) return;
-    static int frames_seen = 0;
-    frames_seen++;
-    if (frames_seen < 5) return;
-    dumped = 1;
-
+// Both the PPM diagnostic and headless tests use the same padded copy and map.
+static WGPUBuffer map_readback(MosaicWgpuCtx *ctx, WGPUTexture src, uint32_t w, uint32_t h,
+                               uint32_t *stride, const uint8_t **pixels) {
     uint32_t bpr = ((w * 4u + 255u) / 256u) * 256u;
     uint64_t total = (uint64_t)bpr * (uint64_t)h;
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
     bd.size = total;
     bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
     WGPUBuffer staging = wgpuDeviceCreateBuffer(ctx->device, &bd);
-    if (!staging) return;
+    if (!staging) return NULL;
 
     WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx->device, &ced);
+    if (!enc) goto fail;
     WGPUTexelCopyTextureInfo ti = {0};
     ti.texture = src;
     ti.aspect = WGPUTextureAspect_All;
@@ -2802,53 +2891,94 @@ static void maybe_dump_ppm(MosaicWgpuCtx *ctx, WGPUTexture src, uint32_t w, uint
     wgpuCommandEncoderCopyTextureToBuffer(enc, &ti, &bi, &ext);
     WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuCommandEncoderRelease(enc);
+    if (!cmd) goto fail;
     wgpuQueueSubmit(ctx->queue, 1, &cmd);
     wgpuCommandBufferRelease(cmd);
-    wgpuCommandEncoderRelease(enc);
 
-    ReadbackDone rd = {0, 0};
+    ReadbackDone *rd = calloc(1, sizeof(*rd));
+    if (!rd) goto fail;
     WGPUBufferMapCallbackInfo mcb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     mcb.mode = WGPUCallbackMode_AllowProcessEvents;
     mcb.callback = on_readback_map;
-    mcb.userdata1 = &rd;
+    mcb.userdata1 = rd;
     wgpuBufferMapAsync(staging, WGPUMapMode_Read, 0, total, mcb);
-    while (!rd.done) {
-        wgpuInstanceProcessEvents(ctx->instance);
-    }
-    if (rd.ok) {
-        const uint8_t *ptr = (const uint8_t *)wgpuBufferGetConstMappedRange(staging, 0, total);
-        if (ptr) {
-            int is_bgra = (ctx->format == WGPUTextureFormat_BGRA8Unorm || ctx->format == WGPUTextureFormat_BGRA8UnormSrgb);
-            FILE *f = fopen(path, "wb");
-            if (f) {
-                fprintf(f, "P6\n%u %u\n255\n", w, h);
-                uint8_t *row = (uint8_t *)malloc((size_t)w * 3u);
-                if (row) {
-                    for (uint32_t y = 0; y < h; y++) {
-                        const uint8_t *p = ptr + (size_t)y * bpr;
-                        for (uint32_t x = 0; x < w; x++) {
-                            if (is_bgra) {
-                                row[x * 3 + 0] = p[x * 4 + 2];
-                                row[x * 3 + 1] = p[x * 4 + 1];
-                                row[x * 3 + 2] = p[x * 4 + 0];
-                            } else {
-                                row[x * 3 + 0] = p[x * 4 + 0];
-                                row[x * 3 + 1] = p[x * 4 + 1];
-                                row[x * 3 + 2] = p[x * 4 + 2];
-                            }
-                        }
-                        fwrite(row, 1, (size_t)w * 3u, f);
-                    }
-                    free(row);
-                }
-                fclose(f);
-            }
-        }
-        wgpuBufferUnmap(staging);
-    }
+    if (!wait_for_callback(ctx->instance, &rd->done)) goto fail;
+    int ok = rd->ok;
+    free(rd);
+    if (!ok) goto fail;
+    *stride = bpr;
+    *pixels = wgpuBufferGetConstMappedRange(staging, 0, total);
+    if (*pixels) return staging;
+    wgpuBufferUnmap(staging);
+fail:
     wgpuBufferRelease(staging);
+    return NULL;
 }
 
+int32_t mosaic_wgpu_headless_read(uint64_t handle, uint8_t *out, uint64_t len) {
+    MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
+    if (!ctx || !ctx->headless_tex || !out) return 0;
+    uint32_t w = ctx->phys_width, h = ctx->phys_height, stride;
+    if (len < 4ULL * w * h) return 0;
+    const uint8_t *pixels;
+    WGPUBuffer staging = map_readback(ctx, ctx->headless_tex, w, h, &stride, &pixels);
+    if (!staging) return 0;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *p = pixels + (size_t)y * stride;
+        for (uint32_t x = 0; x < w; x++, p += 4, out += 4) {
+            out[0] = p[2];
+            out[1] = p[1];
+            out[2] = p[0];
+            out[3] = p[3];
+        }
+    }
+    wgpuBufferUnmap(staging);
+    wgpuBufferRelease(staging);
+    return 1;
+}
+
+static void maybe_dump_ppm(MosaicWgpuCtx *ctx, WGPUTexture src, uint32_t w, uint32_t h) {
+    static int dumped = 0;
+    const char *path = getenv("MOSAIC_DUMP_PPM");
+    if (!path || !path[0] || dumped || !src || w == 0 || h == 0) return;
+    static int frames_seen = 0;
+    frames_seen++;
+    if (frames_seen < 5) return;
+    dumped = 1;
+
+    uint32_t bpr;
+    const uint8_t *ptr;
+    WGPUBuffer staging = map_readback(ctx, src, w, h, &bpr, &ptr);
+    if (!staging) return;
+    int is_bgra = (ctx->format == WGPUTextureFormat_BGRA8Unorm || ctx->format == WGPUTextureFormat_BGRA8UnormSrgb);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fprintf(f, "P6\n%u %u\n255\n", w, h);
+        uint8_t *row = (uint8_t *)malloc((size_t)w * 3u);
+        if (row) {
+            for (uint32_t y = 0; y < h; y++) {
+                const uint8_t *p = ptr + (size_t)y * bpr;
+                for (uint32_t x = 0; x < w; x++) {
+                    if (is_bgra) {
+                        row[x * 3 + 0] = p[x * 4 + 2];
+                        row[x * 3 + 1] = p[x * 4 + 1];
+                        row[x * 3 + 2] = p[x * 4 + 0];
+                    } else {
+                        row[x * 3 + 0] = p[x * 4 + 0];
+                        row[x * 3 + 1] = p[x * 4 + 1];
+                        row[x * 3 + 2] = p[x * 4 + 2];
+                    }
+                }
+                fwrite(row, 1, (size_t)w * 3u, f);
+            }
+            free(row);
+        }
+        fclose(f);
+    }
+    wgpuBufferUnmap(staging);
+    wgpuBufferRelease(staging);
+}
 
 int32_t mosaic_wgpu_render_surface(
     uint64_t handle,

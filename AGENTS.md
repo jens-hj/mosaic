@@ -20,10 +20,12 @@ Build **Mosaic**, a GPU-accelerated, reactive, multi-platform GUI framework in *
 
 All builds run inside the pinned Nix flake (`flake.nix`, Blood `v0.0.25`, `wgpu-native` `v29.0.1.1`, `clang`, `wasm-ld`, `sdl3`, Wayland/XCB/FreeType/HarfBuzz):
 
-- Fast inner loop: `nix develop -c blood test`
-- Full gate: `nix develop -c just check`
-- Run binary: `nix develop -c blood run`
-- WASM build: `nix develop -c just build-wasm`
+- Fast inner loop runs selected tests with `nix develop -c blood test <target>`.
+- Run the full Linux gate with `nix develop -c taskset -c 2-15 nice -n 19 ionice -c 3 just gate`. It checks shaders, types, lint and generated views, runs uncached tests with llvmpipe and separate ASan/UBSan lanes, builds all native binaries and runs the WASM host tests.
+- Run individual lanes with `just check`, `just check-generated`, `just test`, `just test-asan`, `just test-ubsan` or `just test-web` inside the shell. Use a distinct `BLOOD_DB` per concurrent checkout.
+- Update tracked DSL output explicitly with `just compile-mosaic`. Both `just build` and `just gate` check for drift without rewriting it.
+- Run timing-sensitive Xvfb window tests separately with `just smoke-window`.
+- Run the demo with `nix develop -c just run` or build the WASM module with `nix develop -c just build-wasm`.
 
 ## Workstation Etiquette
 

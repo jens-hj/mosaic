@@ -1,0 +1,59 @@
+namespace mosaic_render_wgpu
+
+// Leave the backdrop just outside the image but inside the AA culling margin.
+// Its presence forces the intermediate canvas and final blit.
+priv fn force_offscreen(mut scene: mosaic_render.Scene, width: u32) {
+    scene.push_backdrop(mosaic_render.BackdropFilter {
+        rect: mosaic_core.Rect.new(width.to_f32() + 1.0, 0.0, 8.0, 8.0),
+    })
+}
+
+priv fn square_pixels(offscreen: bool) -> Vec<u8> needs { WgpuSys } fails { RenderError } {
+    // Deliberately use a width whose packed rows need GPU copy padding.
+    let renderer = WgpuRenderer.headless(150, 140)?
+    defer WgpuRenderer.close(move renderer)
+    let view = renderer.headless_view()
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    scene.push_shape(mosaic_render.Shape.rect_solid(
+        mosaic_core.Rect.new(25.0, 20.0, 100.0, 100.0), mosaic_core.COLOR_WHITE,
+    ))
+    // A non-grey swatch distinguishes RGBA from BGRA.
+    scene.push_shape(mosaic_render.Shape.rect_solid(
+        mosaic_core.Rect.new(4.0, 4.0, 12.0, 12.0), mosaic_core.Color.from_hex(0xff0000),
+    ))
+    if offscreen {
+        force_offscreen(mut scene, 150)
+    }
+    if !renderer.encode_into(view, 150, 140, scene, mosaic_core.Size.new(150.0, 140.0), 1.0) {
+        fail .FrameFailed
+    }
+    if renderer.last_timings().backdrop_count != (if offscreen { 1 } else { 0 }) {
+        fail .FrameFailed
+    }
+    renderer.read_pixels(150, 140)?
+}
+
+priv fn rgba_at(pixels: [u8], width: u32, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let i = (width.to_u64() * y.to_u64() + x.to_u64()) * 4
+    (pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3])
+}
+
+test "headless direct square reads white on black" {
+    provide { WgpuSys } {
+        let pixels = square_pixels(false)?
+        assert pixels.len() == 150 * 140 * 4
+        assert rgba_at(pixels, 150, 75, 70) == (255, 255, 255, 255)
+        assert rgba_at(pixels, 150, 149, 139) == (0, 0, 0, 255)
+        assert rgba_at(pixels, 150, 10, 10) == (255, 0, 0, 255)
+    }
+}
+
+test "headless offscreen square reads white on black" {
+    provide { WgpuSys } {
+        let pixels = square_pixels(true)?
+        assert pixels.len() == 150 * 140 * 4
+        assert rgba_at(pixels, 150, 75, 70) == (255, 255, 255, 255)
+        assert rgba_at(pixels, 150, 149, 139) == (0, 0, 0, 255)
+        assert rgba_at(pixels, 150, 10, 10) == (255, 0, 0, 255)
+    }
+}

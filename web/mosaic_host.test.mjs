@@ -46,9 +46,9 @@ test("bad lengths cannot cross a record boundary or stall the decoder", () => {
     }
 });
 
-const wasm = process.env.MOSAIC_WASM || new URL("../build/mosaic_web.wasm", import.meta.url);
+const wasm = process.env.MOSAIC_WASM ?? new URL("../build/mosaic_web.wasm", import.meta.url);
 test("WASM host retains focus and text across frames, reloads and disposes the tree",
-    { skip: !process.env.MOSAIC_WASM && !existsSync(wasm) }, async () => {
+    { skip: process.env.MOSAIC_WASM === undefined && !existsSync(wasm) }, async () => {
         const { instance } = await WebAssembly.instantiate(await readFile(wasm), {});
         const e = instance.exports;
         e.__wasm_call_ctors?.();

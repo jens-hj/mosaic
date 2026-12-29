@@ -1,14 +1,26 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# Run all workspace unit tests across every package
+c_packages := "packages/mosaic_text packages/mosaic_render_wgpu packages/mosaic_platform packages/mosaic_hot"
+
+# Full deterministic gate. Keep the timing-sensitive Xvfb scenarios separate.
+gate: check check-generated test test-asan test-ubsan build test-web
+
+# Run uncached workspace tests, using llvmpipe on Linux
 test:
-    blood test
+    scripts/test-blood.sh
+
+test-asan:
+    scripts/test-blood.sh --asan {{c_packages}}
+
+test-ubsan:
+    scripts/test-blood.sh --ubsan {{c_packages}}
 
 # Typecheck, lint, and verify WGSL shader sync across the entire workspace
 check:
     python3 scripts/sync-shaders.py --check
     blood check --all-errors
-    blood lint
+    # Blood returns success for advice, so require a clean summary as well.
+    blood --format=compact lint 2>&1 | awk '{ print } /^ok: 0 lint findings$/ { clean=1 } END { if (!clean) exit 1 }'
 
 # Run the Apple-inspired Liquid Glass mirror of Rust Mosaic's `examples/liquid-glass`
 run-liquid-glass *ARGS:
@@ -58,17 +70,21 @@ run-mail *ARGS:
 run-editor *ARGS:
     blood run text_editor_app.main -- {{ARGS}}
 
-# Compile all `.mosaic` declarative example views into Blood (`view_gen.blood`)
-compile-mosaic:
-    mkdir -p build
+_generate:
+    mkdir -p build/gen
     blood build mosaic_compile.main -o build/mosaic_compile
-    ./build/mosaic_compile --namespace counter_mosaic examples/counter_mosaic/counter.mosaic -o examples/counter_mosaic/view_gen.blood
-    ./build/mosaic_compile --namespace glass_mosaic examples/glass_mosaic/app.mosaic -o examples/glass_mosaic/view_gen.blood
-    ./build/mosaic_compile --namespace music_app examples/music_app/app.mosaic -o examples/music_app/view_gen.blood
-    ./build/mosaic_compile --namespace settings_app examples/settings_app/app.mosaic -o examples/settings_app/view_gen.blood
-    ./build/mosaic_compile --namespace mail_app examples/mail_app/app.mosaic -o examples/mail_app/view_gen.blood
-    ./build/mosaic_compile --namespace dashboard_app examples/dashboard_app/app.mosaic -o examples/dashboard_app/view_gen.blood
-    ./build/mosaic_compile --namespace text_editor_app examples/text_editor_app/app.mosaic -o examples/text_editor_app/view_gen.blood
+    while read -r app view; do \
+        ./build/mosaic_compile --namespace "$app" "examples/$app/$view" -o "build/gen/$app.blood"; \
+    done < scripts/views.txt
+
+# Explicitly update tracked Blood sources after editing a view
+compile-mosaic: _generate
+    while read -r app _; do cp "build/gen/$app.blood" "examples/$app/view_gen.blood"; done < scripts/views.txt
+
+# Verify regeneration without modifying tracked sources
+check-generated: _generate
+    diff -u <(printf '%s\n' examples/*/view_gen.blood | sort) <(awk '{ print "examples/" $1 "/view_gen.blood" }' scripts/views.txt | sort)
+    while read -r app _; do diff -u "examples/$app/view_gen.blood" "build/gen/$app.blood"; done < scripts/views.txt
 
 # Run the `.mosaic`-authored Reactive Counter example
 run-counter *ARGS:
@@ -79,32 +95,28 @@ run-glass-mosaic *ARGS:
     blood run glass_mosaic.main -- {{ARGS}}
 
 # Build all native binaries (demos + all 5 full .mosaic apps + compiler + previewer)
-build:
-    mkdir -p build
-    blood build mosaic_compile.main -o build/mosaic_compile
-    ./build/mosaic_compile --namespace counter_mosaic examples/counter_mosaic/counter.mosaic -o examples/counter_mosaic/view_gen.blood
-    ./build/mosaic_compile --namespace glass_mosaic examples/glass_mosaic/app.mosaic -o examples/glass_mosaic/view_gen.blood
-    ./build/mosaic_compile --namespace music_app examples/music_app/app.mosaic -o examples/music_app/view_gen.blood
-    ./build/mosaic_compile --namespace settings_app examples/settings_app/app.mosaic -o examples/settings_app/view_gen.blood
-    ./build/mosaic_compile --namespace mail_app examples/mail_app/app.mosaic -o examples/mail_app/view_gen.blood
-    ./build/mosaic_compile --namespace dashboard_app examples/dashboard_app/app.mosaic -o examples/dashboard_app/view_gen.blood
-    ./build/mosaic_compile --namespace text_editor_app examples/text_editor_app/app.mosaic -o examples/text_editor_app/view_gen.blood
+build: check-generated
     blood build glass_demo.main -o build/glass_demo
     blood build liquid_glass.main -o build/liquid_glass
     blood build chat_demo.main -o build/chat_demo
     blood build components_demo.main -o build/components_demo
     blood build markdown_demo.main -o build/markdown_demo
     blood build a2ui_demo.main -o build/a2ui_demo
-    blood build dashboard_app.main -o build/dashboard_app
-    blood build music_app.main -o build/music_app
-    blood build settings_app.main -o build/settings_app
-    blood build mail_app.main -o build/mail_app
-    blood build text_editor_app.main -o build/text_editor_app
-    blood build counter_mosaic.main -o build/counter_mosaic
-    blood build glass_mosaic.main -o build/glass_mosaic
+    while read -r app _; do blood build "$app.main" -o "build/$app"; done < scripts/views.txt
     blood build mosaic_preview.main -o build/mosaic_preview
 
 # Build WebAssembly (`wasm32-unknown-unknown`) module for browser host
 build-wasm:
     mkdir -p build
     BLOOD_CC="${MOSAIC_WASM_CC:-clang}" blood build packages/mosaic_web --target wasm32-unknown-unknown --emit cdylib -o build/mosaic_web.wasm
+
+# Run the host tests against this build and reject skipped tests
+test-web: build-wasm
+    MOSAIC_WASM="$PWD/build/mosaic_web.wasm" node --test --test-reporter=tap web/*.test.mjs | \
+        awk '{ print } /^# pass [1-9][0-9]*$/ { passed=1 } /^# skipped 0$/ { complete=1 } END { if (!passed || !complete) exit 1 }'
+
+# Native X11 smoke tests on llvmpipe
+smoke-window:
+    mkdir -p build
+    blood build counter_mosaic.main -o build/counter_mosaic
+    scripts/window-smoke.sh

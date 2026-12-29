@@ -1,0 +1,28 @@
+namespace mosaic_render_wgpu
+
+/// Fixed-size BGRA8 sRGB target on the fallback adapter. No platform window is required.
+pub fn WgpuRenderer.headless(width: u32, height: u32) -> WgpuRenderer needs { WgpuSys } fails { RenderError } {
+    open_renderer(.Headless, width, height)?
+}
+
+/// Borrowed target for encode_into, valid until close. Zero for other renderer kinds.
+pub fn WgpuRenderer.headless_view(r: WgpuRenderer) -> u64 needs { WgpuSys } {
+    WgpuSys.headless_view(r.raw)
+}
+
+/// Read the full headless target as tightly packed RGBA8 rows, starting at the top left.
+pub fn WgpuRenderer.read_pixels(
+    r: WgpuRenderer,
+    width: u32,
+    height: u32,
+) -> Vec<u8> needs { WgpuSys } fails { RenderError } {
+    if width == 0 || height == 0 || r.headless_size != (width, height) {
+        fail .FrameFailed
+    }
+    let len = width.to_u64() * height.to_u64() * 4
+    let pixels = Vec.filled<u8>(len, 0)
+    if WgpuSys.headless_read(r.raw, mut pixels.items.slice_mut(0, len), len) == 0 {
+        fail .FrameFailed
+    }
+    pixels
+}
