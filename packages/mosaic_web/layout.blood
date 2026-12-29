@@ -6,6 +6,9 @@ priv fn advance(style: mosaic_widgets.ResolvedTextStyle) -> f32 {
     std.f32.max(style.font_size * 0.6 + style.letter_spacing, 1.0)
 }
 
+/// Line step per font size. `drawText` in `web/mosaic_host.js` uses the same value.
+const LINE_HEIGHT: f32 = 1.3
+
 priv struct TextGrid {
     size: mosaic_core.Size
     carets: Vec<mosaic_core.Point>
@@ -13,7 +16,7 @@ priv struct TextGrid {
 
 priv fn measure(text: str, style: mosaic_widgets.ResolvedTextStyle, width: f32) -> TextGrid {
     let step = advance(style)
-    let line = style.font_size * 1.35
+    let line = style.font_size * LINE_HEIGHT
     let x: f32 = 0.0
     let y: f32 = 0.0
     let widest: f32 = 0.0
@@ -39,7 +42,7 @@ priv fn measure(text: str, style: mosaic_widgets.ResolvedTextStyle, width: f32) 
 priv fn text_hit(info: mosaic_widgets.TextInputHitInfo, pos: mosaic_core.Point) -> mosaic_widgets.TextPressPoint {
     let grid = measure(info.text, info.style, if info.multiline { info.inner_width } else { 0.0 })
     let step = advance(info.style)
-    let line = info.style.font_size * 1.35
+    let line = info.style.font_size * LINE_HEIGHT
     let x = pos.x - info.origin.x
     let y = pos.y - info.origin.y
     let caret: u64 = 0
@@ -60,7 +63,7 @@ priv fn sync_metrics(mut h: WebAppHost) {
         let grid = measure(req.text, req.style, if req.multiline { req.inner_width } else { 0.0 })
         let last = grid.carets.len() - 1
         let p = grid.carets[std.num.min(last, req.cursor)]
-        let line = req.style.font_size * 1.35
+        let line = req.style.font_size * LINE_HEIGHT
         let start = std.num.min(req.sel_start, last)
         let end = std.num.min(req.sel_end, last)
         let visible = std.f32.max(req.inner_width - 2.0, 1.0)
@@ -88,7 +91,7 @@ priv fn apply_labels(mut h: WebAppHost, requests: Vec<mosaic_widgets.TextShapeRe
         let grid = measure(req.text, req.style, if req.ellipsis { 0.0 } else { req.max_width })
         let size = grid.size
         if req.max_lines > 0 {
-            size.height = std.f32.min(size.height, req.style.font_size * 1.35 * req.max_lines.to_f32())
+            size.height = std.f32.min(size.height, req.style.font_size * LINE_HEIGHT * req.max_lines.to_f32())
         }
         if req.max_width > 0.0 { size.width = std.f32.min(size.width, req.max_width) }
         let run = h.encoder.text_run(req.id.index.to_u64(), mosaic_core.POINT_ZERO, WebText {

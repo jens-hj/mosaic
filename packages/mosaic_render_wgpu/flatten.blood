@@ -873,6 +873,20 @@ priv fn FlattenedScene.flatten_with_scale(
     }
 }
 
+/// Run origin that puts the first baseline on a whole physical pixel.
+///
+/// Glyph rects already hold a rounded ascent, so rounding the origin as well could move text
+/// a whole pixel off its box. `shape.wgsl` also paints shapes half a pixel low, and glyphs
+/// have no such nudge. The pixel nearest to `baseline + 0.5` is its ceiling.
+priv fn snap_run_y(y: f32, ascent: f32, sc: f32) -> f32 {
+    if ascent <= 0.0 {
+        return std.f32.round(y * sc) / sc
+    }
+    // The slack keeps a whole baseline in place when layout leaves float noise on it.
+    let baseline = std.f32.ceil((y + ascent) * sc - 0.01)
+    (baseline - std.f32.round(ascent * sc)) / sc
+}
+
 priv fn FlattenedScene.flatten_text(
     mut f: FlattenedScene,
     run: mosaic_render.TextRun,
@@ -892,7 +906,7 @@ priv fn FlattenedScene.flatten_text(
     // preserves its exact 0.25px subpixel kerning without per-glyph `.5` rounding flips.
     let unrot = std.f32.abs(sin_r) < 1e-4
     let ox = if unrot { std.f32.round(run.origin.x * sc) / sc } else { run.origin.x }
-    let oy = if unrot { std.f32.round(run.origin.y * sc) / sc } else { run.origin.y }
+    let oy = if unrot { snap_run_y(run.origin.y, run.ascent, sc) } else { run.origin.y }
     for pg in run.glyphs {
         if pg.rect.width <= 0.0 || pg.rect.height <= 0.0 {
             continue

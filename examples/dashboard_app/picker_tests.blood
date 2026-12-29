@@ -1,0 +1,100 @@
+/// Unit tests for the command bar pickers: timing, geometry, and in-place motion.
+namespace dashboard_app
+
+const FRAME: f32 = 1.0 / 60.0
+
+priv fn range_spec(selected: u64) -> PickerSpec {
+    PickerSpec { id: 2, name: "Time range", options: ["15m", "1h", "24h"], selected }
+}
+
+/// Runs whole frames (tick, then layout) for `seconds`.
+priv fn run_frames(mut ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId, seconds: f32) {
+    let frames = std.f32.round(seconds / FRAME).to_u64()
+    for _ in 0..frames {
+        let _ = ui.tick(FRAME)
+        ui.compute_layout(root, mosaic_core.Size.new(600.0, 60.0))
+    }
+}
+
+test "a choice holds the picker open for 420ms, then collapses it for 280ms" {
+    let p = PickerState.new(range_spec(0).options)
+    assert p.option_widths == [3.0f32 * 5.8 + 14.0, 2.0f32 * 5.8 + 14.0, 3.0f32 * 5.8 + 14.0]
+    assert p.shell_width(1) == p.option_widths[1]
+    assert !p.dismiss() && p.step(1.0) == .Idle
+
+    p.expand()
+    assert p.open && !p.closing && p.step(10.0) == .Idle
+    let expanded = p.option_widths[0] + p.option_widths[1] + p.option_widths[2] + 2.0 * SEGMENT_GAP
+    assert std.f32.abs(p.shell_width(1) - expanded) < 0.01
+
+    p.hold()
+    assert p.step(0.40) == .Waiting && p.open && !p.collapsing
+    // Another choice starts the hold over.
+    let epoch = p.close_epoch
+    p.hold()
+    assert p.close_epoch == epoch + 1
+    assert p.step(0.40) == .Waiting
+    assert p.step(0.03) == .Collapse && p.open && p.collapsing
+    assert p.shell_width(2) == p.option_widths[2]
+    assert p.step(0.27) == .Waiting
+    assert p.step(0.02) == .Close && !p.open && !p.collapsing && !p.closing
+    assert p.step(1.0) == .Idle
+}
+
+test "the thumb glides between options and the rail slides the choice home" {
+    let ui = mosaic_widgets.UiTree.new()
+    let state = ViewState.new()
+    let root = ui.container(mosaic_layout.Style.row())
+    let p = PickerState.new(range_spec(1).options)
+    // Unshaped labels are empty; fixed widths stand in for measured ones.
+    p.option_widths = [40.0, 30.0, 44.0]
+    let dom = mount_picker(mut ui, state, p, range_spec(1))
+    ui.append_child(root, dom.shell)
+    run_frames(mut ui, root, 0.1)
+    assert ui.layout_rect(dom.shell) == mosaic_core.Rect.new(0.0, 0.0, 30.0, 36.0)
+    assert dom.buttons.len() == 1 && dom.thumb is .None
+
+    p.expand()
+    mount_picker_face(mut ui, state, p, range_spec(1), mut dom)
+    retarget_picker(mut ui, state, p, 1, dom)
+    let .Some(thumb) = dom.thumb else { assert false }
+    let .Some(rail) = dom.rail else { assert false }
+    run_frames(mut ui, root, 0.05)
+    let opening = ui.layout_rect(dom.shell).width
+    assert opening > 30.0 && opening < 120.0
+    run_frames(mut ui, root, 0.4)
+    assert ui.layout_rect(dom.shell).width == 120.0
+    assert ui.layout_rect(thumb) == mosaic_core.Rect.new(43.0, 0.0, 30.0, 36.0)
+
+    // Choosing `24h` moves the same thumb element through the space between the two options.
+    p.hold()
+    retarget_picker(mut ui, state, p, 2, dom)
+    let last: f32 = 43.0
+    for _ in 0..6 {
+        run_frames(mut ui, root, FRAME)
+        let rect = ui.layout_rect(thumb)
+        assert rect.x > last && rect.x < 76.0 && rect.width > 30.0 && rect.width < 44.0
+        last = rect.x
+    }
+    // A rebuild in the middle continues the glide instead of restarting or snapping.
+    let snap = ui.capture_state(root)
+    ui.remove_element(dom.shell)
+    dom = mount_picker(mut ui, state, p, range_spec(2))
+    ui.append_child(root, dom.shell)
+    ui.restore_state(root, snap)
+    ui.compute_layout(root, mosaic_core.Size.new(600.0, 60.0))
+    let .Some(thumb2) = dom.thumb else { assert false }
+    let .Some(rail2) = dom.rail else { assert false }
+    assert !ui.alive(rail) && std.f32.abs(ui.layout_rect(thumb2).x - last) < 0.01
+    run_frames(mut ui, root, 0.4)
+    assert ui.layout_rect(thumb2) == mosaic_core.Rect.new(76.0, 0.0, 44.0, 36.0)
+
+    // Collapsing slides the whole rail left while the shell closes around the choice.
+    assert p.step(PICKER_HOLD_S) == .Collapse
+    retarget_picker(mut ui, state, p, 2, dom)
+    run_frames(mut ui, root, 0.05)
+    let sliding = ui.layout_rect(rail2).x
+    assert sliding < 0.0 && sliding > -76.0
+    run_frames(mut ui, root, 0.25)
+    assert ui.layout_rect(rail2).x == -76.0 && ui.layout_rect(dom.shell).width == 44.0
+}

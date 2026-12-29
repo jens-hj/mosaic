@@ -628,20 +628,28 @@ static void shape_impl(
 
     if (scale <= 0.0f) scale = 1.0f;
     if (font_size <= 0.0f) font_size = 14.0f;
-    if (line_height <= 0.0f) line_height = 1.35f;
+    if (line_height <= 0.0f) line_height = 1.3f;
 
     uint32_t px_size = (uint32_t)roundf(font_size * scale);
     if (px_size < 6) px_size = 6;
     set_font_px_size(font, px_size);
 
-    float ascender_px = (float)(font->ft_face->size->metrics.ascender) / 64.0f;
-    float descender_px = (float)(-font->ft_face->size->metrics.descender) / 64.0f;
+    /* `size->metrics` rounds the ascender up and the descender down to whole pixels, which pushes
+     * small labels off center. Scale the design-unit metrics instead. */
+    float ascender_px, descender_px;
+    if (font->ft_face->units_per_EM) {
+        float px_per_unit = (font_size * scale) / (float)font->ft_face->units_per_EM;
+        ascender_px = (float)font->ft_face->ascender * px_per_unit;
+        descender_px = (float)-font->ft_face->descender * px_per_unit;
+    } else {
+        ascender_px = (float)font->ft_face->size->metrics.ascender / 64.0f;
+        descender_px = (float)-font->ft_face->size->metrics.descender / 64.0f;
+    }
     float line_step_px = roundf(font_size * line_height * scale);
     if (line_step_px < (float)px_size) line_step_px = (float)px_size;
-    /* Split extra line-height leading evenly top and bottom (CSS half-leading) so single-line
-     * labels inside buttons, pills, tabs, and table cells sit optically dead-center vertically. */
-    float half_leading_px = (line_step_px - (ascender_px + descender_px)) * 0.5f;
-    if (half_leading_px < 0.0f) half_leading_px = 0.0f;
+    /* Split the leading evenly above and below the glyphs (CSS half-leading). It is negative when
+     * the line is shorter than the font, and must stay so to keep the glyphs centered. */
+    float line_ascent_px = (line_step_px + ascender_px - descender_px) * 0.5f;
     float max_w_px = (max_width > 0.0f) ? (max_width * scale) : 0.0f;
     float spacing_px = letter_spacing * scale;
 
@@ -687,7 +695,7 @@ static void shape_impl(
                 ellipsis = overflow == 1u && pos == hard_end &&
                     measure_segment_px(ctx, font, px_size, text + start, end - start, spacing_px) > max_w_px;
             }
-            float baseline = roundf((float)line_count * line_step_px + half_leading_px + ascender_px);
+            float baseline = roundf((float)line_count * line_step_px + line_ascent_px);
             uint32_t g0 = glyph_count;
             float lw = 0.0f;
             MosaicTextCell *dst = cells ? cells + start : NULL;
@@ -769,7 +777,7 @@ static void shape_impl(
     if (line_count == 0) line_count = 1;
     out_metrics->width = max_line_w;
     out_metrics->height = ((float)line_count * line_step_px) / scale;
-    out_metrics->ascent = (half_leading_px + ascender_px) / scale;
+    out_metrics->ascent = line_ascent_px / scale;
     out_metrics->descent = descender_px / scale;
     out_metrics->line_step = line_step_px / scale;
     out_metrics->glyph_count = glyph_count;

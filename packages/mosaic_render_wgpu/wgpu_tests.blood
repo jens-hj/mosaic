@@ -642,3 +642,32 @@ test "FrameTimings starts empty and matches MosaicFrameTimings in size" {
     assert t.culled_count == 0
     assert std.mem.size_of<FrameTimings>() == 64
 }
+
+/// Top edge the flattener gives a glyph resting on the baseline of a run at `y`.
+priv fn flattened_glyph_top(y: f32, ascent: f32, scale: f32) -> f32 {
+    let baseline = std.f32.round(ascent * scale) / scale
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    scene.push_text(mosaic_render.TextRun {
+        origin: mosaic_core.Point.new(0.0, y),
+        ascent,
+        glyphs: [mosaic_render.PositionedGlyph { key: 1, rect: mosaic_core.Rect.new(0.0, baseline - 8.0, 8.0, 8.0) }],
+    })
+    let flat = FlattenedScene.new()
+    flat.flatten_scaled(scene, scale)
+    flat.glyphs[0].bounds[1] - flat.glyphs[0].bounds[3]
+}
+
+test "text baselines snap to where the shader paints the shapes around them" {
+    // A 36px pill at y=31 is painted at 31.5..67.5. Its label's baseline is 41 + 12.15 = 53.15,
+    // so 53.65 on screen, which rests on 54.
+    assert flattened_glyph_top(41.0, 12.15, 1.0) == 46.0
+    // 42 + 10.81 = 52.81 rests on 53.
+    assert flattened_glyph_top(42.0, 10.81, 1.0) == 45.0
+    // A whole baseline stays put, with or without float noise.
+    assert flattened_glyph_top(42.0, 11.0, 1.0) == 45.0
+    assert flattened_glyph_top(42.001, 11.0, 1.0) == 45.0
+    // At 2x the baseline is 106.8 physical pixels down and rests on 107.
+    assert flattened_glyph_top(41.25, 12.15, 2.0) == 45.5
+    // Without an ascent the origin itself is snapped.
+    assert flattened_glyph_top(41.4, 0.0, 1.0) == 33.0
+}

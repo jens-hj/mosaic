@@ -44,7 +44,7 @@ pub struct ResolvedTextStyle {
     pub font_italic: bool = false
     pub font_color: mosaic_core.Color = mosaic_core.COLOR_WHITE
     pub letter_spacing: f32 = 0.0
-    pub line_height: f32 = 1.35
+    pub line_height: f32 = 1.3
 }
 
 /// Event dispatch context supporting pointer claim, click suppression, and bubble stop.
@@ -181,8 +181,11 @@ priv struct ElementNode {
     text_ellipsis: bool
     text_decoration: u8
     text_dirty: bool
+    /// Width limit the text was shaped against (`0.0` unwrapped, `-1.0` never shaped).
     last_shape_width: f32
     last_shape_height: f32
+    /// Width of the longest shaped line.
+    last_text_width: f32
     last_shape_scale: f32
     text_run: Option<mosaic_render.TextRun>
     rich_spans: Vec<mosaic_text.InlineSpan>
@@ -388,6 +391,7 @@ pub fn UiTree.add_element(
         text_dirty: false,
         last_shape_width: -1.0,
         last_shape_height: 0.0,
+        last_text_width: 0.0,
         last_shape_scale: 0.0,
         text_run: .None,
         rich_spans: [],
@@ -1041,6 +1045,7 @@ pub fn UiTree.set_shaped_text_decorated(
     ui.elements[idx].text_dirty = false
     ui.elements[idx].last_shape_width = shaped_width
     ui.elements[idx].last_shape_height = intrinsic_size.height
+    ui.elements[idx].last_text_width = intrinsic_size.width
     ui.elements[idx].last_shape_scale = scale
     let pad = ui.elements[idx].visual.text_padding
     ui.layout.set_intrinsic_size(
@@ -1586,7 +1591,7 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
         }
     }
 
-    // 3. Optional shaped text run + underline/strikethrough rects (with TextInput inner clip/selection/caret and Select vertical centering).
+    // 3. Optional shaped text run + underline/strikethrough rects (with TextInput inner clip/selection/caret).
     if ui.elements[idx].widget is .TextInput {
         buffer,
         multiline,
@@ -1648,6 +1653,7 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
                 origin: mosaic_core.Point.new(text_ox, text_oy),
                 paint: ink.clone(),
                 rotation: tr.rotation,
+                ascent: tr.ascent,
                 glyphs: tr.glyphs.clone(),
             }
             scene.push_text(move positioned_run)
@@ -1662,24 +1668,15 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
         }
         scene.pop_clip()
     } else if ui.elements[idx].shaped_rich is .Some(rich) {
-        let inner = rect.inset(vis.text_padding)
-        paint_text_highlights(ui, idx, inner.origin(), mut scene)
-        paint_rich_text(rich, inner.origin(), mut scene)
+        let origin = ui.text_origin(root)
+        paint_text_highlights(ui, idx, origin, mut scene)
+        paint_rich_text(rich, origin, mut scene)
     } else if ui.elements[idx].text_run is .Some(tr) {
-        paint_text_highlights(ui, idx, rect.inset(vis.text_padding).origin(), mut scene)
+        let origin = ui.text_origin(root)
+        paint_text_highlights(ui, idx, origin, mut scene)
         let ink = displayed_text_paint(ui, root, tr)
-        let inner = rect.inset(vis.text_padding)
-        let ox = inner.x + tr.origin.x
-        let oy = if ui.elements[idx].widget is .Select { .. } {
-            let run_h = if ui.elements[idx].last_shape_height > 0.5 {
-                ui.elements[idx].last_shape_height
-            } else {
-                ui.resolved_text_style(root).font_size * 1.35
-            }
-            rect.y + std.f32.max((rect.height - run_h) * 0.5, 2.0) + tr.origin.y
-        } else {
-            inner.y + tr.origin.y
-        }
+        let ox = origin.x + tr.origin.x
+        let oy = origin.y + tr.origin.y
         for dr in ui.elements[idx].decoration_rects {
             scene.push_shape(mosaic_render.Shape {
                 rect: mosaic_core.Rect.new(ox + dr.x, oy + dr.y, dr.width, dr.height),
@@ -1690,6 +1687,7 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
             origin: mosaic_core.Point.new(ox, oy),
             paint: ink.clone(),
             rotation: tr.rotation,
+            ascent: tr.ascent,
             glyphs: tr.glyphs.clone(),
         }
         scene.push_text(move positioned_run)

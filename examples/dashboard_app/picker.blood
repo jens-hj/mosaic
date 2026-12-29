@@ -1,0 +1,357 @@
+/// Collapsing option pickers of the command bar (1:1 with `Picker` in Rust Mosaic's
+/// `examples/dashboard-app/src/ui/command_bar.rs`). Everything that moves is retargeted on mounted
+/// elements, so the thumb, rail, and shell glide from wherever they are.
+namespace dashboard_app
+
+const PICKER_HEIGHT: f32 = 36.0
+const SEGMENT_GAP: f32 = 3.0
+/// How long a picker stays open after a choice, while the thumb glides to it.
+const PICKER_HOLD_S: f32 = 0.42
+/// How long the rail takes to slide the choice into the collapsed pill.
+const PICKER_COLLAPSE_S: f32 = 0.28
+
+/// Open/close phase and option widths of one picker.
+@derive(Eq)
+pub struct PickerState {
+    pub open: bool = false
+    /// Sliding shut. The options are still mounted.
+    pub collapsing: bool = false
+    /// The hold or collapse timer is running.
+    pub closing: bool = false
+    pub phase_elapsed: f32 = 0.0
+    /// Counts opens and choices. Each one restarts the timer.
+    pub close_epoch: u64 = 0
+    pub option_widths: Vec<f32>
+}
+
+/// What the timer did this frame.
+@derive(Copy, Eq)
+pub enum PickerStep {
+    Idle
+    Waiting
+    /// The hold is over: retarget the mounted elements.
+    Collapse
+    /// Fully shut: swap the options for the collapsed pill.
+    Close
+}
+
+/// What a picker shows.
+priv struct PickerSpec {
+    id: u64
+    name: str
+    options: Vec<str>
+    selected: u64
+}
+
+/// Mounted elements of one picker. A collapsed picker has one button and one label.
+priv struct PickerDom {
+    shell: mosaic_widgets.ElementId
+    rail: Option<mosaic_widgets.ElementId>
+    thumb: Option<mosaic_widgets.ElementId>
+    buttons: Vec<mosaic_widgets.ElementId>
+    labels: Vec<mosaic_widgets.ElementId>
+}
+
+/// Widths start from an estimate and are measured once the options are laid out.
+pub fn PickerState.new(options: Vec<str>) -> PickerState {
+    let option_widths: Vec<f32> = Vec.with_capacity(options.len())
+    for option in options {
+        option_widths.push(option.len().to_f32() * 5.8 + 14.0)
+    }
+    PickerState { option_widths: move option_widths }
+}
+
+/// Left edge of option `index` inside the rail.
+pub fn PickerState.option_x(p: PickerState, index: u64) -> f32 {
+    let x: f32 = 0.0
+    for i in 0..index {
+        x += p.option_widths[i] + SEGMENT_GAP
+    }
+    x
+}
+
+pub fn PickerState.shell_width(p: PickerState, selected: u64) -> f32 {
+    if p.open && !p.collapsing {
+        p.option_x(p.option_widths.len()) - SEGMENT_GAP
+    } else {
+        p.option_widths[selected]
+    }
+}
+
+/// Restarts the timer and invalidates whatever it was counting towards.
+priv fn restart_phase(mut p: PickerState) {
+    p.close_epoch += 1
+    p.phase_elapsed = 0.0
+}
+
+pub fn PickerState.expand(mut p: PickerState) {
+    p.open = true
+    p.closing = false
+    p.collapsing = false
+    restart_phase(mut p)
+}
+
+/// After a choice: stay open for the hold, then collapse.
+pub fn PickerState.hold(mut p: PickerState) {
+    p.closing = true
+    p.collapsing = false
+    restart_phase(mut p)
+}
+
+/// Collapses without a hold. Returns `false` when there is nothing to do.
+pub fn PickerState.dismiss(mut p: PickerState) -> bool {
+    if !p.open || p.closing { return false }
+    p.closing = true
+    p.collapsing = true
+    restart_phase(mut p)
+    true
+}
+
+pub fn PickerState.step(mut p: PickerState, dt: f32) -> PickerStep {
+    if !p.closing { return .Idle }
+    p.phase_elapsed += dt
+    if !p.collapsing && p.phase_elapsed >= PICKER_HOLD_S {
+        p.collapsing = true
+        p.phase_elapsed = 0.0
+        return .Collapse
+    }
+    if p.collapsing && p.phase_elapsed >= PICKER_COLLAPSE_S {
+        p.open = false
+        p.collapsing = false
+        p.closing = false
+        p.phase_elapsed = 0.0
+        return .Close
+    }
+    .Waiting
+}
+
+priv fn glide(duration: f32) -> Option<mosaic_core.Transition> {
+    .Some(mosaic_core.Transition.timed(duration, mosaic_core.Easing.bezier(0.22, 1.0, 0.36, 1.0)))
+}
+
+priv fn ease_in_out(duration: f32) -> Option<mosaic_core.Transition> {
+    .Some(mosaic_core.Transition.timed(duration, .EaseInOut))
+}
+
+/// The 9px chamfered outline shared by every command bar control.
+priv fn control_visual(fill: mosaic_core.Color) -> mosaic_widgets.Visual {
+    mosaic_widgets.Visual {
+        fill: .Some(.Solid(fill)),
+        radii: mosaic_render.CornerRadii.all(9.0),
+        exps: mosaic_render.CORNER_EXPS_CHAMFER,
+    }
+}
+
+priv fn picker_shell_style(p: PickerState, selected: u64) -> mosaic_layout.Style {
+    mosaic_layout.Style {
+        direction: .Row,
+        width: .Px(p.shell_width(selected)),
+        height: .Px(PICKER_HEIGHT),
+        shrink: 0.0,
+    }
+}
+
+priv fn picker_rail_style(p: PickerState, selected: u64) -> mosaic_layout.Style {
+    mosaic_layout.Style {
+        direction: .Stack,
+        width: .Auto,
+        height: .Px(PICKER_HEIGHT),
+        shrink: 0.0,
+        translate: mosaic_core.Vec2.new(if p.collapsing { -p.option_x(selected) } else { 0.0 }, 0.0),
+    }
+}
+
+priv fn picker_thumb_style(p: PickerState, selected: u64) -> mosaic_layout.Style {
+    mosaic_layout.Style {
+        width: .Px(p.option_widths[selected]),
+        height: .Px(PICKER_HEIGHT),
+        shrink: 0.0,
+        translate: mosaic_core.Vec2.new(p.option_x(selected), 0.0),
+    }
+}
+
+priv fn picker_thumb_visual(state: ViewState, p: PickerState) -> mosaic_widgets.Visual {
+    let visual = control_visual(state.col_lime)
+    visual.opacity = if p.collapsing { 0.0 } else { 1.0 }
+    visual
+}
+
+priv fn picker_label_color(state: ViewState, on: bool) -> mosaic_core.Color {
+    if on { state.fg_inverse } else { state.fg_ink }
+}
+
+/// Mounts the clipping shell and what is currently inside it.
+priv fn mount_picker(
+    mut ui: mosaic_widgets.UiTree,
+    state: ViewState,
+    p: PickerState,
+    spec: PickerSpec,
+) -> PickerDom {
+    let visual = control_visual(state.col_control)
+    visual.clip_children = true
+    // Hit-testable, so a press in the gap between options is not a press on the card.
+    let shell = ui.add_element(picker_shell_style(p, spec.selected), move visual, mosaic_widgets.INTERACTION_POINTER)
+    ui.set_key(shell, "picker_${spec.id}_shell")
+    ui.set_transition(shell, mosaic_widgets.ElementTransition { width: glide(0.26) })
+    let dom = PickerDom { shell, rail: .None, thumb: .None, buttons: [], labels: [] }
+    mount_picker_face(mut ui, state, p, spec, mut dom)
+    dom
+}
+
+/// Replaces the shell's content with the collapsed pill or the option rail.
+priv fn mount_picker_face(
+    mut ui: mosaic_widgets.UiTree,
+    state: ViewState,
+    p: PickerState,
+    spec: PickerSpec,
+    mut dom: PickerDom,
+) {
+    ui.clear_children(dom.shell)
+    dom.rail = .None
+    dom.thumb = .None
+    dom.buttons.clear()
+    dom.labels.clear()
+    if !p.open {
+        let visual = control_visual(state.col_control)
+        visual.hover_fill = .Some(.Solid(state.col_control_hover))
+        let pill = mount_picker_segment(mut ui, state, spec.options[spec.selected], move visual, state.fg_ink)
+        ui.set_key(pill.button, "picker_${spec.id}_pill")
+        ui.set_accessibility(pill.button, .Button, spec.name)
+        ui.set_children(dom.shell, [pill.button])
+        dom.buttons.push(pill.button)
+        dom.labels.push(pill.label)
+        return
+    }
+
+    let rail_visual = control_visual(mosaic_core.COLOR_TRANSPARENT)
+    rail_visual.clip_children = true
+    let rail = ui.add_element(picker_rail_style(p, spec.selected), move rail_visual, mosaic_widgets.INTERACTION_NONE)
+    ui.set_key(rail, "picker_${spec.id}_rail")
+    ui.set_transition(rail, mosaic_widgets.ElementTransition { translate: glide(0.26) })
+
+    let thumb = ui.add_element(
+        picker_thumb_style(p, spec.selected),
+        picker_thumb_visual(state, p),
+        mosaic_widgets.INTERACTION_NONE,
+    )
+    ui.set_key(thumb, "picker_${spec.id}_thumb")
+    ui.set_transition(thumb, mosaic_widgets.ElementTransition {
+        opacity: ease_in_out(0.22),
+        width: glide(0.36),
+        translate: glide(0.36),
+    })
+    ui.set_fx(thumb, mosaic_widgets.EnterExitFx.fade(mosaic_core.Transition.timed(0.18, .EaseInOut)))
+
+    let row = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        width: .Auto,
+        height: .Px(PICKER_HEIGHT),
+        shrink: 0.0,
+        gap: SEGMENT_GAP,
+    })
+    for i in 0..spec.options.len() {
+        let on = i == spec.selected
+        // Translucent, so the thumb gliding underneath stays visible.
+        let visual = control_visual(mosaic_core.COLOR_TRANSPARENT)
+        visual.hover_fill = .Some(.Solid(state.fg_ink.with_alpha(0.08)))
+        let segment = mount_picker_segment(mut ui, state, spec.options[i], move visual, picker_label_color(state, on))
+        ui.set_key(segment.button, "picker_${spec.id}_opt_$i")
+        ui.set_key(segment.label, "picker_${spec.id}_lbl_$i")
+        ui.set_transition(segment.label, mosaic_widgets.ElementTransition { font_color: ease_in_out(0.22) })
+        ui.set_accessibility(segment.button, .Button, "Select ${spec.options[i]}")
+        ui.append_child(row, segment.button)
+        dom.buttons.push(segment.button)
+        dom.labels.push(segment.label)
+    }
+    ui.set_children(rail, [thumb, row])
+    ui.set_children(dom.shell, [rail])
+    dom.rail = .Some(rail)
+    dom.thumb = .Some(thumb)
+}
+
+priv fn mount_picker_segment(
+    mut ui: mosaic_widgets.UiTree,
+    state: ViewState,
+    text: str,
+    move visual: mosaic_widgets.Visual,
+    color: mosaic_core.Color,
+) -> TextButton {
+    visual.focus_stroke = .Some(mosaic_render.Stroke { paint: .Solid(state.col_focus), width: 2.0, offset: -2.0 })
+    let segment = mount_text_button(
+        mut ui,
+        text,
+        mosaic_layout.Style {
+            width: .Auto,
+            height: .Px(PICKER_HEIGHT),
+            shrink: 0.0,
+            padding: mosaic_core.Edges.all(7.0),
+        },
+        move visual,
+        mosaic_widgets.InheritedTextStyle {
+            font_size: .Some(11.0),
+            font_weight: .Some(650),
+            font_color: .Some(color),
+        },
+    )
+    ui.set_transition(segment.button, mosaic_widgets.ElementTransition { fill: ease_in_out(0.12) })
+    segment
+}
+
+/// Sends the mounted elements to where `p` and the selection put them.
+priv fn retarget_picker(
+    mut ui: mosaic_widgets.UiTree,
+    state: ViewState,
+    p: PickerState,
+    selected: u64,
+    dom: PickerDom,
+) {
+    ui.set_style(dom.shell, picker_shell_style(p, selected))
+    if dom.rail is .Some(rail) { ui.set_style(rail, picker_rail_style(p, selected)) }
+    if dom.thumb is .Some(thumb) {
+        ui.set_style(thumb, picker_thumb_style(p, selected))
+        ui.set_visual(thumb, picker_thumb_visual(state, p))
+        for i in 0..dom.labels.len() {
+            ui.set_text_color(dom.labels[i], picker_label_color(state, i == selected))
+        }
+    }
+}
+
+/// Refines the option widths from the last layout. Returns whether any changed.
+priv fn measure_picker(ui: mosaic_widgets.UiTree, mut p: PickerState, selected: u64, dom: PickerDom) -> bool {
+    let changed = false
+    for i in 0..dom.buttons.len() {
+        let option = if dom.rail is .Some(_) { i } else { selected }
+        let measured = ui.layout_rect(dom.buttons[i]).width
+        if measured > 0.0 && std.f32.abs(p.option_widths[option] - measured) > 0.25 {
+            p.option_widths[option] = measured
+            changed = true
+        }
+    }
+    changed
+}
+
+/// A button and the label inside it.
+@derive(Copy, Eq)
+priv struct TextButton {
+    button: mosaic_widgets.ElementId
+    label: mosaic_widgets.ElementId
+}
+
+/// A button that centers a child label, like Rust's `button { text }`.
+priv fn mount_text_button(
+    mut ui: mosaic_widgets.UiTree,
+    text: str,
+    move style: mosaic_layout.Style,
+    move visual: mosaic_widgets.Visual,
+    move text_style: mosaic_widgets.InheritedTextStyle,
+) -> TextButton {
+    let centered = style
+    centered.direction = .Row
+    centered.align = .Center
+    centered.justify = .Center
+    let button = ui.button(move centered, move visual)
+    ui.set_accessibility(button, .Button, text)
+    let label = ui.mount_label(text, mosaic_layout.Style { width: .Auto, height: .Auto, shrink: 0.0 }, move text_style)
+    ui.set_children(button, [label])
+    TextButton { button, label }
+}

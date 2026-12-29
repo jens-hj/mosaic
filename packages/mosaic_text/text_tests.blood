@@ -217,3 +217,24 @@ test "editing handles tab stops, aligned blank lines, combining clusters and RTL
         TextEngine.close(move eng)
     }
 }
+
+test "glyphs stay vertically centered in their line, even when it is shorter than the font" {
+    provide { TextSys } {
+        let eng = TextEngine.new()?
+        for size in [9.0f32, 11.0, 12.0, 16.0] {
+            // Doubling the line height adds equal space above and below.
+            let normal = eng.shape("H", FontSpec.sans(size, 650), 4.0, 0.0)
+            let double = eng.shape("H", FontSpec { size, weight: 650, line_height: 2.6 }, 4.0, 0.0)
+            let tight = eng.shape("H", FontSpec { size, weight: 650, line_height: 1.0 }, 4.0, 0.0)
+            for other in [double, tight] {
+                let grown = (other.size.height - normal.size.height) * 0.5
+                let moved = other.glyphs[0].rect.y - normal.glyphs[0].rect.y
+                assert std.f32.abs(moved - grown) <= 0.26
+            }
+            // Capitals are within a pixel of the middle.
+            let cap = normal.glyphs[0].rect
+            assert std.f32.abs(cap.y + cap.height * 0.5 - normal.size.height * 0.5) <= 1.0
+        }
+        TextEngine.close(move eng)
+    }
+}

@@ -273,3 +273,67 @@ test "rich text is shaped through requests and replaced by plain text" {
     ui.set_text(id, "bold plain")
     assert ui.rich_text_of(id).is_empty() && ui.rich_run_origins(id).is_empty()
 }
+
+/// Fakes a shaped 20x10 label on `id` and lays the tree out.
+priv fn shape_fixture(mut ui: UiTree, root: ElementId, id: ElementId) {
+    let run = mosaic_render.TextRun {
+        origin: mosaic_core.POINT_ZERO,
+        paint: .Solid(mosaic_core.COLOR_WHITE),
+        rotation: 0.0,
+        glyphs: [],
+    }
+    ui.set_shaped_text(id, move run, mosaic_core.Size.new(20.0, 10.0))
+    ui.compute_layout(root, mosaic_core.Size.new(200.0, 100.0))
+}
+
+priv fn painted_text_origin(ui: UiTree, root: ElementId) -> mosaic_core.Point {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    ui.paint(root, mut scene)
+    for command in scene.commands {
+        if command is .Text(run) { return run.origin }
+    }
+    mosaic_core.Point.new(-1.0, -1.0)
+}
+
+test "button text is painted in the middle of its rect" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.row())
+    let button = ui.mount_button(
+        "Live",
+        mosaic_layout.Style { width: .Px(60.0), height: .Px(36.0) },
+        Visual { text_padding: mosaic_core.Edges.xy(11.0, 9.0) },
+        InheritedTextStyle {},
+    )
+    ui.set_children(root, [button])
+    shape_fixture(mut ui, root, button)
+    // Pinned to the padding it would be at (11, 9).
+    assert painted_text_origin(ui, root) == mosaic_core.Point.new(20.0, 13.0)
+    assert ui.text_origin(button) == mosaic_core.Point.new(20.0, 13.0)
+
+    // Padding that leaves no room must not push the text off center.
+    ui.set_visual(button, Visual { text_padding: mosaic_core.Edges.xy(25.0, 16.0) })
+    assert painted_text_origin(ui, root) == mosaic_core.Point.new(20.0, 13.0)
+}
+
+test "text follows align and justify inside asymmetric padding" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.row())
+    let style = mosaic_layout.Style { width: .Px(60.0), height: .Px(36.0) }
+    let label = ui.mount_label("Hi", style.clone(), InheritedTextStyle {})
+    ui.set_visual(label, Visual { text_padding: mosaic_core.Edges.new(6.0, 0.0, 0.0, 10.0) })
+    ui.set_children(root, [label])
+    shape_fixture(mut ui, root, label)
+    assert painted_text_origin(ui, root) == mosaic_core.Point.new(10.0, 6.0)
+
+    style.align = .Center
+    style.justify = .Center
+    ui.set_style(label, style.clone())
+    ui.compute_layout(root, mosaic_core.Size.new(200.0, 100.0))
+    assert painted_text_origin(ui, root) == mosaic_core.Point.new(25.0, 16.0)
+
+    style.align = .End
+    style.justify = .End
+    ui.set_style(label, move style)
+    ui.compute_layout(root, mosaic_core.Size.new(200.0, 100.0))
+    assert painted_text_origin(ui, root) == mosaic_core.Point.new(40.0, 26.0)
+}

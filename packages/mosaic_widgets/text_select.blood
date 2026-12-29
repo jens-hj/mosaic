@@ -226,10 +226,30 @@ pub fn UiTree.text_layout_of(ui: UiTree, id: ElementId) -> Option<TextShapeReq> 
     })
 }
 
-/// On-screen origin of the text of `id`.
+/// On-screen origin of the text of `id`: inside `text_padding`, placed vertically by the
+/// element's `align` and horizontally by its `justify`. Text larger than that box stays centered
+/// and overflows it evenly.
 pub fn UiTree.text_origin(ui: UiTree, id: ElementId) -> mosaic_core.Point {
     if !ui.alive(id) { return mosaic_core.POINT_ZERO }
-    ui.layout_rect(id).inset(ui.elements[id.index.to_u64()].visual.text_padding).origin()
+    let idx = id.index.to_u64()
+    let rect = ui.layout_rect(id)
+    let pad = ui.elements[idx].visual.text_padding
+    let style = ui.layout.style_of(ui.elements[idx].layout_node)
+    let free_h = rect.height - pad.vertical() - ui.elements[idx].last_shape_height
+    let dy: f32 = match style.align {
+        .Center => free_h * 0.5,
+        .End => free_h,
+        _ => if ui.elements[idx].widget is .Select { .. } { free_h * 0.5 } else { 0.0 },
+    }
+    // Lines aligned against a width limit already sit where they belong.
+    let aligned = ui.elements[idx].text_align != 0 && ui.elements[idx].last_shape_width > 0.0
+    let free_w = if aligned { 0.0 } else { rect.width - pad.horizontal() - ui.elements[idx].last_text_width }
+    let dx: f32 = match style.justify {
+        .Center => free_w * 0.5,
+        .End => free_w,
+        _ => 0.0,
+    }
+    mosaic_core.Point.new(rect.x + pad.left + dx, rect.y + pad.top + dy)
 }
 
 /// Removes all text highlights. Hosts rebuild them every frame.

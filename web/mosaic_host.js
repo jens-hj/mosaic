@@ -289,7 +289,6 @@ function drawText(ctx, t, glyphs) {
     ctx.rotate(t.rotation);
     ctx.font = `${t.italic ? "italic " : ""}${t.weight} ${t.size}px ${t.family || "sans-serif"}`;
     ctx.letterSpacing = `${t.spacing}px`;
-    ctx.textBaseline = "top";
     ctx.fillStyle = css(t.color);
     const step = Math.max(1, t.size * 0.6 + t.spacing);
     const limit = t.width > 0 ? Math.max(1, Math.floor(t.width / step)) : Infinity;
@@ -300,14 +299,15 @@ function drawText(ctx, t, glyphs) {
         else if (!chars.length) lines.push("");
         else for (let i = 0; i < chars.length; i += limit) lines.push(chars.slice(i, i + limit).join(""));
     }
-    const height = t.size * 1.35;
+    const height = t.size * 1.3;
     for (let i = 0; i < Math.min(lines.length, t.maxLines || Infinity); i++) {
-        const line = lines[i], width = ctx.measureText(line).width;
+        const line = lines[i], m = ctx.measureText(line), width = m.width;
         const x = t.width && t.align ? (t.width - width) / (t.align === 1 ? 2 : 1) : 0;
-        const y = i * height + t.size * 0.12;
+        // Center the font's ascent and descent in the line, like the native text engine.
+        const y = i * height + (height + m.fontBoundingBoxAscent - m.fontBoundingBoxDescent) / 2;
         ctx.fillText(line, x, y);
-        if (t.decoration & 1) ctx.fillRect(x, y + t.size, width, 1);
-        if (t.decoration & 2) ctx.fillRect(x, y + t.size / 2, width, 1);
+        if (t.decoration & 1) ctx.fillRect(x, y + t.size * 0.12, width, 1);
+        if (t.decoration & 2) ctx.fillRect(x, y - t.size * 0.3, width, 1);
     }
     for (const g of t.glyphs) {
         const mask = glyphs.get(g.key);
