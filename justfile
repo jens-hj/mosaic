@@ -15,9 +15,10 @@ test-asan:
 test-ubsan:
     scripts/test-blood.sh --ubsan {{c_packages}}
 
-# Typecheck, lint, and verify WGSL shader sync across the entire workspace
+# Typecheck, lint, and verify the WGSL shader sync and the documented facts
 check:
     python3 scripts/sync-shaders.py --check
+    python3 scripts/check-docs.py
     blood check --all-errors
     # Blood returns success for advice, so require a clean summary as well.
     blood --format=compact lint 2>&1 | awk '{ print } /^ok: 0 lint findings$/ { clean=1 } END { if (!clean) exit 1 }'
