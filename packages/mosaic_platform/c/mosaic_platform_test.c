@@ -4,8 +4,6 @@
 /* Regression fixtures. Exercise SDL's actual queue and the dummy driver's
  * unsupported hit tests without relying on a display or synthetic input APIs. */
 void mosaic_platform_test_dummy(void) {
-    /* This fixture specifically exercises SDL's queue, even in an agent shell. */
-    SDL_setenv_unsafe("MOSAIC_HEADLESS", "0", 1);
     SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
 }
 

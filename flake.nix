@@ -255,20 +255,6 @@
                 export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath nativeLibs}"
                 export NIX_LDFLAGS="${pkgs.lib.concatMapStringsSep " " (p: "-rpath ${pkgs.lib.getLib p}/lib") nativeLibs}''${NIX_LDFLAGS:+ $NIX_LDFLAGS}"
               ''}
-              # Apply at shell entry so blood run, just and built binaries agree.
-              if [[ -n "''${CODEX_THREAD_ID:-}''${CODEX_SESSION_ID:-}''${CLAUDECODE:-}''${GEMINI_CLI:-}" || "''${MOSAIC_AGENT:-}" == 1 ]]; then
-                export MOSAIC_HEADLESS="''${MOSAIC_HEADLESS:-1}"
-                if [[ "$MOSAIC_HEADLESS" == 1 || "$MOSAIC_HEADLESS" == true ]]; then
-                  export MOSAIC_MAX_FRAMES="''${MOSAIC_MAX_FRAMES:-5}"
-                  ${pkgs.lib.optionalString isLinux ''
-                    # Standalone GPU tests can enumerate adapters before opening a window.
-                    export NODEVICE_SELECT=1
-                    if [[ "''${MOSAIC_HEADLESS_GPU:-}" != 1 ]]; then
-                      export VK_DRIVER_FILES="$MOSAIC_LVP_ICD"
-                    fi
-                  ''}
-                fi
-              fi
             '';
           };
         }

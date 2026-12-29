@@ -2,10 +2,8 @@
 set -euo pipefail
 
 export BLOOD_NO_VERDICT_CACHE=1
-# Only the SDL queue fixture opts out of virtual windows.
-export MOSAIC_HEADLESS=1 MOSAIC_MAX_FRAMES=5
-unset MOSAIC_HEADLESS_SIZE MOSAIC_HEADLESS_SCALE MOSAIC_HEADLESS_EVENTS
-unset MOSAIC_INSPECT MOSAIC_DUMP_PPM MOSAIC_DUMP_INSPECTOR_PPM
+# SDL dummy-driver and virtual window fixtures select their own mode.
+unset MOSAIC_HEADLESS MOSAIC_INSPECT MOSAIC_DUMP_PPM MOSAIC_DUMP_INSPECTOR_PPM
 if [[ $(uname -s) == Linux ]]; then
     # Standalone renderer tests have no platform window to configure Mesa.
     unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY
