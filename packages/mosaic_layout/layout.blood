@@ -228,11 +228,13 @@ pub struct Style {
     /// Initial main-axis size before distributing free space.
     pub basis: Dimension = .Auto
     /// Enables multi-line wrapping along the cross axis for `Row` and `Col` containers.
+    /// Lines break on minimum sizes for `Fill` and `Fr` children, which then share their line.
     pub wrap: bool = false
     pub padding: mosaic_core.Edges = mosaic_core.EDGES_ZERO
     /// Outer margin reserved around this node inside its parent's layout slot.
     pub margin: mosaic_core.Edges = mosaic_core.EDGES_ZERO
-    /// Optional width / height ratio preserved when one axis is `Auto` or `MinContent`.
+    /// Optional width / height ratio preserved when one axis is `Auto`, `MinContent` or `MaxContent`.
+    /// On a flex main axis it sets the size before growing and shrinking.
     pub aspect_ratio: Option<f32> = .None
     pub gap: f32 = 0.0
     /// Optional separate vertical gap for wrapped rows or 2D grid rows (defaults to `gap`).
@@ -267,7 +269,8 @@ pub struct Style {
     /// A positive minimum replaces the column template with equal auto-fit tracks.
     pub grid_auto_fit_min: f32 = 0.0
     pub grid_dense: bool = false
-    /// Optional explicit 0-based grid column placement on a grid child.
+    /// Optional explicit 0-based grid column placement on a grid child. Columns past the
+    /// template become `Auto` tracks.
     pub grid_col: Option<u32> = .None
     /// Optional explicit 0-based grid row placement on a grid child.
     pub grid_row: Option<u32> = .None
@@ -484,31 +487,54 @@ pub fn LayoutTree.visual_rect(t: LayoutTree, id: LayoutNodeId) -> mosaic_core.Re
     rect
 }
 
-pub fn LayoutTree.append_child(mut t: LayoutTree, parent: LayoutNodeId, child: LayoutNodeId) {
-    if !t.alive(parent) || !t.alive(child) {
-        return
+/// The only place that adds a tree edge. Refuses dead nodes, edges which would close a cycle
+/// and children already listed under `parent`; takes the child away from any other parent.
+priv fn LayoutTree.adopt(mut t: LayoutTree, parent: LayoutNodeId, child: LayoutNodeId) -> bool {
+    if !t.alive(parent) || !t.alive(child) || parent == child {
+        return false
     }
-    t.nodes[child.index.to_u64()].parent = .Some(parent)
+    let cidx = child.index.to_u64()
+    let previous = t.nodes[cidx].parent
+    if previous == .Some(parent) {
+        return false
+    }
+    // Only a node with children can be an ancestor.
+    if !t.nodes[cidx].children.is_empty() {
+        loop (cur: Option<LayoutNodeId> = t.nodes[parent.index.to_u64()].parent) {
+            let .Some(id) = cur else { break }
+            if id == child { return false }
+            continue(t.nodes[id.index.to_u64()].parent)
+        }
+    }
+    if previous is .Some(old) {
+        t.nodes[old.index.to_u64()].children.retain { c => c != child }
+        t.mark_dirty(old)
+    }
+    t.nodes[cidx].parent = .Some(parent)
     t.nodes[parent.index.to_u64()].children.push(child)
-    t.mark_dirty(parent)
+    true
 }
 
+/// Appends `child`, detaching it from its previous parent. Edges to a dead node, to `parent`
+/// itself or to one of its ancestors are ignored, as is a child which `parent` already has.
+pub fn LayoutTree.append_child(mut t: LayoutTree, parent: LayoutNodeId, child: LayoutNodeId) {
+    if t.adopt(parent, child) {
+        t.mark_dirty(parent)
+    }
+}
+
+/// Replaces the child list under the same rules as `append_child`. Children left out lose their parent.
 pub fn LayoutTree.set_children(mut t: LayoutTree, parent: LayoutNodeId, move children: Vec<LayoutNodeId>) {
     if !t.alive(parent) {
         return
     }
-    let pidx = parent.index.to_u64()
-    for old_child in t.nodes[pidx].children {
-        if t.alive(old_child) {
-            t.nodes[old_child.index.to_u64()].parent = .None
-        }
+    let dropped = std.mem.take(mut t.nodes[parent.index.to_u64()].children)
+    for c in dropped {
+        t.nodes[c.index.to_u64()].parent = .None
     }
     for c in children {
-        if t.alive(c) {
-            t.nodes[c.index.to_u64()].parent = .Some(parent)
-        }
+        let _ = t.adopt(parent, c)
     }
-    t.nodes[pidx].children = move children
     t.mark_dirty(parent)
 }
 
@@ -639,6 +665,19 @@ priv fn clamp_axis(v: f32, lo: f32, hi: f32) -> f32 {
     std.f32.clamp(v, lo, hi_safe)
 }
 
+priv fn is_content(dim: Dimension) -> bool {
+    dim is .Auto || dim is .MinContent || dim is .MaxContent
+}
+
+priv fn is_filled(dim: Dimension) -> bool {
+    dim is .Fill || dim is .Fr(_)
+}
+
+/// Width divided by height, or 0 without a usable ratio.
+priv fn ratio_of(st: Style) -> f32 {
+    std.f32.max(st.aspect_ratio ?? 0.0, 0.0)
+}
+
 priv fn flex_weight(d: Dimension, grow: f32) -> f32 {
     match d {
         .Fill => 1.0,
@@ -705,13 +744,15 @@ priv fn LayoutTree.measure_content(mut t: LayoutTree, id: LayoutNodeId, maximum:
     }
     let raw_w = viewport_length(st.width, t.viewport, width + st.padding.horizontal())
     let raw_h = viewport_length(st.height, t.viewport, height + st.padding.vertical())
-    if st.aspect_ratio is .Some(ratio) {
-        if ratio > 0.0 {
-            if raw_w > 0.0 && raw_h <= 0.0 {
-                raw_h = raw_w / ratio
-            } else if raw_h > 0.0 && raw_w <= 0.0 {
-                raw_w = raw_h * ratio
-            }
+    let ratio = ratio_of(st)
+    if ratio > 0.0 {
+        let w_definite = st.width is .Px(_) || st.width is .Vw(_) || st.width is .Vh(_)
+        let h_definite = st.height is .Px(_) || st.height is .Vw(_) || st.height is .Vh(_)
+        // A definite axis decides a content-sized one, as it does at placement.
+        if (w_definite && is_content(st.height)) || (raw_w > 0.0 && raw_h <= 0.0) {
+            raw_h = clamp_axis(raw_w, st.min_width, st.max_width) / ratio
+        } else if (h_definite && is_content(st.width)) || (raw_h > 0.0 && raw_w <= 0.0) {
+            raw_w = clamp_axis(raw_h, st.min_height, st.max_height) * ratio
         }
     }
     let size = mosaic_core.Size.new(
@@ -727,14 +768,12 @@ priv fn LayoutTree.measure_content(mut t: LayoutTree, id: LayoutNodeId, maximum:
 }
 
 priv fn apply_aspect_ratio(st: Style, w_in: f32, h_in: f32) -> (f32, f32) {
-    let .Some(ratio) = st.aspect_ratio else {
-        return (w_in, h_in)
-    }
+    let ratio = ratio_of(st)
     if ratio <= 0.0 {
         return (w_in, h_in)
     }
-    let w_fixed = !(st.width is .Auto || st.width is .MinContent || st.width is .MaxContent)
-    let h_fixed = !(st.height is .Auto || st.height is .MinContent || st.height is .MaxContent)
+    let w_fixed = !is_content(st.width)
+    let h_fixed = !is_content(st.height)
     if w_fixed && !h_fixed {
         return (w_in, clamp_axis(w_in / ratio, st.min_height, st.max_height))
     }
@@ -751,8 +790,24 @@ priv fn LayoutTree.resolve_axis(
     avail: f32,
     is_width: bool,
 ) -> f32 {
-    let st = t.nodes[id.index.to_u64()].style.clone()
-    let raw = match dim {
+    let raw = t.resolve_axis_raw(id, dim, avail, is_width)
+    let st = t.nodes[id.index.to_u64()].style
+    if is_width {
+        clamp_axis(raw, st.min_width, st.max_width)
+    } else {
+        clamp_axis(raw, st.min_height, st.max_height)
+    }
+}
+
+/// `resolve_axis` before the node's own limits. Content sizes always include them.
+priv fn LayoutTree.resolve_axis_raw(
+    mut t: LayoutTree,
+    id: LayoutNodeId,
+    dim: Dimension,
+    avail: f32,
+    is_width: bool,
+) -> f32 {
+    match dim {
         .Px(_) | .Vw(_) | .Vh(_) => viewport_length(dim, t.viewport, 0.0),
         .Calc { pct, px } => avail * (pct / 100.0) + px,
         .Pct(p) => avail * (std.f32.clamp(p, 0.0, 100.0) / 100.0),
@@ -767,12 +822,11 @@ priv fn LayoutTree.resolve_axis(
             if intrinsic > 0.0 { intrinsic } else { avail }
         }
     }
-    if is_width {
-        clamp_axis(raw, st.min_width, st.max_width)
-    } else {
-        clamp_axis(raw, st.min_height, st.max_height)
-    }
 }
+
+/// Upper bound on implicit grid tracks per axis, as in the Rust engine. Coordinates and spans
+/// beyond it are clamped, so one bad index cannot allocate billions of tracks.
+priv const MAX_GRID_TRACKS: u64 = 4096
 
 @derive(Copy)
 priv struct GridCell {
@@ -782,28 +836,35 @@ priv struct GridCell {
     rows: u64 = 1
 }
 
-priv fn grid_vacant(occupied: Set<u64>, ncols: u64, cell: GridCell) -> bool {
-    for dy in 0..cell.rows {
-        let start = (cell.row + dy) * ncols + cell.col
-        for dx in 0..cell.cols {
-            if occupied.contains(start + dx) { return false }
+priv fn grid_key(row: u64, col: u64) -> u64 {
+    (row << 32) | col
+}
+
+priv fn grid_vacant(occupied: Set<u64>, cell: GridCell) -> bool {
+    for row in cell.row..cell.row + cell.rows {
+        for col in cell.col..cell.col + cell.cols {
+            if occupied.contains(grid_key(row, col)) { return false }
         }
     }
     true
 }
 
+/// Places every child and returns the cells with the column and row counts they need.
+/// `template_cols` grows for explicit columns past the template and for full locked rows.
 priv fn LayoutTree.grid_cells(
     t: LayoutTree,
     children: Vec<LayoutNodeId>,
-    ncols: u64,
+    template_cols: u64,
     dense: bool,
-) -> (Vec<GridCell>, u64) {
+) -> (Vec<GridCell>, u64, u64) {
     let cells = Vec.filled(children.len(), GridCell {})
     let occupied: Set<u64> = Set.new()
     let cursors: Map<u64, u64> = Map.new()
     let cursor: u64 = 0
+    let ncols = template_cols
     let nrows: u64 = 1
     // Reserve explicitly positioned rectangles first, then partially and fully automatic items.
+    // The column count is final before the last pass, whose cursors depend on it.
     for pass_idx in 0..3 {
         for i in 0..children.len() {
             let cid = children[i]
@@ -813,28 +874,42 @@ priv fn LayoutTree.grid_cells(
             let fixed_row = st.grid_row is .Some(_)
             let category: u64 = if fixed_col && fixed_row { 0 } else if fixed_col || fixed_row { 1 } else { 2 }
             if category != pass_idx { continue }
-            let col = (st.grid_col ?? 0).to_u64() % ncols
-            let cols = std.num.clamp(st.grid_col_span.to_u64(), 1, ncols - col)
-            let rows = std.num.max(st.grid_row_span.to_u64(), 1)
-            let cell = GridCell { col, row: (st.grid_row ?? 0).to_u64(), cols, rows }
-            // Occupancy only grows, so earlier failed positions for this span stay unavailable.
-            let span_key = (rows << 32) | cols
-            if category == 2 {
-                let start = if dense { cursors.lookup(span_key) ?? 0 } else { cursor }
-                cell.row = start / ncols
-                cell.col = start % ncols
-            }
-            if category != 0 {
-                while cell.col + cols > ncols || !grid_vacant(occupied, ncols, cell) {
-                    if fixed_col || cell.col + cols >= ncols {
+            let col = std.num.min((st.grid_col ?? 0).to_u64(), MAX_GRID_TRACKS - 1)
+            let row = std.num.min((st.grid_row ?? 0).to_u64(), MAX_GRID_TRACKS - 1)
+            // Only automatic items have to fit the existing columns.
+            let col_limit = if category == 2 { ncols } else { MAX_GRID_TRACKS - col }
+            let cols = std.num.clamp(st.grid_col_span.to_u64(), 1, col_limit)
+            let rows = std.num.clamp(st.grid_row_span.to_u64(), 1, MAX_GRID_TRACKS - row)
+            let cell = GridCell { col, row, cols, rows }
+            if category == 1 {
+                // The locked coordinate stays; the other one takes the first free track.
+                while !grid_vacant(occupied, cell) {
+                    if fixed_col {
+                        if cell.row + rows >= MAX_GRID_TRACKS { break }
                         cell.row += 1
-                        if !fixed_col { cell.col = 0 }
                     } else {
+                        if cell.col + cols >= MAX_GRID_TRACKS { break }
                         cell.col += 1
                     }
                 }
-            }
-            if category == 2 {
+            } else if category == 2 {
+                // Occupancy only grows, so earlier failed positions for this span stay unavailable.
+                let span_key = grid_key(rows, cols)
+                let start = if dense { cursors.lookup(span_key) ?? 0 } else { cursor }
+                cell.row = start / ncols
+                cell.col = start % ncols
+                loop {
+                    if cell.col + cols > ncols {
+                        cell.row += 1
+                        cell.col = 0
+                    }
+                    if cell.row + rows > MAX_GRID_TRACKS {
+                        cell.row = MAX_GRID_TRACKS - rows
+                        break
+                    }
+                    if grid_vacant(occupied, cell) { break }
+                    cell.col += 1
+                }
                 let next_cell = cell.row * ncols + cell.col + cols
                 if dense {
                     cursors.insert(span_key, next_cell)
@@ -842,17 +917,17 @@ priv fn LayoutTree.grid_cells(
                     cursor = next_cell
                 }
             }
-            for dy in 0..rows {
-                let start = (cell.row + dy) * ncols + cell.col
-                for dx in 0..cols {
-                    let _ = occupied.insert(start + dx)
+            for r in cell.row..cell.row + rows {
+                for c in cell.col..cell.col + cols {
+                    let _ = occupied.insert(grid_key(r, c))
                 }
             }
             cells[i] = cell
+            ncols = std.num.max(ncols, cell.col + cols)
             nrows = std.num.max(nrows, cell.row + rows)
         }
     }
-    (move cells, nrows)
+    (move cells, ncols, nrows)
 }
 
 /// Resolve either axis. Freeze tracks at their minimum when their fractional
@@ -941,12 +1016,12 @@ priv fn LayoutTree.grid_sizes(
     sizes
 }
 
-priv fn grid_row_tracks(explicit: Vec<TrackSize>, needed: u64, implicit: TrackSize) -> Vec<TrackSize> {
+priv fn grid_tracks(explicit: Vec<TrackSize>, needed: u64, implicit: TrackSize) -> Vec<TrackSize> {
     let count = std.num.max(explicit.len(), needed)
-    let rows: Vec<TrackSize> = Vec.with_capacity(count)
-    for row in explicit { rows.push(row) }
-    for _ in explicit.len()..count { rows.push(implicit) }
-    rows
+    let tracks: Vec<TrackSize> = Vec.with_capacity(count)
+    for track in explicit { tracks.push(track) }
+    for _ in explicit.len()..count { tracks.push(implicit) }
+    tracks
 }
 
 /// Intrinsic grid probes have no definite free space for fractions. Size
@@ -965,8 +1040,9 @@ priv fn LayoutTree.grid_content(
     } else if cols.is_empty() {
         cols.push(intrinsic)
     }
-    let (cells, needed_rows) = t.grid_cells(children, cols.len(), st.grid_dense)
-    let rows = grid_row_tracks(st.grid_rows, needed_rows, intrinsic)
+    let (cells, needed_cols, needed_rows) = t.grid_cells(children, cols.len(), st.grid_dense)
+    cols = grid_tracks(cols, needed_cols, intrinsic)
+    let rows = grid_tracks(st.grid_rows, needed_rows, intrinsic)
     for j in 0..cols.len() {
         if cols[j] is .Fr(_) || cols[j] is .Auto { cols[j] = intrinsic }
     }
@@ -997,13 +1073,13 @@ priv fn LayoutTree.arrange_grid(
     let cols = st.grid_cols.clone()
     if st.grid_auto_fit_min > 0.0 && st.grid_auto_fit_min + col_gap > 0.0 {
         let fit = std.f32.floor((inner.width + col_gap) / (st.grid_auto_fit_min + col_gap))
-        cols = Vec.filled(std.f32.max(fit, 1.0).to_u64(), TrackSize.Fr(1.0))
+        cols = Vec.filled(std.f32.clamp(fit, 1.0, MAX_GRID_TRACKS.to_f32()).to_u64(), TrackSize.Fr(1.0))
     } else if cols.is_empty() {
         cols.push(.Fr(1.0))
     }
-    let ncols = cols.len()
-    let (cells, needed_rows) = t.grid_cells(children, ncols, st.grid_dense)
-    let rows = grid_row_tracks(st.grid_rows, needed_rows, .Auto)
+    let (cells, ncols, needed_rows) = t.grid_cells(children, cols.len(), st.grid_dense)
+    cols = grid_tracks(cols, ncols, .Auto)
+    let rows = grid_tracks(st.grid_rows, needed_rows, .Auto)
     let nrows = rows.len()
     let col_sizes = t.grid_sizes(children, cells, cols, inner.width, col_gap, true)
     let row_sizes = t.grid_sizes(children, cells, rows, inner.height, row_gap, false)
@@ -1054,93 +1130,201 @@ priv fn LayoutTree.arrange_grid(
     }
 }
 
+/// One flex child on its way through line breaking, main-axis sizing and placement.
+@derive(Copy)
+priv struct FlexItem {
+    id: LayoutNodeId
+    /// Main size before limits. Shrinking is weighted by it.
+    base: f32
+    /// `base` within its limits: what line breaking sees.
+    hypothetical: f32
+    min: f32
+    max: f32
+    grow: f32
+    shrink: f32
+    margin_lead: f32
+    margin_trail: f32
+    cross_lead: f32
+    cross_trail: f32
+    /// Cross size this item asks of its line, including its margins.
+    cross_outer: f32 = 0.0
+    /// Resolved main size.
+    size: f32
+    frozen: bool = false
+}
+
+/// Builds the item model shared by line breaking and line arrangement. `wraps` means that
+/// a filled cross axis has no size yet, because lines are sized from their items.
+priv fn LayoutTree.flex_items(
+    mut t: LayoutTree,
+    st: Style,
+    children: Vec<LayoutNodeId>,
+    main_avail: f32,
+    cross_avail: f32,
+    wraps: bool,
+) -> Vec<FlexItem> {
+    let is_row = st.direction is .Row
+    let main_scrolls = if is_row { st.scroll_x } else { st.scroll_y }
+    let items: Vec<FlexItem> = Vec.with_capacity(children.len())
+    for cid in children {
+        if !t.alive(cid) { continue }
+        let cst = t.nodes[cid.index.to_u64()].style.clone()
+        let m = cst.margin
+        let (main_dim, cross_dim) = if is_row { (cst.width, cst.height) } else { (cst.height, cst.width) }
+        let (min, max) = if is_row { (cst.min_width, cst.max_width) } else { (cst.min_height, cst.max_height) }
+        let (margin_lead, margin_trail) = if is_row { (m.left, m.right) } else { (m.top, m.bottom) }
+        let (cross_lead, cross_trail) = if is_row { (m.top, m.bottom) } else { (m.left, m.right) }
+        let avail = std.f32.max(main_avail - margin_lead - margin_trail, 0.0)
+        let cross_slot = std.f32.max(cross_avail - cross_lead - cross_trail, 0.0)
+        let grow = flex_weight(main_dim, cst.grow)
+        let flexible = is_filled(main_dim)
+        let ratio = ratio_of(cst)
+        let cross_definite = !is_content(cross_dim) && !(wraps && is_filled(cross_dim))
+        let base = if ratio > 0.0 && cross_definite && is_content(main_dim) && is_content(cst.basis) {
+            let cross = t.resolve_axis(cid, cross_dim, cross_slot, !is_row)
+            if is_row { cross * ratio } else { cross / ratio }
+        } else if !(cst.basis is .Auto) {
+            t.resolve_axis_raw(cid, cst.basis, avail, is_row)
+        } else if flexible && grow > 0.0 && !main_scrolls {
+            0.0
+        } else if grow > 0.0 && (flexible || main_dim is .Auto) {
+            t.resolve_axis_raw(cid, .MinContent, avail, is_row)
+        } else {
+            t.resolve_axis_raw(cid, main_dim, avail, is_row)
+        }
+        base = std.f32.max(base, 0.0)
+        let hypothetical = clamp_axis(base, min, max)
+        items.push(FlexItem {
+            id: cid,
+            base,
+            hypothetical,
+            min,
+            max,
+            grow,
+            shrink: std.f32.max(cst.shrink, 0.0),
+            margin_lead,
+            margin_trail,
+            cross_lead,
+            cross_trail,
+            size: hypothetical,
+        })
+    }
+    items
+}
+
+/// Resolves the main sizes of one line (CSS Flexbox 9.7). `space` is the main size left for
+/// the items after gaps and margins.
+priv fn resolve_flex_line(mut items: Vec<FlexItem>, start: u64, end: u64, space: f32) {
+    let hypothetical = 0.0
+    for i in start..end { hypothetical += items[i].hypothetical }
+    let growing = hypothetical < space
+    for i in start..end {
+        let it = items[i]
+        items[i].frozen = if growing {
+            it.grow <= 0.0 || it.base > it.hypothetical
+        } else {
+            it.shrink <= 0.0 || it.base < it.hypothetical
+        }
+    }
+    // Every pass freezes at least one item or ends the loop.
+    loop {
+        let remaining = space
+        let total = 0.0
+        let open = false
+        for i in start..end {
+            let it = items[i]
+            if it.frozen {
+                remaining -= it.size
+            } else {
+                open = true
+                remaining -= it.base
+                total += if growing { it.grow } else { it.shrink * it.base }
+            }
+        }
+        if !open { break }
+        let unit = if total > 0.0 { remaining / total } else { 0.0 }
+        let violation = 0.0
+        for i in start..end {
+            let it = items[i]
+            if it.frozen { continue }
+            let raw = it.base + unit * (if growing { it.grow } else { it.shrink * it.base })
+            let size = clamp_axis(raw, it.min, it.max)
+            items[i].size = size
+            violation += size - raw
+        }
+        if violation == 0.0 { break }
+        // Freezing only the prevailing kind lets the others settle again in the space it frees.
+        let froze = false
+        for i in start..end {
+            let it = items[i]
+            if it.frozen { continue }
+            let raw = it.base + unit * (if growing { it.grow } else { it.shrink * it.base })
+            if (violation > 0.0 && it.size > raw) || (violation < 0.0 && it.size < raw) {
+                items[i].frozen = true
+                froze = true
+            }
+        }
+        if !froze { break }
+    }
+}
+
+/// The cross size of an item whose main size is settled. `line_cross` is `.None` while the
+/// line is still being measured; filled items then only ask for their content.
+priv fn LayoutTree.flex_cross(
+    mut t: LayoutTree,
+    item: FlexItem,
+    cross_avail: f32,
+    line_cross: Option<f32>,
+    is_row: bool,
+    wraps: bool,
+) -> f32 {
+    let st = t.nodes[item.id.index.to_u64()].style
+    let main_dim = if is_row { st.width } else { st.height }
+    let cross_dim = if is_row { st.height } else { st.width }
+    let (min, max) = if is_row { (st.min_height, st.max_height) } else { (st.min_width, st.max_width) }
+    let ratio = ratio_of(st)
+    // The main size is spent, so only the cross axis may still follow the ratio.
+    if ratio > 0.0
+        && ((is_content(cross_dim) && !is_content(main_dim))
+            || (wraps && is_filled(cross_dim) && is_content(main_dim)))
+    {
+        return clamp_axis(if is_row { item.size / ratio } else { item.size * ratio }, min, max)
+    }
+    let margins = item.cross_lead + item.cross_trail
+    let slot = std.f32.max(cross_avail - margins, 0.0)
+    // Automatic items without content fill, as they do on the main axis.
+    let fills = is_filled(cross_dim)
+    if !fills && cross_dim is .Auto {
+        let content = t.measure_content(item.id, false)
+        fills = (if is_row { content.height } else { content.width }) <= 0.0
+    }
+    if fills {
+        let .Some(line) = line_cross else { return t.resolve_axis(item.id, .MinContent, slot, !is_row) }
+        slot = std.f32.max(line - margins, 0.0)
+    }
+    t.resolve_axis(item.id, cross_dim, slot, !is_row)
+}
+
+/// Places the items of one line, whose main sizes are already resolved.
 priv fn LayoutTree.arrange_flex_line(
     mut t: LayoutTree,
     st: Style,
     inner: mosaic_core.Rect,
-    children: Vec<LayoutNodeId>,
+    items: Vec<FlexItem>,
     start_idx: u64,
     end_idx: u64,
     line_cross_offset: f32,
-    line_cross_avail: f32,
-    is_row: bool,
-    main_gap: f32,
+    line_cross: f32,
     child_safe: mosaic_core.Edges,
 ) {
+    let is_row = st.direction is .Row
+    let main_gap = if is_row { st.col_gap ?? st.gap } else { st.row_gap ?? st.gap }
+    let (main_avail, cross_avail) = if is_row { (inner.width, inner.height) } else { (inner.height, inner.width) }
     let count = end_idx - start_idx
-    if count == 0 {
-        return
+    let used_main = main_gap * (count - 1).to_f32()
+    for i in start_idx..end_idx {
+        used_main += items[i].size + items[i].margin_lead + items[i].margin_trail
     }
-    let main_avail = if is_row { inner.width } else { inner.height }
-    let main_scrolls = (is_row && st.scroll_x) || (!is_row && st.scroll_y)
-    let total_gap = if count > 1 { main_gap * (count - 1).to_f32() } else { 0.0 }
-
-    let main_sizes: Vec<f32> = Vec.filled(count, 0.0)
-    let factors: Vec<f32> = Vec.filled(count, 0.0)
-    let free = main_avail - total_gap
-    let margin_sum = 0.0
-    for k in 0..count {
-        let cid = children[start_idx + k]
-        if !t.alive(cid) { continue }
-        let cst = t.nodes[cid.index.to_u64()].style.clone()
-        let margin = if is_row { cst.margin.horizontal() } else { cst.margin.vertical() }
-        margin_sum += margin
-        let dim = if is_row { cst.width } else { cst.height }
-        let weight = flex_weight(dim, cst.grow)
-        let avail = std.f32.max(main_avail - margin, 0.0)
-        let base = if !(cst.basis is .Auto) {
-            t.resolve_axis(cid, cst.basis, avail, is_row)
-        } else if (dim is .Fill || dim is .Fr(_)) && weight > 0.0 && !main_scrolls {
-            0.0
-        } else if (main_scrolls && weight > 0.0 && (dim is .Fill || dim is .Fr(_))) || (dim is .Auto && weight > 0.0) {
-            t.resolve_axis(cid, .MinContent, avail, is_row)
-        } else {
-            t.resolve_axis(cid, dim, avail, is_row)
-        }
-        main_sizes[k] = base
-        factors[k] = weight
-        free -= base + margin
-    }
-    if !main_scrolls {
-        // Freeze constrained items first and share their unused portion with the rest.
-        let shrinking = free < 0.0
-        if shrinking {
-            for k in 0..count {
-                let cid = children[start_idx + k]
-                if !t.alive(cid) { continue }
-                factors[k] = std.f32.max(t.nodes[cid.index.to_u64()].style.shrink, 0.0) * main_sizes[k]
-            }
-        }
-        loop {
-            let total = 0.0
-            for factor in factors { total += factor }
-            if total <= 0.0 { break }
-            let unit = free / total
-            let frozen = false
-            for k in 0..count {
-                if factors[k] <= 0.0 { continue }
-                let cst = t.nodes[children[start_idx + k].index.to_u64()].style
-                let raw = main_sizes[k] + factors[k] * unit
-                let target = if is_row {
-                    clamp_axis(raw, cst.min_width, cst.max_width)
-                } else {
-                    clamp_axis(raw, cst.min_height, cst.max_height)
-                }
-                if target != raw {
-                    free -= target - main_sizes[k]
-                    main_sizes[k] = target
-                    factors[k] = 0.0
-                    frozen = true
-                }
-            }
-            if !frozen {
-                for k in 0..count { main_sizes[k] += factors[k] * unit }
-                break
-            }
-        }
-    }
-    let used_main = total_gap + margin_sum
-    for sz in main_sizes { used_main += sz }
 
     let free_main = std.f32.max(main_avail - used_main, 0.0)
     let start_offset = 0.0
@@ -1167,48 +1351,85 @@ priv fn LayoutTree.arrange_flex_line(
     }
 
     let cursor = start_offset
-    for k in 0..count {
-        let cid = children[start_idx + k]
-        if !t.alive(cid) { continue }
-        let cst = t.nodes[cid.index.to_u64()].style.clone()
-        let m_lead = if is_row { cst.margin.left } else { cst.margin.top }
-        let m_trail = if is_row { cst.margin.right } else { cst.margin.bottom }
-        let c_lead = if is_row { cst.margin.top } else { cst.margin.left }
-        let c_trail = if is_row { cst.margin.bottom } else { cst.margin.right }
-        let main_len = main_sizes[k]
-        let cross_dim = if is_row { cst.height } else { cst.width }
-        let cross_slot = std.f32.max(line_cross_avail - c_lead - c_trail, 0.0)
-        let raw_cross = t.resolve_axis(cid, cross_dim, cross_slot, !is_row)
-        let (final_w, final_h) = if is_row {
-            apply_aspect_ratio(cst, main_len, raw_cross)
-        } else {
-            apply_aspect_ratio(cst, raw_cross, main_len)
+    for i in start_idx..end_idx {
+        let it = items[i]
+        let cross = t.flex_cross(it, cross_avail, .Some(line_cross), is_row, st.wrap)
+        let cross_slot = std.f32.max(line_cross - it.cross_lead - it.cross_trail, 0.0)
+        let cross_offset = match t.nodes[it.id.index.to_u64()].style.align_self ?? st.align {
+            .Start | .Stretch => line_cross_offset + it.cross_lead,
+            .Center => line_cross_offset + it.cross_lead + (cross_slot - cross) * 0.5,
+            .End => line_cross_offset + line_cross - it.cross_trail - cross,
         }
-        let eff_main = if is_row { final_w } else { final_h }
-        let eff_cross = if is_row { final_h } else { final_w }
-        let eff_align = cst.align_self ?? st.align
-        let cross_offset = match eff_align {
-            .Start | .Stretch => line_cross_offset + c_lead,
-            .Center => line_cross_offset + c_lead + (cross_slot - eff_cross) * 0.5,
-            .End => line_cross_offset + line_cross_avail - c_trail - eff_cross,
-        }
+        let main_offset = cursor + it.margin_lead
         let crect = if is_row {
             mosaic_core.Rect.new(
-                inner.x + cursor + m_lead - st.scroll_offset.x,
+                inner.x + main_offset - st.scroll_offset.x,
                 inner.y + cross_offset - st.scroll_offset.y,
-                eff_main,
-                eff_cross,
+                it.size,
+                cross,
             )
         } else {
             mosaic_core.Rect.new(
                 inner.x + cross_offset - st.scroll_offset.x,
-                inner.y + cursor + m_lead - st.scroll_offset.y,
-                eff_cross,
-                eff_main,
+                inner.y + main_offset - st.scroll_offset.y,
+                cross,
+                it.size,
             )
         }
-        t.arrange_node(cid, crect, child_safe)
-        cursor = cursor + m_lead + main_len + m_trail + main_gap + extra_gap
+        t.arrange_node(it.id, crect, child_safe)
+        cursor = main_offset + it.size + it.margin_trail + main_gap + extra_gap
+    }
+}
+
+/// Breaks the items into lines, sizes each line on both axes and places it.
+priv fn LayoutTree.arrange_flex(
+    mut t: LayoutTree,
+    st: Style,
+    inner: mosaic_core.Rect,
+    children: Vec<LayoutNodeId>,
+    child_safe: mosaic_core.Edges,
+) {
+    let is_row = st.direction is .Row
+    let main_gap = if is_row { st.col_gap ?? st.gap } else { st.row_gap ?? st.gap }
+    let cross_gap = if is_row { st.row_gap ?? st.gap } else { st.col_gap ?? st.gap }
+    let (main_avail, cross_avail) = if is_row { (inner.width, inner.height) } else { (inner.height, inner.width) }
+    let main_scrolls = if is_row { st.scroll_x } else { st.scroll_y }
+    let items = t.flex_items(st, children, main_avail, cross_avail, st.wrap)
+    let count = items.len()
+
+    let start: u64 = 0
+    let cross_cursor = 0.0
+    while start < count {
+        let end = start + 1
+        let line_main = items[start].hypothetical + items[start].margin_lead + items[start].margin_trail
+        let margins = items[start].margin_lead + items[start].margin_trail
+        while end < count {
+            let margin = items[end].margin_lead + items[end].margin_trail
+            let outer = main_gap + items[end].hypothetical + margin
+            if st.wrap && line_main + outer > main_avail + 0.01 { break }
+            line_main += outer
+            margins += margin
+            end += 1
+        }
+        if !main_scrolls {
+            resolve_flex_line(mut items, start, end, main_avail - margins - main_gap * (end - start - 1).to_f32())
+        }
+
+        // Only wrapping lines are sized by their items; a single line has the whole cross axis.
+        let line_cross = if st.wrap { 0.0 } else { cross_avail }
+        if st.wrap {
+            // Items which fill a sole line fill the container.
+            let sole: Option<f32> = if start == 0 && end == count { .Some(cross_avail) } else { .None }
+            for i in start..end {
+                let it = items[i]
+                let outer = t.flex_cross(it, cross_avail, sole, is_row, true) + it.cross_lead + it.cross_trail
+                items[i].cross_outer = outer
+                line_cross = std.f32.max(line_cross, outer)
+            }
+        }
+        t.arrange_flex_line(st, inner, items, start, end, cross_cursor, line_cross, child_safe)
+        cross_cursor += line_cross + cross_gap
+        start = end
     }
 }
 
@@ -1313,74 +1534,5 @@ priv fn LayoutTree.arrange_node(
         return
     }
 
-    let is_row = st.direction is .Row
-    let main_gap = if is_row { st.col_gap ?? st.gap } else { st.row_gap ?? st.gap }
-    let cross_gap = if is_row { st.row_gap ?? st.gap } else { st.col_gap ?? st.gap }
-    let main_avail = if is_row { inner.width } else { inner.height }
-    let cross_avail = if is_row { inner.height } else { inner.width }
-
-    if !st.wrap {
-        t.arrange_flex_line(st, inner, children, 0, count, 0.0, cross_avail, is_row, main_gap, child_safe)
-        return
-    }
-
-    // Multi-line flex wrap: partition children into lines that fit within `main_avail`.
-    let line_start: u64 = 0
-    let line_main = 0.0
-    let line_cross = 0.0
-    let cross_cursor = 0.0
-    for i in 0..count {
-        let cid = children[i]
-        let item_main = if t.alive(cid) {
-            let cst = t.nodes[cid.index.to_u64()].style
-            let md = if !(cst.basis is .Auto) { cst.basis } else if is_row { cst.width } else { cst.height }
-            let margin = if is_row { cst.margin.horizontal() } else { cst.margin.vertical() }
-            t.resolve_axis(cid, md, std.f32.max(main_avail - margin, 0.0), is_row) + margin
-        } else {
-            0.0
-        }
-        let item_cross = if t.alive(cid) {
-            let cst = t.nodes[cid.index.to_u64()].style
-            let cd = if is_row { cst.height } else { cst.width }
-            t.resolve_axis(cid, cd, cross_avail, !is_row)
-        } else {
-            0.0
-        }
-        let gap_add = if i > line_start { main_gap } else { 0.0 }
-        if i > line_start && line_main + gap_add + item_main > main_avail + 0.01 {
-            t.arrange_flex_line(
-                st,
-                inner,
-                children,
-                line_start,
-                i,
-                cross_cursor,
-                line_cross,
-                is_row,
-                main_gap,
-                child_safe,
-            )
-            cross_cursor = cross_cursor + line_cross + cross_gap
-            line_start = i
-            line_main = item_main
-            line_cross = item_cross
-        } else {
-            line_main = line_main + gap_add + item_main
-            line_cross = std.f32.max(line_cross, item_cross)
-        }
-    }
-    if line_start < count {
-        t.arrange_flex_line(
-            st,
-            inner,
-            children,
-            line_start,
-            count,
-            cross_cursor,
-            line_cross,
-            is_row,
-            main_gap,
-            child_safe,
-        )
-    }
+    t.arrange_flex(st, inner, children, child_safe)
 }

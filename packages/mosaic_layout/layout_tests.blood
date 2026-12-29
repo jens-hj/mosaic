@@ -425,3 +425,354 @@ test "intrinsic grid tracks distinguish wrapped minimum from unbroken maximum" {
     assert t.layout_rect(right).width == 80.0
     assert t.layout_rect(right).x == 45.0
 }
+
+test "R-LAY-01 fill keeps its minimum while a sibling shrinks" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style.row())
+    let fill = t.add_node(Style { width: .Fill, min_width: 40.0 })
+    let fixed = t.add_node(Style { width: .Px(120.0) })
+    t.set_children(root, [fill, fixed])
+    t.compute_layout(root, mosaic_core.Size.new(100.0, 20.0))
+    assert approx(t.layout_rect(fill).width, 40.0, 0.001)
+    assert approx(t.layout_rect(fixed).width, 60.0, 0.001)
+    assert approx(t.layout_rect(fixed).x, 40.0, 0.001)
+}
+
+test "R-LAY-02 aspect ratio sets the main size before siblings are placed" {
+    let t = LayoutTree.new()
+    let row = t.add_node(Style.row())
+    let wide = t.add_node(Style { width: .Auto, height: .Px(20.0), aspect_ratio: .Some(2.0) })
+    let next = t.add_node(Style.fixed(20.0, 20.0))
+    t.set_intrinsic_size(wide, mosaic_core.Size.new(10.0, 20.0))
+    t.set_children(row, [wide, next])
+    t.compute_layout(row, mosaic_core.Size.new(200.0, 100.0))
+    assert approx(t.layout_rect(wide).width, 40.0, 0.001)
+    assert approx(t.layout_rect(next).x, 40.0, 0.001)
+
+    let col = t.add_node(Style.col())
+    let tall = t.add_node(Style { width: .Px(20.0), height: .Auto, aspect_ratio: .Some(0.5) })
+    let below = t.add_node(Style.fixed(20.0, 20.0))
+    t.set_intrinsic_size(tall, mosaic_core.Size.new(20.0, 10.0))
+    t.set_children(col, [tall, below])
+    t.compute_layout(col, mosaic_core.Size.new(100.0, 200.0))
+    assert approx(t.layout_rect(tall).height, 40.0, 0.001)
+    assert approx(t.layout_rect(below).y, 40.0, 0.001)
+}
+
+test "aspect ratio follows a filled cross axis and reaches intrinsic parents" {
+    let t = LayoutTree.new()
+    // A filled cross size is definite inside a single line.
+    let col = t.add_node(Style.col())
+    let banner = t.add_node(Style {
+        height: .Auto,
+        aspect_ratio: .Some(2.0),
+        margin: mosaic_core.Edges.all(10.0),
+    })
+    let below = t.add_node(Style { height: .Px(20.0) })
+    t.set_intrinsic_size(banner, mosaic_core.Size.new(30.0, 8.0))
+    t.set_children(col, [banner, below])
+    t.compute_layout(col, mosaic_core.Size.new(120.0, 300.0))
+    assert approx(t.layout_rect(banner).width, 100.0, 0.001)
+    assert approx(t.layout_rect(banner).height, 50.0, 0.001)
+    assert approx(t.layout_rect(below).y, 70.0, 0.001)
+
+    // A content-sized parent reserves the ratio width, not the intrinsic width.
+    let root = t.add_node(Style.row())
+    let hug = t.add_node(Style { direction: .Row, width: .Auto })
+    let wide = t.add_node(Style { width: .Auto, height: .Px(20.0), aspect_ratio: .Some(2.0) })
+    t.set_intrinsic_size(wide, mosaic_core.Size.new(10.0, 20.0))
+    t.append_child(hug, wide)
+    t.append_child(root, hug)
+    t.compute_layout(root, mosaic_core.Size.new(200.0, 100.0))
+    assert approx(t.layout_rect(hug).width, 40.0, 0.001)
+    assert approx(t.layout_rect(wide).width, 40.0, 0.001)
+}
+
+test "R-LAY-03 a capped sibling returns its share to a constrained item" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style.row())
+    let floored = t.add_node(Style { min_width: 55.0 })
+    let capped = t.add_node(Style { max_width: 20.0 })
+    t.set_children(root, [floored, capped])
+    t.compute_layout(root, mosaic_core.Size.new(100.0, 20.0))
+    assert approx(t.layout_rect(floored).width, 80.0, 0.001)
+    assert approx(t.layout_rect(capped).width, 20.0, 0.001)
+    assert approx(t.layout_rect(capped).x, 80.0, 0.001)
+}
+
+test "flex direction follows clamped sizes and shrink starts from the unclamped base" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style.row())
+    // The bases fill the row, but the cap frees 50 for the growing sibling.
+    let capped = t.add_node(Style { width: .Px(100.0), max_width: 50.0 })
+    let growing = t.add_node(Style { width: .Px(100.0), grow: 1.0 })
+    t.set_children(root, [capped, growing])
+    t.compute_layout(root, mosaic_core.Size.new(200.0, 20.0))
+    assert approx(t.layout_rect(capped).width, 50.0, 0.001)
+    assert approx(t.layout_rect(growing).width, 150.0, 0.001)
+    // Shrinking from 100 each gives 60 and 60; the cap then moves 10 across.
+    t.compute_layout(root, mosaic_core.Size.new(120.0, 20.0))
+    assert approx(t.layout_rect(capped).width, 50.0, 0.001)
+    assert approx(t.layout_rect(growing).width, 70.0, 0.001)
+}
+
+test "R-LAY-04 wrapped lines reserve cross margins" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style { direction: .Row, wrap: true })
+    let first = t.add_node(Style {
+        width: .Px(70.0),
+        height: .Px(20.0),
+        margin: mosaic_core.Edges.all(5.0),
+    })
+    let second = t.add_node(Style.fixed(70.0, 20.0))
+    t.set_children(root, [first, second])
+    t.compute_layout(root, mosaic_core.Size.new(100.0, 100.0))
+    assert approx(t.layout_rect(first).y, 5.0, 0.001)
+    assert approx(t.layout_rect(first).height, 20.0, 0.001)
+    assert approx(t.layout_rect(second).x, 0.0, 0.001)
+    assert approx(t.layout_rect(second).y, 30.0, 0.001)
+}
+
+test "wrapped lines size fill, percentage and ratio items consistently" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style { direction: .Row, wrap: true })
+    let fixed = t.add_node(Style.fixed(60.0, 30.0))
+    let filler = t.add_node(Style { width: .Px(40.0), margin: mosaic_core.Edges.new(2.0, 0.0, 3.0, 0.0) })
+    let half = t.add_node(Style { width: .Px(60.0), height: .Pct(50.0) })
+    let ratio = t.add_node(Style { width: .Px(40.0), height: .Auto, aspect_ratio: .Some(0.5) })
+    let last = t.add_node(Style.fixed(100.0, 10.0))
+    t.set_children(root, [fixed, filler, half, ratio, last])
+    t.compute_layout(root, mosaic_core.Size.new(100.0, 120.0))
+    // Fill stretches to the 30px line less its own margins.
+    assert approx(t.layout_rect(filler).y, 2.0, 0.001)
+    assert approx(t.layout_rect(filler).height, 25.0, 0.001)
+    // Percentages use the container, not the line which they help to size.
+    assert approx(t.layout_rect(half).y, 30.0, 0.001)
+    assert approx(t.layout_rect(half).height, 60.0, 0.001)
+    assert approx(t.layout_rect(ratio).height, 80.0, 0.001)
+    assert approx(t.layout_rect(last).y, 110.0, 0.001)
+}
+
+test "wrapping uses the same minimums as flex sizing" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style { direction: .Row, wrap: true })
+    let cards: Vec<LayoutNodeId> = []
+    for _ in 0..3 { cards.push(t.add_node(Style { min_width: 40.0, height: .Px(10.0) })) }
+    t.set_children(root, cards.clone())
+    t.compute_layout(root, mosaic_core.Size.new(100.0, 100.0))
+    assert approx(t.layout_rect(cards[0]).width, 50.0, 0.001)
+    assert approx(t.layout_rect(cards[1]).x, 50.0, 0.001)
+    assert approx(t.layout_rect(cards[1]).y, 0.0, 0.001)
+    assert approx(t.layout_rect(cards[2]).width, 100.0, 0.001)
+    assert approx(t.layout_rect(cards[2]).y, 10.0, 0.001)
+}
+
+test "R-LAY-05 self and ancestor edges are refused" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style.col())
+    let mid = t.add_node(Style { height: .Auto })
+    let leaf = t.add_node(Style { height: .Auto })
+    t.set_intrinsic_size(leaf, mosaic_core.Size.new(10.0, 10.0))
+    t.append_child(root, mid)
+    t.append_child(mid, leaf)
+    t.append_child(leaf, leaf)
+    t.append_child(leaf, root)
+    t.set_children(leaf, [leaf, mid, root])
+    assert t.nodes[leaf.index.to_u64()].children.is_empty()
+    t.compute_layout(root, mosaic_core.Size.new(100.0, 100.0))
+    assert approx(t.layout_rect(mid).height, 10.0, 0.001)
+    assert t.stats().computed_nodes == 3
+}
+
+test "R-LAY-05 a second parent takes the child from the first" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style.row())
+    let a = t.add_node(Style { width: .Auto, shrink: 0.0 })
+    let b = t.add_node(Style { width: .Auto })
+    let c = t.add_node(Style.fixed(30.0, 10.0))
+    let d = t.add_node(Style.fixed(20.0, 10.0))
+    t.set_children(root, [a, b])
+    t.set_children(a, [c, d])
+    let viewport = mosaic_core.Size.new(200.0, 100.0)
+    t.compute_layout(root, viewport)
+    assert approx(t.layout_rect(b).x, 30.0, 0.001)
+    t.append_child(b, c)
+    assert t.nodes[a.index.to_u64()].children == [d]
+    assert t.nodes[b.index.to_u64()].children == [c]
+    // The old parent is dirty as well, so its content width follows.
+    t.compute_layout(root, viewport)
+    assert approx(t.layout_rect(b).x, 20.0, 0.001)
+    assert approx(t.layout_rect(c).x, 20.0, 0.001)
+    // Duplicates collapse, and dropped children lose their parent.
+    t.append_child(b, c)
+    t.set_children(b, [d, d])
+    assert t.nodes[a.index.to_u64()].children.is_empty()
+    assert t.nodes[b.index.to_u64()].children == [d]
+    assert t.nodes[c.index.to_u64()].parent is .None
+    t.remove_node(d)
+    t.append_child(b, d)
+    t.set_children(a, [d, c])
+    assert t.nodes[a.index.to_u64()].children == [c]
+    assert t.nodes[b.index.to_u64()].children.is_empty()
+}
+
+test "R-LAY-06 explicit grid columns and rows stay where they were put" {
+    let t = LayoutTree.new()
+    let grid = t.add_node(Style.grid([.Px(50.0), .Px(50.0)], [.Px(20.0), .Px(20.0)]))
+    let far = t.add_node(Style { width: .Px(30.0), grid_col: .Some(3), grid_row: .Some(0) })
+    let wide = t.add_node(Style { grid_col: .Some(1), grid_row: .Some(1), grid_col_span: 2 })
+    let extra = t.add_node(Style { width: .Px(25.0), grid_col: .Some(2), grid_row: .Some(0) })
+    t.set_children(grid, [far, wide, extra])
+    let viewport = mosaic_core.Size.new(300.0, 100.0)
+    t.compute_layout(grid, viewport)
+    // Columns 2 and 3 are implicit Auto tracks.
+    assert approx(t.layout_rect(extra).x, 100.0, 0.001)
+    assert approx(t.layout_rect(far).x, 125.0, 0.001)
+    assert approx(t.layout_rect(far).y, 0.0, 0.001)
+    assert approx(t.layout_rect(wide).x, 50.0, 0.001)
+    assert approx(t.layout_rect(wide).width, 75.0, 0.001)
+
+    let single = t.add_node(Style.grid([.Px(50.0)], [.Px(20.0), .Px(20.0)]))
+    let placed = t.add_node(Style { grid_col: .Some(0), grid_row: .Some(0) })
+    let locked = t.add_node(Style { width: .Px(15.0), grid_row: .Some(0) })
+    let auto = t.add_node(Style {})
+    t.set_children(single, [placed, locked, auto])
+    t.compute_layout(single, viewport)
+    assert approx(t.layout_rect(locked).x, 50.0, 0.001)
+    assert approx(t.layout_rect(locked).y, 0.0, 0.001)
+    assert approx(t.layout_rect(auto).x, 0.0, 0.001)
+    assert approx(t.layout_rect(auto).y, 20.0, 0.001)
+}
+
+test "implicit grid columns count towards intrinsic size and tracks are capped" {
+    let t = LayoutTree.new()
+    let root = t.add_node(Style.stack())
+    let grid = t.add_node(Style {
+        direction: .Grid, width: .MaxContent, height: .MaxContent,
+        grid_cols: [.Px(50.0)], grid_rows: [.Px(20.0)], gap: 5.0,
+    })
+    let item = t.add_node(Style { width: .Px(30.0), grid_col: .Some(2), grid_row: .Some(0) })
+    t.append_child(grid, item)
+    t.append_child(root, grid)
+    let viewport = mosaic_core.Size.new(300.0, 100.0)
+    t.compute_layout(root, viewport)
+    assert approx(t.layout_rect(grid).width, 90.0, 0.001)
+    assert approx(t.layout_rect(item).x, 60.0, 0.001)
+
+    // Hostile coordinates end on the last permitted track instead of allocating billions.
+    let last = std.u32.MAX
+    let huge = t.add_node(Style { direction: .Grid, grid_cols: [.Px(1.0)], gap: 1.0 })
+    let corner = t.add_node(Style {
+        grid_col: .Some(last), grid_row: .Some(last), grid_col_span: last, grid_row_span: last,
+    })
+    t.append_child(huge, corner)
+    t.compute_layout(huge, viewport)
+    assert approx(t.layout_rect(corner).x, 4096.0, 0.001)
+    assert approx(t.layout_rect(corner).y, 4095.0, 0.001)
+}
+
+test "random flex items respect limits and fill the line" (seed: u64, mut tape: std.Tape) {
+    let t = LayoutTree.new()
+    let is_row = tape.pick(2) == 0
+    let gap = tape.pick(8).to_f32()
+    let root = t.add_node(Style { direction: if is_row { .Row } else { .Col }, gap })
+    let kids: Vec<LayoutNodeId> = []
+    let count = tape.pick(6) + 1
+    for _ in 0..count {
+        let amount = tape.pick(150).to_f32()
+        let dim: Dimension = match tape.pick(5) {
+            0 => .Fill,
+            1 => .Fr(tape.pick(3).to_f32() + 1.0),
+            2 => .Auto,
+            _ => .Px(amount),
+        }
+        let lo = tape.pick(60).to_f32()
+        let hi = if tape.pick(2) == 0 { 1e9 } else { lo + tape.pick(80).to_f32() }
+        let kid = t.add_node(Style {
+            width: if is_row { dim } else { .Fill },
+            height: if is_row { .Fill } else { dim },
+            min_width: if is_row { lo } else { 0.0 },
+            max_width: if is_row { hi } else { 1e9 },
+            min_height: if is_row { 0.0 } else { lo },
+            max_height: if is_row { 1e9 } else { hi },
+            grow: tape.pick(3).to_f32(),
+            shrink: tape.pick(3).to_f32(),
+            margin: mosaic_core.Edges.all(tape.pick(6).to_f32()),
+        })
+        t.set_intrinsic_size(kid, mosaic_core.Size.new(amount + 1.0, amount + 1.0))
+        kids.push(kid)
+    }
+    t.set_children(root, kids.clone())
+    let avail = tape.pick(600).to_f32() + 1.0
+    t.compute_layout(root, mosaic_core.Size.new(avail, avail))
+    let used = 0.0
+    let can_grow = false
+    let can_shrink = false
+    for kid in kids {
+        let st = t.style_of(kid)
+        let rect = t.layout_rect(kid)
+        let size = if is_row { rect.width } else { rect.height }
+        let lo = if is_row { st.min_width } else { st.min_height }
+        let hi = if is_row { st.max_width } else { st.max_height }
+        let start = if is_row { rect.x } else { rect.y }
+        assert size >= lo - 0.01 && size <= hi + 0.01
+        assert start >= used - 0.01
+        used += size + st.margin.horizontal() + gap
+        let dim = if is_row { st.width } else { st.height }
+        if flex_weight(dim, st.grow) > 0.0 && size < hi - 0.01 { can_grow = true }
+        if st.shrink > 0.0 && size > lo + 0.01 { can_shrink = true }
+    }
+    used -= gap
+    // Any difference from the available size means nothing was left to flex.
+    assert used >= avail - 0.05 || !can_grow
+    assert used <= avail + 0.05 || !can_shrink
+}
+
+test "random edge operations keep a forest" (seed: u64, mut tape: std.Tape) {
+    let t = LayoutTree.new()
+    let ids: Vec<LayoutNodeId> = []
+    for _ in 0..7 { ids.push(t.add_node(Style { height: .Auto })) }
+    for _ in 0..24 {
+        let parent = ids[tape.pick(7)]
+        match tape.pick(8) {
+            0 => {
+                let slot = tape.pick(7)
+                t.remove_node(ids[slot])
+                // Keep some stale handles in play.
+                if tape.pick(2) == 0 { ids[slot] = t.add_node(Style { height: .Auto }) }
+            }
+            1 | 2 | 3 => {
+                let list: Vec<LayoutNodeId> = []
+                for _ in 0..tape.pick(5) { list.push(ids[tape.pick(7)]) }
+                t.set_children(parent, move list)
+            }
+            _ => t.append_child(parent, ids[tape.pick(7)]),
+        }
+        assert_forest(t)
+    }
+    for id in ids { t.compute_layout(id, mosaic_core.Size.new(100.0, 100.0)) }
+}
+
+priv fn assert_forest(t: LayoutTree) {
+    let listed: Vec<u64> = Vec.filled(t.nodes.len(), 0)
+    for i in 0..t.nodes.len() {
+        if !t.nodes[i].alive { continue }
+        for child in t.nodes[i].children {
+            assert t.alive(child)
+            listed[child.index.to_u64()] += 1
+            assert t.nodes[child.index.to_u64()].parent == .Some(LayoutNodeId { index: i.to_u32(), gen: t.nodes[i].gen })
+        }
+    }
+    for i in 0..t.nodes.len() {
+        let attached = t.nodes[i].alive && t.nodes[i].parent is .Some(_)
+        assert listed[i] == (if attached { 1 } else { 0 })
+        // A cycle would never reach a root.
+        let depth: u64 = 0
+        loop (cur: Option<LayoutNodeId> = t.nodes[i].parent) {
+            let .Some(id) = cur else { break }
+            depth += 1
+            assert depth <= t.nodes.len()
+            continue(t.nodes[id.index.to_u64()].parent)
+        }
+    }
+}
