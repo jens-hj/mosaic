@@ -177,7 +177,24 @@ priv fn WebCommandStream.shape(mut s: WebCommandStream, sh: mosaic_render.Shape)
     match sh.geometry {
         .Box => s.words.push(0.0),
         .Ellipse { start_angle, sweep, cap } => s.quad(1.0, start_angle, sweep, cap.code()),
-        .Path { points, closed, cap, join, miter_limit } => {
+        .Path { points, closed, cap, join, miter_limit, contours, fill_rule, contour_closed } => {
+            // The current JS reader accepts one contour per record. Preserve its
+            // separate strokes until the web ABI gains compound fills in W4-B.
+            if !contours.is_empty() {
+                s.words.truncate(start)
+                let first: u64 = 0
+                let part = sh.clone()
+                for index in 0..=contours.len() {
+                    let end = mosaic_render.path_contour_end(contours, index, first, points.len())
+                    part.geometry = .Path {
+                        points: points.slice(first, end), closed: contour_closed.get_cloned(index) ?? closed,
+                        cap, join, miter_limit, fill_rule,
+                    }
+                    s.shape(part)
+                    first = end
+                }
+                return
+            }
             s.quad(2.0, if closed { 1.0 } else { 0.0 }, cap.code(), join.code())
             s.words.push(miter_limit)
             s.words.push(points.len().to_f32())

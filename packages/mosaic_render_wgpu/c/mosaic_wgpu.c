@@ -40,6 +40,13 @@ typedef struct GlyphInstanceGpu {
     float quad_rot[4];
 } GlyphInstanceGpu;
 
+/* Storage strides and packed vec4 vertex lanes shared with flatten.blood and WGSL. */
+_Static_assert(sizeof(MosaicPathPointGpu) == 16, "PathPoint storage stride");
+_Static_assert(sizeof(MosaicClipGpu) == 64, "ClipGpu storage stride");
+_Static_assert(sizeof(MosaicShapeInstanceGpu) == 13 * 16, "shape attributes");
+_Static_assert(sizeof(GlyphInstanceGpu) == 9 * 16, "glyph and image attributes");
+_Static_assert(sizeof(MaskInstGpu) == 4 * 16, "raster mask attributes");
+
 #define MOSAIC_BLUR_LEVELS 4
 #define MOSAIC_ATLAS_DIM 2048
 #define MOSAIC_INITIAL_PROGRAMS 64
@@ -165,6 +172,8 @@ typedef struct MosaicWgpuCtx {
     size_t shape_cap;
     WGPUBuffer path_points_buf;
     size_t path_points_cap;
+    WGPUBuffer clip_buf;
+    size_t clip_cap;
     WGPUBuffer glyph_buf;
     size_t glyph_cap;
     GlyphInstanceGpu *glyph_cpu_scratch;
@@ -212,6 +221,7 @@ typedef struct MosaicWgpuCtx {
     OpenGroup *groups;
     size_t group_cap;
     int warned_missing_source;
+    int warned_paint_depth;
 
     /* Pooled RGBA8Unorm mask accumulation + staging targets for multi-mask layers. */
     WGPUTexture mask_accum_tex;
@@ -381,7 +391,7 @@ static int ensure_buffer(MosaicWgpuCtx *ctx, WGPUBuffer *buf, size_t *cap,
                          const char *label, WGPUBindGroup *dependent) {
     if (!count) {
         if (!dependent || dependent == &ctx->backdrop_params_bg) return 1;
-        count = 1; /* The paint group always binds three storage buffers. */
+        count = 1; /* The paint group always binds four storage buffers. */
     }
     if (count > SIZE_MAX / stride) return 0;
     size_t needed = count * stride;
@@ -405,6 +415,11 @@ static int ensure_buffer(MosaicWgpuCtx *ctx, WGPUBuffer *buf, size_t *cap,
         wgpuBindGroupRelease(*dependent);
         *dependent = NULL;
     }
+    if (buf == &ctx->clip_buf && ctx->backdrop_params_bg) {
+        /* The clip buffer belongs to both storage groups. */
+        wgpuBindGroupRelease(ctx->backdrop_params_bg);
+        ctx->backdrop_params_bg = NULL;
+    }
     if (*buf) wgpuBufferRelease(*buf);
     *buf = grown;
     *cap = next;
@@ -412,6 +427,7 @@ static int ensure_buffer(MosaicWgpuCtx *ctx, WGPUBuffer *buf, size_t *cap,
 }
 
 static int reserve_frame(MosaicWgpuCtx *ctx, const MosaicFrameDesc *f) {
+    if (f->clip_count && !f->clips) return 0;
     if (f->backdrop_count > UINT32_MAX / 3) return 0;
     size_t blur_count = (size_t)f->backdrop_count * 3;
     RESERVE_OR_RETURN(ctx->glyph_cpu_scratch, ctx->glyph_cpu_cap, f->glyph_count);
@@ -433,6 +449,8 @@ static int reserve_frame(MosaicWgpuCtx *ctx, const MosaicFrameDesc *f) {
                          WGPUBufferUsage_Vertex, "mosaic_masks", NULL) &&
            ensure_buffer(ctx, &ctx->path_points_buf, &ctx->path_points_cap, f->path_point_count, sizeof(MosaicPathPointGpu),
                          WGPUBufferUsage_Storage, "mosaic_path_points", &ctx->paint_bg) &&
+           ensure_buffer(ctx, &ctx->clip_buf, &ctx->clip_cap, f->clip_count, sizeof(MosaicClipGpu),
+                         WGPUBufferUsage_Storage, "mosaic_clips", &ctx->paint_bg) &&
            ensure_buffer(ctx, &ctx->paint_layer_buf, &ctx->paint_layer_cap, f->paint_layer_count, sizeof(MosaicPaintLayerGpu),
                          WGPUBufferUsage_Storage, "mosaic_paint_layers", &ctx->paint_bg) &&
            ensure_buffer(ctx, &ctx->paint_stop_buf, &ctx->paint_stop_cap, f->paint_stop_count, sizeof(MosaicPaintStopGpu),
@@ -979,10 +997,10 @@ static int init_pipelines(
         ctx->uniform_bg = wgpuDeviceCreateBindGroup(ctx->device, &gd);
     }
 
-    /* Paint Group: paint_layers (0), paint_stops (1), path_points (2). */
+    /* Paint Group: paint_layers (0), paint_stops (1), path_points (2), clips (3). */
     {
-        WGPUBindGroupLayoutEntry entries[3];
-        for (int i = 0; i < 3; i++) {
+        WGPUBindGroupLayoutEntry entries[4];
+        for (int i = 0; i < 4; i++) {
             entries[i] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
             entries[i].binding = (uint32_t)i;
             entries[i].visibility = WGPUShaderStage_Fragment;
@@ -990,7 +1008,7 @@ static int init_pipelines(
         }
         WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
         d.label = sv("mosaic_paint_bgl");
-        d.entryCount = 3;
+        d.entryCount = 4;
         d.entries = entries;
         ctx->paint_bgl = wgpuDeviceCreateBindGroupLayout(ctx->device, &d);
     }
@@ -1030,16 +1048,21 @@ static int init_pipelines(
         ctx->layer_tex_bgl = wgpuDeviceCreateBindGroupLayout(ctx->device, &d);
     }
 
-    /* Backdrop params storage BGL. */
+    /* Backdrop params (0) and the shared fragment clip chain (3). */
     {
-        WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-        e.binding = 0;
-        e.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
-        e.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        WGPUBindGroupLayoutEntry entries[2];
+        entries[0] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        entries[0].binding = 0;
+        entries[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
+        entries[0].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        entries[1] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        entries[1].binding = 3;
+        entries[1].visibility = WGPUShaderStage_Fragment;
+        entries[1].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
         WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
         d.label = sv("mosaic_backdrop_params_bgl");
-        d.entryCount = 1;
-        d.entries = &e;
+        d.entryCount = 2;
+        d.entries = entries;
         ctx->backdrop_params_bgl = wgpuDeviceCreateBindGroupLayout(ctx->device, &d);
     }
 
@@ -1159,9 +1182,9 @@ static int init_pipelines(
     /* 3. Image textured-quad pipeline (`image.wgsl`). */
     {
         WGPUShaderModule mod = create_shader(ctx->device, "mosaic_image_shader", image_wgsl);
-        WGPUBindGroupLayout bgls[2] = { ctx->uniform_bgl, ctx->tex_bgl };
+        WGPUBindGroupLayout bgls[3] = { ctx->uniform_bgl, ctx->tex_bgl, ctx->paint_bgl };
         WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-        pld.bindGroupLayoutCount = 2;
+        pld.bindGroupLayoutCount = 3;
         pld.bindGroupLayouts = bgls;
         WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(ctx->device, &pld);
 
@@ -2032,6 +2055,7 @@ void mosaic_wgpu_destroy(uint64_t handle) {
     if (ctx->backdrop_params_bg) wgpuBindGroupRelease(ctx->backdrop_params_bg);
     if (ctx->shape_buf) wgpuBufferRelease(ctx->shape_buf);
     if (ctx->path_points_buf) wgpuBufferRelease(ctx->path_points_buf);
+    if (ctx->clip_buf) wgpuBufferRelease(ctx->clip_buf);
     if (ctx->glyph_buf) wgpuBufferRelease(ctx->glyph_buf);
     if (ctx->image_inst_buf) wgpuBufferRelease(ctx->image_inst_buf);
     if (ctx->layer_inst_buf) wgpuBufferRelease(ctx->layer_inst_buf);
@@ -2203,11 +2227,15 @@ uint64_t mosaic_wgpu_now_us(void) {
     return monotonic_us();
 }
 
-void mosaic_wgpu_note_flatten(uint64_t handle, uint64_t start_us, uint64_t culled_count) {
+void mosaic_wgpu_note_flatten(uint64_t handle, uint64_t start_us, uint64_t culled_count, uint32_t paint_truncated) {
     if (handle == 0) return;
     MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
     ctx->last_flatten_us = monotonic_us() - start_us;
     ctx->last_culled_count = culled_count;
+    if (paint_truncated && !ctx->warned_paint_depth) {
+        fprintf(stderr, "mosaic_wgpu: skipping paint stacks deeper than 16 levels\n");
+        ctx->warned_paint_depth = 1;
+    }
 }
 
 uint64_t mosaic_wgpu_last_flatten_us(uint64_t handle) {
@@ -2229,8 +2257,12 @@ static float clampf(float v, float lo, float hi) {
 }
 
 static int ensure_bindings(MosaicWgpuCtx *ctx, int has_backdrops) {
+    WGPUBindGroupEntry clip = WGPU_BIND_GROUP_ENTRY_INIT;
+    clip.binding = 3;
+    clip.buffer = ctx->clip_buf;
+    clip.size = ctx->clip_cap;
     if (!ctx->paint_bg) {
-        WGPUBindGroupEntry paint_entries[3];
+        WGPUBindGroupEntry paint_entries[4];
         paint_entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
         paint_entries[0].binding = 0;
         paint_entries[0].buffer = ctx->paint_layer_buf;
@@ -2243,9 +2275,10 @@ static int ensure_bindings(MosaicWgpuCtx *ctx, int has_backdrops) {
         paint_entries[2].binding = 2;
         paint_entries[2].buffer = ctx->path_points_buf;
         paint_entries[2].size = ctx->path_points_cap;
+        paint_entries[3] = clip;
         WGPUBindGroupDescriptor pgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
         pgd.layout = ctx->paint_bgl;
-        pgd.entryCount = 3;
+        pgd.entryCount = 4;
         pgd.entries = paint_entries;
         ctx->paint_bg = wgpuDeviceCreateBindGroup(ctx->device, &pgd);
     }
@@ -2256,9 +2289,10 @@ static int ensure_bindings(MosaicWgpuCtx *ctx, int has_backdrops) {
         be.buffer = ctx->backdrop_buf;
         be.size = ctx->backdrop_cap;
         WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        WGPUBindGroupEntry entries[2] = { be, clip };
         bgd.layout = ctx->backdrop_params_bgl;
-        bgd.entryCount = 1;
-        bgd.entries = &be;
+        bgd.entryCount = 2;
+        bgd.entries = entries;
         ctx->backdrop_params_bg = wgpuDeviceCreateBindGroup(ctx->device, &bgd);
     }
     return ctx->paint_bg && (!has_backdrops || ctx->backdrop_params_bg);
@@ -2391,6 +2425,9 @@ static int32_t encode_frame_impl(
         wgpuQueueWriteBuffer(ctx->queue, ctx->shape_buf, 0, frame->shapes, shape_bytes);
     }
 
+    if (frame->clip_count > 0) {
+        wgpuQueueWriteBuffer(ctx->queue, ctx->clip_buf, 0, frame->clips, (size_t)frame->clip_count * sizeof(MosaicClipGpu));
+    }
     size_t pt_bytes = (size_t)frame->path_point_count * sizeof(MosaicPathPointGpu);
     if (frame->path_point_count > 0 && frame->path_points) {
         wgpuQueueWriteBuffer(ctx->queue, ctx->path_points_buf, 0, frame->path_points, pt_bytes);
@@ -2639,6 +2676,7 @@ static int32_t encode_frame_impl(
                         wgpuRenderPassEncoderSetPipeline(rp, ctx->image_pipeline);
                         wgpuRenderPassEncoderSetBindGroup(rp, 0, ctx->uniform_bg, 0, NULL);
                         wgpuRenderPassEncoderSetBindGroup(rp, 1, ibg, 0, NULL);
+                        wgpuRenderPassEncoderSetBindGroup(rp, 2, ctx->paint_bg, 0, NULL);
                         wgpuRenderPassEncoderSetVertexBuffer(
                             rp, 0, ctx->image_inst_buf,
                             (uint64_t)cur.start * sizeof(GlyphInstanceGpu),
@@ -3034,6 +3072,8 @@ int32_t mosaic_wgpu_render_surface(
     uint32_t shape_count,
     const MosaicPathPointGpu *path_points,
     uint32_t path_point_count,
+    const MosaicClipGpu *clips,
+    uint32_t clip_count,
     const MosaicGlyphDrawGpu *glyphs,
     uint32_t glyph_count,
     const MosaicTextureUploadHeaderGpu *glyph_uploads,
@@ -3096,6 +3136,8 @@ int32_t mosaic_wgpu_render_surface(
     frame.shape_count = shape_count;
     frame.path_points = path_points;
     frame.path_point_count = path_point_count;
+    frame.clips = clips;
+    frame.clip_count = clip_count;
     frame.glyphs = glyphs;
     frame.glyph_count = glyph_count;
     frame.glyph_uploads = glyph_uploads;
@@ -3154,6 +3196,8 @@ int32_t mosaic_wgpu_encode_into_with_source(
     uint32_t shape_count,
     const MosaicPathPointGpu *path_points,
     uint32_t path_point_count,
+    const MosaicClipGpu *clips,
+    uint32_t clip_count,
     const MosaicGlyphDrawGpu *glyphs,
     uint32_t glyph_count,
     const MosaicTextureUploadHeaderGpu *glyph_uploads,
@@ -3194,6 +3238,8 @@ int32_t mosaic_wgpu_encode_into_with_source(
     frame.shape_count = shape_count;
     frame.path_points = path_points;
     frame.path_point_count = path_point_count;
+    frame.clips = clips;
+    frame.clip_count = clip_count;
     frame.glyphs = glyphs;
     frame.glyph_count = glyph_count;
     frame.glyph_uploads = glyph_uploads;
@@ -3248,6 +3294,8 @@ int32_t mosaic_wgpu_encode_into(
     uint32_t shape_count,
     const MosaicPathPointGpu *path_points,
     uint32_t path_point_count,
+    const MosaicClipGpu *clips,
+    uint32_t clip_count,
     const MosaicGlyphDrawGpu *glyphs,
     uint32_t glyph_count,
     const MosaicTextureUploadHeaderGpu *glyph_uploads,
@@ -3275,7 +3323,7 @@ int32_t mosaic_wgpu_encode_into(
 ) {
     return mosaic_wgpu_encode_into_with_source(
         handle, target_view_ptr, 0, phys_width, phys_height, logical_width, logical_height, scale,
-        load_clear, clear_r, clear_g, clear_b, clear_a, shapes, shape_count, path_points, path_point_count,
+        load_clear, clear_r, clear_g, clear_b, clear_a, shapes, shape_count, path_points, path_point_count, clips, clip_count,
         glyphs, glyph_count, glyph_uploads, glyph_upload_count, glyph_upload_pixels, glyph_upload_pixel_len,
         images, image_count, image_uploads, image_upload_count, image_upload_pixels, image_upload_pixel_len,
         layers, layer_count, mask_ops, mask_op_count, paint_layers, paint_layer_count, paint_stops, paint_stop_count,

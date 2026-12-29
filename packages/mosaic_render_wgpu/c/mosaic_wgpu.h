@@ -26,7 +26,16 @@ typedef struct MosaicSurfaceHandle {
 typedef struct MosaicPathPointGpu {
     float x;
     float y;
+    uint32_t contour_end; /* absolute exclusive index */
+    uint32_t closed;
 } MosaicPathPointGpu;
+
+typedef struct MosaicClipGpu {
+    float bounds[4];
+    float radii[4];
+    float exps[4];
+    float rot[4]; /* cos, sin, inverted, next index (-1 ends the chain) */
+} MosaicClipGpu;
 
 typedef struct MosaicShapeInstanceGpu {
     float bounds[4];
@@ -87,7 +96,7 @@ typedef struct MosaicMaskOpGpu {
     float color[4];
     uint64_t image_key;
     uint32_t composite; /* 0=Add, 1=Subtract, 2=Intersect, 3=Exclude */
-    uint32_t flags;     /* bit 0 = inverted */
+    uint32_t pad;       /* Inversion: image params[2], paint params[3]. */
 } MosaicMaskOpGpu;
 
 typedef struct MosaicLayerCompositeGpu {
@@ -183,6 +192,9 @@ typedef struct MosaicFrameDesc {
 
     const MosaicPathPointGpu *path_points;
     uint32_t path_point_count;
+
+    const MosaicClipGpu *clips;
+    uint32_t clip_count;
 
     const MosaicGlyphDrawGpu *glyphs;
     uint32_t glyph_count;
@@ -298,7 +310,7 @@ uint32_t mosaic_wgpu_compile_backdrop(uint64_t handle, uint64_t key_hash, const 
 void mosaic_wgpu_last_timings(uint64_t handle, MosaicFrameTimings *out);
 uint64_t mosaic_wgpu_now_us(void);
 /* Records scene flattening that began at `start_us` (from `mosaic_wgpu_now_us`) for the next frame. */
-void mosaic_wgpu_note_flatten(uint64_t handle, uint64_t start_us, uint64_t culled_count);
+void mosaic_wgpu_note_flatten(uint64_t handle, uint64_t start_us, uint64_t culled_count, uint32_t paint_truncated);
 uint64_t mosaic_wgpu_last_flatten_us(uint64_t handle);
 
 int32_t mosaic_wgpu_render_surface(
@@ -315,6 +327,8 @@ int32_t mosaic_wgpu_render_surface(
     uint32_t shape_count,
     const MosaicPathPointGpu *path_points,
     uint32_t path_point_count,
+    const MosaicClipGpu *clips,
+    uint32_t clip_count,
     const MosaicGlyphDrawGpu *glyphs,
     uint32_t glyph_count,
     const MosaicTextureUploadHeaderGpu *glyph_uploads,
@@ -360,6 +374,8 @@ int32_t mosaic_wgpu_encode_into_with_source(
     uint32_t shape_count,
     const MosaicPathPointGpu *path_points,
     uint32_t path_point_count,
+    const MosaicClipGpu *clips,
+    uint32_t clip_count,
     const MosaicGlyphDrawGpu *glyphs,
     uint32_t glyph_count,
     const MosaicTextureUploadHeaderGpu *glyph_uploads,
@@ -403,6 +419,8 @@ int32_t mosaic_wgpu_encode_into(
     uint32_t shape_count,
     const MosaicPathPointGpu *path_points,
     uint32_t path_point_count,
+    const MosaicClipGpu *clips,
+    uint32_t clip_count,
     const MosaicGlyphDrawGpu *glyphs,
     uint32_t glyph_count,
     const MosaicTextureUploadHeaderGpu *glyph_uploads,

@@ -25,6 +25,8 @@ const SPOT_PENUMBRA: f32 = LIGHT_SPOT_PENUMBRA;
 const DISPERSION_SPREAD: f32 = REFRACTION_DISPERSION_SPREAD;
 const PI: f32 = 3.14159265;
 
+// CLIP_MODULE
+
 struct Params {
     bounds: vec4<f32>,
     radii: vec4<f32>,
@@ -287,22 +289,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let aa = 1.0 / max(u.scale, 1e-4);
     if (d > aa) { return vec4<f32>(0.0); }
     var mask = clamp(0.5 - d / aa, 0.0, 1.0);
-    // The clip SDF, only where there is a clip. It used to be evaluated on
-    // every fragment because its filter width came from a derivative, and
-    // Tint rejects a `dpdx` that an earlier non-uniform return can skip — but
-    // it does not need one: both fields are unit-gradient distances in logical
-    // pixels under the same screen transform, so `aa` measures one screen
-    // pixel for either. With the derivative gone the whole block moves behind
-    // the flag, and an unclipped backdrop stops paying for a second `field`.
     if (params.clip_rotation.z > 0.5) {
-        let clip_rel = in.world - params.clip_bounds.xy;
-        let cc = params.clip_rotation.x;
-        let cs = params.clip_rotation.y;
-        let clip_local = vec2<f32>(cc * clip_rel.x + cs * clip_rel.y, -cs * clip_rel.x + cc * clip_rel.y);
-        let clip_d_raw = field(clip_local, params.clip_bounds.zw, params.clip_radii, params.clip_exps);
-        let clip_d = select(clip_d_raw, -clip_d_raw, params.clip_rotation.z > 1.5);
-        if (clip_d > aa) { return vec4<f32>(0.0); }
-        mask *= clamp(0.5 - clip_d / aa, 0.0, 1.0);
+        mask *= clip_coverage(in.world, params.clip_bounds, params.clip_radii, params.clip_exps,
+                              params.clip_rotation, i32(params.clip_rotation.w));
+        if (mask <= 0.0) { return vec4<f32>(0.0); }
     }
 
     let factor = max(params.transform.x, 1e-5);

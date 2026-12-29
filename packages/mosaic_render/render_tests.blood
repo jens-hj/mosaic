@@ -19,8 +19,8 @@ test "svg parser tessellates arcs, rects, circles, and multi-subpath commands cl
     }
 
     let today = SvgIcon.parse(TODAY_SVG)
-    // 1 rect + 3 horizontal line subpaths = 4 primitives.
-    assert today.primitives.len() == 4
+    // 1 rect and one compound path with three horizontal lines.
+    assert today.primitives.len() == 2
 
     let search = SvgIcon.parse(SEARCH_SVG)
     // 1 circle + 1 handle line = 2 primitives.
@@ -30,7 +30,7 @@ test "svg parser tessellates arcs, rects, circles, and multi-subpath commands cl
     moon.paint(mosaic_core.Rect.new(10.0, 10.0, 24.0, 24.0), mosaic_core.COLOR_WHITE, mut scene)
     today.paint(mosaic_core.Rect.new(40.0, 10.0, 24.0, 24.0), mosaic_core.COLOR_WHITE, mut scene)
     search.paint(mosaic_core.Rect.new(70.0, 10.0, 24.0, 24.0), mosaic_core.COLOR_WHITE, mut scene)
-    assert scene.commands.len() == 7
+    assert scene.commands.len() == 5
 }
 
 test "sampling kernel fluent builder and WGSL safety validator" {
@@ -41,4 +41,33 @@ test "sampling kernel fluent builder and WGSL safety validator" {
     assert is_safe_wgsl_expr(k.offset)
     assert !is_safe_wgsl_expr("foo(); bar")
     assert !is_safe_wgsl_expr("a // comment")
+}
+
+test "compound paths retain mixed closure and inherited fill-rule through painting and markers" {
+    let svg = "<svg fill-rule='evenodd'><path d='M1 1L2 1L10 1 M4 4H20V20H4Z M5 5H18'/></svg>"
+    let icon = SvgIcon.parse(svg)
+    assert icon.primitives.len() == 1
+    let scene = Scene.new(mosaic_core.COLOR_BLACK)
+    icon.paint(mosaic_core.Rect.new(0.0, 0.0, 24.0, 24.0), mosaic_core.COLOR_WHITE, mut scene)
+    let .Shape(sh) = scene.commands[0] else {
+        assert false
+        return
+    }
+    if sh.geometry is .Path { contours, contour_closed, fill_rule, .. } {
+        assert contours.len() == 2 && contours[0] == 3 && contours[1] == 7
+        assert contour_closed.len() == 3 && !contour_closed[0] && contour_closed[1] && !contour_closed[2]
+        assert fill_rule is .EvenOdd
+    } else {
+        assert false
+    }
+    let marked = Scene.new(mosaic_core.COLOR_BLACK)
+    marked.push_path_with_markers(sh, MarkerSpec { start: true }, mosaic_core.COLOR_WHITE)
+    // Two pairs of heads on the open contours. The short first segment was trimmed away.
+    assert marked.commands.len() == 5
+    if marked.commands[0] is .Shape(line) && line.geometry is .Path { contours, fill_rule, contour_closed, .. } {
+        assert contours.len() == 2 && contours[0] == 2 && contours[1] == 6
+        assert fill_rule is .EvenOdd && contour_closed[1]
+    } else {
+        assert false
+    }
 }

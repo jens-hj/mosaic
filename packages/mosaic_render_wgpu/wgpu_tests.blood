@@ -311,6 +311,10 @@ test "dynamic WGSL synthesis, analytic mask layer, and dynamic backdrop requests
 
 test "all 15 WGSL shaders wired: solid_box fast paths and multi-mask + image-mask ops" {
     let sh = shape_shader_source()
+    assert sh.contains("@group(1) @binding(3)")
+    for src in [glyph_shader_source(), image_shader_source(), backdrop_shader_source(), backdrop_adjacent_shader_source()] {
+        assert src.contains("@group(2) @binding(3)") && src.contains("fn clip_coverage")
+    }
     assert sh.contains("fn fs_solid_box")
     assert sh.contains("fn fs_box")
 
@@ -345,12 +349,12 @@ test "all 15 WGSL shaders wired: solid_box fast paths and multi-mask + image-mas
             mosaic_render.MaskSpec {
                 paint: .Solid(mosaic_core.COLOR_WHITE),
                 bounds: mosaic_core.Rect.new(0.0, 0.0, 200.0, 200.0),
-                composite: .Add,
+                composite: .Add, inverted: true,
             },
             mosaic_render.MaskSpec {
                 bounds: mosaic_core.Rect.new(50.0, 50.0, 80.0, 80.0),
                 image_key: 77,
-                composite: .Subtract,
+                composite: .Subtract, inverted: true,
             },
         ],
     })
@@ -364,6 +368,7 @@ test "all 15 WGSL shaders wired: solid_box fast paths and multi-mask + image-mas
     assert flat.layers.len() == 1
     assert flat.layers[0].mask_range[0] == 0 && flat.layers[0].mask_range[1] == 2
     assert flat.mask_ops.len() == 2
+    assert flat.mask_ops[0].params[3] == 1.0 && flat.mask_ops[1].params[2] == 1.0
     assert flat.mask_ops[0].image_key == 0 && flat.mask_ops[0].composite == 0
     assert flat.mask_ops[1].image_key == 77 && flat.mask_ops[1].composite == 1
 }
@@ -433,7 +438,7 @@ test "nested clip intersection, empty-clip culling, and inverted clip parity on 
     let bd_wgsl = backdrop_shader_source()
     assert bd_wgsl.contains("params.clip_rotation.z < 1.5")
     assert bd_wgsl.contains("hi = max(hi, lo);")
-    assert bd_wgsl.contains("select(clip_d_raw, -clip_d_raw, params.clip_rotation.z > 1.5)")
+    assert bd_wgsl.contains("mask *= clip_coverage(")
 }
 
 priv fn glass_at(x: f32, width: f32, sample: mosaic_render.BackdropSample) -> mosaic_render.BackdropFilter {

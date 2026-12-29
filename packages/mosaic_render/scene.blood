@@ -79,6 +79,20 @@ pub fn LineJoin.code(j: LineJoin) -> f32 {
     }
 }
 
+/// How crossings from every contour of a path determine its interior.
+@derive(Copy, Eq)
+pub enum FillRule {
+    NonZero
+    EvenOdd
+}
+
+/// Exclusive end of a contour. Clamp malformed starts so they cannot walk
+/// backwards, overlap a previous contour or index beyond the point buffer.
+pub fn path_contour_end(starts: [u32], index: u64, start: u64, count: u64) -> u64 {
+    if index >= starts.len() { return count }
+    std.num.clamp(starts[index].to_u64(), start, count)
+}
+
 /// Outline geometry evaluated by `shape.wgsl`.
 @derive(Eq)
 pub enum Geometry {
@@ -95,6 +109,11 @@ pub enum Geometry {
     Path {
         points: Vec<mosaic_core.Point>
         closed: bool = false
+        /// Start indices of contours after the first.
+        contours: Vec<u32> = []
+        fill_rule: FillRule = .NonZero
+        /// Mixed open and closed strokes override `closed` per contour, including the first.
+        contour_closed: Vec<bool> = []
         cap: LineCap = .Round
         join: LineJoin = .Round
         miter_limit: f32 = 4.0
@@ -167,6 +186,7 @@ pub fn ColorStop.new(offset: f32, color: mosaic_core.Color) -> ColorStop {
 pub struct PaintStackLayer {
     pub paint: Paint
     pub blend: PaintBlend = .SourceOver
+    pub opacity: f32 = 1.0
 }
 
 /// Surface paint (solid linear color, gradients, bicubic mesh, or multi-layer stack).
@@ -308,6 +328,7 @@ pub fn Paint.resolve_in_rect(p: Paint, rect: mosaic_core.Rect, translate_local: 
                 out.push(PaintStackLayer {
                     paint: ly.paint.resolve_in_rect(rect, translate_local),
                     blend: ly.blend,
+                    opacity: ly.opacity,
                 })
             }
             .Stack { layers: move out }
@@ -849,69 +870,6 @@ pub struct ClipShape {
     pub inverted: bool = false
 }
 
-priv fn pick_clip_corner(
-    in_corner: bool,
-    out_corner: bool,
-    in_r: f32,
-    in_e: f32,
-    out_r: f32,
-    out_e: f32,
-) -> (f32, f32) {
-    if in_corner && out_corner {
-        if in_r >= out_r { (in_r, in_e) } else { (out_r, out_e) }
-    } else if in_corner {
-        (in_r, in_e)
-    } else if out_corner {
-        (out_r, out_e)
-    } else {
-        (0.0, 2.0)
-    }
-}
-
-/// Intersects a nested `inner` clip against its enclosing `outer` clip,
-/// returning `.None` when the intersection is empty.
-pub fn ClipShape.intersect(inner: ClipShape, outer: ClipShape) -> Option<ClipShape> {
-    if inner.inverted || outer.inverted
-        || std.f32.abs(inner.rotation) > 1e-4
-        || std.f32.abs(outer.rotation) > 1e-4
-    {
-        if !inner.inverted && inner.rect.is_empty() {
-            return .None
-        }
-        return .Some(inner)
-    }
-    let .Some(r) = inner.rect.intersect(outer.rect) else {
-        return .None
-    }
-    let eps: f32 = 1e-3
-    if inner.rect.x > outer.rect.x + eps
-        && inner.rect.y > outer.rect.y + eps
-        && inner.rect.max_x() < outer.rect.max_x() - eps
-        && inner.rect.max_y() < outer.rect.max_y() - eps
-    {
-        return .Some(inner)
-    }
-    let in_l = std.f32.abs(r.x - inner.rect.x) <= eps
-    let in_r = std.f32.abs(r.max_x() - inner.rect.max_x()) <= eps
-    let in_t = std.f32.abs(r.y - inner.rect.y) <= eps
-    let in_b = std.f32.abs(r.max_y() - inner.rect.max_y()) <= eps
-    let out_l = std.f32.abs(r.x - outer.rect.x) <= eps
-    let out_r = std.f32.abs(r.max_x() - outer.rect.max_x()) <= eps
-    let out_t = std.f32.abs(r.y - outer.rect.y) <= eps
-    let out_b = std.f32.abs(r.max_y() - outer.rect.max_y()) <= eps
-    let (tl_r, tl_e) = pick_clip_corner(in_l && in_t, out_l && out_t, inner.radii.tl, inner.exps.tl, outer.radii.tl, outer.exps.tl)
-    let (tr_r, tr_e) = pick_clip_corner(in_r && in_t, out_r && out_t, inner.radii.tr, inner.exps.tr, outer.radii.tr, outer.exps.tr)
-    let (br_r, br_e) = pick_clip_corner(in_r && in_b, out_r && out_b, inner.radii.br, inner.exps.br, outer.radii.br, outer.exps.br)
-    let (bl_r, bl_e) = pick_clip_corner(in_l && in_b, out_l && out_b, inner.radii.bl, inner.exps.bl, outer.radii.bl, outer.exps.bl)
-    .Some(ClipShape {
-        rect: r,
-        radii: CornerRadii.new(tl_r, tr_r, br_r, bl_r),
-        exps: CornerExponents { tl: tl_e, tr: tr_e, br: br_e, bl: bl_e },
-        rotation: 0.0,
-        inverted: false,
-    })
-}
-
 /// Target load operation so the renderer works both standalone and embedded over 3D scenes.
 @derive(Copy, Eq)
 pub enum TargetLoad {
@@ -1440,29 +1398,40 @@ priv fn arrowhead(
 pub fn Scene.push_path_with_markers(mut s: Scene, shape: Shape, markers: MarkerSpec, color: mosaic_core.Color) {
     let line = shape.clone()
     let heads: Vec<Shape> = []
-    if shape.geometry is .Path { points, closed, cap, join, miter_limit } {
-        if !closed && markers.length > 0.0 && markers.width > 0.0 {
+    if shape.geometry is .Path { points, closed, contours, fill_rule, contour_closed, cap, join, miter_limit } {
+        if (!closed || contour_closed.contains(false)) && markers.length > 0.0 && markers.width > 0.0 {
             let center = shape.rect.center()
-            let total: f32 = 0.0
-            for i in 1..points.len() {
-                total = total + points[i].distance_to(points[i - 1])
-            }
-            // Stop inside the triangle, and keep some line even when the path is shorter than it.
-            let trim = std.f32.min(markers.length * 0.8, total * 0.4)
-            let trimmed = points.clone()
-            if markers.start {
-                if path_end(points, true) is .Some(e) {
-                    heads.push(arrowhead(center, shape.rotation, e, markers, color))
-                    trimmed = pull_back(trimmed, true, trim)
+            let output: Vec<mosaic_core.Point> = Vec.with_capacity(points.len())
+            let starts: Vec<u32> = []
+            let start: u64 = 0
+            for index in 0..=contours.len() {
+                if index > 0 { starts.push(output.len().to_u32()) }
+                let end = path_contour_end(contours, index, start, points.len())
+                let part = points.slice(start, end)
+                start = end
+                let trimmed = part.clone()
+                if !(contour_closed.get_cloned(index) ?? closed) {
+                    let total: f32 = 0.0
+                    for i in 1..part.len() {
+                        total += part[i].distance_to(part[i - 1])
+                    }
+                    // Stop inside the triangle and leave some line on short contours.
+                    let trim = std.f32.min(markers.length * 0.8, total * 0.4)
+                    if markers.start && path_end(part, true) is .Some(e) {
+                        heads.push(arrowhead(center, shape.rotation, e, markers, color))
+                        trimmed = pull_back(trimmed, true, trim)
+                    }
+                    if markers.end && path_end(part, false) is .Some(e) {
+                        heads.push(arrowhead(center, shape.rotation, e, markers, color))
+                        trimmed = pull_back(trimmed, false, trim)
+                    }
                 }
+                for pt in trimmed { output.push(pt) }
             }
-            if markers.end {
-                if path_end(points, false) is .Some(e) {
-                    heads.push(arrowhead(center, shape.rotation, e, markers, color))
-                    trimmed = pull_back(trimmed, false, trim)
-                }
+            line.geometry = .Path {
+                points: move output, closed, contours: move starts, fill_rule,
+                contour_closed: contour_closed.clone(), cap, join, miter_limit,
             }
-            line.geometry = .Path { points: move trimmed, closed, cap, join, miter_limit }
         }
     }
     s.push_shape(move line)

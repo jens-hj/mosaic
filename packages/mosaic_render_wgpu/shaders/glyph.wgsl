@@ -5,8 +5,7 @@
 // binds for glyph batches, interleaved with shape batches in painter order.
 // Each instance is one glyph quad; the fragment shader reads coverage from the
 // atlas, tints it with the (premultiplied) run color, and applies the same clip
-// SDF test as shapes so text inside a clip is masked. The clip helpers are
-// duplicated from `shape.wgsl` because WGSL has no include.
+// SDF test as shapes so text inside a clip is masked. The clip module comes from `shape.wgsl`.
 
 struct Uniforms {
     // Logical-pixel viewport size (physical size / DPI scale factor).
@@ -37,7 +36,7 @@ struct Inst {
     @location(4) clip_bounds: vec4<f32>,
     @location(5) clip_radii: vec4<f32>,
     @location(6) clip_exps: vec4<f32>,
-    // (cos, sin, has_clip, _).
+    // (cos, sin, has_clip + inverted, head).
     @location(7) clip_rot: vec4<f32>,
     // (cos, sin, _, _) for rotation about the quad center.
     @location(8) quad_rot: vec4<f32>,
@@ -99,90 +98,15 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
     );
 }
 
-// --- Clip SDF (duplicated from shape.wgsl; WGSL has no include) -------------
-
-fn is_circular(n: f32) -> bool {
-    return n <= 2.0001 && n >= 1.9999;
-}
-
-fn pnorm(v: vec2<f32>, n: f32) -> f32 {
-    if (is_circular(n)) {
-        return length(v);
-    }
-    return pow(pow(v.x, n) + pow(v.y, n), 1.0 / n);
-}
-
-fn sd_shape(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, exps: vec4<f32>) -> vec2<f32> {
-    var r: f32;
-    var n: f32;
-    if (p.x >= 0.0) {
-        if (p.y >= 0.0) { r = radii.z; n = exps.z; }
-        else { r = radii.y; n = exps.y; }
-    } else {
-        if (p.y >= 0.0) { r = radii.w; n = exps.w; }
-        else { r = radii.x; n = exps.x; }
-    }
-    r = min(r, min(half_size.x, half_size.y));
-
-    let q = abs(p) - half_size + vec2<f32>(r, r);
-    let m = max(q, vec2<f32>(0.0, 0.0));
-
-    var field: f32;
-    var grad: vec2<f32>;
-    if (m.x > 0.0 && m.y > 0.0) {
-        // The circular corner's gradient is already a unit radial vector, so
-        // the general form's three `pow` calls collapse to a normalize.
-        if (is_circular(n)) {
-            let p_norm = length(m);
-            field = p_norm - r;
-            grad = m / max(p_norm, 1e-6);
-        } else {
-            let e = select(0.0, 0.5, n < 1.0);
-            let p_norm = pnorm(m, n);
-            let inv = pow(max(p_norm, 1e-6), 1.0 - n);
-            field = p_norm - r;
-            grad = vec2<f32>(inv * pow(max(m.x, e), n - 1.0), inv * pow(max(m.y, e), n - 1.0));
-        }
-    } else {
-        field = (m.x + m.y) - r + min(max(q.x, q.y), 0.0);
-        if (m.x > 0.0) {
-            grad = vec2<f32>(1.0, 0.0);
-        } else if (m.y > 0.0) {
-            grad = vec2<f32>(0.0, 1.0);
-        } else if (q.x > q.y) {
-            grad = vec2<f32>(1.0, 0.0);
-        } else {
-            grad = vec2<f32>(0.0, 1.0);
-        }
-    }
-    return vec2<f32>(field, length(grad));
-}
-
-fn signed_distance(shape: vec2<f32>) -> f32 {
-    return shape.x / max(shape.y, 1e-6);
-}
+// CLIP_MODULE
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Atlas holds 8-bit coverage in the red channel.
     var cov = textureSample(atlas, atlas_sampler, in.uv).r;
 
-    // Clip coverage, where a clip is set. The filter width comes from the
-    // scale factor rather than a derivative: `cd` is a distance in logical
-    // pixels, so one physical pixel spans exactly `1 / scale` of it. That
-    // removes the derivative builtin — which would have forced this whole
-    // block to run on unclipped fragments too, since derivatives require
-    // uniform control flow.
     if (in.clip_rot.z > 0.5) {
-        let cc = in.clip_bounds.xy;
-        let ch = in.clip_bounds.zw;
-        let cco = in.clip_rot.x;
-        let csi = in.clip_rot.y;
-        let rel = in.world - cc;
-        let cl = vec2<f32>(cco * rel.x + csi * rel.y, -csi * rel.x + cco * rel.y);
-        let cd_raw = signed_distance(sd_shape(cl, ch, in.clip_radii, in.clip_exps));
-        let cd = select(cd_raw, -cd_raw, in.clip_rot.z > 1.5);
-        cov = cov * clamp(0.5 - cd * u.scale, 0.0, 1.0);
+        cov *= clip_coverage(in.world, in.clip_bounds, in.clip_radii, in.clip_exps, in.clip_rot, i32(in.clip_rot.w));
     }
 
     // Resolve the paint. A gradient's geometry is in scene coordinates, so
