@@ -5,7 +5,7 @@ pub enum HotPatchKind {
     Unchanged
     StyleOnly { changed_lines: u64 }
     TemplateReload
-    Invalid { line: u64, message: str }
+    Invalid { line: u64, col: u64 = 1, message: str }
 }
 
 /// A validated candidate. No caller needs to parse edited source a second time.
@@ -14,28 +14,23 @@ pub struct HotPatchPlan {
     pub document: Option<mosaic_syntax.Document>
 }
 
-// Whitelist visual and layout properties. Unknown properties, component
-// arguments, identity, data bindings and handlers are structural by default.
-priv fn style_attr(name: str) -> bool {
-    match name {
-        "w" | "width" | "h" | "height" | "min_w" | "max_w" | "max_width" | "min_h" | "max_h"
-        | "margin" | "pad" | "padding" | "pad_x" | "pad_y" | "gap" | "row_gap" | "col_gap"
-        | "cols" | "rows" | "inset_x" | "inset_y" | "inset_right" | "inset_bottom"
-        | "align" | "align_self" | "justify" | "place" | "wrap" | "z" | "z_index" | "shrink"
-        | "translate" | "aspect_ratio" | "bg" | "fill" | "radius" | "opacity" | "clip" | "rotate"
-        | "blur" | "refract" | "displace" | "gloss" | "sample" | "light" | "shadow" | "stroke"
-        | "transition" | "cursor" | "scale" | "font_size" | "font_weight" | "font_family"
-        | "color" | "italic" | "size" | "placeholder_color" | "accent" | "track" | "thumb"
-        | "border" | "track_off" | "knob" | "grad_from" | "grad_to" | "grad_angle"
-        | "border_left" | "border_right" | "border_top" | "border_bottom" | "ellipsis" => true,
-        _ => false,
-    }
-}
-
-priv fn structural_attrs(attrs: Vec<mosaic_syntax.Attr>) -> Vec<mosaic_syntax.Attr> {
+// Use the compiler's tag-specific vocabulary. Component arguments and
+// anything affecting identity, behavior or data stay structural.
+priv fn structural_attrs(tag: str, attrs: Vec<mosaic_syntax.Attr>) -> Vec<mosaic_syntax.Attr> {
+    let .Some(spec) = mosaic_syntax.tag_spec(tag) else { return attrs.clone() }
     let out: Vec<mosaic_syntax.Attr> = []
     for a in attrs {
-        if !style_attr(a.name) { out.push(a.clone()) }
+        if mosaic_syntax.attr_spec(a.name, spec.kind) is .Some(attr) {
+            match attr.op {
+                .Style(_) | .Visual(_) | .Call(.Transition) | .Call(.Cursor) => continue,
+                .Text(op) if op != .Content => continue,
+                .Widget(.Background) | .Widget(.Foreground) | .Widget(.Muted) | .Widget(.Accent)
+                | .Widget(.Border) | .Widget(.Track) | .Widget(.TrackOff) | .Widget(.Thumb)
+                | .Widget(.Knob) | .Widget(.Size) => continue,
+                _ => {}
+            }
+        }
+        out.push(a.clone())
     }
     out
 }
@@ -45,7 +40,7 @@ priv fn structure(nodes: Vec<mosaic_syntax.Node>, doc: mosaic_syntax.Document) -
     for n in nodes {
         match n {
             .Element { tag, text_arg, attrs, handlers, state_blocks: _, children, args, classes: _ } => {
-                let kept = structural_attrs(attrs)
+                let kept = structural_attrs(tag, attrs)
                 for comp in doc.components {
                     if comp.name == tag {
                         kept = attrs.clone()
@@ -103,31 +98,19 @@ priv fn changed_line_count(before: str, after: str) -> u64 {
     count
 }
 
-priv fn diagnostic_line(src: str, message: str) -> u64 {
-    // The validator quotes offending names but doesn't retain source spans.
-    let parts = message.split("'")
-    if parts.len() > 2 {
-        let lines = src.lines()
-        for i in 0..lines.len() {
-            if lines[i].contains(parts[1]) { return i + 1 }
-        }
-    }
-    1
-}
-
 pub fn HotPatchPlan.prepare(prev_src: str, prev: Option<mosaic_syntax.Document>, next_src: str) -> HotPatchPlan {
     let doc = try { mosaic_syntax.parse(next_src)? } catch {
-        mosaic_syntax.ParseError { line, message, col: _ } => {
+        mosaic_syntax.ParseError { line, message, col } => {
             return HotPatchPlan {
-                kind: .Invalid { line: line.to_u64(), message: message.clone() }, document: .None,
+                kind: .Invalid { line: line.to_u64(), col: col.to_u64(), message: message.clone() }, document: .None,
             }
         }
     }
     let diagnostics = mosaic_syntax.validate_document(doc)
     if !diagnostics.is_empty() {
-        let msg = diagnostics[0].message.clone()
+        let d = diagnostics[0]
         return HotPatchPlan {
-            kind: .Invalid { line: diagnostic_line(next_src, msg), message: move msg }, document: .None,
+            kind: .Invalid { line: d.line.to_u64(), col: d.col.to_u64(), message: d.message.clone() }, document: .None,
         }
     }
     let kind: HotPatchKind = match prev {

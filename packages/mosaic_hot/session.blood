@@ -17,6 +17,7 @@ pub struct HotSession {
     pub document: Option<mosaic_syntax.Document> = .None
     pub ui: mosaic_widgets.UiTree
     pub root: Option<mosaic_widgets.ElementId> = .None
+    pub view: Option<mosaic_syntax.EvalView> = .None
     priv first_poll: bool = true
 }
 
@@ -31,9 +32,16 @@ pub fn HotSession.new(path: str) -> HotSession needs { HotSys } {
 
 /// A compiler can also report a failed candidate before handing it to apply_source.
 pub fn HotSession.report_error(mut s: HotSession, line: u64, message: str) -> HotReloadEvent {
-    let err = mosaic_hot.session.HotError {
-        path: s.watcher.path.clone(), line, message: message.clone(), generation: s.generation + 1,
+    s.reject(s.issue(line, 1, message))
+}
+
+priv fn HotSession.issue(s: HotSession, line: u64, col: u64, message: str) -> mosaic_hot.session.HotError {
+    mosaic_hot.session.HotError {
+        path: s.watcher.path.clone(), line, col, message: message.clone(), generation: s.generation + 1,
     }
+}
+
+priv fn HotSession.reject(mut s: HotSession, move err: mosaic_hot.session.HotError) -> HotReloadEvent {
     s.last_error = .Some(err.clone())
     .Error(move err)
 }
@@ -57,7 +65,7 @@ priv fn literal_json(e: mosaic_syntax.Expr) -> Option<str> {
 }
 
 // Match the evaluator's distinction between integral and fractional literals.
-// Leave computed expressions to eval_into_ui so they retain DSL semantics.
+// Leave computed expressions to eval_view so they retain DSL semantics.
 priv fn declared_defaults(doc: mosaic_syntax.Document) -> HotStateStore {
     let store = HotStateStore.new()
     for st in doc.states {
@@ -116,45 +124,191 @@ pub fn HotStateStore.eval_env(store: HotStateStore) -> mosaic_syntax.EvalEnv {
     env
 }
 
-/// Parse, validate and build off to the side. Only publish a complete candidate.
-/// Reverting to the current document dismisses an overlay without a spurious generation.
-pub fn HotSession.apply_source(mut s: HotSession, src: str) -> HotReloadEvent {
+/// The ids in a prepared view belong only to its scratch tree.
+pub struct PreparedView {
+    pub ui: mosaic_widgets.UiTree
+    pub view: mosaic_syntax.EvalView
+    priv doc: mosaic_syntax.Document
+    priv state: HotStateStore
+    priv kind: HotPatchKind
+    priv adopted_keys: u64
+}
+
+pub enum HotCandidate {
+    Ready(PreparedView)
+    Rejected(mosaic_hot.session.HotError)
+}
+
+/// Validate the complete candidate, including evaluation limits, without
+/// allocating or disposing anything in the host's tree.
+pub fn HotSession.build_candidate(s: HotSession, src: str) -> HotCandidate {
     let plan = HotPatchPlan.prepare(s.last_good_src, s.document, src)
-    if plan.kind is .Invalid { line, message } { return s.report_error(line, message) }
-    let .Some(doc) = plan.document else { return s.report_error(1, "Missing document") }
-    if plan.kind is .Unchanged {
-        s.last_error = .None
-        s.last_good_src = src.clone()
-        s.last_patch = .Unchanged
-        return .Idle
+    if plan.kind is .Invalid { line, col, message } { return .Rejected(s.issue(line, col, message)) }
+    let .Some(doc) = plan.document else { return .Rejected(s.issue(1, 1, "Missing document")) }
+    let state = declared_defaults(doc)
+    // The evaluator can promote a whole-number default after a fractional
+    // slider edit. An unchanged declaration still owns that value.
+    if s.document is .Some(previous) {
+        for st in doc.states {
+            if previous.states.contains(st) && s.state.values.lookup(st.name) is .Some(value) {
+                state.values.insert(st.name.clone(), move value)
+            }
+        }
     }
-    let next = if plan.kind is .StyleOnly { .. } { s.state.clone() } else { declared_defaults(doc) }
-    let adopted_keys = if plan.kind is .StyleOnly { .. } { next.values.len() } else { adopt_into(s.state, mut next) }
-    let candidate = mosaic_widgets.UiTree.new()
-    let root = mosaic_syntax.eval_into_ui(doc, next.eval_env(), mut candidate)
-    if s.root is .Some(old) {
-        candidate.restore_state(root, s.ui.capture_state(old))
+    let adopted_keys = adopt_into(s.state, mut state)
+    let ui = mosaic_widgets.UiTree.new()
+    let view = mosaic_syntax.eval_view(mut ui, doc, state.eval_env())
+    if !view.diagnostics.is_empty() {
+        let d = view.diagnostics[0]
+        return .Rejected(s.issue(d.line.to_u64(), d.col.to_u64(), d.message))
     }
-    s.ui = move candidate
-    s.root = .Some(root)
-    s.state = move next
-    s.document = .Some(move doc)
-    s.last_patch = plan.kind.clone()
+    .Ready(PreparedView { ui, view, doc, state, kind: plan.kind.clone(), adopted_keys })
+}
+
+/// Build before removing the old root so its ids cannot be recycled under
+/// pending events. The host can attach the new root to its own chrome.
+priv fn mount(
+    mut ui: mosaic_widgets.UiTree,
+    old: Option<mosaic_widgets.ElementId>,
+    doc: mosaic_syntax.Document,
+    state: HotStateStore,
+) -> mosaic_syntax.EvalView {
+    if old is .Some(root) {
+        let snapshot = ui.capture_state(root)
+        let view = mosaic_syntax.eval_view(mut ui, doc, state.eval_env())
+        ui.restore_state(view.root, snapshot)
+        ui.remove_element(root)
+        return view
+    }
+    mosaic_syntax.eval_view(mut ui, doc, state.eval_env())
+}
+
+/// A successful style edit can reuse all of the current view's bindings.
+priv fn publish(
+    mut ui: mosaic_widgets.UiTree,
+    old: Option<mosaic_syntax.Document>,
+    root: Option<mosaic_widgets.ElementId>,
+    ready: PreparedView,
+) -> Option<mosaic_syntax.EvalView> {
+    if ready.kind is .Unchanged { return .None }
+    if ready.kind is .StyleOnly { .. } && old is .Some(doc) && root is .Some(id) {
+        if patch_styles(mut ui, id, doc, ready.doc, ready.ui, ready.view.root) { return .None }
+    }
+    .Some(mount(mut ui, root, ready.doc, ready.state))
+}
+
+/// Reverting to the current document clears an error without advancing the generation.
+priv fn HotSession.accept(
+    mut s: HotSession, src: str, move ready: PreparedView, move published: Option<mosaic_syntax.EvalView>,
+) -> HotReloadEvent {
+    let PreparedView { doc, state, kind, adopted_keys, .. } = move ready
     s.last_good_src = src.clone()
     s.last_error = .None
+    // Unsupported style edits fall back to a keyed remount in the same
+    // host. Report the operation that actually ran.
+    s.last_patch = if published.is_some() { .TemplateReload } else { kind }
+    s.document = .Some(move doc)
+    if s.last_patch is .Unchanged { return .Idle }
+    if published is .Some(view) {
+        s.root = .Some(view.root)
+        s.view = move published
+    }
+    s.state = move state
     s.generation += 1
     .Reloaded { generation: s.generation, adopted_keys }
 }
 
-pub fn HotSession.poll_reload(mut s: HotSession) -> HotReloadEvent needs { HotSys, std.sys.Fs } {
-    let changed = s.watcher.poll_changed()
-    if !s.first_poll && !changed {
-        if s.watcher.last_mtime_ns == 0 || file_mtime_ns(s.watcher.path) != 0 { return .Idle }
-        // A removed file may reappear with precisely its original timestamp.
-        s.watcher.last_mtime_ns = 0
+pub fn HotSession.apply_source(mut s: HotSession, src: str) -> HotReloadEvent {
+    let ready = match move s.build_candidate(src) {
+        .Rejected(err) => return s.reject(move err),
+        .Ready(candidate) => move candidate,
     }
+    let published = publish(mut s.ui, s.document, s.root, ready)
+    s.accept(src, move ready, move published)
+}
+
+/// Use the same host tree for all operations in a session.
+pub fn HotSession.apply_into(mut s: HotSession, mut host: mosaic_widgets.UiTree, src: str) -> HotReloadEvent {
+    let ready = match move s.build_candidate(src) {
+        .Rejected(err) => return s.reject(move err),
+        .Ready(candidate) => move candidate,
+    }
+    let published = publish(mut host, s.document, s.root, ready)
+    s.accept(src, move ready, move published)
+}
+
+priv fn HotSession.changed_source(mut s: HotSession) -> Option<str>
+    needs { HotSys, std.sys.Fs } fails { HotError } {
+    let was_missing = s.watcher.missing
+    let changed = s.watcher.poll_changed()
+    if !s.first_poll && !changed && was_missing == s.watcher.missing { return .None }
     s.first_poll = false
     let src: Option<str> = try std.sys.Fs.read_text(s.watcher.path)
-    let .Some(text) = src else { return s.report_error(1, "Could not read UTF-8 source") }
-    s.apply_source(text)
+    if src.is_none() {
+        // Retry transient read errors even if the next stat is unchanged.
+        s.watcher.missing = true
+        fail .OpenFailed
+    }
+    src
+}
+
+pub fn HotSession.poll_reload(mut s: HotSession) -> HotReloadEvent needs { HotSys, std.sys.Fs } {
+    match try s.changed_source() {
+        .Ok(.Some(src)) => s.apply_source(src),
+        .Ok(.None) => .Idle,
+        .Err(_) => s.report_error(1, "Could not read UTF-8 source"),
+    }
+}
+
+pub fn HotSession.poll_into(mut s: HotSession, mut host: mosaic_widgets.UiTree) -> HotReloadEvent
+    needs { HotSys, std.sys.Fs } {
+    match try s.changed_source() {
+        .Ok(.Some(src)) => s.apply_into(mut host, src),
+        .Ok(.None) => .Idle,
+        .Err(_) => s.report_error(1, "Could not read UTF-8 source"),
+    }
+}
+
+/// Apply typed evaluator bindings before interpreting any app-specific handler.
+/// The host refreshes once after draining the event queue.
+pub fn HotSession.apply_event(mut s: HotSession, event: mosaic_widgets.UiEvent) -> bool {
+    let id = match event {
+        .ChangedBool { id, .. } | .ChangedF32 { id, .. } | .ChangedText { id, .. }
+        | .ChangedIndex { id, .. } | .Dismissed(id) => id,
+        _ => return false,
+    }
+    let .Some(view) = s.view else { return false }
+    let env = s.state.eval_env()
+    if !view.apply_event(event, mut env) { return false }
+    for b in view.bound {
+        if b.id != id { continue }
+        let .Some(value) = env.value(b.state) else { continue }
+        match value {
+            .Bool(v) => s.state.set_bool(b.state, v),
+            .Int(v) => s.state.set_int(b.state, v),
+            .Float(v) => s.state.set_float(b.state, v),
+            .Text(v) => s.state.set_str(b.state, v),
+            .List(_) | .Color(_) => return false,
+        }
+        return true
+    }
+    false
+}
+
+/// Refresh derived values without publishing a source generation or clearing
+/// the diagnostic for a rejected save.
+pub fn HotSession.refresh_into(mut s: HotSession, mut host: mosaic_widgets.UiTree) -> bool {
+    let .Some(doc) = s.document else { return false }
+    let scratch = mosaic_widgets.UiTree.new()
+    let next = mosaic_syntax.eval_view(mut scratch, doc, s.state.eval_env())
+    if !next.diagnostics.is_empty() {
+        let d = next.diagnostics[0]
+        let _ = s.reject(s.issue(d.line.to_u64(), d.col.to_u64(), d.message))
+        return false
+    }
+    if s.root is .Some(root) && patch_values(mut host, root, doc, scratch, next.root) { return true }
+    let view = mount(mut host, s.root, doc, s.state)
+    s.root = .Some(view.root)
+    s.view = .Some(move view)
+    true
 }

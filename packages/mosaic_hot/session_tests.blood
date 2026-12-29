@@ -99,3 +99,174 @@ test "hot session polls initial source, idles and recovers after a broken save" 
         assert s.last_error.is_none() && s.last_good_src == "col {}"
     }
 }
+
+test "R-HOT-03 attributes keep their own source position even after a label names them" {
+    provide { HotSys } {
+        let s = HotSession.new("view.mosaic")
+        let event = s.apply_source("col {\n    text \"widht\"\n    el widht: 120px\n}")
+        if event is .Error(err) {
+            assert err.line == 3 && err.col == 8
+        } else { assert false }
+    }
+}
+
+test "R-HOT-01 an evaluation failure cannot publish an empty tree" {
+    provide { HotSys } {
+        let s = HotSession.new("view.mosaic")
+        let src = "$$state n = 1\ntext $$n"
+        assert s.apply_source(src) is .Reloaded { .. }
+        s.state.set_int("n", 42)
+        let root = s.root
+        assert s.apply_source("col { for i in 0..100001 { el } }") is .Error(_)
+        assert s.generation == 1 && s.root == root && s.last_good_src == src
+        assert s.state.get_or_init_int("n", 0) == 42
+    }
+}
+
+test "R-HOT-01 a style edit preserves live element identity and unkeyed focus" {
+    provide { HotSys } {
+        let s = HotSession.new("view.mosaic")
+        let src = "col bg: #000000 { input \"hello\" }"
+        assert s.apply_source(src) is .Reloaded { .. }
+        let .Some(root) = s.root else {
+            assert false
+            return
+        }
+        let id = s.ui.children_of(root)[0]
+        s.ui.set_focused(.Some(id))
+        s.ui.set_text_input_str(id, "editing")
+        let extra = s.ui.container(mosaic_layout.Style.col())
+        assert s.apply_source(src.replace("#000000", "#ff0000")) is .Reloaded { .. }
+        assert s.root == .Some(root) && s.ui.alive(extra)
+        assert s.ui.focused_element() == .Some(id)
+        assert s.ui.text_input_str(id) == "editing"
+    }
+}
+
+test "R-HOT-01 host retains siblings and bound state on rejection, recovery and reversion" {
+    provide { HotSys } {
+        let s = HotSession.new("view.mosaic")
+        let host = mosaic_widgets.UiTree.new()
+        let sibling = host.container(mosaic_layout.Style.col())
+        let src = "$$state on = false\ncol { toggle checked: $$on text \"$$on\" }"
+        assert s.apply_into(mut host, src) is .Reloaded { .. }
+        let .Some(root) = s.root else {
+            assert false
+            return
+        }
+        let toggle = host.children_of(root)[0]
+        assert s.apply_event(.ChangedBool { id: toggle, value: true })
+        assert s.refresh_into(mut host)
+        let current = s.root
+        assert s.apply_into(mut host, "col {") is .Error(_)
+        assert s.generation == 1 && s.root == current && host.alive(sibling)
+        assert s.state.get_or_init_bool("on", false)
+        assert s.apply_into(mut host, src) == .Idle && s.last_error.is_none()
+        assert s.apply_into(mut host, src.replace("col", "row")) is .Reloaded { .. }
+        let .Some(next) = s.root else {
+            assert false
+            return
+        }
+        assert host.toggle_on(host.children_of(next)[0])
+        assert host.text_of(host.children_of(next)[1]) == .Some("true")
+        assert host.alive(sibling) && host.live_element_count() == 4
+    }
+}
+
+test "R-HOT-01 style edits retain input identity during layout and visual changes" {
+    provide { HotSys } {
+        let s = HotSession.new("view.mosaic")
+        let src = "col pad: 3 { el radius: 5 bg: #000000 input \"hello\" }"
+        assert s.apply_source(src) is .Reloaded { .. }
+        let .Some(root) = s.root else {
+            assert false
+            return
+        }
+        let kids = s.ui.children_of(root)
+        s.ui.set_focused(.Some(kids[1]))
+        let changed = src.replace("pad: 3", "pad: 9").replace("radius: 5", "radius: 15")
+        assert s.apply_source(changed) is .Reloaded { .. }
+        assert s.root == .Some(root) && s.ui.children_of(root) == kids
+        assert s.ui.focused_element() == .Some(kids[1])
+        if mosaic_widgets.inspect_element_details(s.ui, root) is .Some(details) {
+            assert details.pad_left == 9.0
+        } else { assert false }
+    }
+}
+
+test "R-HOT-01 bound updates retain a slider's pointer capture" {
+    provide { HotSys } {
+        let s = HotSession.new("view.mosaic")
+        let host = mosaic_widgets.UiTree.new()
+        let src = "$$state n = 1\ncol { slider max: 10 value: $$n h: 20px text $$n }"
+        assert s.apply_into(mut host, src) is .Reloaded { .. }
+        let .Some(root) = s.root else {
+            assert false
+            return
+        }
+        let kids = host.children_of(root)
+        let size = mosaic_core.Size.new(200.0, 200.0)
+        host.compute_layout(root, size)
+        let pos = host.layout_rect(kids[0]).center()
+        let (_, events) = host.dispatch_input(root, .PointerDown { pos, button: 1 }, size)
+        assert host.captured_element() == .Some(kids[0])
+        let changes = [e.clone() for e in events if s.apply_event(e)]
+        assert !changes.is_empty()
+        assert s.refresh_into(mut host)
+        assert host.captured_element() == .Some(kids[0])
+        assert host.text_of(kids[1]) != .Some("1")
+    }
+}
+
+test "R-HOT-01 a layout class changes in place on the host" {
+    provide { HotSys } {
+        let s = HotSession.new("view.mosaic")
+        let host = mosaic_widgets.UiTree.new()
+        let sibling = host.container(mosaic_layout.Style.col())
+        let source = "style Card { pad: 3 } el #Card"
+        assert s.apply_into(mut host, source) is .Reloaded { .. }
+        let root = s.root
+        assert s.apply_into(mut host, source.replace("3", "7")) is .Reloaded { .. }
+        assert s.root == root && host.alive(sibling)
+        if root is .Some(id) && mosaic_widgets.inspect_element_details(host, id) is .Some(info) {
+            assert info.pad_left == 7.0
+        } else { assert false }
+    }
+}
+
+test "R-HOT-01 an edited fractional value survives a template change with the same declaration" {
+    provide { HotSys } {
+        let s = HotSession.new("view.mosaic")
+        let host = mosaic_widgets.UiTree.new()
+        let src = "$$state n = 1\nslider max: 10 step: 0.1 value: $$n"
+        assert s.apply_into(mut host, src) is .Reloaded { .. }
+        let .Some(id) = s.root else {
+            assert false
+            return
+        }
+        assert s.apply_event(.ChangedF32 { id, value: 2.5 })
+        assert s.apply_into(mut host, "$$state n = 1\ntext $$n") is .Reloaded { .. }
+        assert s.state.values.lookup("n") == .Some(.Float(2.5))
+        assert s.apply_into(mut host, "$$state n = true\ntext $$n") is .Reloaded { .. }
+        assert s.state.values.lookup("n") == .Some(.Bool(true))
+    }
+}
+
+test "R-HOT-01 changing a bound control preserves unrelated local edits" {
+    provide { HotSys } {
+        let s = HotSession.new("view.mosaic")
+        let host = mosaic_widgets.UiTree.new()
+        let src = "$$state enabled = false\ncol { input \"initial\" toggle checked: $$enabled }"
+        assert s.apply_into(mut host, src) is .Reloaded { .. }
+        let .Some(root) = s.root else {
+            assert false
+            return
+        }
+        let kids = host.children_of(root)
+        host.set_text_input_str(kids[0], "draft")
+        assert s.apply_event(.ChangedBool { id: kids[1], value: true })
+        assert s.refresh_into(mut host)
+        assert host.text_input_str(kids[0]) == "draft"
+        assert host.toggle_on(kids[1])
+    }
+}

@@ -22,149 +22,168 @@ row pad: 24 gap: 16 bg: #0f172a {
 }
 """
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = ""
+    let once = false
+    for arg in std.os.args() {
+        if arg == "--once" {
+            once = true
+        } else if arg.starts_with("-") || arg.is_empty() || !path.is_empty() {
+            std.sys.Stdio.eprintln("usage: mosaic_preview [--once] [file.mosaic]")
+            return 2
+        } else {
+            path = arg.clone()
+        }
+    }
     provide {
         mosaic_platform.PlatformSys,
         mosaic_render_wgpu.WgpuSys,
         mosaic_text.TextSys,
         mosaic_hot.HotSys,
     } {
-        run_preview()
+        run_preview(path, once)
     }
 }
 
-priv fn run_preview() -> u8 needs {
+/// The bottom bar participates in layout and shaping like the previewed view.
+@derive(Copy)
+priv struct Preview {
+    root: mosaic_widgets.ElementId
+    content: mosaic_widgets.ElementId
+    bar: mosaic_widgets.ElementId
+    label: mosaic_widgets.ElementId
+}
+
+priv fn Preview.new(mut ui: mosaic_widgets.UiTree) -> Preview {
+    let root = ui.container(mosaic_layout.Style.col())
+    let content = ui.add_element(mosaic_layout.Style.col(),
+        mosaic_widgets.Visual { clip_children: true }, mosaic_widgets.INTERACTION_NONE)
+    let bar = ui.container(mosaic_layout.Style {
+        height: .Px(44.0), shrink: 0.0, justify: .Center, padding: mosaic_core.Edges.xy(16.0, 0.0),
+    })
+    let label = ui.mount_label("", mosaic_layout.Style { height: .Auto }, mosaic_widgets.InheritedTextStyle {
+        font_family: .Some("monospace"), font_size: .Some(12.5), font_weight: .Some(600),
+    })
+    ui.set_text_options(label, mosaic_widgets.TextOptions { ellipsis: true })
+    ui.append_child(bar, label)
+    ui.set_children(root, [content, bar])
+    Preview { root, content, bar, label }
+}
+
+priv fn Preview.sync(p: Preview, mut ui: mosaic_widgets.UiTree, s: mosaic_hot.HotSession, pal: mosaic_core.Palette) {
+    if s.root is .Some(id) && ui.children_of(p.content) != [id] {
+        ui.set_children(p.content, [id])
+    }
+    let file = if s.watcher.path.is_empty() { "Built-in .mosaic preview" } else { s.watcher.path.clone() }
+    let message = if s.last_error is .Some(err) {
+        "${err.line}:${err.col} ${err.message} · $file"
+    } else {
+        "$file · Loaded #${s.generation}"
+    }
+    ui.set_fill(p.bar, .Some(.Solid(pal.mantle)))
+    ui.set_text_color(p.label, if s.last_error.is_some() { pal.danger } else { pal.text })
+    ui.set_text(p.label, message)
+    ui.set_accessibility(p.label, .Text, message)
+}
+
+/// In addition to ordinary two-way bindings, preview the example counter
+/// actions and toggle_<state> handlers. App callbacks stay in the native host.
+priv fn preview_event(mut s: mosaic_hot.HotSession, event: mosaic_widgets.UiEvent) -> bool {
+    if s.apply_event(event) { return true }
+    let .Click(id) = event else { return false }
+    let .Some(view) = s.view else { return false }
+    let .Some(action) = view.handler(id, "click") else { return false }
+    if action.starts_with("toggle_") {
+        let name = action[7..action.len()].clone()
+        let .Some(.Bool(value)) = s.state.values.lookup(name) else { return false }
+        s.state.set_bool(name, !value)
+        return true
+    }
+    let .Some(.Int(count)) = s.state.values.lookup("count") else { return false }
+    let value = match action {
+        "inc" if count < std.i64.MAX => count + 1,
+        "dec" if count > std.i64.MIN => count - 1,
+        "reset" => 0,
+        _ => return false,
+    }
+    s.state.set_int("count", value)
+    true
+}
+
+priv const WATCH_INTERVAL: f64 = 0.2
+
+priv fn run_preview(path: str, once: bool) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Stdio,
     mosaic_platform.PlatformSys,
     mosaic_render_wgpu.WgpuSys,
     mosaic_text.TextSys,
     mosaic_hot.HotSys,
 } {
-    let args = std.os.args()
-    let watch_path: Option<str> = if !args.is_empty() { .Some(args[0].clone()) } else { .None }
-    let watcher = match watch_path {
-        .Some(p) => mosaic_hot.FileWatcher.new(p),
-        .None => mosaic_hot.FileWatcher.new(""),
-    }
-
-    let source = match watch_path {
-        .Some(p) => (try std.sys.Fs.read_text(p)).ok() ?? DEFAULT_SAMPLE.clone(),
-        .None => DEFAULT_SAMPLE.clone(),
-    }
-
     let rt = match try mosaic_runtime.AppConfig.new("Mosaic — Live .mosaic Preview").size(1160, 720).open() {
         .Ok(r) => move r,
         .Err(_) => return 1,
     }
-
+    defer mosaic_runtime.Runtime.close(move rt)
     rt.set_inspector_visible(mosaic_runtime.inspector_requested(std.sys.Env.var("MOSAIC_INSPECT")))
-    let status_msg = "Loaded cleanly (0 diagnostics)"
-    let reload_count: u64 = 0
-    let preview_root = rt.ui.container(mosaic_layout.Style.col())
-
-    // Initial parse + mount.
-    match try mosaic_syntax.parse(source) {
-        .Ok(doc) => {
-            let diags = mosaic_syntax.validate_document(doc)
-            if !diags.is_empty() {
-                status_msg = "Lint: ${diags[0].message}"
-            }
-            preview_root = mosaic_syntax.eval_into_ui(doc, mosaic_syntax.EvalEnv.new(), mut rt.ui)
-        }
-        .Err(e) => {
-            status_msg = "Parse error (${e.line}:${e.col}): ${e.message}"
-        }
+    let preview = Preview.new(mut rt.ui)
+    let session = mosaic_hot.HotSession.new(path)
+    if path.is_empty() {
+        let _ = session.apply_into(mut rt.ui, DEFAULT_SAMPLE)
+    } else {
+        let _ = session.poll_into(mut rt.ui)
+    }
+    preview.sync(mut rt.ui, session, rt.theme().palette)
+    if once && session.last_error is .Some(err) {
+        std.sys.Stdio.eprintln("$path:${err.line}:${err.col}: ${err.message}")
     }
 
-    let poll_accum = 0.0
-    let first_frame = true
+    let last_poll = rt.monotonic_secs()
+    let active = true
     loop () {
         if !rt.running { break }
-        let ev_opt = if first_frame || rt.needs_redraw || rt.ui.is_dirty() {
-            first_frame = false
-            rt.poll_event()
-        } else {
-            rt.wait_event_if_idle_timeout(false, 200)
-        }
+        // The animation clock resets after sleep. Only wall time determines
+        // the next file poll, and Runtime can shorten this wait for retries.
+        let left = WATCH_INTERVAL - (rt.monotonic_secs() - last_poll)
+        let limit: i32 = if path.is_empty() { -1 } else if left <= 0.0 { 0 } else { std.f64.ceil(left * 1000.0).to_i32() }
+        let pending = rt.wait_event_if_idle_timeout(active, limit)
+        let changed = false
         loop () {
-            let .Some(ev) = ev_opt else { break }
-            if ev is .KeyDown { keycode, .. } && !rt.inspector_captures_keyboard() {
+            let .Some(ev) = pending else { break }
+            let editing = rt.ui.focused_is_text_input()
+            if ev is .KeyDown { keycode, .. } && !rt.inspector_captures_keyboard() && !editing {
                 if keycode == 27 { rt.running = false }
                 else if keycode == 116 { rt.toggle_theme() }
             }
-            let _ = rt.dispatch_ui_event(preview_root, ev)
-            ev_opt = rt.poll_event()
+            for event in rt.dispatch_ui_event(preview.root, ev) {
+                if preview_event(mut session, event) { changed = true }
+            }
+            pending = rt.poll_event()
             continue()
         }
         if !rt.running { break }
-
-        let (dt, anim_active) = rt.tick_frame()
-        poll_accum = poll_accum + dt
-        let reloaded = false
-        if poll_accum >= 0.20 {
-            poll_accum = 0.0
-            if watcher.poll_changed() {
-                if watch_path is .Some(p) {
-                    if (try std.sys.Fs.read_text(p)).ok() is .Some(next_src) {
-                        source = next_src
-                        reload_count = reload_count + 1
-                        reloaded = true
-                        rt.ui.remove_element(preview_root)
-                        match try mosaic_syntax.parse(source) {
-                            .Ok(doc) => {
-                                let diags = mosaic_syntax.validate_document(doc)
-                                status_msg = if diags.is_empty() {
-                                    "Hot-reloaded #$reload_count (0 diagnostics)"
-                                } else {
-                                    "Hot-reloaded #$reload_count · ${diags[0].message}"
-                                }
-                                preview_root = mosaic_syntax.eval_into_ui(doc, mosaic_syntax.EvalEnv.new(), mut rt.ui)
-                            }
-                            .Err(e) => {
-                                status_msg = "Parse error (${e.line}:${e.col}): ${e.message}"
-                                preview_root = rt.ui.container(mosaic_layout.Style.col())
-                            }
-                        }
-                    }
-                }
+        if changed {
+            let _ = session.refresh_into(mut rt.ui)
+            preview.sync(mut rt.ui, session, rt.theme().palette)
+        }
+        let now = rt.monotonic_secs()
+        if !path.is_empty() && now - last_poll >= WATCH_INTERVAL {
+            last_poll = now
+            let had_error = session.last_error.is_some()
+            let result = session.poll_into(mut rt.ui)
+            if !(result is .Idle) || had_error != session.last_error.is_some() {
+                preview.sync(mut rt.ui, session, rt.theme().palette)
             }
         }
-        if !reloaded && !anim_active && !rt.needs_redraw && !rt.ui.is_dirty() && rt.clock.frame_count >= 2 {
-            continue()
-        }
-
-        let vp = rt.viewport_size()
-        let scale = rt.effective_scale()
-        let pal = rt.theme().palette
-        let bar_h = 44.0
-        rt.ui.compute_layout(preview_root, mosaic_core.Size.new(vp.width, std.f32.max(vp.height - bar_h, 1.0)))
-
-        let scene = mosaic_render.Scene.new(pal.base)
-        // Paint live evaluated `.mosaic` tree in the main viewport.
-        rt.ui.paint(preview_root, mut scene)
-
-        // Bottom live status bar.
-        let bar = mosaic_core.Rect.new(0.0, vp.height - bar_h, vp.width, bar_h)
-        scene.push_shape(mosaic_render.Shape.rect_solid(bar, pal.mantle))
-        let label = match watch_path {
-            .Some(p) => "Watching $p · $status_msg",
-            .None => "Built-in .mosaic preview · $status_msg",
-        }
-        let _ = rt.text.draw_text(
-            mut scene,
-            label,
-            mosaic_core.Point.new(16.0, bar.y + 12.0),
-            mosaic_text.FontSpec.mono(12.5, 600),
-            .Solid(pal.text),
-            scale,
-            vp.width - 32.0,
-        )
-
-        rt.paint_dev_tools(preview_root, mut scene)
-        rt.present(mut scene)
+        let (_, animating) = rt.tick_frame()
+        active = animating
+        if !active && !rt.needs_redraw && !rt.ui.is_dirty() && rt.clock.frame_count >= 2 { continue() }
+        let scene = mosaic_render.Scene.new(rt.theme().palette.base)
+        rt.layout_and_paint(preview.root, mut scene)
+        let ok = rt.present(mut scene)
+        if once { return if ok && session.last_error.is_none() { 0 } else { 1 } }
         continue()
     }
-    mosaic_runtime.Runtime.close(move rt)
     0
 }

@@ -1,0 +1,216 @@
+/// In-place updates for direct styles and scalar bindings. Collect all changes
+/// first. If any change needs a mount, the live tree is still untouched.
+namespace mosaic_hot
+
+priv enum Edit {
+    Layout(mosaic_widgets.ElementId, mosaic_layout.Style)
+    Visual(mosaic_widgets.ElementId, mosaic_widgets.Visual)
+    Font(mosaic_widgets.ElementId, mosaic_widgets.InheritedTextStyle)
+    Text(mosaic_widgets.ElementId, str)
+    Input(mosaic_widgets.ElementId, str)
+    Slider(mosaic_widgets.ElementId, f32)
+    Stepper(mosaic_widgets.ElementId, f32)
+    Toggle(mosaic_widgets.ElementId, bool)
+    Checkbox(mosaic_widgets.ElementId, bool)
+}
+
+priv fn apply_edits(mut ui: mosaic_widgets.UiTree, edits: Vec<Edit>) {
+    for edit in edits {
+        match edit {
+            .Layout(id, style) => ui.set_style(id, style.clone()),
+            .Visual(id, visual) => ui.set_visual(id, visual.clone()),
+            .Font(id, font) => ui.set_text_style(id, font.clone()),
+            .Text(id, text) => ui.set_text(id, text),
+            .Input(id, text) => {
+                if ui.text_input_str(id) != text { ui.set_text_input_str(id, text) }
+            }
+            .Slider(id, value) => ui.set_slider_value(id, value),
+            .Stepper(id, value) => ui.set_stepper_value(id, value),
+            .Toggle(id, on) => ui.set_toggle_on(id, on),
+            .Checkbox(id, on) => ui.set_checkbox_checked(id, on),
+        }
+    }
+}
+
+/// Only replace a whole Visual when it is described completely here. Widget
+/// chrome, gradients, glass, pseudo-states and compound paints need the evaluator.
+priv fn simple_visual(tag: mosaic_syntax.TagKind, attrs: Vec<mosaic_syntax.Attr>) -> Option<mosaic_widgets.Visual> {
+    match tag {
+        .El | .Row | .Col | .Stack | .Card | .Grid => {}
+        _ => return .None,
+    }
+    let out = mosaic_widgets.Visual.none()
+    for a in attrs {
+        let .Some(spec) = mosaic_syntax.attr_spec(a.name, tag) else { return .None }
+        let .Visual(op) = spec.op else { continue }
+        match (op, a.value) {
+            (.Fill, .Color(rgb, alpha)) => {
+                out.fill = .Some(.Solid(mosaic_core.Color.from_hex_alpha((rgb << 8) | alpha.to_u32())))
+            }
+            (.Radius, .Num { value, .. }) => { out.radii = mosaic_render.CornerRadii.all(value) }
+            (.Rotation, .Num { value, .. }) => { out.rotation = value }
+            (.Opacity, .Num { value, .. }) => { out.opacity = value }
+            (.Clip, .Bool(clip)) => { out.clip_children = clip }
+            _ => return .None,
+        }
+    }
+    .Some(out)
+}
+
+priv fn patch_styles(
+    mut ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId,
+    old: mosaic_syntax.Document, doc: mosaic_syntax.Document,
+    scratch: mosaic_widgets.UiTree, fresh: mosaic_widgets.ElementId,
+) -> bool {
+    let edits: Vec<Edit> = []
+    if old.components != doc.components || old.schemes != doc.schemes { return false }
+    if doc.roots.len() != 1 || old.roots.len() != 1 { return false }
+    // A changed layout class can affect every user of the class. Pull each
+    // element's final style from the evaluator, including any inline overrides.
+    let classes = old.styles != doc.styles
+    if classes && (!doc.components.is_empty() || !layout_classes(old) || !layout_classes(doc)) { return false }
+    if !style_edits(ui, root, old.roots[0], doc.roots[0], scratch, fresh, classes, mut edits) { return false }
+    apply_edits(mut ui, edits)
+    true
+}
+
+priv fn layout_classes(doc: mosaic_syntax.Document) -> bool {
+    for style in doc.styles {
+        if !style.state_blocks.is_empty() { return false }
+        for a in style.attrs {
+            let .Some(spec) = mosaic_syntax.attr_spec(a.name, .Col) else { return false }
+            if !(spec.op is .Style(_)) { return false }
+        }
+    }
+    true
+}
+
+priv fn style_edits(
+    ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId,
+    old: mosaic_syntax.Node, next: mosaic_syntax.Node,
+    scratch: mosaic_widgets.UiTree, fresh: mosaic_widgets.ElementId,
+    class_change: bool, mut edits: Vec<Edit>,
+) -> bool {
+    if !class_change && old == next { return true }
+    let .Element { tag, attrs, children, state_blocks, classes, .. } = next else { return false }
+    let .Element { attrs: before, children: prev, state_blocks: states, classes: names, .. } = old else { return false }
+    let .Some(spec) = mosaic_syntax.tag_spec(tag) else { return false }
+    if names != classes || state_blocks != states { return false }
+    let layout = class_change && !classes.is_empty()
+    let paint = false
+    let font = false
+    let f = scratch.resolved_text_style(fresh)
+    let ink = mosaic_widgets.InheritedTextStyle {}
+    for a in attrs {
+        let .Some(attr) = mosaic_syntax.attr_spec(a.name, spec.kind) else { return false }
+        match attr.op {
+            .Text(.Size) => { ink.font_size = .Some(f.font_size) }
+            .Text(.Family) => { ink.font_family = .Some(f.font_family.clone()) }
+            .Text(.Weight) => { ink.font_weight = .Some(f.font_weight) }
+            .Text(.Italic) => { ink.font_italic = .Some(f.font_italic) }
+            .Text(.Color) => { ink.font_color = .Some(f.font_color) }
+            _ => {}
+        }
+    }
+    // Include removed properties so they revert to their authored defaults.
+    for group in [attrs.clone(), before.clone()] {
+        for i in 0..group.len() {
+            if i < attrs.len() && i < before.len() && attrs[i] == before[i] { continue }
+            let .Some(attr) = mosaic_syntax.attr_spec(group[i].name, spec.kind) else { return false }
+            match attr.op {
+                .Style(_) => { layout = true }
+                .Visual(_) => { paint = true }
+                .Text(.Size) | .Text(.Family) | .Text(.Weight) | .Text(.Italic) | .Text(.Color) => { font = true }
+                _ => return false,
+            }
+        }
+    }
+    if layout {
+        if spec.kind == .Text || spec.kind == .Button { return false }
+        // Only the fresh scratch tree has one layout allocation per element,
+        // in order, without removals or independent host layout nodes.
+        let node = mosaic_layout.LayoutNodeId { index: fresh.index, gen: fresh.gen }
+        if !scratch.layout.alive(node) { return false }
+        edits.push(.Layout(id, scratch.layout.style_of(node)))
+    }
+    if paint {
+        if !classes.is_empty() || !state_blocks.is_empty() { return false }
+        let .Some(v) = simple_visual(spec.kind, attrs) else { return false }
+        edits.push(.Visual(id, move v))
+    }
+    if font {
+        if !classes.is_empty() || spec.kind == .Input { return false }
+        edits.push(.Font(id, move ink))
+    }
+    if !class_change && children == prev { return true }
+    let kids = ui.children_of(id)
+    let others = scratch.children_of(fresh)
+    if children.len() != kids.len() || others.len() != kids.len() || prev.len() != kids.len() { return false }
+    for i in 0..kids.len() {
+        if !(children[i] is .Element { .. }) { return false }
+        if !style_edits(ui, kids[i], prev[i], children[i], scratch, others[i], class_change, mut edits) { return false }
+    }
+    true
+}
+
+/// Only patch documents where changes to state can affect labels and
+/// scalar controls alone. Other expressions can change the tree itself.
+priv fn patch_values(
+    mut ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId,
+    doc: mosaic_syntax.Document, scratch: mosaic_widgets.UiTree, fresh: mosaic_widgets.ElementId,
+) -> bool {
+    if doc.roots.len() != 1 || !doc.components.is_empty() || !doc.styles.is_empty() { return false }
+    let edits: Vec<Edit> = []
+    if !value_edits(ui, root, doc.roots[0], scratch, fresh, mut edits) { return false }
+    apply_edits(mut ui, edits)
+    true
+}
+
+priv fn value_edits(
+    ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId, node: mosaic_syntax.Node,
+    scratch: mosaic_widgets.UiTree, fresh: mosaic_widgets.ElementId, mut edits: Vec<Edit>,
+) -> bool {
+    let .Element { tag, text_arg, attrs, children, handlers, state_blocks, .. } = node else { return false }
+    if !state_blocks.is_empty() { return false }
+    for h in handlers { if !h.args.is_empty() { return false } }
+    let .Some(spec) = mosaic_syntax.tag_spec(tag) else { return false }
+    // A literal input initializes the edit buffer only on mount. Reapplying
+    // it whenever an unrelated control changes would erase the user's draft.
+    let update = match text_arg {
+        .Some(.Str(t)) => t.contains("$$"),
+        .Some(_) => true,
+        .None => false,
+    }
+    for a in attrs {
+        match a.value {
+            .Bool(_) | .Color(_, _) | .Num { .. } => continue,
+            .Str(t) if !t.contains("$$") => continue,
+            _ => {}
+        }
+        let .Some(attr) = mosaic_syntax.attr_spec(a.name, spec.kind) else { return false }
+        match attr.op {
+            .Text(.Content) | .Widget(.Content) | .Widget(.Value) | .Widget(.Checked) => { update = true }
+            _ => return false,
+        }
+    }
+    if update {
+        match spec.kind {
+            .Input => edits.push(.Input(id, scratch.text_input_str(fresh))),
+            .Slider => edits.push(.Slider(id, scratch.slider_value(fresh))),
+            .Stepper => edits.push(.Stepper(id, scratch.stepper_value(fresh))),
+            .Toggle => edits.push(.Toggle(id, scratch.toggle_on(fresh))),
+            .Checkbox => edits.push(.Checkbox(id, scratch.checkbox_checked(fresh))),
+            .El | .Row | .Col | .Stack | .Grid | .Card | .Text | .Button => {
+                if scratch.text_of(fresh) is .Some(text) { edits.push(.Text(id, move text)) }
+            }
+            _ => return false,
+        }
+    }
+    let kids = ui.children_of(id)
+    let others = scratch.children_of(fresh)
+    if children.len() != kids.len() || others.len() != kids.len() { return false }
+    for i in 0..kids.len() {
+        if !value_edits(ui, kids[i], children[i], scratch, others[i], mut edits) { return false }
+    }
+    true
+}
