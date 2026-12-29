@@ -151,6 +151,38 @@ priv fn inspector_takes_keys(st: InspectorState) -> bool {
     st.visible && (st.picking || (st.docked && st.key_focus))
 }
 
+priv fn scaled_rect(r: mosaic_core.Rect, zoom: f32) -> mosaic_core.Rect {
+    mosaic_core.Rect.new(r.x * zoom, r.y * zoom, r.width * zoom, r.height * zoom)
+}
+
+/// The drag regions and their exclusions for the native window. The areas and the viewport `vp` are
+/// in layout units. A press that picks an element or lands on the docked inspector moves nothing.
+priv fn window_drag_regions(
+    st: InspectorState,
+    drag: [mosaic_core.Rect],
+    exclude: [mosaic_core.Rect],
+    vp: mosaic_core.Size,
+    zoom: f32,
+) -> (Vec<mosaic_core.Rect>, Vec<mosaic_core.Rect>) {
+    if st.visible && st.picking { return ([], []) }
+    let areas = [scaled_rect(r, zoom) for r in drag]
+    let holes = [scaled_rect(r, zoom) for r in exclude]
+    if st.visible && st.docked { holes.push(scaled_rect(inspector_drawer(vp), zoom)) }
+    (areas, holes)
+}
+
+/// Lets a press in `drag`, but not in `exclude`, move the window, as a title bar does. Both are in
+/// layout units, so call this after layout. The inspector keeps the input it needs. Returns false
+/// when the platform refuses, and the areas from before stay in place.
+pub fn Runtime.set_drag_regions(
+    r: Runtime,
+    drag: [mosaic_core.Rect],
+    exclude: [mosaic_core.Rect],
+) -> bool needs { mosaic_platform.PlatformSys } {
+    let (areas, holes) = window_drag_regions(r.inspector, drag, exclude, r.viewport_size(), r.ui_scale)
+    r.window.set_drag_regions(areas, holes)
+}
+
 // ---------------------------------------------------------------------------
 // Event routing
 // ---------------------------------------------------------------------------

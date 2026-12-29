@@ -671,14 +671,12 @@ priv fn slot_contains(ui: mosaic_widgets.UiTree, view: ViewBindings, slot: str, 
     ui.layout_rect(id).contains(pos)
 }
 
-/// Whether `pos` is on the part of the floating header that moves the window. Call it after the
-/// pointer move has been dispatched.
-priv fn over_titlebar(ui: mosaic_widgets.UiTree, view: ViewBindings, pos: mosaic_core.Point) -> bool {
-    if ui.captured_element() is .Some(_) { return false }
-    let .Some(header) = view.slots.lookup("library_header") else { return false }
-    ui.hovered_element() == .Some(header)
-        && !slot_contains(ui, view, "window_controls", pos)
-        && !slot_contains(ui, view, "header_search", pos)
+priv fn slot_rects(ui: mosaic_widgets.UiTree, view: ViewBindings, slots: [str]) -> Vec<mosaic_core.Rect> {
+    let out: Vec<mosaic_core.Rect> = []
+    for slot in slots {
+        if view.slots.lookup(slot) is .Some(id) { out.push(ui.layout_rect(id)) }
+    }
+    out
 }
 
 /// Morphs the queue row being reordered into glass, and back to a flat row once it is let go.
@@ -786,11 +784,6 @@ priv fn run_vesper() -> u8 needs {
             }
 
             let ui_events = rt.dispatch_ui_event(view.root, ev)
-
-            if ev is .PointerMove { pos } {
-                let draggable = !rt.inspector_captures_pointer(pos) && over_titlebar(rt.ui, view, rt.ui_point(pos))
-                rt.window.set_cursor_draggable(draggable)
-            }
 
             for uev in ui_events {
                 match uev {
@@ -955,6 +948,11 @@ priv fn run_vesper() -> u8 needs {
 
         let scene = mosaic_render.Scene.new(mosaic_core.COLOR_TRANSPARENT)
         rt.layout_and_paint(view.root, mut scene)
+        // The floating header moves the window, but its controls stay controls.
+        rt.set_drag_regions(
+            slot_rects(rt.ui, view, ["library_header"]),
+            slot_rects(rt.ui, view, ["window_controls", "header_search"]),
+        )
         rt.present(mut scene)
         continue()
     }

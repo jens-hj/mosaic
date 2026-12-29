@@ -94,14 +94,11 @@ priv fn compute_outline_sig(project: ProjectModel) -> str {
     sig
 }
 
-priv fn over_slot(
-    ui: mosaic_widgets.UiTree,
-    view: ViewBindings,
-    slot: str,
-    point: mosaic_core.Point,
-) -> bool {
-    let .Some(id) = view.slots.lookup(slot) else { return false }
-    ui.layout_rect(id).contains(point)
+priv fn slot_rects(ui: mosaic_widgets.UiTree, view: ViewBindings, slot: str) -> Vec<mosaic_core.Rect> {
+    match view.slots.lookup(slot) {
+        .Some(id) => [ui.layout_rect(id)],
+        .None => [],
+    }
 }
 
 priv fn hit_explorer_edge(
@@ -1089,14 +1086,9 @@ priv fn run_nocturne() -> u8 needs {
                         handled_resize = true
                     }
                 }
-                .PointerMove { .. } if inspector_pointer && !dragging_explorer && !dragging_outline => {
-                    rt.window.set_cursor_draggable(false)
-                }
+                .PointerMove { .. } if inspector_pointer && !dragging_explorer && !dragging_outline => {}
                 .PointerMove { pos } => {
                     let point = rt.ui_point(pos)
-                    let over_titlebar = !state.show_discard_modal && over_slot(rt.ui, view, "titlebar", point)
-                    let over_titlebar_buttons = over_slot(rt.ui, view, "titlebar_buttons", point)
-                    rt.window.set_cursor_draggable(over_titlebar && !over_titlebar_buttons)
                     if dragging_explorer {
                         explorer_width = std.f32.clamp(drag_start_w + (point.x - drag_start_x), 180.0, 420.0)
                         if view.slots.lookup("explorer_panel") is .Some(ep) {
@@ -1491,6 +1483,9 @@ priv fn run_nocturne() -> u8 needs {
 
         let scene = mosaic_render.Scene.new(state.bg_base)
         rt.layout_and_paint(view.root, mut scene)
+        // The dialog covers the title bar, so a press there is meant for its scrim.
+        let bar = if state.show_discard_modal { [] } else { slot_rects(rt.ui, view, "titlebar") }
+        rt.set_drag_regions(bar, slot_rects(rt.ui, view, "titlebar_buttons"))
         rt.present(mut scene)
         continue()
     }
