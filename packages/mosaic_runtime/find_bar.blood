@@ -52,8 +52,10 @@ priv fn sync_text_highlights(
 }
 
 /// Paints the open find bar: the query with its caret on the left, `N / M` on the right.
-priv fn paint_find_bar(mut r: Runtime, mut scene: mosaic_render.Scene) needs { mosaic_text.TextSys } {
-    if !r.ui.find.open { return }
+priv fn paint_find_bar(
+    mut r: Runtime, mut scene: mosaic_render.Scene,
+) -> Option<(mosaic_core.Rect, f32)> needs { mosaic_text.TextSys } {
+    if !r.ui.find.open { return .None }
     let palette = r.theme().palette
     let scale = r.effective_scale()
     let bar = r.ui.find.bar_rect(r.viewport_size())
@@ -79,7 +81,7 @@ priv fn paint_find_bar(mut r: Runtime, mut scene: mosaic_render.Scene) needs { m
     let counter_ink = if missing { palette.danger } else { palette.subtext0 }
     let _ = r.text.draw_text(mut scene, counter, mosaic_core.Point.new(counter_x, top), spec, .Solid(counter_ink), scale, 0.0)
 
-    let query = r.ui.find.query()
+    let shown = r.ui.find.input.composed()
     let field = mosaic_core.Rect.new(
         bar.x + FIND_PADDING,
         bar.y + 1.0,
@@ -87,19 +89,41 @@ priv fn paint_find_bar(mut r: Runtime, mut scene: mosaic_render.Scene) needs { m
         bar.height - 2.0,
     )
     scene.push_clip(mosaic_render.ClipShape { rect: field })
-    let caret_x = field.x
-    if query.is_empty() {
+    let cursor = shown.caret ?? 0
+    let (lo, hi) = r.ui.find.input.selection_range()
+    if shown.composition is .Some((base, end)) {
+        lo = base
+        hi = base
+        if r.composition is .Some(ime) && ime.owner == .Find {
+            lo = std.num.min(base + ime.start, end)
+            hi = std.num.min(base + ime.end, end)
+            cursor = hi
+        }
+    }
+    let advance = r.text.caret_x(shown.text, spec, scale, cursor)
+    let x = field.x - std.f32.max(advance + 2.0 - field.width, 0.0)
+    if shown.text.is_empty() {
         let _ = r.text.draw_text(mut scene, "Find", mosaic_core.Point.new(field.x + 3.0, top), spec, .Solid(palette.overlay1), scale, 0.0)
     } else {
-        let width = r.text.measure(query, spec, scale, 0.0).width
-        // Keep the end of a long query, where typing happens, in view.
-        let x = field.x - std.f32.max(width + 2.0 - field.width, 0.0)
-        let _ = r.text.draw_text(mut scene, query, mosaic_core.Point.new(x, top), spec, .Solid(palette.text), scale, 0.0)
-        caret_x = x + width
+        for rect in r.text.selection_rects(shown.text, spec, scale, 0.0, lo, hi) {
+            scene.push_shape(mosaic_render.Shape.rect_solid(
+                mosaic_core.Rect.new(x + rect.x, top, rect.width, counter_size.height), palette.accent.with_alpha(0.32),
+            ))
+        }
+        let _ = r.text.draw_text(mut scene, shown.text, mosaic_core.Point.new(x, top), spec, .Solid(palette.text), scale, 0.0)
+        if shown.composition is .Some((start, end)) {
+            for rect in r.text.selection_rects(shown.text, spec, scale, 0.0, start, end) {
+                scene.push_shape(mosaic_render.Shape.rect_solid(
+                    mosaic_core.Rect.new(x + rect.x, top + counter_size.height - 1.5, rect.width, 1.5), palette.accent,
+                ))
+            }
+        }
     }
+    let caret_x = x + advance
     scene.push_shape(mosaic_render.Shape.rect_solid(
         mosaic_core.Rect.new(caret_x, top, 1.5, counter_size.height),
         palette.accent,
     ))
     scene.pop_clip()
+    .Some((field, caret_x - field.x))
 }

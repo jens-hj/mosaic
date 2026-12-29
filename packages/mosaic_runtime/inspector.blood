@@ -80,6 +80,7 @@ priv struct AttrEdit {
     id: mosaic_widgets.ElementId
     name: str
     buffer: mosaic_widgets.EditBuffer
+    preedit_end: u64 = 0
     /// Why the last value was refused, or `""`.
     error: str = ""
 }
@@ -121,6 +122,8 @@ pub struct InspectorState {
     pub details: Option<mosaic_widgets.ElementDetails> = .None
     pub tree_scroll: f32 = 0.0
     pub detail_scroll: f32 = 0.0
+    /// Recent event routing warnings, oldest first.
+    pub event_log: Vec<str> = []
     /// Share of the height that goes to the tree.
     pub split: f32 = 0.45
     /// Where the selected element was in the last snapshot.
@@ -278,7 +281,7 @@ priv fn InspectorState.reselect(mut st: InspectorState, ui: mosaic_widgets.UiTre
     }
     if std.mem.replace(mut st.edit, .None) is .Some(edit) {
         let target = if edit.id == old { id } else { edit.id }
-        st.edit = .Some(AttrEdit { id: target, name: edit.name.clone(), buffer: edit.buffer.clone(), error: edit.error.clone() })
+        st.edit = .Some(AttrEdit { id: target, name: edit.name.clone(), buffer: edit.buffer.clone(), preedit_end: edit.preedit_end, error: edit.error.clone() })
     }
 }
 
@@ -470,6 +473,12 @@ priv fn InspectorState.say(mut st: InspectorState, text: str) {
     st.toast_until = st.now + TOAST_SECONDS
 }
 
+priv fn log_window_warning(mut st: InspectorState, move warning: str) {
+    if st.visible { st.say(warning) }
+    if st.event_log.len() >= 16 { let _ = (try st.event_log.remove(0)).ok() }
+    st.event_log.push(move warning)
+}
+
 /// Milliseconds until the panel has to be painted again by itself, or `-1`.
 priv fn inspector_wake_ms(st: InspectorState) -> i32 {
     if !st.visible || st.toast.is_empty() { return -1 }
@@ -578,7 +587,7 @@ priv fn InspectorState.commit_edit(mut st: InspectorState, mut ui: mosaic_widget
     match ui.apply_inspector_override(edit.id, edit.name, value) {
         .Ok(_) => st.say("Applied ${edit.name}"),
         .Err(message) => {
-            let next = AttrEdit { id: edit.id, name: edit.name.clone(), buffer: edit.buffer.clone(), error: message.clone() }
+            let next = AttrEdit { id: edit.id, name: edit.name.clone(), buffer: edit.buffer.clone(), preedit_end: edit.preedit_end, error: message.clone() }
             st.edit = .Some(move next)
         }
     }
@@ -662,12 +671,20 @@ priv fn InspectorState.run(mut st: InspectorState, mut ui: mosaic_widgets.UiTree
 // Panel input, in the coordinates of the window the panel is in
 // ---------------------------------------------------------------------------
 
+priv fn edit_caret(edit: AttrEdit) -> u64 {
+    if edit.buffer.preedit.is_empty() { return edit.buffer.cursor }
+    let shown = edit.buffer.composed()
+    let .Some((start, end)) = shown.composition else { return edit.buffer.cursor }
+    std.num.min(start + edit.preedit_end, end)
+}
+
 /// Character of the edited value nearest to `x`.
 priv fn edit_index_at(st: InspectorState, x: f32) -> u64 {
     let .Some(edit) = st.edit else { return 0 }
     for hit in st.hits {
         if hit.action != .EditField { continue }
-        let first = edit_first_char(edit.buffer.cursor, hit.rect.width, st.char_width)
+        let cursor = edit_caret(edit)
+        let first = edit_first_char(cursor, hit.rect.width, st.char_width)
         let col = std.f32.round((x - hit.rect.x - EDIT_PAD) / st.char_width)
         return first + std.f32.max(col, 0.0).to_u64()
     }
@@ -736,25 +753,29 @@ priv enum EditStep {
     Caret { index: u64, extend: bool }
     Key { keycode: u32, mods: u32 }
     Insert(str)
-    Preedit(str)
+    Preedit { text: str, end: u64 }
 }
 
 /// Applies `step` to the edited value. An old error goes away with the text it was about.
 priv fn edit_buffer(mut st: InspectorState, step: EditStep) {
     let .Some(edit) = std.mem.replace(mut st.edit, .None) else { return }
-    let AttrEdit { id, name, buffer, error } = edit
+    let AttrEdit { id, name, buffer, preedit_end, error } = edit
     let changed = false
     match step {
         .Caret { index, extend } => buffer.set_cursor(index, extend),
         .Key { keycode, mods } => { changed = edit_key(mut buffer, keycode, mods) }
         .Insert(text) => {
+            preedit_end = 0
             buffer.clear_preedit()
             buffer.insert_str(text.replace("\n", " "))
             changed = true
         }
-        .Preedit(text) => buffer.set_preedit(text),
+        .Preedit { text, end } => {
+            buffer.set_preedit(text)
+            preedit_end = end
+        }
     }
-    st.edit = .Some(AttrEdit { id, name: move name, buffer: move buffer, error: if changed { "" } else { move error } })
+    st.edit = .Some(AttrEdit { id, name: move name, buffer: move buffer, preedit_end, error: if changed { "" } else { move error } })
 }
 
 /// Moves the caret or deletes text. Returns whether the text changed.
@@ -853,9 +874,9 @@ priv fn tool_text(mut st: InspectorState, text: str) -> bool {
     true
 }
 
-priv fn tool_preedit(mut st: InspectorState, text: str) -> bool {
+priv fn tool_preedit(mut st: InspectorState, text: str, end: u64) -> bool {
     if st.edit is .None { return false }
-    edit_buffer(mut st, .Preedit(text.clone()))
+    edit_buffer(mut st, .Preedit { text: text.clone(), end })
     true
 }
 
@@ -864,8 +885,9 @@ priv fn tool_edit_area(st: InspectorState) -> Option<(mosaic_core.Rect, f32)> {
     let .Some(edit) = st.edit else { return .None }
     for hit in st.hits {
         if hit.action != .EditField { continue }
-        let first = edit_first_char(edit.buffer.cursor, hit.rect.width, st.char_width)
-        return .Some((hit.rect, EDIT_PAD + (edit.buffer.cursor - first).to_f32() * st.char_width))
+        let cursor = edit_caret(edit)
+        let first = edit_first_char(cursor, hit.rect.width, st.char_width)
+        return .Some((hit.rect, EDIT_PAD + (cursor - first).to_f32() * st.char_width))
     }
     .None
 }
@@ -979,7 +1001,7 @@ pub fn InspectorState.handle_input(
         }
         .PointerUp { .. } => false,
         .TextInput(text) => (st.docked && tool_text(mut st, text)) || inspector_takes_keys(st),
-        .ImePreedit(text) => (st.docked && tool_preedit(mut st, text)) || inspector_takes_keys(st),
+        .ImePreedit(text) => (st.docked && tool_preedit(mut st, text, text.len())) || inspector_takes_keys(st),
         .PointerCancel => false,
         .Pinch { center, .. } => inspector_takes_pointer(st, center, vp),
     }

@@ -1,0 +1,379 @@
+namespace mosaic_runtime
+
+// Use the platform's real SDL queue with a dummy window and a fixed GPU target.
+priv extern service WindowFixture {
+    fn dummy() = "mosaic_platform_test_dummy"
+    fn flush() = "mosaic_platform_test_flush"
+    fn push(id: u32, kind: u32, touch: u64, finger: u64) -> i32 = "mosaic_platform_test_push"
+    fn commit(id: u32, text: std.ffi.CStr) -> i32 = "mosaic_platform_test_commit"
+    fn preedit(id: u32, text: std.ffi.CStr, start: i32, length: i32) -> i32 = "mosaic_platform_test_preedit"
+}
+
+priv fn test_runtime() -> Runtime needs {
+    WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys,
+} fails { RuntimeError } {
+    WindowFixture.dummy()
+    let window = try {
+        mosaic_platform.Window.open(c"test", mosaic_platform.WindowConfig { width: 400, height: 100 })?
+    } catch { e => fail .Platform(e) }
+    WindowFixture.flush()
+    let metrics = window.metrics()
+    let renderer = try { mosaic_render_wgpu.WgpuRenderer.headless(400, 100)? } catch {
+        e => {
+            mosaic_platform.Window.close(move window)
+            fail .Renderer(e)
+        }
+    }
+    start_runtime(c"test", move window, metrics, move renderer)?
+}
+
+test "R-RT-03 close and resize reach only their runtime and global quit reaches both" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let a = test_runtime()?
+        defer Runtime.close(move a)
+        let b = test_runtime()?
+        defer Runtime.close(move b)
+        assert WindowFixture.push(b.window_id, 2, 0, 0) == 1
+        assert WindowFixture.push(b.window_id, 1, 0, 0) == 1
+        a.clock.frame_count = 2
+        a.needs_redraw = false
+        let _ = a.ui.take_dirty()
+        let _ = a.reactive.take_dirty()
+        assert a.wait_event_if_idle_timeout(false, 10).is_none() && a.running
+        assert a.inspector.event_log.is_empty()
+        assert take_window_event(mut a, event_of(b.window_id, .Quit)).is_none()
+        assert a.inspector.event_log.len() == 1 && a.running
+        assert b.poll_event() is .Some(.Resized { .. })
+        assert b.poll_event() == .Some(.Quit) && !b.running && a.running
+        assert WindowFixture.push(0, 1, 0, 0) == 1
+        assert a.poll_event() == .Some(.Quit) && !a.running
+        assert b.poll_event() == .Some(.Quit)
+        assert a.poll_event().is_none() && b.poll_event().is_none()
+    }
+}
+
+priv fn sample_text(mut r: Runtime) -> mosaic_render.Scene needs { mosaic_text.TextSys } {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    let _ = r.text.draw_text(mut scene, "W", mosaic_core.Point.new(2.0, 2.0), mosaic_text.FontSpec.sans(32.0, 700),
+        .Solid(mosaic_core.COLOR_WHITE), 1.0, 0.0)
+    move scene
+}
+
+priv fn has_ink(pixels: Vec<u8>) -> bool {
+    for i in 0..(pixels.len() / 4) {
+        if pixels[i * 4] > 128 { return true }
+    }
+    false
+}
+
+test "R-RT-01 atlas eviction re-rasterizes the first glyph in the same present" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let first = sample_text(mut r)
+        assert r.present(mut first)
+        let pixels = r.renderer.read_pixels(400, 100)?
+        assert has_ink(pixels)
+        // Force compaction while W is absent. Two 1100px squares cannot fit on a 2048px atlas.
+        for key in [11u64, 12u64] {
+            let other = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            other.push_glyph_upload(mosaic_render.GlyphUpload {
+                key, width: 1100, height: 1100, pixels: Vec.filled<u8>(1100 * 1100, 255),
+            })
+            assert r.present(mut other)
+        }
+        let again = sample_text(mut r)
+        assert again.glyph_uploads.is_empty()
+        assert r.present(mut again)
+        assert r.renderer.read_pixels(400, 100)? == pixels
+    }
+}
+
+test "R-RT-02 failed submission keeps dirty state and the next frame shows the glyph" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let _ = r.ui.container(mosaic_layout.Style.col())
+        let scene = sample_text(mut r)
+        assert r.ui.is_dirty() && r.needs_redraw
+        mosaic_render_wgpu.WgpuSys.test_fail_alloc(1)
+        let accepted = r.present(mut scene)
+        mosaic_render_wgpu.WgpuSys.test_fail_alloc(0)
+        assert !accepted
+        assert r.clock.frame_count == 0 && r.needs_redraw && r.ui.is_dirty()
+        let retry = sample_text(mut r)
+        assert retry.glyph_uploads.is_empty()
+        // The rejected upload must still be pending before the runtime could re-rasterize it.
+        assert r.renderer.prepare(retry, r.viewport_size(), r.effective_scale()).glyphs.is_empty()
+        assert r.present(mut retry)
+        assert r.clock.frame_count == 1 && !r.needs_redraw && !r.ui.is_dirty()
+        assert has_ink(r.renderer.read_pixels(400, 100)?)
+    }
+}
+
+test "F-15 runtime returns evicted image keys to the app once" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        r.renderer.set_image_budget(4)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        for key in [31u64, 32u64] {
+            scene.push_image_upload(mosaic_render.ImageUpload { key, width: 1, height: 1, rgba: [255, 0, 0, 255] })
+            assert r.present(mut scene)
+            scene.clear(mosaic_core.COLOR_BLACK)
+        }
+        assert r.present(mut scene)
+        assert r.present(mut scene)
+        for key in [31u64, 32u64] {
+            scene.push_image(mosaic_render.ImageDraw { key, rect: mosaic_core.Rect.new(0.0, 0.0, 8.0, 8.0) })
+        }
+        assert r.present(mut scene)
+        assert r.take_missing_images() == [31]
+        assert r.take_missing_images().is_empty()
+    }
+}
+
+test "R-RT-04 safe area changes reflow the existing tree without reopening" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let root = r.ui.container(mosaic_layout.Style { direction: .Col, safe_area: mosaic_layout.SAFE_ALL })
+        let child = r.ui.container(mosaic_layout.Style.fixed(40.0, 20.0))
+        r.ui.append_child(root, child)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        let actual = r.window.metrics()
+        assert WindowFixture.push(r.window_id, 20, 0, 0) == 1
+        assert WindowFixture.push(r.window_id, 2, 0, 0) == 1
+        for kind in [20u32, 2u32] {
+            r.metrics.safe_top = 30.0
+            r.layout_and_paint(root, mut scene)
+            assert r.ui.layout_rect(child).y == 30.0
+            let event = r.poll_event()
+            if kind == 20 { assert event == .Some(.SafeAreaChanged) }
+            else { assert event is .Some(.Resized { .. }) }
+            r.layout_and_paint(root, mut scene)
+            assert r.ui.layout_rect(child).y == actual.safe_top
+        }
+    }
+}
+
+priv fn test_button(mut r: Runtime) -> mosaic_widgets.ElementId {
+    let id = r.ui.button(mosaic_layout.Style.fixed(400.0, 100.0), mosaic_widgets.Visual.none())
+    r.ui.set_pinchable(id, true)
+    r.ui.compute_layout(id, r.viewport_size())
+    id
+}
+
+priv fn contact(id: u32, nx: f32) -> mosaic_platform.Event {
+    .TouchDown { finger_id: id, nx, ny: 0.5, pressure: 1.0 }
+}
+
+test "R-RT-05 cancelled and departed touches release the press and allow a fresh down" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let id = test_button(mut r)
+        let cancellations: Vec<mosaic_platform.Event> = [.TouchCancel { finger_id: 0 }, .PointerLeave, .FocusChanged { focused: false }]
+        for cancel in cancellations {
+            let _ = r.dispatch_ui_event(id, contact(0, 0.25))
+            assert r.ui.is_pressed(id)
+            let _ = r.dispatch_ui_event(id, cancel)
+            assert !r.ui.is_pressed(id) && r.ui.captured_element().is_none()
+        }
+        let _ = r.dispatch_ui_event(id, contact(2, 0.5))
+        assert r.ui.is_pressed(id)
+    }
+}
+
+test "R-RT-05 pinch cancels the press and stays inert after one finger lifts" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let id = test_button(mut r)
+        let _ = r.dispatch_ui_event(id, contact(0, 0.25))
+        let begin = r.dispatch_ui_event(id, contact(1, 0.5))
+        assert !r.ui.is_pressed(id) && begin == [.Pinch { id, center: mosaic_core.Point.new(150.0, 50.0), scale: 1.0, phase: .Begin }]
+        let moved = r.dispatch_ui_event(id, .TouchMove { finger_id: 1, nx: 0.625, ny: 0.5, pressure: 1.0 })
+        let center = mosaic_core.Point.new(175.0, 50.0)
+        assert moved == [.Pinch { id, center, scale: 1.5, phase: .Update }]
+        let up: mosaic_platform.Event = .TouchUp { finger_id: 1, nx: 0.625, ny: 0.5, pressure: 0.0 }
+        assert r.dispatch_ui_event(id, up) == [.Pinch { id, center, scale: 1.0, phase: .End }]
+        let _ = r.dispatch_ui_event(id, contact(1, 0.5))
+        assert !r.ui.is_pressed(id) && r.dispatch_ui_event(id, up).is_empty()
+        assert r.dispatch_ui_event(id, .TouchUp { finger_id: 0, nx: 0.25, ny: 0.5, pressure: 0.0 }).is_empty()
+        let _ = r.dispatch_ui_event(id, contact(2, 0.5))
+        assert r.ui.is_pressed(id)
+    }
+}
+
+test "R-RT-05 trackpad pinch follows the pointer" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let id = test_button(mut r)
+        let center = mosaic_core.Point.new(120.0, 30.0)
+        let _ = r.dispatch_ui_event(id, .PointerMove { pos: center })
+        let begin = r.dispatch_ui_event(id, .Pinch { scale: 1.0, phase: .Begin })
+        assert begin == [.Pinch { id, center, scale: 1.0, phase: .Begin }]
+        assert r.dispatch_ui_event(id, .Pinch { scale: 1.25, phase: .Update }) == [.Pinch { id, center, scale: 1.25, phase: .Update }]
+        assert r.dispatch_ui_event(id, .Pinch { scale: 1.0, phase: .End }) == [.Pinch { id, center, scale: 1.0, phase: .End }]
+    }
+}
+
+test "R-RT-06 blur cancels capture without a click" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let id = test_button(mut r)
+        let pos = mosaic_core.Point.new(25.0, 25.0)
+        let _ = r.dispatch_ui_event(id, .PointerDown { pos, button: 1 })
+        assert r.ui.is_pressed(id) && r.ui.captured_element() == .Some(id)
+        assert r.dispatch_ui_event(id, .FocusChanged { focused: false }).is_empty()
+        assert !r.ui.is_pressed(id) && r.ui.captured_element().is_none()
+        assert r.dispatch_ui_event(id, .PointerUp { pos, button: 1 }).is_empty()
+    }
+}
+
+priv fn test_field(mut r: Runtime) -> mosaic_widgets.ElementId {
+    let ink = mosaic_core.COLOR_WHITE
+    let id = r.ui.mount_text_input("doc", "", false, ink, ink, ink, ink, ink, mosaic_layout.Style.fixed(400.0, 100.0))
+    r.ui.compute_layout(id, r.viewport_size())
+    r.ui.set_text_searchable(true)
+    r.ui.set_focused(.Some(id))
+    id
+}
+
+test "R-ED-07 Find handles select all, cut, paste and undo while a field remains selected" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let id = test_field(mut r)
+        let _ = r.dispatch_ui_event(id, key_down(97, 0x40, false))
+        let _ = r.dispatch_ui_event(id, key_down(102, 0x40, false))
+        r.ui.set_find_query(id, "needle")
+        let _ = r.dispatch_ui_event(id, key_down(97, 0x40, false))
+        let _ = r.dispatch_ui_event(id, key_down(99, 0x40, false))
+        assert mosaic_platform.get_clipboard() == .Some("needle") && r.ui.find.query() == "needle"
+        mosaic_platform.set_clipboard("before cut")
+        assert r.dispatch_ui_event(id, key_down(120, 0x40, false)).is_empty()
+        assert r.ui.find.query().is_empty() && mosaic_platform.get_clipboard() == .Some("needle")
+        let _ = r.dispatch_ui_event(id, key_down(122, 0x40, false))
+        assert r.ui.find.query() == "needle"
+        let _ = r.dispatch_ui_event(id, key_down(97, 0x40, false))
+        mosaic_platform.set_clipboard("replacement")
+        let _ = r.dispatch_ui_event(id, key_down(118, 0x40, false))
+        assert r.ui.find.query() == "replacement" && r.ui.text_input_str(id) == "doc"
+        let _ = r.dispatch_ui_event(id, key_down(27, 0, false))
+        assert r.dispatch_ui_event(id, key_down(120, 0x40, false)) == [.ChangedText { id, text: "" }]
+        assert mosaic_platform.get_clipboard() == .Some("doc")
+    }
+}
+
+test "F-18 batched commits and long preedits keep their own text" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys, std.mem.Arena } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let id = test_field(mut r)
+        r.ui.open_find()
+        let text = ""
+        for _ in 0..171 { text.push("あ") }
+        assert WindowFixture.preedit(r.window_id, std.ffi.CStr.from_str(text)?, 169, 2) == 1
+        assert WindowFixture.preedit(r.window_id, c"次", 0, 1) == 1
+        assert WindowFixture.commit(r.window_id, c"日本") == 1
+        assert WindowFixture.commit(r.window_id, c"abc") == 1
+        let first = r.poll_event() ?? .Quit
+        let second = r.poll_event() ?? .Quit
+        let third = r.poll_event() ?? .Quit
+        let fourth = r.poll_event() ?? .Quit
+        let _ = r.dispatch_ui_event(id, first)
+        assert r.ui.find.input.preedit == text
+        let _ = r.dispatch_ui_event(id, second)
+        assert r.ui.find.input.preedit == "次"
+        let _ = r.dispatch_ui_event(id, third)
+        let _ = r.dispatch_ui_event(id, fourth)
+        assert r.ui.find.query() == "日本abc" && r.ui.find.input.preedit.is_empty()
+    }
+}
+
+test "R-ED-09 Find paints and underlines the composition and anchors the IME inside it" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let id = test_field(mut r)
+        r.ui.open_find()
+        r.ui.set_find_query(id, "x")
+        assert WindowFixture.preedit(r.window_id, c"abcd", 1, 1) == 1
+        assert WindowFixture.preedit(r.window_id, c"", 0, 0) == 1
+        let ev = r.poll_event() ?? .Quit
+        let _ = r.dispatch_ui_event(id, ev)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        r.layout_and_paint(id, mut scene)
+        let underlined = false
+        let composed = false
+        for cmd in scene.commands {
+            if cmd is .Shape(s) && s.rect.height <= 2.0 && s.rect.width > 5.0 { underlined = true }
+            if cmd is .Text(run) && run.glyphs.len() == 5 { composed = true }
+        }
+        assert composed && underlined && r.ui.find.query() == "x"
+        let spec = mosaic_text.FontSpec.sans(FIND_FONT_SIZE, 500)
+        let x = r.ui.find.bar_rect(r.viewport_size()).x + FIND_PADDING + r.text.caret_x("xabcd", spec, 1.0, 3)
+        assert r.text_input_area is .Some((area, dx)) && area.x + dx == std.f32.round(x)
+        let cancel = r.poll_event() ?? .Quit
+        let _ = r.dispatch_ui_event(id, cancel)
+        assert r.ui.find.input.composed().text == "x"
+    }
+}
+
+test "F-18 a field anchors the native IME at the preedit selection end" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let id = test_field(mut r)
+        assert WindowFixture.preedit(r.window_id, c"abcd", 1, 1) == 1
+        let ev = r.poll_event() ?? .Quit
+        let _ = r.dispatch_ui_event(id, ev)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        r.layout_and_paint(id, mut scene)
+        let spec = font_spec_from_resolved(r.ui.resolved_text_style(id))
+        let x = r.text.caret_x("doc[abcd]", spec, 1.0, 6)
+        assert r.ui.focused_text_input_area() is .Some((_, dx)) && dx == x
+        assert r.ui.text_input_str(id) == "doc"
+    }
+}
+
+test "F-18 docked inspector anchors at the IME selection and commits the whole event" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let id = test_field(mut r)
+        let rect = mosaic_core.Rect.new(0.0, 0.0, 150.0, 30.0)
+        r.inspector = InspectorState {
+            visible: true, docked: true, key_focus: true, char_width: 8.0,
+            edit: .Some(AttrEdit { id, name: "value", buffer: mosaic_widgets.EditBuffer.from_str("") }),
+            hits: [ToolHit { rect, action: .EditField }],
+        }
+        assert WindowFixture.preedit(r.window_id, c"にほん", 1, 1) == 1
+        assert WindowFixture.commit(r.window_id, c"日本") == 1
+        let compose = r.poll_event() ?? .Quit
+        let commit = r.poll_event() ?? .Quit
+        let _ = r.dispatch_ui_event(id, compose)
+        assert tool_edit_area(r.inspector) == .Some((rect, EDIT_PAD + 16.0))
+        let _ = r.dispatch_ui_event(id, commit)
+        assert r.inspector.edit is .Some(edit) && edit.buffer.to_str() == "日本"
+        assert r.ui.text_input_str(id) == "doc"
+    }
+}
+
+test "F-18 opening Find cancels the previous field composition" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let id = test_field(mut r)
+        assert WindowFixture.preedit(r.window_id, c"abc", 1, 0) == 1
+        let ev = r.poll_event() ?? .Quit
+        let _ = r.dispatch_ui_event(id, ev)
+        assert r.ui.text_of(id) == .Some("doc[abc]")
+        let _ = r.dispatch_ui_event(id, key_down(102, 0x40, false))
+        assert r.ui.find.open && r.ui.text_of(id) == .Some("doc")
+    }
+}

@@ -1,0 +1,88 @@
+namespace mosaic_runtime
+
+@derive(Copy)
+priv struct Contact {
+    id: u32
+    pos: mosaic_core.Point
+}
+
+// Only the first two contacts participate. After either lifts, keep tracking the
+// remaining fingers until all are up so a pinch can never turn back into a click.
+priv struct TouchState {
+    fingers: Vec<Contact> = []
+    start: Option<mosaic_core.Point> = .None
+    pinching: bool = false
+}
+
+priv fn finger_index(t: TouchState, id: u32) -> Option<u64> {
+    for i in 0..t.fingers.len() {
+        if t.fingers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pinch(t: TouchState, phase: mosaic_widgets.PinchPhase, scale: f32) -> mosaic_widgets.UiInput {
+    let a = t.fingers[0].pos
+    let b = t.fingers[1].pos
+    .Pinch { center: mosaic_core.Point.new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5), scale, phase }
+}
+
+priv fn touch_input(
+    mut t: TouchState,
+    ev: mosaic_platform.Event,
+    vp: mosaic_core.Size,
+) -> Option<mosaic_widgets.UiInput> {
+    match ev {
+        .TouchDown { finger_id, nx, ny, .. } => {
+            if finger_index(t, finger_id).is_some() { return .None }
+            let pos = mosaic_core.Point.new(nx * vp.width, ny * vp.height)
+            t.fingers.push(Contact { id: finger_id, pos })
+            if t.fingers.len() == 1 {
+                t.start = .Some(pos)
+                return .Some(.PointerDown { pos, button: 1 })
+            }
+            if t.start.is_none() { return .None }
+            t.start = .None
+            t.pinching = true
+            .Some(pinch(t, .Begin, 1.0))
+        }
+        .TouchMove { finger_id, nx, ny, .. } => {
+            let .Some(i) = finger_index(t, finger_id) else { return .None }
+            let pos = mosaic_core.Point.new(nx * vp.width, ny * vp.height)
+            if t.start.is_some() {
+                t.fingers[i].pos = pos
+                return .Some(.PointerMove(pos))
+            }
+            if !t.pinching || i > 1 { return .None }
+            let other = t.fingers[1 - i].pos
+            let previous = t.fingers[i].pos.distance_to(other)
+            t.fingers[i].pos = pos
+            let distance = pos.distance_to(other)
+            if previous <= 1e-6 || distance <= 1e-6 { return .None }
+            .Some(pinch(t, .Update, distance / previous))
+        }
+        .TouchUp { finger_id, .. } | .TouchCancel { finger_id } => {
+            let .Some(i) = finger_index(t, finger_id) else { return .None }
+            let result: Option<mosaic_widgets.UiInput> = .None
+            if t.start.is_some() {
+                t.start = .None
+                result = if ev is .TouchUp { nx, ny, .. } {
+                    .Some(.PointerUp { pos: mosaic_core.Point.new(nx * vp.width, ny * vp.height), button: 1 })
+                } else {
+                    .Some(.PointerCancel)
+                }
+            } else if t.pinching && i < 2 {
+                t.pinching = false
+                result = if ev is .TouchCancel { .. } { .Some(.PointerCancel) } else { .Some(pinch(t, .End, 1.0)) }
+            }
+            let _ = (try t.fingers.remove(i)).ok()
+            move result
+        }
+        .PointerLeave | .FocusChanged { focused: false } => {
+            if ev is .PointerLeave && t.fingers.is_empty() { return .None }
+            t = TouchState {}
+            .Some(.PointerCancel)
+        }
+        _ => .None,
+    }
+}

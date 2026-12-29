@@ -1,0 +1,81 @@
+namespace mosaic_runtime
+
+// SDL reports a selection in scalars relative to the composition. Widgets hold
+// its text separately from the committed buffer, so keep its range separately too.
+@derive(Copy)
+priv struct Composition {
+    owner: mosaic_widgets.TextOwner
+    size: u64
+    start: u64
+    end: u64
+}
+
+priv fn preedit_range(owner: mosaic_widgets.TextOwner, text: str, cursor: u32, length: u32) -> Option<Composition> {
+    if text.is_empty() { return .None }
+    let size: u64 = 0
+    for _ in text.chars() { size += 1 }
+    let start = std.num.min(cursor.to_u64(), size)
+    .Some(Composition { owner, size, start, end: std.num.min(start + length.to_u64(), size) })
+}
+
+// TextInput displays [preedit]. Its ordinary metric request points just past
+// the closing bracket. Map the native IME selection into the displayed string.
+priv fn place_preedit(mut req: mosaic_widgets.TextInputMetricReq, ime: Composition) {
+    if ime.owner != .Element(req.id) || req.cursor <= ime.size { return }
+    let base = req.cursor - ime.size - 1
+    req.cursor = base + ime.end
+    req.has_selection = ime.start < ime.end
+    req.sel_start = base + ime.start
+    req.sel_end = req.cursor
+}
+
+/// Routes the find bar's host requests without letting clipboard shortcuts
+/// fall through to a field that still has focus underneath it.
+priv fn serve_find(
+    mut ui: mosaic_widgets.UiTree,
+    root: mosaic_widgets.ElementId,
+    input: mosaic_widgets.UiInput,
+    vp: mosaic_core.Size,
+) -> bool needs { mosaic_platform.PlatformSys } {
+    match ui.find_dispatch(root, input, vp) {
+        .Ignored => return false,
+        .Consumed => {}
+        .Copied(text) => mosaic_platform.set_clipboard(text),
+        .WantsPaste => if mosaic_platform.get_clipboard() is .Some(clip) {
+            let _ = ui.find_dispatch(root, .TextInput(clip), vp)
+        }
+    }
+    true
+}
+
+priv fn dispatch_clipboard(
+    mut ui: mosaic_widgets.UiTree,
+    root: mosaic_widgets.ElementId,
+    owner: mosaic_widgets.TextOwner,
+    keycode: u32,
+    vp: mosaic_core.Size,
+) -> Option<Vec<mosaic_widgets.UiEvent>> needs { mosaic_platform.PlatformSys } {
+    match keycode {
+        99 | 67 => {
+            let text = if owner is .Element(_) { ui.focused_copy_text() } else { ui.selected_static_text() }
+            // An empty selection or a password must not overwrite the clipboard.
+            if !text.is_empty() { mosaic_platform.set_clipboard(text) }
+            .Some([])
+        }
+        120 | 88 if owner is .Element(_) => {
+            if ui.focused_cut_text(root) is .Some((cut, changed)) {
+                mosaic_platform.set_clipboard(cut)
+                if changed is .Some(event) { return .Some([move event]) }
+            }
+            .Some([])
+        }
+        118 | 86 if owner is .Element(_) => {
+            if mosaic_platform.get_clipboard() is .Some(clip) && !clip.is_empty() {
+                let (_, events) = ui.dispatch_input(root, .TextInput(clip), vp)
+                return .Some(move events)
+            }
+            .Some([])
+        }
+        _ => .None,
+    }
+}

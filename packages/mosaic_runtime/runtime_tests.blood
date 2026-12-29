@@ -76,19 +76,28 @@ test "editor and multiline IME anchors follow the active line" {
     assert ui.focused_text_input_area() == .Some((mosaic_core.Rect.new(52.0, 32.0, 268.0, 16.0), 28.0))
 }
 
-test "primary touch maps normalized coordinates and ignores secondary fingers" {
-    let active: Option<PrimaryTouch> = .None
+test "primary touch maps normalized coordinates and ignores unknown lifts and repeat downs" {
+    let active = TouchState {}
     let vp = mosaic_core.Size.new(320.0, 200.0)
     let down: mosaic_platform.Event = .TouchDown { finger_id: 0, nx: 0.25, ny: 0.5, pressure: 1.0 }
-    let second: mosaic_platform.Event = .TouchDown { finger_id: 1, nx: 0.25, ny: 0.5, pressure: 1.0 }
     let other_up: mosaic_platform.Event = .TouchUp { finger_id: 1, nx: 0.25, ny: 0.5, pressure: 0.0 }
     let motion: mosaic_platform.Event = .TouchMove { finger_id: 0, nx: 0.5, ny: 0.25, pressure: 1.0 }
     let up: mosaic_platform.Event = .TouchUp { finger_id: 0, nx: 0.5, ny: 0.25, pressure: 0.0 }
     assert touch_input(mut active, down, vp) == .Some(.PointerDown { pos: mosaic_core.Point.new(80.0, 100.0), button: 1 })
-    assert touch_input(mut active, second, vp) is .None
+    assert touch_input(mut active, down, vp) is .None
     assert touch_input(mut active, other_up, vp) is .None
     assert touch_input(mut active, motion, vp) == .Some(.PointerMove(mosaic_core.Point.new(160.0, 50.0)))
     assert touch_input(mut active, up, vp) == .Some(.PointerUp { pos: mosaic_core.Point.new(160.0, 50.0), button: 1 })
-    assert active is .None
+    assert active.fingers.is_empty() && active.start.is_none()
     assert touch_input(mut active, motion, vp) is .None
+}
+
+test "R-RT-02 retries back off from 16 to 250ms and reset after success" {
+    let state = PresentState { count: 8, redraw: true, retry_ms: 0 }
+    for delay in [16i32, 32, 64, 128, 250, 250] {
+        state = after_present(state, false)
+        assert state.count == 8 && state.redraw && state.retry_ms == delay
+        assert sooner(state.retry_ms, 12) == 12 && sooner(state.retry_ms, -1) == delay
+    }
+    assert after_present(state, true) == PresentState { count: 9, redraw: false, retry_ms: 0 }
 }

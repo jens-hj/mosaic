@@ -98,12 +98,6 @@ pub fn AppConfig.open(cfg: AppConfig) -> Runtime needs {
     }
 }
 
-@derive(Copy, Eq)
-priv struct PrimaryTouch {
-    id: u32
-    start: mosaic_core.Point
-}
-
 /// Complete live Mosaic application host. Must be shut down with `Runtime.close(move r)`.
 pub linear struct Runtime {
     pub window: mosaic_platform.Window
@@ -141,8 +135,9 @@ pub linear struct Runtime {
     priv tool_text: Vec<mosaic_text.TextEngine>
     /// Whether `tool_text` belongs to a window that is gone.
     priv tool_text_stale: bool
-    /// Ids of closed inspector windows, whose last events may still arrive.
-    priv retired_windows: Vec<u32>
+    /// SDL filter, kept across polls. The app comes first, then retired
+    /// inspectors (oldest first), then the current inspector if open.
+    priv window_ids: Vec<u32>
     /// Snapshot that the next `sync_accessibility` is compared with.
     priv prev_a11y: mosaic_widgets.AccessibilityTree
     /// `theme_blend` value that `design` was last filled from.
@@ -150,7 +145,11 @@ pub linear struct Runtime {
     priv current_cursor: mosaic_platform.CursorKind
     priv text_input_active: bool
     priv text_input_area: Option<(mosaic_core.Rect, f32)>
-    priv primary_touch: Option<PrimaryTouch>
+    priv composition: Option<Composition>
+    priv touch: TouchState
+    priv retry_ms: i32
+    priv missing_images: Vec<u64>
+    priv quit_seen: u64
     priv start_ns: u64
     priv prev_ns: u64
 }
@@ -168,7 +167,6 @@ pub fn Runtime.open(
     let window = try { mosaic_platform.Window.open(title, cfg)? } catch {
         e => fail .Platform(e)
     }
-    let window_id = window.id()
     let metrics = window.metrics()
     let surface = try { window.surface()? } catch {
         e => {
@@ -188,6 +186,20 @@ pub fn Runtime.open(
             fail .Renderer(e)
         }
     }
+    start_runtime(title, move window, metrics, move renderer)?
+}
+
+priv fn start_runtime(
+    title: std.ffi.CStr,
+    move window: mosaic_platform.Window,
+    metrics: mosaic_platform.WindowMetrics,
+    move renderer: mosaic_render_wgpu.WgpuRenderer,
+) -> Runtime needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+    mosaic_text.TextSys,
+} fails { RuntimeError } {
+    let window_id = window.id()
     let text = try { mosaic_text.TextEngine.new()? } catch {
         e => {
             mosaic_render_wgpu.WgpuRenderer.close(move renderer)
@@ -231,13 +243,17 @@ pub fn Runtime.open(
         tool_windows: Vec.new_linear<InspectorWindow>(),
         tool_text: Vec.new_linear<mosaic_text.TextEngine>(),
         tool_text_stale: false,
-        retired_windows: [],
+        window_ids: [window_id],
         prev_a11y: mosaic_widgets.AccessibilityTree.empty(),
         design_blend: blend,
         current_cursor: .Default,
         text_input_active: false,
         text_input_area: .None,
-        primary_touch: .None,
+        composition: .None,
+        touch: TouchState {},
+        retry_ms: 0,
+        missing_images: [],
+        quit_seen: 0,
         start_ns: now,
         prev_ns: now,
     }
@@ -277,13 +293,17 @@ pub fn Runtime.close(move r: Runtime) needs {
         tool_windows,
         tool_text,
         tool_text_stale: _,
-        retired_windows: _,
+        window_ids: _,
         prev_a11y: _,
         design_blend: _,
         current_cursor: _,
         text_input_active: _,
         text_input_area: _,
-        primary_touch: _,
+        composition: _,
+        touch: _,
+        retry_ms: _,
+        missing_images: _,
+        quit_seen: _,
         start_ns: _,
         prev_ns: _,
     } = r
@@ -397,8 +417,9 @@ priv fn Runtime.docked_edit_area(r: Runtime) -> Option<(mosaic_core.Rect, f32)> 
 
 /// Automatically enables/disables OS SDL text-input events whenever a `TextInput` or `CodeEditor` gains or loses focus
 /// or the find bar opens or closes.
-priv fn Runtime.sync_text_input_mode(mut r: Runtime) needs { mosaic_platform.PlatformSys } {
-    let want = r.ui.focused_is_text_input() || r.ui.find.open || r.docked_edit_area() is .Some(_)
+priv fn Runtime.sync_text_input_mode(mut r: Runtime, owner: mosaic_widgets.TextOwner) needs { mosaic_platform.PlatformSys } {
+    if r.composition is .Some(ime) && ime.owner != owner { r.composition = .None }
+    let want = owner != .None || r.docked_edit_area() is .Some(_)
     if want != r.text_input_active {
         r.text_input_active = want
         r.text_input_area = .None
@@ -419,15 +440,29 @@ priv fn window_input_area(rect: mosaic_core.Rect, cursor: f32, zoom: f32) -> (mo
     (area, std.f32.round((rect.x + cursor) * zoom) - x)
 }
 
-priv fn Runtime.sync_text_input_area(mut r: Runtime) needs { mosaic_platform.PlatformSys } {
+priv fn Runtime.sync_text_input_area(
+    mut r: Runtime,
+    owner: mosaic_widgets.TextOwner,
+    find_area: Option<(mosaic_core.Rect, f32)>,
+    mono_cw: f32,
+) needs { mosaic_platform.PlatformSys } {
     if !r.text_input_active { return }
-    let docked = r.docked_edit_area()
-    let target: Option<(mosaic_core.Rect, f32)> = if docked is .Some(_) {
-        docked
-    } else if r.ui.find.open {
-        .Some((r.ui.find.bar_rect(r.viewport_size()), 0.0))
-    } else {
-        r.ui.focused_text_input_area()
+    let target = r.docked_edit_area()
+    if target.is_none() {
+        target = match owner {
+            .None => .None,
+            .Find => find_area,
+            .Element(_) => {
+                let field = r.ui.focused_text_input_area()
+                // The editor reports a monospace offset after the entire preedit.
+                // TextInput has already been measured at the IME selection end.
+                if r.composition is .Some(ime) && field is .Some((rect, x)) && r.ui.focused_text_input_hit_info().is_none() {
+                    .Some((rect, x - (ime.size - ime.end).to_f32() * mono_cw))
+                } else {
+                    field
+                }
+            }
+        }
     }
     let .Some((rect, cursor)) = target else { return }
     let area = window_input_area(rect, cursor, r.ui_scale)
@@ -510,7 +545,8 @@ priv fn Runtime.sync_text_input_metrics(
     let scale = r.effective_scale()
     let reqs: Vec<mosaic_widgets.TextInputMetricReq> = []
     r.ui.collect_text_input_metric_reqs(root, mut reqs)
-    for req in reqs {
+    for req in move reqs {
+        if r.composition is .Some(ime) { place_preedit(mut req, ime) }
         let spec = font_spec_from_resolved(req.style)
         if req.multiline {
             r.sync_multiline_input(req, spec, scale)
@@ -602,7 +638,8 @@ pub fn Runtime.layout_and_paint(
 ) needs { mosaic_text.TextSys, mosaic_platform.PlatformSys } {
     let _ = r.ui.flush_reactive(mut r.reactive)
     let _ = r.reactive.take_dirty()
-    r.sync_text_input_mode()
+    let owner = r.ui.text_owner(root, r.ui.find)
+    r.sync_text_input_mode(owner)
     let layout_start = mosaic_platform.now_ns()
     let vp = r.viewport_size()
     let safe = scaled_safe_area(r.metrics.safe_area(), r.ui_scale)
@@ -668,7 +705,6 @@ pub fn Runtime.layout_and_paint(
         })
     }
     r.sync_text_input_metrics(root)
-    r.sync_text_input_area()
     sync_text_highlights(mut r, root)
     r.text.flush_uploads(mut scene)
 
@@ -700,7 +736,8 @@ pub fn Runtime.layout_and_paint(
         }
     }
 
-    paint_find_bar(mut r, mut scene)
+    let find_area = paint_find_bar(mut r, mut scene)
+    r.sync_text_input_area(owner, find_area, mono_cw)
 
     // 7. Paint hover-delay Tooltip bubble on top if active.
     if r.tooltip.opacity.value > 0.02 && !r.tooltip.text.is_empty() {
@@ -799,34 +836,6 @@ priv fn committed_input(move committed: str, codepoint: u32) -> mosaic_widgets.U
     .TextInput(move committed)
 }
 
-// A finger id of zero is valid. Only the first contact owns the pointer until it lifts.
-priv fn touch_input(
-    mut active: Option<PrimaryTouch>,
-    ev: mosaic_platform.Event,
-    vp: mosaic_core.Size,
-) -> Option<mosaic_widgets.UiInput> {
-    match ev {
-        .TouchDown { finger_id, nx, ny, .. } => {
-            if active is .Some(_) { return .None }
-            let pos = mosaic_core.Point.new(nx * vp.width, ny * vp.height)
-            active = .Some(PrimaryTouch { id: finger_id, start: pos })
-            .Some(.PointerDown { pos, button: 1 })
-        }
-        .TouchMove { finger_id, nx, ny, .. } => {
-            let .Some(finger) = active else { return .None }
-            if finger.id != finger_id { return .None }
-            .Some(.PointerMove(mosaic_core.Point.new(nx * vp.width, ny * vp.height)))
-        }
-        .TouchUp { finger_id, nx, ny, .. } => {
-            let .Some(finger) = active else { return .None }
-            if finger.id != finger_id { return .None }
-            active = .None
-            .Some(.PointerUp { pos: mosaic_core.Point.new(nx * vp.width, ny * vp.height), button: 1 })
-        }
-        _ => .None,
-    }
-}
-
 /// Routes a native platform event through `rt.ui.dispatch_input`, automatically syncing
 /// the OS mouse cursor, pointer selection in text inputs and static text, the find bar, and the
 /// native clipboard (`Ctrl+C` / `Ctrl+X` / `Ctrl+V`).
@@ -848,7 +857,12 @@ pub fn Runtime.dispatch_ui_event(
         .PointerMove { pos } => .Some(.PointerMove(r.ui_point(pos))),
         .PointerDown { pos, button } => .Some(.PointerDown { pos: r.ui_point(pos), button }),
         .PointerUp { pos, button } => .Some(.PointerUp { pos: r.ui_point(pos), button }),
-        .TouchDown { .. } | .TouchMove { .. } | .TouchUp { .. } => touch_input(mut r.primary_touch, ev, vp),
+        .TouchDown { .. } | .TouchMove { .. } | .TouchUp { .. } | .TouchCancel { .. }
+        | .FocusChanged { focused: false } | .PointerLeave => touch_input(mut r.touch, ev, vp),
+        .Pinch { scale, phase } => .Some(.Pinch {
+            center: r.ui.pointer_pos(), scale,
+            phase: match phase { .Begin => .Begin, .Update => .Update, .End => .End },
+        }),
         .Scroll { dx, dy, discrete_x: _, discrete_y: _, is_discrete: _ } => .Some(.MouseWheel {
             pos: r.ui.pointer_pos(),
             delta_x: dx,
@@ -874,103 +888,98 @@ pub fn Runtime.dispatch_ui_event(
                 r.set_ui_scale(scale)
                 return []
             }
-            let key: mosaic_widgets.UiInput = .KeyDown { keycode, mods: flags, repeat }
-            if r.inspector.handle_input(mut r.ui, root, key, vp) {
-                r.needs_redraw = true
-                serve_tool_clipboard(mut r)
-                r.sync_text_input_mode()
-                r.sync_cursor_from_ui()
-                return []
-            }
-            if r.ui.dispatch_find_input(root, key, vp) {
-                r.needs_redraw = true
-                r.sync_text_input_mode()
-                return []
-            }
-            let shortcut = (flags & 2) != 0
-            if shortcut && r.ui.find.open && (keycode == 118 || keycode == 86) {
-                if mosaic_platform.get_clipboard() is .Some(clip) && r.ui.dispatch_find_input(root, .TextInput(clip), vp) {
-                    r.needs_redraw = true
-                }
-                return []
-            }
-            let copies = r.ui.focused_is_text_input() || !r.ui.selected_text_ranges().is_empty()
-            if shortcut && copies && (keycode == 99 || keycode == 67) {
-                let s = r.ui.focused_copy_text()
-                // Password fields have nothing to copy. Keep what is on the clipboard.
-                if !s.is_empty() { mosaic_platform.set_clipboard(s) }
-                r.sync_text_input_mode()
-                return []
-            }
-            if shortcut && r.ui.focused_is_text_input() {
-                if keycode == 120 || keycode == 88 {
-                    if r.ui.cut_focused_selection() is .Some((cut, changed)) {
-                        mosaic_platform.set_clipboard(cut)
-                        r.needs_redraw = true
-                        return [changed.clone()]
-                    }
-                    return []
-                }
-                if keycode == 118 || keycode == 86 {
-                    if mosaic_platform.get_clipboard() is .Some(clip) && !clip.is_empty() {
-                        let (_, evs) = r.ui.dispatch_input(root, .TextInput(clip), vp)
-                        r.sync_text_input_mode()
-                        return evs
-                    }
-                    r.sync_text_input_mode()
-                    return []
-                }
-            }
-            .Some(move key)
+            .Some(.KeyDown { keycode, mods: flags, repeat })
         }
-        .TextChar { codepoint } => {
-            let committed = mosaic_platform.last_text_input()
-            .Some(committed_input(move committed, codepoint))
-        }
-        .TextEditing { cursor: _, length: _ } => {
-            let pre = mosaic_platform.last_preedit() ?? ""
-            .Some(.ImePreedit(move pre))
+        .TextChar { codepoint, payload } => .Some(committed_input(mosaic_platform.event_text(payload) ?? "", codepoint)),
+        .TextEditing { payload, .. } => {
+            let .Some(text) = mosaic_platform.event_text(payload) else { return [] }
+            .Some(.ImePreedit(move text))
         }
         _ => .None,
     }
-    let events: Vec<mosaic_widgets.UiEvent> = match input_opt {
-        .Some(inp) => {
-            match inp {
-                .PointerDown { .. } | .PointerMove(_) | .PointerUp { .. } | .MouseWheel { .. } => {
-                    let now = r.monotonic_secs()
-                    r.ui.set_input_time(now)
-                }
-                _ => {}
-            }
-            if !(inp is .KeyDown { .. }) && r.inspector.handle_input(mut r.ui, root, inp, vp) {
-                r.needs_redraw = true
-                serve_tool_clipboard(mut r)
-                r.sync_text_input_mode()
-                r.sync_cursor_from_ui()
-                return []
-            }
-            if ev is .TouchMove { .. } && inp is .PointerMove(pos) && r.primary_touch is .Some(finger) {
-                if r.ui.drag_scroll_touch(finger.start, pos) is .Some(scrolled) {
-                    r.needs_redraw = true
-                    r.sync_cursor_from_ui()
-                    return [scrolled]
-                }
-            }
-            if !(inp is .KeyDown { .. }) && r.ui.dispatch_find_input(root, inp, vp) {
-                r.needs_redraw = true
-                return []
-            }
-            let (consumed, evs) = r.ui.dispatch_input(root, inp, vp)
-            if consumed { r.needs_redraw = true }
-            let touch = ev is .TouchDown { .. } | .TouchMove { .. } | .TouchUp { .. }
-            route_text_pointer(mut r, root, inp, touch)
-            evs
-        }
-        .None => [],
+    let .Some(inp) = input_opt else {
+        r.sync_cursor_from_ui()
+        return []
     }
+    if inp is .PointerDown { .. } | .PointerMove(_) | .PointerUp { .. } | .MouseWheel { .. } {
+        r.ui.set_input_time(r.inspector.now)
+    }
+    let owner = r.ui.text_owner(root, r.ui.find)
+    let focused = r.ui.focused_element()
+    let events = route_input(mut r, root, owner, ev, inp, vp)
     r.sync_cursor_from_ui()
-    r.sync_text_input_mode()
-    events
+    // Focus traversal and opening or closing Find can change the owner during dispatch.
+    if focused != r.ui.focused_element() || (owner == .Find) != r.ui.find.open {
+        owner = r.ui.text_owner(root, r.ui.find)
+    }
+    r.sync_text_input_mode(owner)
+    move events
+}
+
+priv fn route_input(
+    mut r: Runtime,
+    root: mosaic_widgets.ElementId,
+    owner: mosaic_widgets.TextOwner,
+    ev: mosaic_platform.Event,
+    inp: mosaic_widgets.UiInput,
+    vp: mosaic_core.Size,
+) -> Vec<mosaic_widgets.UiEvent> needs { mosaic_platform.PlatformSys, mosaic_text.TextSys } {
+    // Roll back the primary press before starting a pinch. A slider or drag may
+    // have already sent events that the app needs to undo.
+    let events: Vec<mosaic_widgets.UiEvent> = []
+    if ev is .TouchDown { .. } && inp is .Pinch { phase: .Begin, .. } {
+        tool_release(mut r.inspector)
+        let (_, cancelled) = r.ui.dispatch_input(root, .PointerCancel, vp)
+        events = move cancelled
+        r.needs_redraw = true
+    }
+    if r.inspector.visible && r.inspector.docked && ev is .TextEditing { cursor, length, .. }
+        && inp is .ImePreedit(text) && tool_preedit(mut r.inspector, text, cursor.to_u64() + length.to_u64()) {
+        r.needs_redraw = true
+        return move events
+    }
+    if r.inspector.handle_input(mut r.ui, root, inp, vp) {
+        r.needs_redraw = true
+        serve_tool_clipboard(mut r)
+        return move events
+    }
+    if ev is .TouchMove { .. } && inp is .PointerMove(pos) && r.touch.start is .Some(start) {
+        if r.ui.drag_scroll_touch(start, pos) is .Some(scrolled) {
+            r.needs_redraw = true
+            return [scrolled]
+        }
+    }
+    if ev is .TextEditing { cursor, length, .. } && inp is .ImePreedit(text) {
+        r.composition = preedit_range(owner, text, cursor, length)
+    } else if inp is .TextInput(_) {
+        r.composition = .None
+    }
+    // Find takes text ownership without changing focus. Cancel the previous
+    // field's preedit while the field can still receive its cancellation.
+    if r.composition.is_some() && owner is .Element(_) && r.ui.text_searchable
+        && inp is .KeyDown { keycode, mods, .. } && (mods & 2) != 0 && (keycode == 102 || keycode == 70) {
+        let _ = r.ui.dispatch_input(root, .ImePreedit(""), vp)
+    }
+    if (owner == .Find || inp is .KeyDown { .. }) && serve_find(mut r.ui, root, inp, vp) {
+        r.needs_redraw = true
+        return move events
+    }
+    if inp is .KeyDown { keycode, mods, .. } && (mods & 2) != 0 {
+        if dispatch_clipboard(mut r.ui, root, owner, keycode, vp) is .Some(changes) {
+            if !changes.is_empty() {
+                r.composition = .None
+                r.needs_redraw = true
+            }
+            return move changes
+        }
+    }
+    let (consumed, dispatched) = r.ui.dispatch_input(root, inp, vp)
+    if consumed { r.needs_redraw = true }
+    let touch = ev is .TouchDown { .. } | .TouchMove { .. } | .TouchUp { .. }
+    route_text_pointer(mut r, root, inp, touch)
+    if events.is_empty() { return move dispatched }
+    for event in move dispatched { events.push(move event) }
+    move events
 }
 
 /// Rebuilds the accessibility tree and returns what changed since the previous call. The first
@@ -1002,17 +1011,14 @@ pub fn Runtime.set_cursor(mut r: Runtime, cursor: mosaic_platform.CursorKind) ne
 
 priv fn handle_system_event(mut r: Runtime, e: mosaic_platform.Event) needs {
     mosaic_render_wgpu.WgpuSys,
+    mosaic_platform.PlatformSys,
 } {
     r.needs_redraw = true
     match e {
         .Quit => { r.running = false }
-        .Resized { logical, physical_width, physical_height, scale } => {
-            r.metrics.logical_width = logical.width
-            r.metrics.logical_height = logical.height
-            r.metrics.physical_width = physical_width
-            r.metrics.physical_height = physical_height
-            r.metrics.scale = scale
-            r.renderer.resize(physical_width, physical_height)
+        .Resized { .. } | .SafeAreaChanged => {
+            r.metrics = r.window.metrics()
+            r.renderer.resize(r.metrics.physical_width, r.metrics.physical_height)
         }
         .ThemeChanged { theme } => {
             match theme {
@@ -1064,15 +1070,18 @@ pub fn Runtime.wait_event_if_idle_timeout(
 } {
     sync_inspector_window(mut r)
     let busy = animating || r.needs_redraw || r.ui.is_dirty() || r.reactive.is_dirty() || r.clock.frame_count < 2
-    let received = if busy {
-        mosaic_platform.poll_window_event()
+    let received = if r.retry_ms > 0 {
+        // Even a continuously animating app must back off after a failed acquisition.
+        mosaic_platform.wait_window_event_for(r.window_ids, mut r.quit_seen, sooner(r.retry_ms, max_wait_ms))
+    } else if busy {
+        mosaic_platform.poll_window_event_for(r.window_ids, mut r.quit_seen)
     } else {
         let tooltip_ms: i32 = if r.tooltip.target is .Some(_) && !r.tooltip.visible { 16 } else { -1 }
         let asleep_at = r.monotonic_secs()
         r.inspector.now = asleep_at
         let tool_ms = sooner(tooltip_ms, inspector_wake_ms(r.inspector))
         let own_ms = sooner(sooner(tool_ms, r.ui.next_wake_ms()), r.ticks.next_wake_ms(asleep_at))
-        let waited = mosaic_platform.wait_window_event(sooner(own_ms, max_wait_ms))
+        let waited = mosaic_platform.wait_window_event_for(r.window_ids, mut r.quit_seen, sooner(own_ms, max_wait_ms))
         // Reset frame clock anchor after sleeping so the next frame has a clean dt.
         r.prev_ns = mosaic_platform.now_ns()
         r.ui.advance_idle((r.monotonic_secs() - asleep_at).to_f32())
@@ -1124,18 +1133,62 @@ pub fn Runtime.begin_frame(mut r: Runtime) -> f32 needs { mosaic_platform.Platfo
     dt
 }
 
-/// Flushes pending glyph atlas uploads and presents `scene` to the window surface.
-pub fn Runtime.present(mut r: Runtime, mut scene: mosaic_render.Scene) needs {
-    mosaic_render_wgpu.WgpuSys,
-} {
-    r.text.flush_uploads(mut scene)
-    let _ = r.renderer.render_surface(scene, r.viewport_size(), r.effective_scale())
-    if r.hud.visible {
-        r.hud.timings = r.renderer.last_timings()
-        r.hud.cpu_flatten_us = r.renderer.last_flatten_us()
+// The renderer owns residency and retains all pending uploads across failed submits.
+priv fn present_frame(
+    mut renderer: mosaic_render_wgpu.WgpuRenderer,
+    mut text: mosaic_text.TextEngine,
+    mut scene: mosaic_render.Scene,
+    logical: mosaic_core.Size,
+    scale: f32,
+) -> (bool, Vec<u64>) needs { mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+    text.flush_uploads(mut scene)
+    let missing = renderer.prepare(scene, logical, scale)
+    if !missing.glyphs.is_empty() {
+        renderer.supply_glyphs(text.rasterize_keys(missing.glyphs))
     }
-    r.clock.frame_count = r.clock.frame_count + 1
-    r.needs_redraw = false
+    (renderer.present(), move missing.images)
+}
+
+@derive(Copy, Eq)
+priv struct PresentState {
+    count: u64
+    redraw: bool
+    retry_ms: i32
+}
+
+priv fn after_present(state: PresentState, ok: bool) -> PresentState {
+    if ok { return PresentState { count: state.count + 1, redraw: false, retry_ms: 0 } }
+    let delay = if state.retry_ms == 0 { 16 } else { std.num.min(250, state.retry_ms * 2) }
+    PresentState { retry_ms: delay, ..state }
+}
+
+/// Presents the application and any inspector frame. Only a successful app submission
+/// advances the frame clock and acknowledges dirty state. Failed frames retry on the next wake.
+pub fn Runtime.present(mut r: Runtime, mut scene: mosaic_render.Scene) -> bool needs {
+    mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys,
+} {
+    let size = r.viewport_size()
+    let scale = r.effective_scale()
+    let (ok, images) = present_frame(mut r.renderer, mut r.text, mut scene, size, scale)
+    r.missing_images = move images
+    let next = after_present(PresentState {
+        count: r.clock.frame_count, redraw: r.needs_redraw, retry_ms: r.retry_ms,
+    }, ok)
+    r.clock.frame_count = next.count
+    r.needs_redraw = next.redraw
+    r.retry_ms = next.retry_ms
+    if ok {
+        let _ = r.ui.take_dirty()
+        if r.hud.visible {
+            r.hud.timings = r.renderer.last_timings()
+            r.hud.cpu_flatten_us = r.renderer.last_flatten_us()
+        }
+    }
     present_inspector(mut r)
-    let _ = r.ui.take_dirty()
+    ok
+}
+
+/// Image keys missing from the last app frame. Supply their pixels again in the next scene.
+pub fn Runtime.take_missing_images(mut r: Runtime) -> Vec<u64> {
+    std.mem.take(mut r.missing_images)
 }
