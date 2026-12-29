@@ -98,6 +98,9 @@ priv struct ScopeSlot {
     children: Vec<ScopeId>
 }
 
+/// Passes a flush may take before it gives up on settling.
+const FLUSH_PASS_LIMIT: u32 = 1000
+
 /// Single-threaded reactive arena owning all `State`, `Derived`, `Effect`, and `Scope` nodes.
 pub struct ReactiveGraph {
     priv states: Vec<StateSlot>
@@ -112,6 +115,8 @@ pub struct ReactiveGraph {
     priv scope_stack: Vec<ScopeId>
     priv pending_effects: Vec<EffectId>
     priv batch_depth: u32
+    priv flushing: bool = false
+    priv overflowed: bool = false
     priv version: u64
     priv dirty_flag: bool
 }
@@ -190,6 +195,19 @@ pub fn ReactiveGraph.take_dirty(mut g: ReactiveGraph) -> bool {
     was
 }
 
+/// Returns whether a flush hit its pass limit since the last `take_flush_overflowed()` call,
+/// which means some effect keeps writing state it depends on.
+pub fn ReactiveGraph.flush_overflowed(g: ReactiveGraph) -> bool {
+    g.overflowed
+}
+
+/// Consumes and returns the flush overflow flag.
+pub fn ReactiveGraph.take_flush_overflowed(mut g: ReactiveGraph) -> bool {
+    let was = g.overflowed
+    g.overflowed = false
+    was
+}
+
 /// Creates a new ownership scope (attached as a child of the current active scope, if any).
 pub fn ReactiveGraph.create_scope(mut g: ReactiveGraph) -> ScopeId {
     let parent = g.current_scope()
@@ -264,27 +282,37 @@ pub fn ReactiveGraph.effect_alive(g: ReactiveGraph, id: EffectId) -> bool {
     idx < g.effects.len() && g.effects[idx].alive && g.effects[idx].gen == id.gen
 }
 
-/// Recursively disposes a scope and every `State`, `Derived`, `Effect`, and child scope it owns.
+/// Disposes a scope and every `State`, `Derived`, `Effect`, and child scope it owns.
+///
+/// Consumers outside the scope are invalidated: they re-evaluate against the typed default that
+/// reading a disposed handle returns. Owned effects never run again.
 pub fn ReactiveGraph.dispose_scope(mut g: ReactiveGraph, scope: ScopeId) {
     if !g.scope_alive(scope) {
         return
     }
-    let idx = scope.index.to_u64()
-    let children = g.scopes[idx].children.clone()
-    let effects = g.scopes[idx].effects.clone()
-    let deriveds = g.scopes[idx].deriveds.clone()
-    let states = g.scopes[idx].states.clone()
-    g.scopes[idx].children.clear()
-    g.scopes[idx].effects.clear()
-    g.scopes[idx].deriveds.clear()
-    g.scopes[idx].states.clear()
-    g.scopes[idx].alive = false
-    g.scopes[idx].gen = g.scopes[idx].gen + 1
-    g.free_scopes.push(scope.index)
-
-    for child in children {
-        g.dispose_scope(child)
+    g.unlink_from_parent(scope)
+    let subtree: Vec<ScopeId> = [scope]
+    let effects: Vec<EffectId> = []
+    let deriveds: Vec<DerivedId> = []
+    let states: Vec<StateId> = []
+    loop (i: u64 = 0) {
+        if i >= subtree.len() {
+            break
+        }
+        let idx = subtree[i].index.to_u64()
+        subtree.append_copy(std.mem.take(mut g.scopes[idx].children))
+        effects.append_copy(std.mem.take(mut g.scopes[idx].effects))
+        deriveds.append_copy(std.mem.take(mut g.scopes[idx].deriveds))
+        states.append_copy(std.mem.take(mut g.scopes[idx].states))
+        g.scopes[idx].alive = false
+        g.scopes[idx].gen = g.scopes[idx].gen + 1
+        g.scopes[idx].parent = .None
+        g.free_scopes.push(subtree[i].index)
+        continue(i + 1)
     }
+
+    // Batched so surviving effects run once, after the whole subtree is gone.
+    g.begin_batch()
     for eff in effects {
         g.dispose_effect(eff)
     }
@@ -294,6 +322,31 @@ pub fn ReactiveGraph.dispose_scope(mut g: ReactiveGraph, scope: ScopeId) {
     for st in states {
         g.dispose_state(st)
     }
+    g.end_batch()
+}
+
+/// Removes a scope from its live parent's child list. Child order is not preserved.
+priv fn ReactiveGraph.unlink_from_parent(mut g: ReactiveGraph, scope: ScopeId) {
+    let .Some(parent) = g.scopes[scope.index.to_u64()].parent else { return }
+    if !g.scope_alive(parent) {
+        return
+    }
+    let pidx = parent.index.to_u64()
+    let count = g.scopes[pidx].children.len()
+    for i in 0..count {
+        if g.scopes[pidx].children[i] == scope {
+            g.scopes[pidx].children[i] = g.scopes[pidx].children[count - 1]
+            g.scopes[pidx].children.truncate(count - 1)
+            return
+        }
+    }
+}
+
+/// Records a visible change and invalidates `subs`.
+priv fn ReactiveGraph.mark_changed(mut g: ReactiveGraph, subs: Vec<Subscriber>) {
+    g.version = g.version + 1
+    g.dirty_flag = true
+    g.notify_subscribers(subs)
 }
 
 priv fn ReactiveGraph.dispose_state(mut g: ReactiveGraph, id: StateId) {
@@ -301,11 +354,12 @@ priv fn ReactiveGraph.dispose_state(mut g: ReactiveGraph, id: StateId) {
         return
     }
     let idx = id.index.to_u64()
+    let subs = std.mem.take(mut g.states[idx].subscribers)
     g.states[idx].alive = false
     g.states[idx].gen = g.states[idx].gen + 1
     g.states[idx].value = .Unit
-    g.states[idx].subscribers.clear()
     g.free_states.push(id.index)
+    g.mark_changed(subs)
 }
 
 priv fn ReactiveGraph.dispose_derived(mut g: ReactiveGraph, id: DerivedId) {
@@ -314,11 +368,12 @@ priv fn ReactiveGraph.dispose_derived(mut g: ReactiveGraph, id: DerivedId) {
     }
     g.clear_subscriber_deps(.Derived(id))
     let idx = id.index.to_u64()
+    let subs = std.mem.take(mut g.deriveds[idx].subscribers)
     g.deriveds[idx].alive = false
     g.deriveds[idx].gen = g.deriveds[idx].gen + 1
     g.deriveds[idx].cached = .Unit
-    g.deriveds[idx].subscribers.clear()
     g.free_deriveds.push(id.index)
+    g.mark_changed(subs)
 }
 
 priv fn ReactiveGraph.dispose_effect(mut g: ReactiveGraph, id: EffectId) {
@@ -467,10 +522,8 @@ pub fn ReactiveGraph.set(mut g: ReactiveGraph, id: StateId, move next: ReactiveV
         return false
     }
     g.states[idx].value = move next
-    g.version = g.version + 1
-    g.dirty_flag = true
     let subs = g.states[idx].subscribers.clone()
-    g.notify_subscribers(subs)
+    g.mark_changed(subs)
     if g.batch_depth == 0 {
         g.flush()
     }
@@ -559,6 +612,8 @@ pub fn ReactiveGraph.read_derived(mut g: ReactiveGraph, id: DerivedId) -> Reacti
     if g.deriveds[idx].dirty && !g.deriveds[idx].evaluating {
         g.clear_subscriber_deps(.Derived(id))
         g.deriveds[idx].evaluating = true
+        // Cleared first, so a source that changes or dies during `compute` dirties it again.
+        g.deriveds[idx].dirty = false
         let compute = g.deriveds[idx].compute
         let ud = g.deriveds[idx].user_data
         g.tracking_stack.push(.Derived(id))
@@ -566,7 +621,6 @@ pub fn ReactiveGraph.read_derived(mut g: ReactiveGraph, id: DerivedId) -> Reacti
         let _ = g.tracking_stack.pop() ?? .Derived(id)
         if g.derived_alive(id) {
             g.deriveds[idx].evaluating = false
-            g.deriveds[idx].dirty = false
             g.deriveds[idx].cached = move next
         }
     }
@@ -655,31 +709,51 @@ pub fn ReactiveGraph.end_batch(mut g: ReactiveGraph) {
     }
 }
 
-/// Flushes all pending effects until quiescence (bounded to guard against infinite effect loops).
+/// Runs pending effects until none are left. Does nothing inside a batch or a running flush, so
+/// effects never nest: whatever an effect queues joins the next pass.
+///
+/// After `FLUSH_PASS_LIMIT` passes the remaining effects are dropped from the queue and
+/// `flush_overflowed()` reports true.
 pub fn ReactiveGraph.flush(mut g: ReactiveGraph) {
-    loop (steps: u32 = 0) {
-        if g.pending_effects.len() == 0 || steps >= 1024 {
+    if g.flushing || g.batch_depth > 0 {
+        return
+    }
+    g.flushing = true
+    loop (passes: u32 = 0) {
+        if g.pending_effects.is_empty() {
             break
         }
-        let batch = std.mem.take(mut g.pending_effects)
-        for eff in batch {
-            if !g.effect_alive(eff) {
-                continue
+        let pass = std.mem.take(mut g.pending_effects)
+        if passes >= FLUSH_PASS_LIMIT {
+            for eff in pass {
+                if g.effect_alive(eff) {
+                    g.effects[eff.index.to_u64()].queued = false
+                }
             }
-            let idx = eff.index.to_u64()
-            if !g.effects[idx].queued {
-                continue
-            }
-            g.effects[idx].queued = false
-            g.clear_subscriber_deps(.Effect(eff))
-            let run = g.effects[idx].run
-            let ud = g.effects[idx].user_data
-            g.tracking_stack.push(.Effect(eff))
-            run(mut g, ud)
-            let _ = g.tracking_stack.pop() ?? .Effect(eff)
+            g.overflowed = true
+            break
         }
-        continue(steps + 1)
+        for eff in pass {
+            // An earlier effect of this pass may have disposed this one.
+            if g.effect_alive(eff) && g.effects[eff.index.to_u64()].queued {
+                g.run_effect(eff)
+            }
+        }
+        continue(passes + 1)
     }
+    g.flushing = false
+}
+
+priv fn ReactiveGraph.run_effect(mut g: ReactiveGraph, id: EffectId) {
+    let idx = id.index.to_u64()
+    // Cleared first, so a write to its own source queues it for the next pass.
+    g.effects[idx].queued = false
+    g.clear_subscriber_deps(.Effect(id))
+    let run = g.effects[idx].run
+    let ud = g.effects[idx].user_data
+    g.tracking_stack.push(.Effect(id))
+    run(mut g, ud)
+    let _ = g.tracking_stack.pop() ?? .Effect(id)
 }
 
 priv fn ReactiveGraph.track_source(mut g: ReactiveGraph, src: Source) {
@@ -688,6 +762,14 @@ priv fn ReactiveGraph.track_source(mut g: ReactiveGraph, src: Source) {
         return
     }
     let sub = g.tracking_stack[n - 1]
+    // A running effect or memo may have disposed itself; it must not subscribe any more.
+    let sub_alive = match sub {
+        .Derived(did) => g.derived_alive(did),
+        .Effect(eid) => g.effect_alive(eid),
+    }
+    if !sub_alive {
+        return
+    }
     match src {
         .State(sid) => {
             if !g.state_alive(sid) {
@@ -710,19 +792,15 @@ priv fn ReactiveGraph.track_source(mut g: ReactiveGraph, src: Source) {
     }
     match sub {
         .Derived(did) => {
-            if g.derived_alive(did) {
-                let didx = did.index.to_u64()
-                if !g.deriveds[didx].deps.contains(src) {
-                    g.deriveds[didx].deps.push(src)
-                }
+            let didx = did.index.to_u64()
+            if !g.deriveds[didx].deps.contains(src) {
+                g.deriveds[didx].deps.push(src)
             }
         }
         .Effect(eid) => {
-            if g.effect_alive(eid) {
-                let eidx = eid.index.to_u64()
-                if !g.effects[eidx].deps.contains(src) {
-                    g.effects[eidx].deps.push(src)
-                }
+            let eidx = eid.index.to_u64()
+            if !g.effects[eidx].deps.contains(src) {
+                g.effects[eidx].deps.push(src)
             }
         }
     }

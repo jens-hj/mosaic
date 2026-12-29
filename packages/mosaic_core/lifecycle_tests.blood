@@ -1,0 +1,365 @@
+/// Regressions for flush and disposal lifecycles, stiff springs, theme layers, and external navigation.
+namespace mosaic_core
+
+priv fn state_at(index: u64) -> StateId {
+    StateId { index: index.to_u32(), gen: 1 }
+}
+
+/// Reads A, raises it below 3, then mirrors the value it read into B.
+priv fn feedback_effect(mut g: ReactiveGraph, ud: u64) {
+    let a_id = state_at(ud >> 32)
+    let a = g.get_i64(a_id)
+    if a < 3 {
+        let _ = g.set_i64(a_id, a + 1)
+    }
+    let _ = g.set_i64(state_at(ud & 0xffffffff), a)
+}
+
+priv fn runaway_effect(mut g: ReactiveGraph, ud: u64) {
+    let id = state_at(ud)
+    let v = g.get_i64(id)
+    let _ = g.set_i64(id, v + 1)
+}
+
+test "effect writes queue another pass instead of re-entering" {
+    let g = ReactiveGraph.new()
+    let a = g.create_i64(0)
+    let b = g.create_i64(-1)
+    let _eff = g.create_effect(feedback_effect, pack_ids(a.index, b.index))
+    assert g.get_i64(a) == 3
+    assert g.get_i64(b) == 3
+    assert !g.flush_overflowed()
+}
+
+test "a runaway effect stops at the pass limit and leaves nothing queued" {
+    let g = ReactiveGraph.new()
+    let a = g.create_i64(0)
+    let eff = g.create_effect(runaway_effect, a.index.to_u64())
+    assert g.flush_overflowed()
+    assert g.get_i64(a) == 1000
+    assert g.pending_effects.is_empty()
+    assert !g.effects[eff.index.to_u64()].queued
+
+    // Consuming the flag re-arms it, and the graph still reacts to later writes.
+    assert g.take_flush_overflowed()
+    assert !g.flush_overflowed()
+    let source = g.create_i64(0)
+    let runs = g.create_i64(0)
+    let _count = g.create_effect(count_reads, pack_ids(source.index, runs.index))
+    let _ = g.set_i64(source, 1)
+    assert g.get_i64(runs) == 2
+    assert !g.flush_overflowed()
+}
+
+test "an explicit flush inside a batch waits for the batch to close" {
+    let g = ReactiveGraph.new()
+    let source = g.create_i64(0)
+    let runs = g.create_i64(0)
+    let _eff = g.create_effect(count_reads, pack_ids(source.index, runs.index))
+    g.begin_batch()
+    let _ = g.set_i64(source, 1)
+    g.flush()
+    assert g.get_i64(runs) == 1
+    let _ = g.set_i64(source, 2)
+    g.end_batch()
+    assert g.get_i64(runs) == 2
+}
+
+priv fn double_derived(mut g: ReactiveGraph, ud: u64) -> ReactiveValue {
+    let v = g.read_derived_i64(DerivedId { index: ud.to_u32(), gen: 1 })
+    .I64(v * 2)
+}
+
+test "disposing a source invalidates memos that outlive it" {
+    let g = ReactiveGraph.new()
+    let scope = g.create_scope()
+    g.push_scope(scope)
+    let s = g.create_i64(5)
+    let inner = g.create_derived(double_state, s.index.to_u64())
+    g.pop_scope()
+    let over_state = g.create_derived(double_state, s.index.to_u64())
+    let over_derived = g.create_derived(double_derived, inner.index.to_u64())
+    assert g.read_derived_i64(over_state) == 10
+    assert g.read_derived_i64(over_derived) == 20
+
+    g.dispose_scope(scope)
+    assert g.get_i64(s) == 0
+    assert g.read_derived_i64(over_state) == 0
+    assert g.read_derived_i64(inner) == 0
+    assert g.read_derived_i64(over_derived) == 0
+}
+
+test "disposing only a derived invalidates its consumers" {
+    let g = ReactiveGraph.new()
+    let s = g.create_i64(5)
+    let scope = g.create_scope()
+    g.push_scope(scope)
+    let inner = g.create_derived(double_state, s.index.to_u64())
+    g.pop_scope()
+    let outer = g.create_derived(double_derived, inner.index.to_u64())
+    assert g.read_derived_i64(outer) == 20
+    g.dispose_scope(scope)
+    assert g.state_alive(s)
+    assert g.read_derived_i64(outer) == 0
+}
+
+/// Sums two states and counts its runs. `ud` packs three 16-bit indices: a, b, runs.
+priv fn count_pair_reads(mut g: ReactiveGraph, ud: u64) {
+    let _ = g.get(state_at(ud >> 32))
+    let _ = g.get(state_at((ud >> 16) & 0xffff))
+    let runs = state_at(ud & 0xffff)
+    let prev = match g.get_untracked(runs) {
+        .I64(v) => v,
+        _ => 0,
+    }
+    let _ = g.set_i64(runs, prev + 1)
+}
+
+priv fn pack_three(a: StateId, b: StateId, c: StateId) -> u64 {
+    (a.index.to_u64() << 32) | (b.index.to_u64() << 16) | c.index.to_u64()
+}
+
+test "a surviving effect re-runs once and dying effects never run" {
+    let g = ReactiveGraph.new()
+    let outer_runs = g.create_i64(0)
+    let dying_runs = g.create_i64(0)
+    let scope = g.create_scope()
+    g.push_scope(scope)
+    let a = g.create_i64(1)
+    let child = g.create_scope()
+    g.push_scope(child)
+    let b = g.create_i64(2)
+    let dying = g.create_effect(count_pair_reads, pack_three(a, b, dying_runs))
+    g.pop_scope()
+    g.pop_scope()
+    let survivor = g.create_effect(count_pair_reads, pack_three(a, b, outer_runs))
+    assert g.get_i64(outer_runs) == 1
+    assert g.get_i64(dying_runs) == 1
+
+    g.dispose_scope(scope)
+    assert g.effect_alive(survivor)
+    assert !g.effect_alive(dying)
+    assert g.get_i64(outer_runs) == 2
+    assert g.get_i64(dying_runs) == 1
+    assert g.pending_effects.is_empty()
+}
+
+test "disposing owned values moves the version and dirty flag" {
+    let g = ReactiveGraph.new()
+    let empty = g.create_scope()
+    let with_state = g.create_scope()
+    g.push_scope(with_state)
+    let _s = g.create_i64(5)
+    g.pop_scope()
+    let source = g.create_i64(1)
+    let with_derived = g.create_scope()
+    g.push_scope(with_derived)
+    let _d = g.create_derived(double_state, source.index.to_u64())
+    g.pop_scope()
+    let _ = g.take_dirty()
+    let version = g.version()
+
+    g.dispose_scope(empty)
+    assert g.version() == version
+    assert !g.is_dirty()
+    g.dispose_scope(with_state)
+    let after_state = g.version()
+    assert after_state > version
+    assert g.take_dirty()
+    g.dispose_scope(with_derived)
+    assert g.version() > after_state
+    assert g.take_dirty()
+}
+
+/// Disposes the scope that owns this effect, then keeps reading. `ud` packs scope and state.
+priv fn self_disposing_effect(mut g: ReactiveGraph, ud: u64) {
+    g.dispose_scope(ScopeId { index: (ud >> 32).to_u32(), gen: 1 })
+    let _ = g.get(state_at(ud & 0xffffffff))
+}
+
+test "an effect that disposes its own scope leaves no subscription" {
+    let g = ReactiveGraph.new()
+    let source = g.create_i64(0)
+    let scope = g.create_scope()
+    g.push_scope(scope)
+    let eff = g.create_effect(self_disposing_effect, pack_ids(scope.index, source.index))
+    g.pop_scope()
+    assert !g.effect_alive(eff)
+    assert g.states[source.index.to_u64()].subscribers.is_empty()
+    assert g.set_i64(source, 1)
+}
+
+/// Reads a scoped state, then disposes its scope. `ud` packs scope and state.
+priv fn disposing_memo(mut g: ReactiveGraph, ud: u64) -> ReactiveValue {
+    let v = g.get_i64(state_at(ud & 0xffffffff))
+    g.dispose_scope(ScopeId { index: (ud >> 32).to_u32(), gen: 1 })
+    .I64(v)
+}
+
+test "a source disposed while its memo evaluates leaves the memo dirty" {
+    let g = ReactiveGraph.new()
+    let scope = g.create_scope()
+    g.push_scope(scope)
+    let s = g.create_i64(5)
+    g.pop_scope()
+    let memo = g.create_derived(disposing_memo, pack_ids(scope.index, s.index))
+    assert g.read_derived_i64(memo) == 5
+    assert g.read_derived_i64(memo) == 0
+}
+
+test "disposed child scopes leave their parent" {
+    let g = ReactiveGraph.new()
+    let root = g.create_scope()
+    let ridx = root.index.to_u64()
+    g.push_scope(root)
+    for _ in 0..100 {
+        let child = g.create_scope()
+        g.dispose_scope(child)
+    }
+    assert g.scopes[ridx].children.is_empty()
+
+    let a = g.create_scope()
+    let b = g.create_scope()
+    let c = g.create_scope()
+    g.pop_scope()
+    g.dispose_scope(a)
+    assert g.scopes[ridx].children.len() == 2
+    assert g.scope_alive(b) && g.scope_alive(c)
+    g.dispose_scope(root)
+    assert !g.scope_alive(b) && !g.scope_alive(c)
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle property test
+// ---------------------------------------------------------------------------
+
+/// A state or derived packed into 32 bits: kind (1), index (15), generation (16).
+priv fn pack_source(derived: bool, index: u32, gen: u32) -> u64 {
+    let kind: u64 = if derived { 1 } else { 0 }
+    (kind << 31) | (index.to_u64() << 16) | gen.to_u64()
+}
+
+priv fn packed_index(src: u64) -> u32 {
+    ((src >> 16) & 0x7fff).to_u32()
+}
+
+priv fn packed_gen(src: u64) -> u32 {
+    (src & 0xffff).to_u32()
+}
+
+priv fn read_packed(mut g: ReactiveGraph, src: u64) -> i64 {
+    if (src >> 31) & 1 == 1 {
+        g.read_derived_i64(DerivedId { index: packed_index(src), gen: packed_gen(src) })
+    } else {
+        g.get_i64(StateId { index: packed_index(src), gen: packed_gen(src) })
+    }
+}
+
+/// Any source in the high half plus a state in the low half.
+priv fn sum_packed(mut g: ReactiveGraph, ud: u64) -> ReactiveValue {
+    let a = read_packed(mut g, ud >> 32)
+    let b = read_packed(mut g, ud & 0xffffffff)
+    .I64(a + b)
+}
+
+/// Mirrors the source in the high half into the state in the low half.
+priv fn mirror_packed(mut g: ReactiveGraph, ud: u64) {
+    let v = read_packed(mut g, ud >> 32)
+    let out = ud & 0xffffffff
+    let _ = g.set_i64(StateId { index: packed_index(out), gen: packed_gen(out) }, v)
+}
+
+/// Recomputes a source from raw state values, ignoring every cache.
+priv fn fresh_packed(g: ReactiveGraph, src: u64) -> i64 {
+    if (src >> 31) & 1 == 1 {
+        let id = DerivedId { index: packed_index(src), gen: packed_gen(src) }
+        if !g.derived_alive(id) { return 0 }
+        let ud = g.deriveds[id.index.to_u64()].user_data
+        return fresh_packed(g, ud >> 32) + fresh_packed(g, ud & 0xffffffff)
+    }
+    match g.get_untracked(StateId { index: packed_index(src), gen: packed_gen(src) }) {
+        .I64(v) => v,
+        _ => 0,
+    }
+}
+
+test "random lifecycles keep live memos and effects equal to a fresh recomputation" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let g = ReactiveGraph.new()
+    let scopes: Vec<ScopeId> = [g.create_scope()]
+    let states: Vec<StateId> = [g.create_i64(1)]
+    let memos: Vec<DerivedId> = []
+    let mirrors: Vec<(EffectId, u64)> = []
+    let depth: u64 = 0
+    for _ in 0..60 {
+        // Handles stay listed after disposal, so dead sources and scopes are exercised too.
+        let scope = scopes[t.pick(scopes.len())]
+        let state = states[t.pick(states.len())]
+        let state_src = pack_source(false, state.index, state.gen)
+        let src = if memos.len() > 0 && t.pick(2) == 0 {
+            let m = memos[t.pick(memos.len())]
+            pack_source(true, m.index, m.gen)
+        } else {
+            state_src
+        }
+        match t.pick(9) {
+            0 => {
+                g.push_scope(scope)
+                scopes.push(g.create_scope())
+                g.pop_scope()
+            }
+            1 => {
+                g.push_scope(scope)
+                states.push(g.create_i64(t.pick(50).to_i64()))
+                g.pop_scope()
+            }
+            2 => {
+                g.push_scope(scope)
+                memos.push(g.create_derived(sum_packed, (src << 32) | state_src))
+                g.pop_scope()
+            }
+            3 => {
+                // The mirror target lives outside every scope.
+                let out = g.create_i64(-1)
+                let ud = (src << 32) | pack_source(false, out.index, out.gen)
+                g.push_scope(scope)
+                mirrors.push((g.create_effect(mirror_packed, ud), ud))
+                g.pop_scope()
+            }
+            4 => g.dispose_scope(scope),
+            5 => {
+                g.begin_batch()
+                depth += 1
+            }
+            6 => {
+                if depth > 0 {
+                    g.end_batch()
+                    depth -= 1
+                }
+            }
+            _ => {
+                let _ = g.set_i64(state, t.pick(50).to_i64())
+            }
+        }
+        for m in memos {
+            if g.derived_alive(m) {
+                assert g.read_derived_i64(m) == fresh_packed(g, pack_source(true, m.index, m.gen))
+            }
+        }
+        if depth > 0 { continue }
+        g.flush()
+        assert g.pending_effects.is_empty()
+        assert !g.flush_overflowed()
+        for entry in mirrors {
+            let (eff, ud) = entry
+            if g.effect_alive(eff) {
+                assert fresh_packed(g, ud & 0xffffffff) == fresh_packed(g, ud >> 32)
+            }
+        }
+        for slot in g.scopes {
+            for child in slot.children {
+                assert g.scope_alive(child)
+            }
+        }
+    }
+}
