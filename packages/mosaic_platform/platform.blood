@@ -273,7 +273,6 @@ pub extern service PlatformSys {
     ) = "mosaic_window_set_text_input_area"
     fn window_set_cursor(win: u64, cursor_kind: u32) = "mosaic_window_set_cursor"
     fn window_set_csd_resize_border(win: u64, border_px: i32) -> i32 = "mosaic_window_set_csd_resize_border"
-    fn window_set_cursor_draggable(win: u64, draggable: u32) -> i32 = "mosaic_window_set_cursor_draggable"
     fn window_set_drag_regions(
         win: u64, @ptr drag: [DragRect], n: u64, @ptr exclude: [DragRect], m: u64,
     ) -> i32 = "mosaic_window_set_drag_regions"
@@ -284,8 +283,6 @@ pub extern service PlatformSys {
     fn window_metrics(win: u64, mut out: WindowMetrics) = "mosaic_window_metrics"
     fn clipboard_set(utf8: std.ffi.CStr) = "mosaic_clipboard_set"
     fn clipboard_get(@ptr mut buf: [u8], cap: u32) -> u32 = "mosaic_clipboard_get"
-    fn last_preedit(@ptr mut buf: [u8], cap: u32) -> u32 = "mosaic_platform_last_preedit"
-    fn last_text_input(@ptr mut buf: [u8], cap: u64) -> u64 = "mosaic_platform_last_text_input"
     fn event_text(serial: u32, @ptr mut buf: [u8], cap: u64) -> u64 = "mosaic_platform_event_text"
     fn poll_event_for(
         @ptr ids: [u32], n: u64, mut quit_seen: u64, mut out: RawEvent,
@@ -293,8 +290,6 @@ pub extern service PlatformSys {
     fn wait_event_for(
         @ptr ids: [u32], n: u64, mut quit_seen: u64, timeout_ms: i32, mut out: RawEvent,
     ) -> i32 = "mosaic_platform_wait_event_for"
-    fn poll_event(mut out: RawEvent) -> i32 = "mosaic_platform_poll_event"
-    fn wait_event(timeout_ms: i32, mut out: RawEvent) -> i32 = "mosaic_platform_wait_event"
     fn now_ns() -> u64 = "mosaic_platform_now_ns"
 }
 
@@ -383,11 +378,6 @@ pub fn Window.set_csd_resize_border(w: Window, border_px: i32) -> bool needs { P
     PlatformSys.window_set_csd_resize_border(w.raw, border_px) != 0
 }
 
-/// Replace drag regions with a uniform setting. Returns false on registration failure.
-pub fn Window.set_cursor_draggable(w: Window, draggable: bool) -> bool needs { PlatformSys } {
-    PlatformSys.window_set_cursor_draggable(w.raw, if draggable { 1 } else { 0 }) != 0
-}
-
 priv fn drag_rects(rects: [mosaic_core.Rect]) -> Vec<DragRect> {
     let out: Vec<DragRect> = Vec.with_capacity(rects.len())
     for r in rects {
@@ -470,33 +460,6 @@ pub fn event_text(payload: u32) -> Option<str> needs { PlatformSys } {
     (try std.text.from_utf8_slice(buf.view_of())).ok()
 }
 
-/// Full UTF-8 commit for the latest `Event.TextChar` across all windows.
-/// Read during dispatch, before polling another commit. Empty if unavailable.
-pub fn last_text_input() -> str needs { PlatformSys } {
-    let empty: Vec<u8> = []
-    let len = PlatformSys.last_text_input(mut empty.items.slice_mut(0, 0), 0)
-    if len == 0 {
-        return ""
-    }
-    let buf: Vec<u8> = Vec.filled(len, 0)
-    let got = PlatformSys.last_text_input(mut buf.items.slice_mut(0, len), len)
-    (try std.text.from_utf8_slice(buf.view_of()[0..got])).ok() ?? ""
-}
-
-/// Reads the UTF-8 IME composition string from the most recent `Event.TextEditing`.
-pub fn last_preedit() -> Option<str> needs { PlatformSys } {
-    let empty: Vec<u8> = []
-    let len = PlatformSys.last_preedit(mut empty.items.slice_mut(0, 0), 0)
-    if len == 0 {
-        return .None
-    }
-    let buf: Vec<u8> = Vec.filled(len.to_u64(), 0u8)
-    let cap = buf.len().to_u32()
-    let got = PlatformSys.last_preedit(mut buf.items.slice_mut(0, buf.len()), cap)
-    let n = std.num.min(got.to_u64(), buf.len())
-    (try std.text.from_utf8_slice(buf.view_of()[0..n])).ok()
-}
-
 priv fn decode_event(raw: RawEvent) -> Option<Event> {
     match raw.kind {
         1 => .Some(.Quit),
@@ -574,38 +537,6 @@ pub fn wait_window_event_for(
     let raw = RawEvent {}
     if PlatformSys.wait_event_for(ids, ids.len(), mut quit_seen, timeout_ms, mut raw) == 0 { return .None }
     decode_window_event(raw)
-}
-
-pub fn poll_window_event() -> Option<WindowEvent> needs { PlatformSys } {
-    let raw = RawEvent {}
-    if PlatformSys.poll_event(mut raw) == 0 {
-        return .None
-    }
-    decode_window_event(raw)
-}
-
-pub fn wait_window_event(timeout_ms: i32) -> Option<WindowEvent> needs { PlatformSys } {
-    let raw = RawEvent {}
-    if PlatformSys.wait_event(timeout_ms, mut raw) == 0 {
-        return .None
-    }
-    decode_window_event(raw)
-}
-
-/// Single-window convenience. Use poll_window_event() to preserve the target.
-pub fn poll_event() -> Option<Event> needs { PlatformSys } {
-    match poll_window_event() {
-        .Some(we) => .Some(we.event),
-        .None => .None,
-    }
-}
-
-/// Single-window convenience. Use wait_window_event() to preserve the target.
-pub fn wait_event(timeout_ms: i32) -> Option<Event> needs { PlatformSys } {
-    match wait_window_event(timeout_ms) {
-        .Some(we) => .Some(we.event),
-        .None => .None,
-    }
 }
 
 pub fn now_ns() -> u64 needs { PlatformSys } {

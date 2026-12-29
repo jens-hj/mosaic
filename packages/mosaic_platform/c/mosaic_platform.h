@@ -163,7 +163,6 @@ void mosaic_window_set_text_input(uint64_t win, int32_t enabled);
 void mosaic_window_set_text_input_area(uint64_t win, int32_t x, int32_t y, int32_t w, int32_t h, int32_t cursor);
 void mosaic_window_set_cursor(uint64_t win, uint32_t cursor_kind);
 int32_t mosaic_window_set_csd_resize_border(uint64_t win, int32_t border_px);
-int32_t mosaic_window_set_cursor_draggable(uint64_t win, uint32_t draggable);
 int32_t mosaic_window_set_drag_regions(uint64_t win, const MosaicDragRect *drag, uint64_t n,
                                        const MosaicDragRect *exclude, uint64_t m);
 void mosaic_window_set_min_size(uint64_t win, int32_t min_w, int32_t min_h);
@@ -174,13 +173,6 @@ void mosaic_window_metrics(uint64_t win, MosaicWindowMetrics *out);
 
 void mosaic_clipboard_set(const char *utf8);
 uint32_t mosaic_clipboard_get(uint8_t *buf, uint32_t cap);
-uint32_t mosaic_platform_last_preedit(uint8_t *buf, uint32_t cap);
-/* UTF-8 bytes from the latest TEXT_CHAR event, excluding the terminator.
- * Read before polling another commit. The copy function returns bytes written. */
-size_t mosaic_text_input_len(void);
-size_t mosaic_text_input_copy(uint8_t *buf, size_t cap);
-/* Blood FFI adapter: zero capacity queries the length. */
-uint64_t mosaic_platform_last_text_input(uint8_t *buf, uint64_t cap);
 
 /* Text from the last 256 delivered text events. Returns UINT64_MAX for an
  * invalid or expired serial, otherwise byte length (zero is a valid preedit). */
@@ -190,8 +182,6 @@ uint64_t mosaic_platform_event_text(uint32_t payload, uint8_t *buf, uint64_t cap
 int32_t mosaic_platform_poll_event_for(const uint32_t *ids, uint64_t n, uint64_t *quit_seen, MosaicEvent *out);
 int32_t mosaic_platform_wait_event_for(const uint32_t *ids, uint64_t n, uint64_t *quit_seen,
                                        int32_t timeout_ms, MosaicEvent *out);
-int32_t mosaic_platform_poll_event(MosaicEvent *out);
-int32_t mosaic_platform_wait_event(int32_t timeout_ms, MosaicEvent *out);
 uint64_t mosaic_platform_now_ns(void);
 
 #ifdef __cplusplus

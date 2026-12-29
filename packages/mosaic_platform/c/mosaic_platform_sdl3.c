@@ -17,7 +17,6 @@
 
 typedef struct HitTest {
     int32_t border;
-    bool draggable;
     MosaicDragRect *rects;
     size_t drag_count, total;
 } HitTest;
@@ -77,7 +76,7 @@ static void quit_video(void) {
 }
 
 static bool hit_enabled(HitTest hit) {
-    return hit.border > 0 || hit.draggable || hit.drag_count > 0;
+    return hit.border > 0 || hit.drag_count > 0;
 }
 
 static uint32_t translate_theme(SDL_SystemTheme t) {
@@ -340,7 +339,7 @@ static SDL_HitTestResult SDLCALL csd_hit_test(SDL_Window *window, const SDL_Poin
             return i <= hit->drag_count ? SDL_HITTEST_DRAGGABLE : SDL_HITTEST_NORMAL;
         }
     }
-    return hit->draggable ? SDL_HITTEST_DRAGGABLE : SDL_HITTEST_NORMAL;
+    return SDL_HITTEST_NORMAL;
 }
 
 static bool set_csd_hit_test(MosaicWindowSlot *slot, HitTest next) {
@@ -359,13 +358,6 @@ int32_t mosaic_window_set_csd_resize_border(uint64_t handle, int32_t border_px) 
     if (!slot) return 0;
     HitTest next = slot->hit;
     next.border = border_px > 0 ? border_px : 0;
-    return set_csd_hit_test(slot, next);
-}
-
-int32_t mosaic_window_set_cursor_draggable(uint64_t handle, uint32_t draggable) {
-    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
-    if (!slot) return 0;
-    HitTest next = { .border = slot->hit.border, .draggable = draggable != 0 };
     return set_csd_hit_test(slot, next);
 }
 
@@ -450,7 +442,7 @@ typedef struct TextPayload {
 } TextPayload;
 
 static TextPayload g_text[TEXT_CAP];
-static uint32_t g_serial, g_commit, g_preedit;
+static uint32_t g_serial;
 
 uint64_t mosaic_platform_event_text(uint32_t serial, uint8_t *buf, uint64_t cap) {
     const TextPayload *p = &g_text[serial % TEXT_CAP];
@@ -458,28 +450,6 @@ uint64_t mosaic_platform_event_text(uint32_t serial, uint8_t *buf, uint64_t cap)
     size_t len = strlen(p->text);
     if (buf && cap) memcpy(buf, p->text, cap < len ? (size_t)cap : len);
     return len;
-}
-
-uint32_t mosaic_platform_last_preedit(uint8_t *buf, uint32_t cap) {
-    uint64_t len = mosaic_platform_event_text(g_preedit, buf, cap);
-    return len == UINT64_MAX ? 0 : (uint32_t)len;
-}
-
-size_t mosaic_text_input_len(void) {
-    uint64_t len = mosaic_platform_event_text(g_commit, NULL, 0);
-    return len == UINT64_MAX ? 0 : (size_t)len;
-}
-
-size_t mosaic_text_input_copy(uint8_t *buf, size_t cap) {
-    if (!buf || !cap) return 0;
-    uint64_t len = mosaic_platform_event_text(g_commit, buf, cap);
-    if (len == UINT64_MAX) return 0;
-    return len < cap ? (size_t)len : cap;
-}
-
-uint64_t mosaic_platform_last_text_input(uint8_t *buf, uint64_t cap) {
-    if (!cap) return mosaic_text_input_len();
-    return mosaic_text_input_copy(buf, cap > SIZE_MAX ? SIZE_MAX : (size_t)cap);
 }
 
 int32_t mosaic_window_surface(uint64_t handle, MosaicSurfaceHandle *out) {
@@ -936,17 +906,12 @@ static void enqueue(PendingEvent p) {
 
 static int32_t deliver(PendingEvent p, MosaicEvent *out) {
     *out = p.event;
-    if (out->kind == MOSAIC_EVENT_TEXT_CHAR || out->kind == MOSAIC_EVENT_TEXT_EDITING ||
-        out->kind == MOSAIC_EVENT_A11Y_ACTION) {
-        if (p.text) {
-            if (++g_serial == 0) ++g_serial;
-            TextPayload *entry = &g_text[g_serial % TEXT_CAP];
-            SDL_free(entry->text);
-            *entry = (TextPayload){ g_serial, out->window_id, p.text };
-            out->u2 = g_serial;
-        }
-        if (out->kind == MOSAIC_EVENT_TEXT_CHAR) g_commit = out->u2;
-        else if (out->kind == MOSAIC_EVENT_TEXT_EDITING) g_preedit = out->u2;
+    if (p.text) {
+        if (++g_serial == 0) ++g_serial;
+        TextPayload *entry = &g_text[g_serial % TEXT_CAP];
+        SDL_free(entry->text);
+        *entry = (TextPayload){ g_serial, out->window_id, p.text };
+        out->u2 = g_serial;
     }
     return 1;
 }
@@ -959,20 +924,17 @@ static bool accepts(const uint32_t *ids, uint64_t n, uint32_t id) {
     return false;
 }
 
-/* A NULL counter is the compatibility consumer, which accepts every window.
- * Keep quit in order relative to deferred events without knowing all consumers. */
+/* Keep quit in order relative to deferred events without knowing all consumers. */
 static int32_t next_event(const uint32_t *ids, uint64_t n, uint64_t *quit_seen,
                           int32_t timeout_ms, MosaicEvent *out) {
-    if (!out) return 0;
-    if (quit_seen && *quit_seen > g_quits) *quit_seen = 0;
+    if (!out || !quit_seen || (n && !ids)) return 0;
+    if (*quit_seen > g_quits) *quit_seen = 0;
     for (size_t i = 0; i < g_pending_count; ++i) {
         const PendingEvent *p = pending_at(i);
-        if (quit_seen && *quit_seen < p->quit_generation) break;
-        if (!quit_seen || accepts(ids, n, p->event.window_id)) {
-            return deliver(take_pending(i), out);
-        }
+        if (*quit_seen < p->quit_generation) break;
+        if (accepts(ids, n, p->event.window_id)) return deliver(take_pending(i), out);
     }
-    if (quit_seen && *quit_seen < g_quits) {
+    if (*quit_seen < g_quits) {
         ++*quit_seen;
         *out = (MosaicEvent){ .kind = MOSAIC_EVENT_QUIT };
         return 1;
@@ -994,9 +956,9 @@ static int32_t next_event(const uint32_t *ids, uint64_t n, uint64_t *quit_seen,
         if (!translate_sdl_event(&ev, &p.event, &p.text)) continue;
         if (ev.type == SDL_EVENT_QUIT) {
             ++g_quits;
-            if (quit_seen) *quit_seen = g_quits;
+            *quit_seen = g_quits;
         }
-        if (!quit_seen || accepts(ids, n, p.event.window_id)) return deliver(p, out);
+        if (accepts(ids, n, p.event.window_id)) return deliver(p, out);
         enqueue(p);
     }
     *out = (MosaicEvent){0};
@@ -1004,22 +966,12 @@ static int32_t next_event(const uint32_t *ids, uint64_t n, uint64_t *quit_seen,
 }
 
 int32_t mosaic_platform_poll_event_for(const uint32_t *ids, uint64_t n, uint64_t *quit_seen, MosaicEvent *out) {
-    if (!quit_seen || (n && !ids)) return 0;
     return next_event(ids, n, quit_seen, 0, out);
 }
 
 int32_t mosaic_platform_wait_event_for(const uint32_t *ids, uint64_t n, uint64_t *quit_seen,
                                        int32_t timeout_ms, MosaicEvent *out) {
-    if (!quit_seen || (n && !ids)) return 0;
     return next_event(ids, n, quit_seen, timeout_ms, out);
-}
-
-int32_t mosaic_platform_poll_event(MosaicEvent *out) {
-    return next_event(NULL, 0, NULL, 0, out);
-}
-
-int32_t mosaic_platform_wait_event(int32_t timeout_ms, MosaicEvent *out) {
-    return next_event(NULL, 0, NULL, timeout_ms, out);
 }
 
 uint64_t mosaic_platform_now_ns(void) {
