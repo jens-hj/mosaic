@@ -1,0 +1,255 @@
+/// Regressions for the text editing model: `EditBuffer`, `CodeEditorState`, and the find bar input.
+namespace mosaic_widgets
+
+priv fn select(mut b: EditBuffer, lo: u64, hi: u64) {
+    b.set_cursor(lo, false)
+    b.set_cursor(hi, true)
+}
+
+test "R-ED-03 tabs replace a selection and keep pasted indentation" {
+    let ui = UiTree.new()
+    let vp = mosaic_core.Size.new(400.0, 200.0)
+    let ed = ui.mount_code_editor("keep", CODE_LANG_PLAIN, CodeEditorTheme.dark(), mosaic_layout.Style.fixed(400.0, 200.0))
+    ui.compute_layout(ed, vp)
+    ui.set_focused(.Some(ed))
+    let _ = ui.dispatch_input(ed, .KeyDown { keycode: 97, mods: 2, repeat: false }, vp)
+    let _ = ui.dispatch_input(ed, .TextInput("\t"), vp)
+    assert ui.code_editor_text(ed) == "\t"
+    let _ = ui.dispatch_input(ed, .KeyDown { keycode: 122, mods: 2, repeat: false }, vp)
+    assert ui.code_editor_text(ed) == "keep"
+
+    let b = EditBuffer.from_str("")
+    b.insert_str("if x {\n\tone\n\t\ttwo\n}")
+    assert b.to_str() == "if x {\n\tone\n\t\ttwo\n}"
+}
+
+test "R-ED-05 backspace deletes whole graphemes" {
+    let marks = ["का", "👨‍👩‍👧", "🇩🇰", "é", "👍🏽", "한", "\r\n"]
+    for mark in marks {
+        let b = EditBuffer.from_str("x${mark}")
+        assert b.backspace()
+        assert b.to_str() == "x"
+        let front = EditBuffer.from_str("${mark}x")
+        front.move_home()
+        assert front.delete_forward()
+        assert front.to_str() == "x"
+    }
+    // A joiner only joins emoji, so unrelated scalars around it stay separate.
+    let b = EditBuffer.from_str("a\u{200D}b")
+    assert b.backspace()
+    assert b.to_str() == "a\u{200D}"
+}
+
+/// Moves the caret and types one character, so nothing coalesces.
+priv fn scattered_edits(mut b: EditBuffer, count: u64) {
+    for i in 0..count {
+        b.set_cursor(i * 1_000, false)
+        b.insert_str("x")
+    }
+}
+
+test "R-ED-08 history costs as much as the edits" {
+    let text = ""
+    for _ in 0..16_384 { text.push("sixty-four characters of ordinary text, repeated to fill it up.\n") }
+    let b = EditBuffer.from_str(text)
+    assert b.len_chars() == 1_048_576
+    let before = std.perf.heap_bytes()
+    scattered_edits(mut b, 1_000)
+    // One copy of the buffer is 4 MiB, so the old snapshots allocated gigabytes. In-place growth
+    // may reallocate the buffer once.
+    assert std.perf.heap_bytes() - before < 16_000_000
+    for _ in 0..1_000 { assert b.undo() }
+    assert b.to_str() == text
+}
+
+test "R-ED-04 the single-line policy turns line breaks and tabs into spaces" {
+    let b = EditBuffer.from_str("")
+    assert b.insert_with("one\ntwo\r\nthree\rfour\tfive\u{2028}six", INSERT_SINGLE_LINE)
+    assert b.to_str() == "one two three four five six"
+    b.clear()
+    assert b.insert_with("one\r\ntwo\rthree\n\tfour", INSERT_KEEP)
+    assert b.to_str() == "one\ntwo\nthree\n\tfour"
+}
+
+test "text without insertable characters deletes nothing" {
+    let b = EditBuffer.from_str("keep")
+    b.select_all()
+    assert !b.insert_with("\u{1}\u{7F}\u{85}", INSERT_KEEP)
+    b.insert_str("")
+    b.insert_char(7)
+    b.insert_char(0xD800)
+    assert b.to_str() == "keep" && b.selected_str() == "keep"
+    assert b.undo_len() == 0 && b.revision() == 0
+    // Only an explicit replacement with nothing deletes.
+    assert b.replace_range(1, 3, "", INSERT_KEEP)
+    assert b.to_str() == "kp" && b.cursor == 1 && !b.has_selection()
+}
+
+test "retyping the selected text collapses the selection" {
+    let b = EditBuffer.from_str("a")
+    b.select_all()
+    b.insert_str("a")
+    b.insert_str("b")
+    assert b.to_str() == "ab"
+}
+
+test "replace_range clamps, restores the selection on undo, and counts revisions" {
+    let b = EditBuffer.from_str("hello world")
+    select(mut b, 9, 2)
+    assert b.replace_range(6, 99, "there", INSERT_KEEP)
+    assert b.to_str() == "hello there" && b.cursor == 11 && b.revision() == 1
+    assert b.undo()
+    assert b.to_str() == "hello world" && b.cursor == 2 && b.anchor == 9 && b.revision() == 2
+    assert b.redo()
+    assert b.to_str() == "hello there" && b.cursor == 11
+    assert !b.redo()
+}
+
+priv fn type_text(mut b: EditBuffer, text: str) {
+    for cp in str_to_scalars(text) { b.insert_char(cp) }
+}
+
+priv fn undo_steps(mut b: EditBuffer) -> Vec<str> {
+    let out: Vec<str> = []
+    while b.undo() { out.push(b.to_str()) }
+    out
+}
+
+test "typing undoes word by word" {
+    let b = EditBuffer.from_str("")
+    type_text(mut b, "one two\nthree")
+    assert undo_steps(mut b) == ["one two\n", "one two", "one ", ""]
+
+    // Moving the caret away and back, deleting, and pasting all end a run.
+    let c = EditBuffer.from_str("")
+    type_text(mut c, "ab")
+    c.move_left()
+    c.move_right()
+    type_text(mut c, "cd")
+    c.insert_str("PASTE")
+    type_text(mut c, "ef")
+    assert c.backspace()
+    type_text(mut c, "g")
+    assert c.to_str() == "abcdPASTEeg"
+    assert undo_steps(mut c) == ["abcdPASTEe", "abcdPASTEef", "abcdPASTE", "abcd", "ab", ""]
+
+    // Typing over a selection and going on is one step.
+    let d = EditBuffer.from_str("old")
+    d.select_all()
+    type_text(mut d, "new")
+    assert undo_steps(mut d) == ["old"]
+}
+
+test "history stays within its entry and byte limits" {
+    let b = EditBuffer.from_str("")
+    for _ in 0..2_500 {
+        b.insert_str("xy")
+        assert b.undo_len() <= HISTORY_MAX_ENTRIES
+    }
+    assert b.undo_len() >= HISTORY_KEEP_ENTRIES
+    let summed: u64 = 0
+    for d in b.undo_stack { summed += delta_bytes(d) }
+    assert b.history_bytes() == summed
+
+    let block = ""
+    for _ in 0..4_096 { block.push("0123456789abcdef") }
+    for _ in 0..40 {
+        b.insert_str(block)
+        assert b.history_bytes() <= HISTORY_MAX_BYTES
+    }
+    // Undone entries count too, and the next edit drops them.
+    let full = b.history_bytes()
+    assert b.undo() && b.undo()
+    assert b.history_bytes() == full
+    b.insert_str("ab")
+    assert b.history_bytes() < full && !b.redo()
+}
+
+test "an edit larger than the history limit can still be undone" {
+    let text = ""
+    for _ in 0..40_000 { text.push("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") }
+    let b = EditBuffer.from_str(text)
+    b.insert_str("ab")
+    b.select_all()
+    assert b.delete_selection()
+    assert b.undo_len() == 1 && b.history_bytes() > HISTORY_MAX_BYTES
+    assert b.undo()
+    assert b.len_chars() == 2_560_002
+}
+
+priv fn random_edit(mut b: EditBuffer, mut tape: std.Tape) {
+    let pieces = ["a", " ", "\n", "\t", "é", "का", "👨‍👩‍👧", "🇩🇰", "paste me", "x\r\ny", "", "\u{1}"]
+    let n = b.len_chars() + 1
+    match tape.pick(12) {
+        0 | 1 | 2 | 3 => b.insert_str(pieces[tape.pick(12)]),
+        4 => { let _ = b.backspace() }
+        5 => { let _ = b.delete_forward() }
+        6 => b.set_cursor(tape.pick(n), false),
+        7 => b.set_cursor(tape.pick(n), true),
+        8 => { let _ = b.replace_range(tape.pick(n), tape.pick(n), pieces[tape.pick(12)], INSERT_SINGLE_LINE) }
+        9 => b.move_word_left(),
+        10 => { let _ = b.undo() }
+        _ => { let _ = b.redo() }
+    }
+}
+
+test "undoing everything restores the original and redoing everything the final text" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let original = "one two\nthree का"
+    let b = EditBuffer.from_str(original)
+    for _ in 0..tape.pick(40) + 1 {
+        random_edit(mut b, mut tape)
+        assert b.cursor <= b.len_chars() && b.anchor <= b.len_chars()
+    }
+    while b.redo() {}
+    let last = b.to_str()
+    while b.undo() {}
+    assert b.to_str() == original
+    while b.redo() {}
+    assert b.to_str() == last
+}
+
+test "grapheme steps agree with std on every boundary" {
+    let text = "a\r\nb\n\ré👨‍👩‍👧🇩🇰🇸🇪🇳🇴का क्षि한글각👍🏽中文e\u{301}\u{302}\u{600}1"
+    let chars = str_to_scalars(text)
+    let expected: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < text.len() {
+        at = std.text.next_grapheme(text, at)
+        expected.push(scalars_before(text, at))
+    }
+    let pos: u64 = 0
+    for i in 1..expected.len() {
+        assert prev_grapheme_index(chars.view_of(), expected[i]) == pos
+        pos = next_grapheme_index(chars.view_of(), pos)
+        assert pos == expected[i]
+        assert grapheme_floor(chars.view_of(), pos) == pos && grapheme_ceil(chars.view_of(), pos) == pos
+        for inside in expected[i - 1] + 1..expected[i] {
+            assert grapheme_floor(chars.view_of(), inside) == expected[i - 1]
+            assert grapheme_ceil(chars.view_of(), inside) == expected[i]
+        }
+    }
+    assert pos == chars.len()
+}
+
+test "stepping back through a long line does not rescan it" {
+    let chars: Vec<u32> = Vec.filled(400_000, 0x4E2D)
+    let pos = chars.len()
+    for _ in 0..5_000 { pos = prev_grapheme_index(chars.view_of(), pos) }
+    assert pos == 395_000
+    // A cluster longer than the lookahead window stays whole.
+    let stacked: Vec<u32> = Vec.filled(500, 0x301)
+    stacked[0] = 101
+    assert next_grapheme_index(stacked.view_of(), 0) == 500
+    assert prev_grapheme_index(stacked.view_of(), 500) == 0
+}
+
+test "word selection and vertical movement never split a grapheme" {
+    let b = EditBuffer.from_str("cafe\u{301} x")
+    b.select_word_at(1)
+    assert b.selected_str() == "cafe\u{301}"
+    let c = EditBuffer.from_str("ab\n🇩🇰")
+    c.set_cursor(1, false)
+    c.move_down(false)
+    assert c.cursor == 3
+}

@@ -1,116 +1,215 @@
 /// Text editing buffer: caret, selection, grapheme movement, undo history, and IME composition.
 namespace mosaic_widgets
 
-priv struct EditSnapshot {
-    chars: Vec<u32>
-    cursor: u64
-    anchor: u64
+/// What an insertion does with line breaks.
+@derive(Copy, Eq)
+pub enum LineBreaks {
+    Keep
+    ToSpace
+}
+
+/// What an insertion does with tabs.
+@derive(Copy, Eq)
+pub enum TabInserts {
+    Keep
+    ToSpace
+}
+
+@derive(Copy, Eq)
+pub struct InsertPolicy {
+    pub lines: LineBreaks
+    pub tabs: TabInserts
+}
+
+/// Policy of multi-line inputs and the code editor.
+pub const INSERT_KEEP: InsertPolicy = InsertPolicy { lines: .Keep, tabs: .Keep }
+
+/// Policy of single-line inputs.
+pub const INSERT_SINGLE_LINE: InsertPolicy = InsertPolicy { lines: .ToSpace, tabs: .ToSpace }
+
+/// The history holds at most this many entries and bytes. The newest entry always stays, so even
+/// an edit larger than the byte limit can be undone.
+pub const HISTORY_MAX_ENTRIES: u64 = 1_000
+pub const HISTORY_MAX_BYTES: u64 = 8_388_608
+
+// Trimming goes a little below the limits, so a full history is not shifted on every edit.
+const HISTORY_KEEP_ENTRIES: u64 = 900
+const HISTORY_KEEP_BYTES: u64 = 7_340_032
+
+/// One undoable edit: `removed` was replaced by `inserted` at `at`.
+priv struct EditDelta {
+    at: u64
+    removed: Vec<u32>
+    inserted: Vec<u32>
+    /// `(cursor, anchor)` around the edit.
+    before: (u64, u64)
+    after: (u64, u64)
+}
+
+priv fn delta_bytes(d: EditDelta) -> u64 {
+    std.mem.size_of<EditDelta>() + (d.removed.len() + d.inserted.len()) * 4
+}
+
+/// Applies `policy` to `raw` and drops the control characters that are left.
+priv fn insertable_scalars(raw: Vec<u32>, policy: InsertPolicy) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let cp = raw[i]
+        // CRLF and CR become one LF.
+        if cp == 10 && i > 0 && raw[i - 1] == 13 { continue }
+        let is_break = cp == 10 || cp == 13
+        let is_separator = cp == 0x2028 || cp == 0x2029
+        if policy.lines == .ToSpace && (is_break || is_separator) {
+            out.push(32)
+        } else if is_break {
+            out.push(10)
+        } else if cp == 9 {
+            out.push(if policy.tabs == .ToSpace { 32 } else { 9 })
+        } else if cp >= 32 && !(cp >= 127 && cp < 160) && std.text.Char.check(cp) is .Some(_) {
+            out.push(cp)
+        }
+    }
+    out
+}
+
+/// Replaces `chars[lo..hi]` with `with`, moving only the text behind it.
+priv fn splice_scalars(mut chars: Vec<u32>, lo: u64, hi: u64, with: Vec<u32>) {
+    let tail = chars.len() - hi
+    let end = lo + with.len()
+    if end > hi {
+        chars.reserve(end - hi)
+        for _ in hi..end { chars.push(0) }
+    }
+    chars.copy_within(end, hi, tail)
+    chars.truncate(end + tail)
+    for i in 0..with.len() { chars[lo + i] = with[i] }
+}
+
+priv fn is_space_scalar(cp: u32) -> bool {
+    if std.text.Char.check(cp) is .Some(c) { std.text.is_whitespace(c) } else { false }
 }
 
 priv fn is_word_char(cp: u32) -> bool {
     (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95
 }
 
-/// Unicode UAX #29 Extend / Combining / Variation Selector / Skin Tone / Tag check.
-priv fn is_grapheme_extend(cp: u32) -> bool {
-    (cp >= 0x0300 && cp <= 0x036F)
-        || (cp >= 0x1AB0 && cp <= 0x1AFF)
-        || (cp >= 0x1DC0 && cp <= 0x1DFF)
-        || (cp >= 0x20D0 && cp <= 0x20FF)
-        || (cp >= 0xFE00 && cp <= 0xFE0F)
-        || (cp >= 0xFE20 && cp <= 0xFE2F)
-        || (cp >= 0x1F3FB && cp <= 0x1F3FF)
-        || (cp >= 0xE0020 && cp <= 0xE007F)
-        || (cp >= 0xE0100 && cp <= 0xE01EF)
+priv fn scalars_to_str(chars: [u32], lo: u64, hi: u64) -> str {
+    let out = ""
+    for i in lo..hi { std.text.push_scalar(mut out, chars[i]) }
+    out
 }
 
-priv fn is_regional_indicator(cp: u32) -> bool {
-    cp >= 0x1F1E6 && cp <= 0x1F1FF
+/// Number of scalars in the first `bytes` bytes of `text`.
+priv fn scalars_before(text: str, bytes: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..bytes {
+        if (text.byte(i) & 0xC0) != 0x80 { count += 1 }
+    }
+    count
 }
 
-/// Advances `pos` forward by one UAX #29 extended grapheme cluster (CRLF, combining marks,
-/// emoji skin-tone modifiers, ZWJ sequences, and regional indicator flag pairs).
+// Below U+0300 only CRLF joins, so most text needs no Unicode lookup.
+const FIRST_JOINING_SCALAR: u32 = 0x300
+
+/// Whether a grapheme always starts at `chars[pos]`, whatever comes before `chars[pos - 1]`.
+priv fn surely_breaks_before(chars: [u32], pos: u64) -> bool {
+    if pos == 0 { return true }
+    let a = chars[pos - 1]
+    let b = chars[pos]
+    if a < FIRST_JOINING_SCALAR && b < FIRST_JOINING_SCALAR { return !(a == 13 && b == 10) }
+    let pair = scalars_to_str(chars, pos - 1, pos + 1)
+    if std.text.next_grapheme(pair, 0) == pair.len() { return false }
+    // Emoji and Indic sequences join across an extending scalar, so the pair alone cannot tell.
+    let probe = "a"
+    std.text.push_scalar(mut probe, a)
+    std.text.next_grapheme(probe, 0) == 1
+}
+
+/// Nearest position at or before `pos` where a grapheme starts for certain.
+priv fn safe_grapheme_start(chars: [u32], pos: u64) -> u64 {
+    loop (at: u64 = pos) {
+        if surely_breaks_before(chars, at) { break at }
+        continue(at - 1)
+    }
+}
+
+/// End of the grapheme that starts at `pos`.
 pub fn next_grapheme_index(chars: [u32], pos: u64) -> u64 {
     let n = chars.len()
     if pos >= n { return n }
-    // CRLF pair.
-    if chars[pos] == 13 && pos + 1 < n && chars[pos + 1] == 10 {
-        return pos + 2
+    if pos + 1 == n || surely_breaks_before(chars, pos + 1) { return pos + 1 }
+    loop (width: u64 = 16) {
+        let hi = std.num.min(pos + width, n)
+        let text = scalars_to_str(chars, pos, hi)
+        let end = std.text.next_grapheme(text, 0)
+        // A grapheme that fills the window may go on behind it.
+        if end < text.len() || hi == n { break pos + scalars_before(text, end) }
+        continue(width * 2)
     }
-    // Regional indicator flag pair (two RIs form one flag).
-    if is_regional_indicator(chars[pos]) {
-        let p = pos + 1
-        if p < n && is_regional_indicator(chars[p]) {
-            p = p + 1
-        }
-        loop () {
-            if p >= n || !is_grapheme_extend(chars[p]) { break }
-            p = p + 1
-            continue()
-        }
-        return p
-    }
-    let p = pos + 1
-    loop () {
-        if p >= n { break }
-        if is_grapheme_extend(chars[p]) {
-            p = p + 1
-            continue()
-        }
-        // ZWJ joins the next base scalar + its extenders into the same grapheme cluster.
-        if chars[p] == 0x200D {
-            p = p + 1
-            if p < n { p = p + 1 }
-            continue()
-        }
-        break
-    }
-    p
 }
 
-/// Steps `pos` backward by one UAX #29 extended grapheme cluster.
+/// Start of the grapheme that ends at `pos`.
 pub fn prev_grapheme_index(chars: [u32], pos: u64) -> u64 {
-    if pos == 0 { return 0 }
-    let n = chars.len()
-    let target = if pos > n { n } else { pos }
-    let cur: u64 = 0
-    let prev: u64 = 0
-    loop () {
-        if cur >= target { break }
-        prev = cur
-        cur = next_grapheme_index(chars, cur)
-        if cur <= prev { break }
-        continue()
-    }
-    prev
+    let end = std.num.min(pos, chars.len())
+    if end == 0 { return 0 }
+    let start = safe_grapheme_start(chars, end - 1)
+    if start + 1 == end { return start }
+    let text = scalars_to_str(chars, start, end)
+    start + scalars_before(text, std.text.prev_grapheme(text, text.len()))
 }
 
-/// UTF-8 text editing buffer with cursor, selection range, word navigation, undo/redo, and IME preedit.
+/// Start of the grapheme that contains `pos`.
+priv fn grapheme_floor(chars: [u32], pos: u64) -> u64 {
+    if pos >= chars.len() { return chars.len() }
+    loop (at: u64 = safe_grapheme_start(chars, pos)) {
+        let next = next_grapheme_index(chars, at)
+        if next > pos { break at }
+        continue(next)
+    }
+}
+
+/// `pos`, or the end of the grapheme that contains it.
+priv fn grapheme_ceil(chars: [u32], pos: u64) -> u64 {
+    let start = grapheme_floor(chars, pos)
+    if start >= pos { start } else { next_grapheme_index(chars, start) }
+}
+
+/// Text editing buffer with cursor, selection range, word navigation, undo/redo, and IME preedit.
+/// Every change of the text goes through `replace_range`.
 pub struct EditBuffer {
     priv chars: Vec<u32>
     pub cursor: u64 = 0
     pub anchor: u64 = 0
     pub preedit: str = ""
-    priv undo_stack: Vec<EditSnapshot> = []
-    priv redo_stack: Vec<EditSnapshot> = []
+    priv undo_stack: Vec<EditDelta> = []
+    priv redo_stack: Vec<EditDelta> = []
+    /// Size of both stacks.
+    priv history_size: u64 = 0
+    /// Whether the next typed character may join the newest undo entry.
+    priv typing: bool = false
+    priv changes: u64 = 0
 }
 
 pub fn EditBuffer.from_str(s: str) -> EditBuffer {
-    let chars: Vec<u32> = []
-    let n = s.len()
-    loop (at: u64 = 0) {
-        if at >= n {
-            break
-        }
-        let d = std.text.decode_char_bounded(s, at, n)
-        if d.len == 0 {
-            break
-        }
-        chars.push(std.text.scalar_at(s, at))
-        continue(at + d.len)
-    }
+    let chars = str_to_scalars(s)
     let len = chars.len()
     EditBuffer { chars: move chars, cursor: len, anchor: len }
+}
+
+/// Counts changes of the text, undo and redo included. Offsets taken at an older revision may be
+/// stale.
+pub fn EditBuffer.revision(b: EditBuffer) -> u64 {
+    b.changes
+}
+
+/// Memory used by the undo and redo history.
+pub fn EditBuffer.history_bytes(b: EditBuffer) -> u64 {
+    b.history_size
+}
+
+/// Undo steps available.
+pub fn EditBuffer.undo_len(b: EditBuffer) -> u64 {
+    b.undo_stack.len()
 }
 
 pub fn EditBuffer.len_chars(b: EditBuffer) -> u64 {
@@ -138,8 +237,8 @@ pub fn EditBuffer.selected_str(b: EditBuffer) -> str {
 }
 
 pub fn EditBuffer.select_all(mut b: EditBuffer) {
-    b.anchor = 0
-    b.cursor = b.chars.len()
+    place_caret(mut b, 0, false)
+    place_caret(mut b, b.chars.len(), true)
 }
 
 pub fn EditBuffer.set_preedit(mut b: EditBuffer, text: str) {
@@ -150,301 +249,232 @@ pub fn EditBuffer.clear_preedit(mut b: EditBuffer) {
     b.preedit = ""
 }
 
-priv fn EditBuffer.push_undo(mut b: EditBuffer) {
-    b.undo_stack.push(EditSnapshot {
-        chars: b.chars.clone(),
-        cursor: b.cursor,
-        anchor: b.anchor,
-    })
-    if b.undo_stack.len() > 64 {
-        let kept: Vec<EditSnapshot> = []
-        for i in 1..b.undo_stack.len() {
-            kept.push(EditSnapshot {
-                chars: b.undo_stack[i].chars.clone(),
-                cursor: b.undo_stack[i].cursor,
-                anchor: b.undo_stack[i].anchor,
-            })
-        }
-        b.undo_stack = move kept
-    }
-    b.redo_stack.clear()
+/// Ends the current run of typing, so the next edit is its own undo step. Moving the caret does
+/// this too. Hosts call it before inserting pasted text.
+pub fn EditBuffer.seal_undo(mut b: EditBuffer) {
+    b.typing = false
 }
 
-pub fn EditBuffer.undo(mut b: EditBuffer) -> bool {
-    if b.undo_stack.is_empty() {
+priv fn place_caret(mut b: EditBuffer, cursor: u64, extend: bool) {
+    b.typing = false
+    b.cursor = cursor
+    if !extend { b.anchor = cursor }
+}
+
+priv fn trim_history(mut b: EditBuffer) {
+    let n = b.undo_stack.len()
+    if n <= HISTORY_MAX_ENTRIES && b.history_size <= HISTORY_MAX_BYTES { return }
+    let drop: u64 = 0
+    while n - drop > 1 && (n - drop > HISTORY_KEEP_ENTRIES || b.history_size > HISTORY_KEEP_BYTES) {
+        b.history_size -= delta_bytes(b.undo_stack[drop])
+        drop += 1
+    }
+    b.undo_stack.drop_front(drop)
+}
+
+/// Adds the edit `[at, at + removed.len()) -> inserted` to the history.
+priv fn record_edit(mut b: EditBuffer, move edit: EditDelta) {
+    for undone in b.redo_stack { b.history_size -= delta_bytes(undone) }
+    b.redo_stack.clear()
+    let typed = edit.inserted.len() == 1 && edit.inserted[0] != 10
+    if typed && b.typing && edit.removed.is_empty() && !b.undo_stack.is_empty() {
+        let cp = edit.inserted[0]
+        let last = b.undo_stack.len() - 1
+        let run = b.undo_stack[last].inserted.len()
+        let follows = b.undo_stack[last].at + run == edit.at && b.undo_stack[last].after == edit.before
+        // A new word starts a new step.
+        let same_word = run > 0 && (is_space_scalar(cp) || !is_space_scalar(b.undo_stack[last].inserted[run - 1]))
+        if follows && same_word {
+            b.undo_stack[last].inserted.push(cp)
+            b.undo_stack[last].after = edit.after
+            b.history_size += 4
+            trim_history(mut b)
+            return
+        }
+    }
+    b.typing = typed
+    b.history_size += delta_bytes(edit)
+    b.undo_stack.push(move edit)
+    trim_history(mut b)
+}
+
+/// Replaces `[lo, hi)` with `ins`, which must already be insertable. See `replace_range`.
+priv fn replace_scalars(mut b: EditBuffer, lo: u64, hi: u64, move ins: Vec<u32>) -> bool {
+    let n = b.chars.len()
+    let start = std.num.min(std.num.min(lo, hi), n)
+    let end = std.num.min(std.num.max(lo, hi), n)
+    let caret = start + ins.len()
+    let same = if ins.len() != end - start {
+        false
+    } else {
+        for i in 0..ins.len() { if b.chars[start + i] != ins[i] { break false } } else { true }
+    }
+    if same {
+        // Typing over a selection with the same text still has to collapse it.
+        if !ins.is_empty() { place_caret(mut b, caret, false) }
         return false
     }
-    b.redo_stack.push(EditSnapshot {
-        chars: b.chars.clone(),
-        cursor: b.cursor,
-        anchor: b.anchor,
-    })
-    let last_idx = b.undo_stack.len() - 1
-    let snap_chars = b.undo_stack[last_idx].chars.clone()
-    let snap_cur = b.undo_stack[last_idx].cursor
-    let snap_anc = b.undo_stack[last_idx].anchor
-    let _ = b.undo_stack.pop() ?? EditSnapshot { chars: [], cursor: 0, anchor: 0 }
-    b.chars = move snap_chars
-    b.cursor = snap_cur
-    b.anchor = snap_anc
+    let removed = b.chars.slice(start, end)
+    splice_scalars(mut b.chars, start, end, ins)
+    let before = (b.cursor, b.anchor)
+    b.cursor = caret
+    b.anchor = caret
+    b.changes += 1
+    record_edit(mut b, EditDelta { at: start, removed: move removed, inserted: move ins, before, after: (caret, caret) })
+    true
+}
+
+/// Replaces characters `[lo, hi)` with `text` as one undo step and puts the caret behind it.
+/// Returns whether the text changed. An empty `text` deletes the range. Text of which `policy`
+/// leaves nothing, such as a lone control character, changes and deletes nothing.
+pub fn EditBuffer.replace_range(mut b: EditBuffer, lo: u64, hi: u64, text: str, policy: InsertPolicy) -> bool {
+    let ins = insertable_scalars(str_to_scalars(text), policy)
+    if ins.is_empty() && !text.is_empty() { return false }
+    replace_scalars(mut b, lo, hi, move ins)
+}
+
+/// Undoes the last edit and restores the caret from before it.
+pub fn EditBuffer.undo(mut b: EditBuffer) -> bool {
+    let d = b.undo_stack.pop() catch { std.NotFound { .. } => return false }
+    splice_scalars(mut b.chars, d.at, d.at + d.inserted.len(), d.removed)
+    b.cursor = d.before.0
+    b.anchor = d.before.1
+    b.typing = false
+    b.changes += 1
+    b.redo_stack.push(move d)
     true
 }
 
 pub fn EditBuffer.redo(mut b: EditBuffer) -> bool {
-    if b.redo_stack.is_empty() {
-        return false
-    }
-    b.undo_stack.push(EditSnapshot {
-        chars: b.chars.clone(),
-        cursor: b.cursor,
-        anchor: b.anchor,
-    })
-    let last_idx = b.redo_stack.len() - 1
-    let snap_chars = b.redo_stack[last_idx].chars.clone()
-    let snap_cur = b.redo_stack[last_idx].cursor
-    let snap_anc = b.redo_stack[last_idx].anchor
-    let _ = b.redo_stack.pop() ?? EditSnapshot { chars: [], cursor: 0, anchor: 0 }
-    b.chars = move snap_chars
-    b.cursor = snap_cur
-    b.anchor = snap_anc
+    let d = b.redo_stack.pop() catch { std.NotFound { .. } => return false }
+    splice_scalars(mut b.chars, d.at, d.at + d.removed.len(), d.inserted)
+    b.cursor = d.after.0
+    b.anchor = d.after.1
+    b.typing = false
+    b.changes += 1
+    b.undo_stack.push(move d)
     true
-}
-
-priv fn EditBuffer.remove_range_no_undo(mut b: EditBuffer, lo: u64, hi: u64) {
-    if lo >= hi || lo >= b.chars.len() {
-        return
-    }
-    let hi_c = if hi > b.chars.len() { b.chars.len() } else { hi }
-    let next: Vec<u32> = Vec.with_capacity(b.chars.len() - (hi_c - lo))
-    for i in 0..lo {
-        next.push(b.chars[i])
-    }
-    for i in hi_c..b.chars.len() {
-        next.push(b.chars[i])
-    }
-    b.chars = move next
-    b.cursor = lo
-    b.anchor = lo
 }
 
 pub fn EditBuffer.delete_selection(mut b: EditBuffer) -> bool {
-    if !b.has_selection() {
-        return false
-    }
-    b.push_undo()
     let (lo, hi) = b.selection_range()
-    b.remove_range_no_undo(lo, hi)
-    true
+    b.replace_range(lo, hi, "", INSERT_KEEP)
 }
 
 pub fn EditBuffer.insert_char(mut b: EditBuffer, cp: u32) {
-    if cp < 32 && cp != 10 {
-        return
-    }
-    b.push_undo()
-    if b.has_selection() {
-        let (lo, hi) = b.selection_range()
-        b.remove_range_no_undo(lo, hi)
-    }
-    let next: Vec<u32> = Vec.with_capacity(b.chars.len() + 1)
-    let cur = if b.cursor > b.chars.len() { b.chars.len() } else { b.cursor }
-    for i in 0..cur {
-        next.push(b.chars[i])
-    }
-    next.push(cp)
-    for i in cur..b.chars.len() {
-        next.push(b.chars[i])
-    }
-    b.chars = move next
-    b.cursor = cur + 1
-    b.anchor = b.cursor
+    let ins = insertable_scalars([cp], INSERT_KEEP)
+    if ins.is_empty() { return }
+    let (lo, hi) = b.selection_range()
+    let _ = replace_scalars(mut b, lo, hi, move ins)
 }
 
+/// Types or pastes `text` over the selection. Empty text does nothing. Returns whether the text
+/// changed.
+pub fn EditBuffer.insert_with(mut b: EditBuffer, text: str, policy: InsertPolicy) -> bool {
+    if text.is_empty() { return false }
+    let (lo, hi) = b.selection_range()
+    b.replace_range(lo, hi, text, policy)
+}
+
+/// `insert_with`, keeping line breaks and tabs.
 pub fn EditBuffer.insert_str(mut b: EditBuffer, text: str) {
-    if text.is_empty() {
-        return
-    }
-    b.push_undo()
-    if b.has_selection() {
-        let (lo, hi) = b.selection_range()
-        b.remove_range_no_undo(lo, hi)
-    }
-    let ins: Vec<u32> = []
-    let n = text.len()
-    loop (at: u64 = 0) {
-        if at >= n {
-            break
-        }
-        let d = std.text.decode_char_bounded(text, at, n)
-        if d.len == 0 {
-            break
-        }
-        let cp = std.text.scalar_at(text, at)
-        if cp >= 32 || cp == 10 {
-            ins.push(cp)
-        }
-        continue(at + d.len)
-    }
-    let cur = if b.cursor > b.chars.len() { b.chars.len() } else { b.cursor }
-    let next: Vec<u32> = Vec.with_capacity(b.chars.len() + ins.len())
-    for i in 0..cur {
-        next.push(b.chars[i])
-    }
-    for cp in ins {
-        next.push(cp)
-    }
-    for i in cur..b.chars.len() {
-        next.push(b.chars[i])
-    }
-    b.chars = move next
-    b.cursor = cur + ins.len()
-    b.anchor = b.cursor
+    let _ = b.insert_with(text, INSERT_KEEP)
 }
 
 pub fn EditBuffer.clear(mut b: EditBuffer) {
-    if b.chars.is_empty() {
-        return
-    }
-    b.push_undo()
-    b.chars.clear()
-    b.cursor = 0
-    b.anchor = 0
     b.preedit = ""
+    let _ = b.replace_range(0, b.len_chars(), "", INSERT_KEEP)
 }
 
+/// Deletes the selection, or the grapheme before the caret.
 pub fn EditBuffer.backspace(mut b: EditBuffer) -> bool {
-    if b.has_selection() {
-        return b.delete_selection()
-    }
-    if b.cursor == 0 || b.chars.is_empty() {
-        return false
-    }
-    b.push_undo()
-    let cur = if b.cursor > b.chars.len() { b.chars.len() } else { b.cursor }
-    let prev = prev_grapheme_index(b.chars.view_of(), cur)
-    b.remove_range_no_undo(prev, cur)
-    true
+    let (lo, hi) = b.selection_range()
+    let from = if lo == hi { prev_grapheme_index(b.chars.view_of(), lo) } else { lo }
+    b.replace_range(from, hi, "", INSERT_KEEP)
 }
 
+/// Deletes the selection, or the grapheme after the caret.
 pub fn EditBuffer.delete_forward(mut b: EditBuffer) -> bool {
-    if b.has_selection() {
-        return b.delete_selection()
-    }
-    if b.cursor >= b.chars.len() {
-        return false
-    }
-    b.push_undo()
-    let next = next_grapheme_index(b.chars.view_of(), b.cursor)
-    b.remove_range_no_undo(b.cursor, next)
-    true
+    let (lo, hi) = b.selection_range()
+    let to = if lo == hi { next_grapheme_index(b.chars.view_of(), hi) } else { hi }
+    b.replace_range(lo, to, "", INSERT_KEEP)
 }
 
 pub fn EditBuffer.move_left(mut b: EditBuffer) {
-    if b.has_selection() {
-        let (lo, _) = b.selection_range()
-        b.cursor = lo
-        b.anchor = lo
-    } else if b.cursor > 0 {
-        b.cursor = prev_grapheme_index(b.chars.view_of(), b.cursor)
-        b.anchor = b.cursor
-    }
+    let (lo, hi) = b.selection_range()
+    let to = if lo == hi { prev_grapheme_index(b.chars.view_of(), lo) } else { lo }
+    place_caret(mut b, to, false)
 }
 
 pub fn EditBuffer.move_right(mut b: EditBuffer) {
-    if b.has_selection() {
-        let (_, hi) = b.selection_range()
-        b.cursor = hi
-        b.anchor = hi
-    } else if b.cursor < b.chars.len() {
-        b.cursor = next_grapheme_index(b.chars.view_of(), b.cursor)
-        b.anchor = b.cursor
-    }
+    let (lo, hi) = b.selection_range()
+    let to = if lo == hi { next_grapheme_index(b.chars.view_of(), hi) } else { hi }
+    place_caret(mut b, to, false)
 }
 
 pub fn EditBuffer.select_left(mut b: EditBuffer) {
-    if b.cursor > 0 {
-        b.cursor = prev_grapheme_index(b.chars.view_of(), b.cursor)
-    }
+    let to = prev_grapheme_index(b.chars.view_of(), b.cursor)
+    place_caret(mut b, to, true)
 }
 
 pub fn EditBuffer.select_right(mut b: EditBuffer) {
-    if b.cursor < b.chars.len() {
-        b.cursor = next_grapheme_index(b.chars.view_of(), b.cursor)
-    }
+    let to = next_grapheme_index(b.chars.view_of(), b.cursor)
+    place_caret(mut b, to, true)
+}
+
+/// Start of the word before the caret.
+priv fn word_left(b: EditBuffer) -> u64 {
+    let p = std.num.min(b.cursor, b.chars.len())
+    while p > 0 && !is_word_char(b.chars[p - 1]) { p -= 1 }
+    while p > 0 && is_word_char(b.chars[p - 1]) { p -= 1 }
+    grapheme_floor(b.chars.view_of(), p)
+}
+
+/// Start of the word after the caret.
+priv fn word_right(b: EditBuffer) -> u64 {
+    let n = b.chars.len()
+    let p = std.num.min(b.cursor, n)
+    while p < n && is_word_char(b.chars[p]) { p += 1 }
+    while p < n && !is_word_char(b.chars[p]) { p += 1 }
+    grapheme_ceil(b.chars.view_of(), p)
 }
 
 pub fn EditBuffer.move_word_left(mut b: EditBuffer) {
-    let p = b.cursor
-    loop () {
-        if p == 0 || is_word_char(b.chars[p - 1]) { break }
-        p = p - 1
-        continue()
-    }
-    loop () {
-        if p == 0 || !is_word_char(b.chars[p - 1]) { break }
-        p = p - 1
-        continue()
-    }
-    b.cursor = p
-    b.anchor = p
+    let to = word_left(b)
+    place_caret(mut b, to, false)
 }
 
 pub fn EditBuffer.move_word_right(mut b: EditBuffer) {
-    let p = b.cursor
-    let n = b.chars.len()
-    loop () {
-        if p >= n || !is_word_char(b.chars[p]) { break }
-        p = p + 1
-        continue()
-    }
-    loop () {
-        if p >= n || is_word_char(b.chars[p]) { break }
-        p = p + 1
-        continue()
-    }
-    b.cursor = p
-    b.anchor = p
+    let to = word_right(b)
+    place_caret(mut b, to, false)
 }
 
 pub fn EditBuffer.move_home(mut b: EditBuffer) {
-    b.cursor = 0
-    b.anchor = 0
+    place_caret(mut b, 0, false)
 }
 
 pub fn EditBuffer.move_end(mut b: EditBuffer) {
-    b.cursor = b.chars.len()
-    b.anchor = b.cursor
+    place_caret(mut b, b.chars.len(), false)
 }
 
 /// Positions the caret at `index` (clamped), optionally extending the selection for pointer drag.
 pub fn EditBuffer.set_cursor(mut b: EditBuffer, index: u64, extend_selection: bool) {
-    let clamped = std.num.min(index, b.chars.len())
-    b.cursor = clamped
-    if !extend_selection {
-        b.anchor = clamped
-    }
+    place_caret(mut b, std.num.min(index, b.chars.len()), extend_selection)
 }
 
 /// Double-click word selection around `char_index`.
 pub fn EditBuffer.select_word_at(mut b: EditBuffer, char_index: u64) {
     let n = b.chars.len()
     if n == 0 { return }
-    let idx = std.num.min(char_index, n - 1)
-    let is_w = is_word_char(b.chars[idx])
-    let lo = idx
-    loop () {
-        if lo == 0 || is_word_char(b.chars[lo - 1]) != is_w { break }
-        lo = lo - 1
-        continue()
-    }
-    let hi = idx + 1
-    loop () {
-        if hi >= n || is_word_char(b.chars[hi]) != is_w { break }
-        hi = hi + 1
-        continue()
-    }
-    b.anchor = lo
-    b.cursor = hi
+    let lo = std.num.min(char_index, n - 1)
+    let hi = lo + 1
+    let is_w = is_word_char(b.chars[lo])
+    while lo > 0 && is_word_char(b.chars[lo - 1]) == is_w { lo -= 1 }
+    while hi < n && is_word_char(b.chars[hi]) == is_w { hi += 1 }
+    let from = grapheme_floor(b.chars.view_of(), lo)
+    let to = grapheme_ceil(b.chars.view_of(), hi)
+    place_caret(mut b, from, false)
+    place_caret(mut b, to, true)
 }
 
 /// Returns total logical lines (1 + number of `'\n'` characters).
@@ -500,7 +530,7 @@ pub fn EditBuffer.move_up(mut b: EditBuffer, extend_selection: bool) {
         b.set_cursor(0, extend_selection)
     } else {
         let next = b.index_from_line_col(line - 1, col)
-        b.set_cursor(next, extend_selection)
+        b.set_cursor(grapheme_floor(b.chars.view_of(), next), extend_selection)
     }
 }
 
@@ -512,7 +542,7 @@ pub fn EditBuffer.move_down(mut b: EditBuffer, extend_selection: bool) {
         b.set_cursor(b.chars.len(), extend_selection)
     } else {
         let next = b.index_from_line_col(line + 1, col)
-        b.set_cursor(next, extend_selection)
+        b.set_cursor(grapheme_floor(b.chars.view_of(), next), extend_selection)
     }
 }
 
