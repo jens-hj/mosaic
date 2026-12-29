@@ -43,6 +43,17 @@ priv struct NodeInteractions {
     reorder_stride: f32 = 0.0
     reorder_slot: Option<u64> = .None
     reorder_handle: bool = false
+    pinchable: bool = false
+    /// Whether the pinch in progress started here.
+    pinching: bool = false
+}
+
+/// Value of a widget when the pointer pressed it, to go back to when the press is cancelled.
+priv enum PressValue {
+    None
+    Number(f32)
+    Color(ColorPickerState)
+    Order(Vec<u64>)
 }
 
 @derive(Copy, Eq)
@@ -452,6 +463,16 @@ pub fn UiTree.set_reorder_handle(mut ui: UiTree, id: ElementId, enabled: bool) {
     if enabled { ui.elements[idx].hit_testable = true }
 }
 
+/// Makes `id` receive `UiEvent.Pinch` for pinches that begin on it or on a descendant that is
+/// not pinchable itself.
+pub fn UiTree.set_pinchable(mut ui: UiTree, id: ElementId, enabled: bool) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    ui.elements[idx].interactions.pinchable = enabled
+    ui.elements[idx].interactions.pinching = false
+    if enabled { ui.elements[idx].hit_testable = true }
+}
+
 // ---------------------------------------------------------------------------
 // Resize edges
 // ---------------------------------------------------------------------------
@@ -824,4 +845,122 @@ priv fn drop_reorder(mut ui: UiTree, g: Gesture, mut events: Vec<UiEvent>) {
         ui.set_children(parent, move kids)
     }
     events.push(.Reordered { id: g.container, order: move order })
+}
+
+// ---------------------------------------------------------------------------
+// Cancellation
+// ---------------------------------------------------------------------------
+
+/// Records what `restore_press_value` goes back to.
+priv fn save_press_value(mut ui: UiTree, id: ElementId) {
+    let idx = id.index.to_u64()
+    ui.elements[idx].press_value = match ui.elements[idx].widget {
+        .Slider { state, .. } => .Number(state.value),
+        .SplitPane { state, .. } => .Number(state.ratio),
+        .ColorPicker { state } => .Color(state),
+        .ReorderList { state, .. } => .Order(state.order.clone()),
+        _ => .None,
+    }
+}
+
+/// Puts back the value from before the press. If that changes it, the usual change event reports
+/// the restored value, because the drag has reported the others.
+priv fn restore_press_value(mut ui: UiTree, id: ElementId, mut events: Vec<UiEvent>) {
+    let idx = id.index.to_u64()
+    match move std.mem.replace(mut ui.elements[idx].press_value, .None) {
+        .Number(value) => {
+            if ui.elements[idx].widget is .Slider { state, .. } {
+                if state.value == value { return }
+                ui.set_slider_value(id, value)
+            } else if ui.elements[idx].widget is .SplitPane { state, .. } {
+                if state.ratio == value { return }
+                put_split_ratio(mut ui, id, value)
+            }
+            events.push(.ChangedF32 { id, value })
+        }
+        .Color(state) => {
+            let color = state.color()
+            if ui.color_picker_color(id) == color { return }
+            put_color_picker(mut ui, id, state)
+            events.push(.ChangedColor { id, color })
+        }
+        .Order(order) => {
+            if ui.reorder_order(id) == order { return }
+            put_reorder_order(mut ui, id, order)
+            events.push(.Reordered { id, order })
+        }
+        .None => {}
+    }
+}
+
+/// Ends the press, drag, or pinch in progress as if it had not happened. A drag or resize reports
+/// its end as `cancelled`, a reordered item returns to its place, and a dragged widget goes back to
+/// its value. Focus and selected text stay. Returns whether anything was in progress.
+priv fn cancel_pointer(mut ui: UiTree, mut events: Vec<UiEvent>) -> bool {
+    let held = ui.captured
+    let gesture = ui.gesture
+    if gesture is .Some(g) && g.active && ui.alive(g.id) {
+        let id = g.id
+        let delta = mosaic_core.VEC2_ZERO
+        match g.kind {
+            .Drag => events.push(.DragEnd { id, pos: g.start, delta, cancelled: true }),
+            .Resize => events.push(.ResizeEnd { id, edge_mask: g.edges, delta, cancelled: true }),
+            .Reorder => {}
+        }
+    }
+    end_pointer_drags(mut ui)
+    if held is .Some(id) && ui.alive(id) { restore_press_value(mut ui, id, mut events) }
+    ui.end_static_text_drag()
+    change_hovered(mut ui, .None)
+    ui.suppress_click = false
+    ui.press_count = 0
+    let pinched = pinching_element(ui)
+    if pinched is .Some(id) {
+        ui.elements[id.index.to_u64()].interactions.pinching = false
+        events.push(.Pinch { id, center: ui.layout_rect(id).center(), scale: 1.0, phase: .Cancel })
+    }
+    ui.dirty = true
+    held is .Some(_) || gesture is .Some(_) || pinched is .Some(_)
+}
+
+// ---------------------------------------------------------------------------
+// Pinch
+// ---------------------------------------------------------------------------
+
+priv fn pinching_element(ui: UiTree) -> Option<ElementId> {
+    for i in 0..ui.elements.len() {
+        if ui.elements[i].alive && ui.elements[i].interactions.pinching {
+            return .Some(ElementId { index: i.to_u32(), gen: ui.elements[i].gen })
+        }
+    }
+    .None
+}
+
+/// Routes a pinch to the listener under its first `center`, which keeps it until it ends. Returns
+/// whether a listener received it.
+priv fn dispatch_pinch(
+    mut ui: UiTree,
+    root: ElementId,
+    center: mosaic_core.Point,
+    scale: f32,
+    phase: PinchPhase,
+    mut events: Vec<UiEvent>,
+) -> bool {
+    if !std.f32.is_finite(scale) || scale <= 0.0 { return false }
+    let target = pinching_element(ui)
+    if target is .Some(old) && (phase == .Begin || !is_operable(ui, root, old)) {
+        ui.elements[old.index.to_u64()].interactions.pinching = false
+        target = .None
+    }
+    if phase == .Begin && ui.hit_test(root, center) is .Some(hit) {
+        target = for id in input_path(ui, hit) {
+            if ui.elements[id.index.to_u64()].interactions.pinchable { break .Some(id) }
+        } else {
+            .None
+        }
+    }
+    let .Some(id) = target else { return false }
+    ui.elements[id.index.to_u64()].interactions.pinching = phase == .Begin || phase == .Update
+    events.push(.Pinch { id, center, scale, phase })
+    true
 }

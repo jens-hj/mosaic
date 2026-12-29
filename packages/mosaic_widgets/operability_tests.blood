@@ -462,3 +462,188 @@ test "blocking an element ends the press that is dragging it" {
     }
     assert leaks == []
 }
+
+// ---------------------------------------------------------------------------
+// Cancellation and pinch
+// ---------------------------------------------------------------------------
+
+/// Presses the middle of `id` and drags it by `(dx, dy)`.
+priv fn press_and_drag(mut ui: UiTree, root: ElementId, id: ElementId, dx: f32, dy: f32) -> Vec<UiEvent> {
+    let from = ui.layout_rect(id).center()
+    let events = press_at(mut ui, root, from)
+    events.append_move(send(mut ui, root, .PointerMove(mosaic_core.Point.new(from.x + dx, from.y + dy))))
+    events
+}
+
+/// Nothing is held, and releasing the button later does nothing.
+priv fn is_let_go(mut ui: UiTree, root: ElementId) -> bool {
+    let idle = ui.captured_element() is .None && ui.gesture is .None
+    idle && send(mut ui, root, .PointerUp { pos: ui.pointer, button: 1 }).is_empty()
+}
+
+test "R-UI-08 cancelling a drag or resize ends it without a commit" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.col())
+    let card = ui.button(mosaic_layout.Style.fixed(100.0, 40.0), Visual.none())
+    let pane = ui.button(mosaic_layout.Style.fixed(100.0, 40.0), Visual.none())
+    ui.set_draggable(card, .Overlay)
+    ui.set_resizable(pane, RESIZE_EDGE_ALL, 60.0)
+    ui.set_children(root, [card, pane])
+    ui.compute_layout(root, OPS_VP)
+
+    assert press_and_drag(mut ui, root, card, 30.0, 0.0).len() == 2
+    let dropped = send(mut ui, root, .PointerCancel)
+    assert dropped.len() == 1
+    assert dropped[0] is .DragEnd { id, delta, cancelled: true, .. } && id == card && delta == mosaic_core.VEC2_ZERO
+    assert is_let_go(mut ui, root) && ui.hovered_element() == .Some(card)
+
+    let resizing = press_and_drag(mut ui, root, pane, 30.0, 0.0)
+    assert resizing.len() == 2 && resizing[1] is .ResizeMove { .. }
+    let stopped = send(mut ui, root, .PointerCancel)
+    assert stopped.len() == 1
+    assert stopped[0] is .ResizeEnd { id, delta, cancelled: true, .. } && id == pane && delta == mosaic_core.VEC2_ZERO
+    assert is_let_go(mut ui, root)
+
+    // A press that has not become a drag yet leaves no trace, and a normal release still commits.
+    let _ = press_at(mut ui, root, ui.layout_rect(card).center())
+    assert send(mut ui, root, .PointerCancel).is_empty() && is_let_go(mut ui, root)
+    let _ = press_and_drag(mut ui, root, card, 30.0, 0.0)
+    let released = send(mut ui, root, .PointerUp { pos: ui.pointer, button: 1 })
+    assert released.len() == 1 && released[0] is .DragEnd { cancelled: false, .. }
+}
+
+test "R-UI-08 cancelling a reorder keeps the order" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.col())
+    ui.set_reorder_container(root, 40.0, false)
+    let items: Vec<ElementId> = []
+    for i in 0u64..3 {
+        let item = ui.button(mosaic_layout.Style.fixed(100.0, 40.0), Visual.none())
+        ui.set_reorder_item(item, i)
+        items.push(item)
+    }
+    ui.set_children(root, items.clone())
+    ui.compute_layout(root, OPS_VP)
+    let _ = press_and_drag(mut ui, root, items[0], 0.0, 80.0)
+    assert drag_lane_of(ui, items[0], false).current == 80.0
+    assert send(mut ui, root, .PointerCancel).is_empty() && is_let_go(mut ui, root)
+    assert ui.elements[root.index.to_u64()].children == items
+    for _ in 0..240 { let _ = ui.tick(0.016) }
+    for i in 0..3 {
+        assert slot_of(ui, items[i]) == i && drag_lane_of(ui, items[i], false).current == 0.0
+    }
+}
+
+test "R-UI-08 cancelling a widget drag restores the value from before the press" {
+    let ui = UiTree.new()
+    let ink = mosaic_core.COLOR_WHITE
+    let bar = mosaic_layout.Style.fixed(200.0, 30.0)
+    let root = ui.container(mosaic_layout.Style.col())
+    let slider = ui.mount_slider(0.0, 100.0, 1.0, 20.0, ink, bar.clone())
+    let split = ui.mount_split_pane(false, 0.5, ink, bar.clone())
+    let half = ui.container(mosaic_layout.Style.fixed(96.0, 30.0))
+    let rest = ui.container(mosaic_layout.Style.fixed(96.0, 30.0))
+    ui.set_children(split, [half, rest])
+    let list = ui.mount_reorder_list([0, 1, 2], ["p", "q", "r"], 14.0, 2.0, ink, ink, ink, ink, bar.clone())
+    let picker = ui.mount_color_picker(mosaic_core.COLOR_BLACK, mosaic_layout.Style.fixed(200.0, 200.0))
+    ui.set_children(root, [slider, split, list, picker])
+    ui.compute_layout(root, OPS_VP)
+
+    // Change events were live, so the restored value is announced the same way.
+    let _ = press_and_drag(mut ui, root, slider, 40.0, 0.0)
+    assert ui.slider_value(slider) > 50.0
+    assert send(mut ui, root, .PointerCancel) == [.ChangedF32 { id: slider, value: 20.0 }]
+    assert ui.slider_value(slider) == 20.0 && is_let_go(mut ui, root)
+    ui.set_slider_value(slider, 30.0)
+    assert ui.slider_value(slider) == 30.0
+
+    let width = ui.layout_rect(half).width
+    let _ = press_and_drag(mut ui, root, split, 40.0, 0.0)
+    assert ui.split_ratio(split) > 0.6
+    assert send(mut ui, root, .PointerCancel) == [.ChangedF32 { id: split, value: 0.5 }]
+    ui.compute_layout(root, OPS_VP)
+    assert ui.split_ratio(split) == 0.5 && ui.layout_rect(half).width == width && is_let_go(mut ui, root)
+
+    let _ = press_and_drag(mut ui, root, list, 0.0, 14.0)
+    assert ui.reorder_order(list) == [1, 0, 2]
+    assert send(mut ui, root, .PointerCancel) == [.Reordered { id: list, order: [0, 1, 2] }]
+    assert ui.reorder_order(list) == [0, 1, 2] && is_let_go(mut ui, root)
+
+    let before = ui.color_picker_color(picker)
+    let _ = press_and_drag(mut ui, root, picker, 10.0, -20.0)
+    assert ui.color_picker_color(picker) != before
+    assert send(mut ui, root, .PointerCancel) == [.ChangedColor { id: picker, color: before }]
+    assert ui.color_picker_color(picker) == before && is_let_go(mut ui, root)
+}
+
+test "R-UI-08 cancelling a press or a selection drag leaves nothing held" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.col())
+    let button = ui.button(mosaic_layout.Style.fixed(100.0, 30.0), Visual.none())
+    let field = mount_field(mut ui, "some text", false)
+    let code = ui.mount_code_editor("code", 0, CodeEditorTheme.dark(), mosaic_layout.Style.fixed(200.0, 60.0))
+    ui.set_children(root, [button, field, code])
+    ui.compute_layout(root, OPS_VP)
+
+    let _ = press_at(mut ui, root, ui.layout_rect(button).center())
+    assert send(mut ui, root, .PointerCancel).is_empty() && ui.hovered_element() is .None
+    assert is_let_go(mut ui, root)
+
+    let _ = press_at(mut ui, root, ui.layout_rect(field).center())
+    ui.press_text_input(field, at_char(2), 1)
+    let _ = send(mut ui, root, .PointerCancel)
+    ui.drag_text_input(field, 6)
+    assert ui.dragging_text_input() is .None && !(ui.cut_focused_selection() is .Some(_))
+    assert ui.focused_element() == .Some(field)
+
+    let _ = press_at(mut ui, root, ui.layout_rect(code).center())
+    let _ = send(mut ui, root, .PointerCancel)
+    let moved = send(mut ui, root, .PointerMove(ui.layout_rect(code).origin()))
+    assert moved.is_empty() && is_let_go(mut ui, root)
+}
+
+test "a pinch goes to the innermost operable listener until it ends" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.col())
+    let outer = ui.container(mosaic_layout.Style.fixed(200.0, 200.0))
+    let inner = ui.button(mosaic_layout.Style.fixed(100.0, 100.0), Visual.none())
+    let leaf = ui.button(mosaic_layout.Style.fixed(50.0, 50.0), Visual.none())
+    ui.set_pinchable(outer, true)
+    ui.set_pinchable(inner, true)
+    ui.set_children(inner, [leaf])
+    ui.set_children(outer, [inner])
+    ui.set_children(root, [outer])
+    ui.set_key(inner, "canvas")
+    ui.compute_layout(root, OPS_VP)
+    let over = ui.layout_rect(leaf).center()
+    let away = mosaic_core.Point.new(150.0, 150.0)
+
+    assert send(mut ui, root, .Pinch { center: over, scale: 1.2, phase: .Update }).is_empty()
+    assert send(mut ui, root, .Pinch { center: over, scale: 1.0, phase: .Begin })
+        == [.Pinch { id: inner, center: over, scale: 1.0, phase: .Begin }]
+    // The element under the first contact keeps the pinch, also after a view rebuild.
+    let snap = ui.capture_state(root)
+    ui.set_pinchable(inner, false)
+    assert send(mut ui, root, .Pinch { center: away, scale: 1.5, phase: .Update }).is_empty()
+    ui.set_pinchable(inner, true)
+    ui.restore_state(root, snap)
+    assert send(mut ui, root, .Pinch { center: away, scale: 1.5, phase: .Update })
+        == [.Pinch { id: inner, center: away, scale: 1.5, phase: .Update }]
+    let huge: f32 = 3e38
+    for bad in [0.0f32, -1.0, huge * 10.0, huge * 10.0 - huge * 10.0] {
+        assert send(mut ui, root, .Pinch { center: away, scale: bad, phase: .Update }).is_empty()
+    }
+    assert send(mut ui, root, .Pinch { center: away, scale: 1.0, phase: .End }).len() == 1
+    assert send(mut ui, root, .Pinch { center: away, scale: 1.1, phase: .Update }).is_empty()
+
+    let _ = send(mut ui, root, .Pinch { center: away, scale: 1.0, phase: .Begin })
+    let cancelled = send(mut ui, root, .PointerCancel)
+    assert cancelled.len() == 1 && cancelled[0] is .Pinch { id, phase: .Cancel, .. } && id == outer
+
+    // Blocked listeners are skipped.
+    let _ = send(mut ui, root, .Pinch { center: over, scale: 1.0, phase: .Begin })
+    ui.set_disabled(inner, true)
+    assert send(mut ui, root, .Pinch { center: over, scale: 1.1, phase: .Update }).is_empty()
+    assert send(mut ui, root, .Pinch { center: over, scale: 1.0, phase: .Begin })
+        == [.Pinch { id: outer, center: over, scale: 1.0, phase: .Begin }]
+}

@@ -95,14 +95,28 @@ pub enum UiEvent {
     DragStart { id: ElementId, pos: mosaic_core.Point }
     /// `delta` is the total offset from the press position.
     DragMove { id: ElementId, pos: mosaic_core.Point, delta: mosaic_core.Vec2 }
-    DragEnd { id: ElementId, pos: mosaic_core.Point, delta: mosaic_core.Vec2 }
+    /// With `cancelled`, the drag is to be undone and `delta` is zero.
+    DragEnd { id: ElementId, pos: mosaic_core.Point, delta: mosaic_core.Vec2, cancelled: bool = false }
     /// `edge_mask` combines `RESIZE_EDGE_*`; `delta` is the total offset from the press position.
     ResizeStart { id: ElementId, edge_mask: u8, delta: mosaic_core.Vec2 }
     ResizeMove { id: ElementId, edge_mask: u8, delta: mosaic_core.Vec2 }
-    ResizeEnd { id: ElementId, edge_mask: u8, delta: mosaic_core.Vec2 }
+    /// With `cancelled`, the resize is to be undone and `delta` is zero.
+    ResizeEnd { id: ElementId, edge_mask: u8, delta: mosaic_core.Vec2, cancelled: bool = false }
     /// Secondary (right) button pressed over `id`.
     SecondaryClick { id: ElementId, pos: mosaic_core.Point }
     ChangedColor { id: ElementId, color: mosaic_core.Color }
+    /// Two fingers or a trackpad pinch on an element with `UiTree.set_pinchable`. `scale` is the
+    /// change since the previous event, so multiply them up. After `.Cancel`, undo the pinch.
+    Pinch { id: ElementId, center: mosaic_core.Point, scale: f32, phase: PinchPhase }
+}
+
+/// Progress of a pinch. Every pinch starts with `Begin` and finishes with `End` or `Cancel`.
+@derive(Copy, Eq)
+pub enum PinchPhase {
+    Begin
+    Update
+    End
+    Cancel
 }
 
 /// Snapshot of live focus, edit buffers, scroll offsets, animations, and drags for state preservation across view rebuilds.
@@ -121,6 +135,7 @@ pub struct UiTreeSnapshot {
     pub hovered_key: Option<str>
     /// Drag or resize in progress on a keyed element.
     priv gesture: Option<(str, Gesture)>
+    priv pinch_key: Option<str>
 }
 
 /// Platform-agnostic input event routed into `UiTree.dispatch_input`.
@@ -133,6 +148,11 @@ pub enum UiInput {
     KeyDown { keycode: u32, mods: u32, repeat: bool }
     TextInput(str)
     ImePreedit(str)
+    /// The system took the pointer away: a cancelled touch, or a window that lost focus. Ends the
+    /// press, drag, or pinch in progress and undoes what it changed.
+    PointerCancel
+    /// `scale` is the change since the previous pinch input.
+    Pinch { center: mosaic_core.Point, scale: f32, phase: PinchPhase }
 }
 
 /// Declarative text shaping request exported from `UiTree` to `mosaic_runtime` (or WebGPU host).
@@ -1031,6 +1051,7 @@ priv fn UiTree.capture_node_state(ui: UiTree, id: ElementId, mut snap: UiTreeSna
         if ui.gesture is .Some(g) && g.id == id && g.kind != .Reorder {
             snap.gesture = .Some((k.clone(), g))
         }
+        if ui.elements[idx].interactions.pinching { snap.pinch_key = .Some(k.clone()) }
         snap.anims.insert(k.clone(), ui.elements[idx].anim.clone())
         match ui.elements[idx].widget {
             .TextInput { buffer, .. } => {
@@ -1069,6 +1090,7 @@ pub fn UiTree.capture_state(ui: UiTree, root: ElementId) -> UiTreeSnapshot {
         anims: Map.new(),
         hovered_key: .None,
         gesture: .None,
+        pinch_key: .None,
     }
     ui.capture_node_state(root, mut snap)
     snap
@@ -1095,6 +1117,9 @@ priv fn UiTree.restore_node_state(mut ui: UiTree, id: ElementId, snap: UiTreeSna
                 change_captured(mut ui, .Some(id))
                 ui.elements[idx].lifted = resumed.kind == .Drag && ui.elements[idx].interactions.drag_mode == .Overlay
             }
+        }
+        if snap.pinch_key is .Some(pk) && pk == k {
+            ui.elements[idx].interactions.pinching = ui.elements[idx].interactions.pinchable
         }
         if snap.anims.get_view(k) is .Some(anim) {
             restore_anim_state(mut ui, id, anim)
@@ -1643,6 +1668,10 @@ priv fn edit_select<R>(mut ui: UiTree, id: ElementId, edit: (mut SelectState) ->
     }
 }
 
+priv fn put_reorder_order(mut ui: UiTree, id: ElementId, order: Vec<u64>) {
+    let _ = edit_reorder_list(mut ui, id) { state => state.order = order.clone() }
+}
+
 /// `edit_select` for a `ReorderList`.
 priv fn edit_reorder_list<R>(mut ui: UiTree, id: ElementId, edit: (mut ReorderListState) -> R) -> Option<R> {
     if !ui.alive(id) { return .None }
@@ -1794,6 +1823,17 @@ priv fn end_widget_drag(mut ui: UiTree, id: ElementId) -> bool {
         _ => return false,
     }
     true
+}
+
+priv fn put_split_ratio(mut ui: UiTree, id: ElementId, ratio: f32) {
+    let idx = id.index.to_u64()
+    if ui.elements[idx].widget is .SplitPane { state, handle_color } {
+        let next = state
+        next.ratio = ratio
+        ui.elements[idx].widget = .SplitPane { state: next, handle_color }
+        ui.sync_split_children(id, next)
+        ui.dirty = true
+    }
 }
 
 priv fn UiTree.sync_split_children(mut ui: UiTree, id: ElementId, sp: SplitPaneState) {
@@ -2125,6 +2165,7 @@ pub fn UiTree.dispatch_input(
                 if ui.captured is .Some(cid) && ui.alive(cid) {
                     let idx = cid.index.to_u64()
                     let rect = ui.layout_rect(cid)
+                    save_press_value(mut ui, cid)
                     match ui.elements[idx].widget {
                         .Slider { state, accent, track, thumb, track_h, thumb_r } => {
                             let next = state
@@ -2316,6 +2357,14 @@ pub fn UiTree.dispatch_input(
         .ImePreedit(text) => {
             let .Some(fid) = operable_focus(ui, root) else { return (false, move events) }
             (compose_text(mut ui, fid, text), move events)
+        }
+        .PointerCancel => {
+            let ended = cancel_pointer(mut ui, mut events)
+            (ended, move events)
+        }
+        .Pinch { center, scale, phase } => {
+            let routed = dispatch_pinch(mut ui, root, center, scale, phase, mut events)
+            (routed, move events)
         }
     }
 }
