@@ -1,0 +1,223 @@
+/// A `.mosaic` document that runs in the host: controls change its `$state`, and the view is
+/// evaluated again with that state.
+namespace mosaic_web
+
+priv struct LiveView {
+    doc: mosaic_syntax.Document
+    env: mosaic_syntax.EvalEnv
+    view: mosaic_syntax.EvalView
+    /// State before the press in progress, which a cancelled press goes back to.
+    before: Option<mosaic_syntax.EvalEnv> = .None
+}
+
+/// Handler that the document names for something the user did, for the page to run.
+pub struct HandlerCall {
+    pub event: str
+    pub handler: str
+    /// New value of a control, or the submitted text.
+    pub value: str = ""
+    pub args: Vec<str> = []
+}
+
+priv fn describe(diagnostics: Vec<mosaic_syntax.LintDiagnostic>) -> str {
+    let out = ""
+    for d in diagnostics {
+        if !out.is_empty() { out.push("\n") }
+        out.push("${d.line}:${d.col}: ${d.message}")
+        if d.suggestion is .Some(name) { out.push(" (did you mean `$name`?)") }
+    }
+    out
+}
+
+/// Shows `text` as what is wrong with the source. An empty string clears it.
+priv fn WebAppHost.report(mut h: WebAppHost, move text: str) {
+    if h.problems == text { return }
+    h.problems = move text
+    h.problems_changed = true
+}
+
+/// Values the user gave to states that the new document declares just like the running one.
+priv fn carried_state(h: WebAppHost, doc: mosaic_syntax.Document) -> mosaic_syntax.EvalEnv {
+    let env = mosaic_syntax.EvalEnv.new()
+    if h.live is .Some(live) {
+        for next in doc.states {
+            for prev in live.doc.states {
+                if prev.name != next.name || prev.initial != next.initial { continue }
+                if live.env.value(next.name) is .Some(value) { env.set(next.name, move value) }
+            }
+        }
+    }
+    env
+}
+
+/// Runs `src` in place of the current view, keeping focus, edits, and scroll positions of matching
+/// controls. The empty string restores the demo. A source with errors changes nothing but
+/// `problems`, which then says what is wrong, and returns `false`.
+pub fn WebAppHost.set_source(mut h: WebAppHost, src: str) -> bool {
+    let doc = try { mosaic_syntax.parse(src)? } catch {
+        mosaic_syntax.ParseError { message, line, col } => {
+            h.report("$line:$col: $message")
+            return false
+        }
+    }
+    let found = mosaic_syntax.validate_document(doc)
+    if !found.is_empty() {
+        h.report(describe(found))
+        return false
+    }
+    let size = h.viewport
+    let next = if src.is_empty() {
+        WebAppHost.new(size.width, size.height)
+    } else {
+        let env = carried_state(h, doc)
+        let ui = mosaic_widgets.UiTree.new()
+        let view = mosaic_syntax.eval_view(mut ui, doc, env)
+        ui.restore_state(view.root, h.ui.capture_state(h.root))
+        let made = WebAppHost.from_tree(move ui, view.root, size.width, size.height)
+        made.live = .Some(LiveView { doc: move doc, env: move env, view: move view })
+        made
+    }
+    next.dpr = h.dpr
+    next.design = h.design.clone()
+    next.router = h.router.clone()
+    next.measures = std.mem.replace(mut h.measures, TextMeasures.new())
+    next.calls = std.mem.take(mut h.calls)
+    next.problems = h.problems.clone()
+    next.problems_changed = h.problems_changed
+    let problems = if next.live is .Some(live) { describe(live.view.diagnostics) } else { "" }
+    next.report(move problems)
+    h = move next
+    true
+}
+
+/// DSL name of `event`, the element it happened to, and the value it brought.
+priv fn event_parts(event: mosaic_widgets.UiEvent) -> Option<(str, mosaic_widgets.ElementId, str)> {
+    match event {
+        .Click(id) => .Some(("click", id, "")),
+        .SecondaryClick { id, .. } => .Some(("secondary_click", id, "")),
+        .ChangedF32 { id, value } => .Some(("change", id, "$value")),
+        .ChangedBool { id, value } => .Some(("change", id, "$value")),
+        .ChangedIndex { id, index } => .Some(("change", id, "$index")),
+        .ChangedText { id, text } => .Some(("change", id, text.clone())),
+        .ChangedColor { id, .. } => .Some(("change", id, "")),
+        .Reordered { id, order } => {
+            let shown = ""
+            for i in 0..order.len() { shown.push(if i == 0 { "${order[i]}" } else { ",${order[i]}" }) }
+            .Some(("change", id, move shown))
+        }
+        .Submit { id, text } => .Some(("submit", id, text.clone())),
+        .Scrolled { id, offset_y } => .Some(("scroll", id, "$offset_y")),
+        .Dismissed(id) => .Some(("dismiss", id, "")),
+        .DragStart { id, .. } | .DragMove { id, .. } | .DragEnd { id, .. } => .Some(("drag", id, "")),
+        .ResizeStart { id, .. } | .ResizeMove { id, .. } | .ResizeEnd { id, .. } => .Some(("resize", id, "")),
+        .CursorMoved { .. } | .Pinch { .. } => .None,
+    }
+}
+
+priv fn queue_calls(
+    mut calls: Vec<HandlerCall>, view: mosaic_syntax.EvalView, event: str, id: mosaic_widgets.ElementId, value: str,
+) {
+    for b in view.handlers {
+        if b.id == id && b.event == event {
+            calls.push(HandlerCall {
+                event: event.clone(), handler: b.handler.clone(), value: value.clone(), args: b.args.clone(),
+            })
+        }
+    }
+}
+
+/// Applies `events` to the state of the live view and evaluates it again when that changed.
+priv fn update_live(mut h: WebAppHost, events: Vec<mosaic_widgets.UiEvent>) {
+    let .Some(live) = std.mem.replace(mut h.live, .None) else { return }
+    let changed = false
+    for event in events {
+        let undo = live.env.clone()
+        if live.view.apply_event(event, mut live.env) {
+            changed = true
+            if live.before.is_none() && h.ui.captured_element().is_some() { live.before = .Some(move undo) }
+        }
+        if event_parts(event) is .Some((name, id, value)) { queue_calls(mut h.calls, live.view, name, id, value) }
+    }
+    if changed { rebuild(mut h, mut live) }
+    h.live = .Some(move live)
+}
+
+/// Queues the `@layout` handlers of elements whose size or place changed in this frame.
+priv fn report_layout(mut h: WebAppHost) {
+    let moved = h.ui.take_resized_elements()
+    if h.live is .Some(live) {
+        for (id, rect) in moved {
+            queue_calls(mut h.calls, live.view, "layout", id, "${rect.x},${rect.y},${rect.width},${rect.height}")
+        }
+    }
+}
+
+/// Mounts the view again with the current state, in place of the running one.
+priv fn rebuild(mut h: WebAppHost, mut live: LiveView) {
+    let old = h.root
+    let held: Option<u64> = .None
+    if h.ui.captured_element() is .Some(id) {
+        for i in 0..live.view.bound.len() {
+            if live.view.bound[i].id == id { held = .Some(i) }
+        }
+    }
+    let kept = h.ui.capture_state(old)
+    let next = mosaic_syntax.eval_view(mut h.ui, live.doc, live.env)
+    h.ui.restore_state(next.root, kept)
+    h.ui.remove_element(old)
+    h.root = next.root
+    h.report(describe(next.diagnostics))
+    let regrab: Option<mosaic_widgets.ElementId> = match held {
+        .Some(i) if i < next.bound.len() && next.bound[i].state == live.view.bound[i].state => .Some(next.bound[i].id),
+        _ => .None,
+    }
+    live.view = move next
+    if regrab is .Some(id) { grab_again(mut h, id) }
+}
+
+/// Handle size of a mounted split pane.
+const SPLIT_HANDLE: f32 = 8.0
+
+/// Continues the drag of a slider or split handle on its rebuilt element. The snapshot does not
+/// carry such a drag, so press the new element where its handle now is.
+priv fn grab_again(mut h: WebAppHost, id: mosaic_widgets.ElementId) {
+    settle_layout(mut h)
+    let .Some(info) = h.ui.element_info(id) else { return }
+    let rect = info.rect
+    let pointer = h.pointer
+    let at = mosaic_core.Point.new(std.f32.clamp(pointer.x, rect.x + 0.5, std.f32.max(rect.max_x() - 0.5, rect.x + 0.5)),
+        std.f32.clamp(pointer.y, rect.y + 0.5, std.f32.max(rect.max_y() - 0.5, rect.y + 0.5)))
+    if info.kind_label == "Slider" {
+        let value = h.ui.slider_value(id)
+        at.y = rect.center().y
+        let _ = h.ui.dispatch_input(h.root, .PointerDown { pos: at, button: 1 }, h.viewport)
+        // The new layout may have moved the track under the pointer.
+        h.ui.set_slider_value(id, value)
+    } else if info.kind_label == "SplitPane" {
+        let ratio = h.ui.split_ratio(id)
+        let across = rect.x + (rect.width - SPLIT_HANDLE) * ratio + SPLIT_HANDLE * 0.5
+        let down = rect.y + (rect.height - SPLIT_HANDLE) * ratio + SPLIT_HANDLE * 0.5
+        // The handle follows the pointer on its own axis only.
+        if std.f32.abs(at.x - across) <= std.f32.abs(at.y - down) { at.x = across } else { at.y = down }
+        let _ = h.ui.dispatch_input(h.root, .PointerDown { pos: at, button: 1 }, h.viewport)
+    }
+}
+
+/// The press ended as usual, so there is nothing left to go back to.
+priv fn keep_press(mut h: WebAppHost) {
+    let .Some(live) = std.mem.replace(mut h.live, .None) else { return }
+    live.before = .None
+    h.live = .Some(move live)
+}
+
+/// Undoes the press in progress, including what it did to the state of a live view.
+priv fn undo_press(mut h: WebAppHost) -> bool {
+    let used = dispatch(mut h, .PointerCancel)
+    let .Some(live) = std.mem.replace(mut h.live, .None) else { return used }
+    if std.mem.replace(mut live.before, .None) is .Some(env) {
+        live.env = move env
+        rebuild(mut h, mut live)
+    }
+    h.live = .Some(move live)
+    used
+}

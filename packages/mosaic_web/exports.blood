@@ -1,5 +1,8 @@
 /// Opaque u64 handles are JS BigInts. A single owner retains both the UiTree
 /// and the most recent frame, so resizing output buffers never replays input.
+///
+/// Exports that return text fill `out` with UTF-8 and return its length in bytes. When `out` is too
+/// small they leave it alone, so call them again with a buffer of that length.
 namespace mosaic_web
 
 priv struct Browser {
@@ -16,27 +19,38 @@ priv struct StoredHost {
     priv dpr: f32
     priv held_keys: Set<u32>
     priv events: Vec<mosaic_widgets.UiEvent>
+    priv measures: TextMeasures
+    priv calls: Vec<HandlerCall>
+    priv problems: str
+    priv problems_changed: bool
     priv encoder: WebSceneEncoder
+    priv pointer: mosaic_core.Point
+    priv touch: TouchState
     priv demo: Option<DemoControls>
+    priv live: Option<LiveView>
 }
 
 priv fn WebAppHost.suspend(move value: WebAppHost) -> StoredHost {
     let WebAppHost {
-        ui, root, router, design, viewport, dpr, held_keys, events, encoder, demo,
+        ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
+        problems_changed, encoder, pointer, touch, demo, live,
     } = value
     let ui = mosaic_widgets.UiTree.suspend(move ui)
     StoredHost {
-        ui, root, router, design, viewport, dpr, held_keys, events, encoder, demo,
+        ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
+        problems_changed, encoder, pointer, touch, demo, live,
     }
 }
 
 priv fn StoredHost.resume(move value: StoredHost) -> WebAppHost {
     let StoredHost {
-        ui, root, router, design, viewport, dpr, held_keys, events, encoder, demo,
+        ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
+        problems_changed, encoder, pointer, touch, demo, live,
     } = value
     let ui = mosaic_widgets.StoredTree.resume(move ui)
     WebAppHost {
-        ui, root, router, design, viewport, dpr, held_keys, events, encoder, demo,
+        ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
+        problems_changed, encoder, pointer, touch, demo, live,
     }
 }
 
@@ -52,6 +66,12 @@ priv fn take_browser(handle: u64) -> Browser {
 
 priv fn put_browser(handle: u64, move b: Browser) {
     std.hot.box_put(handle, StoredBrowser { host: WebAppHost.suspend(move b.host), frame: move b.frame })
+}
+
+/// The page refuses to run a module of another version.
+@export("mosaic_web_version")
+pub fn mosaic_web_version() -> u32 {
+    WEB_ABI_VERSION
 }
 
 @export("mosaic_web_create")
@@ -89,6 +109,33 @@ pub fn mosaic_web_push_pointer_up(handle: u64, x: f32, y: f32, button: u32) -> b
     let used = b.host.push_pointer_up(x, y, button)
     put_browser(handle, move b)
     used
+}
+
+/// `pointercancel`, a lost capture, or a page that lost focus: undoes what the pointer is doing.
+@export("mosaic_web_push_pointer_cancel")
+pub fn mosaic_web_push_pointer_cancel(handle: u64) -> bool {
+    let b = take_browser(handle)
+    let used = b.host.push_pointer_cancel()
+    put_browser(handle, move b)
+    used
+}
+
+/// Follows the finger `id`: `phase` is 0 down, 1 move, 2 up, 3 cancel. Returns whether the textarea
+/// must be focused inside the current user gesture.
+@export("mosaic_web_push_touch")
+pub fn mosaic_web_push_touch(handle: u64, id: u32, phase: u32, x: f32, y: f32, seconds: f64) -> bool {
+    let kind: TouchPhase = match phase {
+        0 => .Down,
+        1 => .Move,
+        2 => .Up,
+        _ => .Cancel,
+    }
+    let b = take_browser(handle)
+    b.host.ui.set_input_time(seconds)
+    let _ = b.host.push_touch(id, kind, x, y)
+    let wants = b.host.ui.focused_is_text_input()
+    put_browser(handle, move b)
+    wants
 }
 
 @export("mosaic_web_push_wheel")
@@ -155,40 +202,146 @@ pub fn mosaic_web_push_route(handle: u64, bytes: [u8]) {
     put_browser(handle, move b)
 }
 
-@export("mosaic_web_blur")
-pub fn mosaic_web_blur(handle: u64) {
+/// Follows a navigation that the browser already made. `index` is the entry stored in its history
+/// state, or a negative number without one.
+@export("mosaic_web_sync_route")
+pub fn mosaic_web_sync_route(handle: u64, bytes: [u8], index: i32) {
+    let .Some(hash) = (try std.text.from_utf8_slice(bytes)).ok() else { return }
     let b = take_browser(handle)
-    b.host.held_keys.clear()
-    b.host.ui.set_focused(.None)
+    b.host.sync_route(hash, if index < 0 { .None } else { .Some(index.to_u64()) })
     put_browser(handle, move b)
 }
 
-/// Metadata [word count, pool bytes, pixel bytes, cursor offset, route offset,
-/// wants IME, caret x/y/w/h, animate]. Cursor and route end at the next offset
-/// and the pool end respectively. Return false for a short metadata buffer.
+@export("mosaic_web_blur")
+pub fn mosaic_web_blur(handle: u64) {
+    let b = take_browser(handle)
+    b.host.blur()
+    put_browser(handle, move b)
+}
+
+priv fn copy_text(text: str, mut out: [u8]) -> u32 {
+    if out.len() >= text.len() {
+        for i in 0..text.len() { out[i] = text.byte(i) }
+    }
+    text.len().to_u32()
+}
+
+/// Bytes that `mosaic_web_copy_selection` returns. Zero when there is nothing to copy.
+@export("mosaic_web_selection_len")
+pub fn mosaic_web_selection_len(handle: u64) -> u32 {
+    let b = take_browser(handle)
+    let n = b.host.selected_text().len().to_u32()
+    put_browser(handle, move b)
+    n
+}
+
+@export("mosaic_web_copy_selection")
+pub fn mosaic_web_copy_selection(handle: u64, mut out: [u8]) -> u32 {
+    let b = take_browser(handle)
+    let n = copy_text(b.host.selected_text(), mut out)
+    put_browser(handle, move b)
+    n
+}
+
+/// Like `mosaic_web_copy_selection`, and removes the selection once `out` holds it. Returns zero
+/// without a selection to remove.
+@export("mosaic_web_cut_selection")
+pub fn mosaic_web_cut_selection(handle: u64, mut out: [u8]) -> u32 {
+    let b = take_browser(handle)
+    let text = b.host.selected_text()
+    let n: u32 = if out.len() < text.len() {
+        text.len().to_u32()
+    } else {
+        copy_text(b.host.cut_selection(), mut out)
+    }
+    put_browser(handle, move b)
+    n
+}
+
+/// Words of frame metadata. Lengths, offsets, and counts are two 16-bit limbs, low first:
+///
+/// | word | value |
+/// |---|---|
+/// | 0, 2, 4 | lengths of the words, text pool, and pixels |
+/// | 6, 8 | pool offsets of the CSS cursor and of the route, which ends the pool |
+/// | 10 | runs that `mosaic_web_measure_requests` reports |
+/// | 12 | history index of the route |
+/// | 14 | 1 when an animation needs the next frame |
+/// | 15 | milliseconds until an idle view needs a frame, or -1 |
+/// | 16 | 1 when a text input has the focus |
+/// | 17 to 20 | caret x, y, width, height |
+/// | 21 | 1 when `mosaic_web_diagnostics` changed |
+/// | 22 | 1 when `mosaic_web_take_calls` has something |
+const META_WORDS: u64 = 23
+
+priv fn put_size(mut meta: [f32], at: u64, n: u64) {
+    meta[at] = limb_low(n)
+    meta[at + 1] = limb_high(n)
+}
+
+priv fn flag_word(on: bool) -> f32 {
+    if on { 1.0 } else { 0.0 }
+}
+
+/// Advances by `dt` seconds and encodes a frame for `mosaic_web_copy_frame`. Fills `meta` with
+/// `META_WORDS` words, or returns false when it is too short.
 @export("mosaic_web_tick_and_encode")
 pub fn mosaic_web_tick_and_encode(handle: u64, dt: f32, mut meta: [f32]) -> bool {
-    if meta.len() < 11 { return false }
+    if meta.len() < META_WORDS { return false }
     let b = take_browser(handle)
     let frame = b.host.tick_and_encode(dt)
-    b.host.events.clear()
-    let _ = b.host.ui.take_resized_elements()
-    meta[0] = frame.stream.words.len().to_f32()
-    meta[2] = frame.stream.pixels.len().to_f32()
-    meta[3] = frame.stream.text_pool.len().to_f32()
+    put_size(mut meta, 0, frame.stream.words.len())
+    put_size(mut meta, 4, frame.stream.pixels.len())
+    put_size(mut meta, 6, frame.stream.text_pool.len())
     for i in 0..frame.cursor.len() { frame.stream.text_pool.push(frame.cursor.byte(i)) }
-    meta[4] = frame.stream.text_pool.len().to_f32()
+    put_size(mut meta, 8, frame.stream.text_pool.len())
     for i in 0..frame.route.len() { frame.stream.text_pool.push(frame.route.byte(i)) }
-    meta[1] = frame.stream.text_pool.len().to_f32()
-    meta[5] = if frame.wants_text_input { 1.0 } else { 0.0 }
-    meta[6] = frame.ime_caret.x
-    meta[7] = frame.ime_caret.y
-    meta[8] = frame.ime_caret.width
-    meta[9] = frame.ime_caret.height
-    meta[10] = if frame.needs_redraw { 1.0 } else { 0.0 }
+    put_size(mut meta, 2, frame.stream.text_pool.len())
+    put_size(mut meta, 10, frame.unmeasured)
+    put_size(mut meta, 12, frame.route_index)
+    meta[14] = flag_word(frame.needs_redraw)
+    meta[15] = frame.next_wake_ms.to_f32()
+    meta[16] = flag_word(frame.wants_text_input)
+    meta[17] = frame.ime_caret.x
+    meta[18] = frame.ime_caret.y
+    meta[19] = frame.ime_caret.width
+    meta[20] = frame.ime_caret.height
+    meta[21] = flag_word(b.host.problems_changed)
+    meta[22] = flag_word(!b.host.calls.is_empty())
     b.frame = move frame.stream
     put_browser(handle, move b)
     true
+}
+
+/// Encodes the runs that the last frame estimated as `OP_MEASURE` records, in place of the frame
+/// that `mosaic_web_copy_frame` returns. Fills `sizes` with the lengths of the words and of the text
+/// pool, two limbs each, or returns false when it is too short.
+@export("mosaic_web_measure_requests")
+pub fn mosaic_web_measure_requests(handle: u64, mut sizes: [f32]) -> bool {
+    if sizes.len() < 4 { return false }
+    let b = take_browser(handle)
+    b.frame = WebCommandStream.measures(b.host.measures.requests())
+    put_size(mut sizes, 0, b.frame.words.len())
+    put_size(mut sizes, 2, b.frame.text_pool.len())
+    put_browser(handle, move b)
+    true
+}
+
+/// Answers `mosaic_web_measure_requests`, for the next frame to use. See `TextMeasures.supply`.
+@export("mosaic_web_supply_measures")
+pub fn mosaic_web_supply_measures(handle: u64, values: [f32]) -> bool {
+    let b = take_browser(handle)
+    let used = b.host.measures.supply(values)
+    put_browser(handle, move b)
+    used
+}
+
+/// A font finished loading, so every width may have changed.
+@export("mosaic_web_reset_measures")
+pub fn mosaic_web_reset_measures(handle: u64) {
+    let b = take_browser(handle)
+    b.host.measures.reset()
+    put_browser(handle, move b)
 }
 
 @export("mosaic_web_copy_frame")
@@ -209,22 +362,35 @@ pub fn mosaic_web_copy_frame(handle: u64, mut words: [f32], mut pool: [u8], mut 
 @export("mosaic_web_set_source")
 pub fn mosaic_web_set_source(handle: u64, bytes: [u8]) -> bool {
     let .Some(src) = (try std.text.from_utf8_slice(bytes)).ok() else { return false }
-    let .Some(doc) = (try mosaic_syntax.parse(src)).ok() else { return false }
-    if !mosaic_syntax.validate_document(doc).is_empty() { return false }
     let b = take_browser(handle)
-    let size = b.host.viewport
-    let next = if src.is_empty() {
-        WebAppHost.new(size.width, size.height)
-    } else {
-        let ui = mosaic_widgets.UiTree.new()
-        let root = mosaic_syntax.eval_into_ui(doc, mosaic_syntax.EvalEnv.new(), mut ui)
-        ui.restore_state(root, b.host.ui.capture_state(b.host.root))
-        WebAppHost.from_tree(move ui, root, size.width, size.height)
-    }
-    next.dpr = b.host.dpr
-    next.design = b.host.design.clone()
-    next.router = b.host.router.clone()
-    b.host = move next
+    let used = b.host.set_source(src)
     put_browser(handle, move b)
-    true
+    used
+}
+
+/// What is wrong with the last source, one `line:column: message` per line. Empty when nothing is.
+@export("mosaic_web_diagnostics")
+pub fn mosaic_web_diagnostics(handle: u64, mut out: [u8]) -> u32 {
+    let b = take_browser(handle)
+    let n = copy_text(b.host.problems, mut out)
+    if out.len() >= b.host.problems.len() { b.host.problems_changed = false }
+    put_browser(handle, move b)
+    n
+}
+
+/// Handler calls of the live view since the last time, oldest first, which `out` then takes over.
+/// Every call ends with U+001E, and U+001F separates event, handler, value, and arguments.
+@export("mosaic_web_take_calls")
+pub fn mosaic_web_take_calls(handle: u64, mut out: [u8]) -> u32 {
+    let b = take_browser(handle)
+    let text = ""
+    for call in b.host.calls {
+        text.push("${call.event}\u{1f}${call.handler}\u{1f}${call.value}")
+        for arg in call.args { text.push("\u{1f}$arg") }
+        text.push("\u{1e}")
+    }
+    let n = copy_text(text, mut out)
+    if out.len() >= text.len() { b.host.calls.clear() }
+    put_browser(handle, move b)
+    n
 }
