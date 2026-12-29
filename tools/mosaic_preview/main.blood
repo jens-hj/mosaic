@@ -58,6 +58,7 @@ priv fn run_preview() -> u8 needs {
         .Err(_) => return 1,
     }
 
+    rt.set_inspector_visible(mosaic_runtime.inspector_requested(std.sys.Env.var("MOSAIC_INSPECT")))
     let status_msg = "Loaded cleanly (0 diagnostics)"
     let reload_count: u64 = 0
     let preview_root = rt.ui.container(mosaic_layout.Style.col())
@@ -84,41 +85,15 @@ priv fn run_preview() -> u8 needs {
             first_frame = false
             rt.poll_event()
         } else {
-            let waited = mosaic_platform.wait_event(200)
-            if waited is .Some(e) {
-                if e is .Quit { rt.running = false }
-            }
-            waited
+            rt.wait_event_if_idle_timeout(false, 200)
         }
         loop () {
             let .Some(ev) = ev_opt else { break }
-            match ev {
-                .Quit => { rt.running = false }
-                .Resized { logical, physical_width, physical_height, scale } => {
-                    rt.metrics.logical_width = logical.width
-                    rt.metrics.logical_height = logical.height
-                    rt.metrics.physical_width = physical_width
-                    rt.metrics.physical_height = physical_height
-                    rt.metrics.scale = scale
-                    rt.renderer.resize(physical_width, physical_height)
-                    rt.needs_redraw = true
-                }
-                .PointerMove { pos } => {
-                    let _ = rt.ui.dispatch_pointer_move(preview_root, pos)
-                    rt.sync_cursor_from_ui()
-                }
-                .PointerDown { pos, button } => {
-                    let _ = rt.ui.dispatch_pointer_down(preview_root, pos, button)
-                }
-                .PointerUp { pos, button } => {
-                    let _ = rt.ui.dispatch_pointer_up(preview_root, pos, button)
-                }
-                .KeyDown { keycode, scancode: _, mods: _, repeat: _ } => {
-                    if keycode == 27 { rt.running = false }
-                    else if keycode == 116 { rt.toggle_theme() }
-                }
-                _ => {}
+            if ev is .KeyDown { keycode, .. } && !rt.inspector_captures_keyboard() {
+                if keycode == 27 { rt.running = false }
+                else if keycode == 116 { rt.toggle_theme() }
             }
+            let _ = rt.dispatch_ui_event(preview_root, ev)
             ev_opt = rt.poll_event()
             continue()
         }
@@ -159,8 +134,8 @@ priv fn run_preview() -> u8 needs {
             continue()
         }
 
-        let vp = rt.metrics.logical_size()
-        let scale = rt.metrics.scale
+        let vp = rt.viewport_size()
+        let scale = rt.effective_scale()
         let pal = rt.theme().palette
         let bar_h = 44.0
         rt.ui.compute_layout(preview_root, mosaic_core.Size.new(vp.width, std.f32.max(vp.height - bar_h, 1.0)))
@@ -186,6 +161,7 @@ priv fn run_preview() -> u8 needs {
             vp.width - 32.0,
         )
 
+        rt.paint_dev_tools(preview_root, mut scene)
         rt.present(mut scene)
         continue()
     }

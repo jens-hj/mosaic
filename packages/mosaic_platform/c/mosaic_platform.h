@@ -50,7 +50,9 @@ typedef enum MosaicResizeEdge {
 
 typedef enum MosaicEventKind {
     MOSAIC_EVENT_NONE = 0,
-    MOSAIC_EVENT_QUIT = 1,
+    /* A nonzero window_id targets one window. Zero requests application quit. */
+    MOSAIC_EV_CLOSE_REQUESTED = 1,
+    MOSAIC_EVENT_QUIT = MOSAIC_EV_CLOSE_REQUESTED,
     MOSAIC_EVENT_RESIZED = 2,
     MOSAIC_EVENT_POINTER_MOVE = 3,
     MOSAIC_EVENT_POINTER_DOWN = 4,
@@ -65,7 +67,9 @@ typedef enum MosaicEventKind {
     MOSAIC_EVENT_TEXT_EDITING = 13,
     MOSAIC_EVENT_TOUCH_DOWN = 14,
     MOSAIC_EVENT_TOUCH_MOVE = 15,
-    MOSAIC_EVENT_TOUCH_UP = 16
+    MOSAIC_EVENT_TOUCH_UP = 16,
+    MOSAIC_EV_POINTER_LEAVE = 17,
+    MOSAIC_EVENT_POINTER_LEAVE = MOSAIC_EV_POINTER_LEAVE
 } MosaicEventKind;
 
 typedef struct MosaicSurfaceHandle {
@@ -88,6 +92,11 @@ typedef struct MosaicWindowMetrics {
     uint32_t theme;
 } MosaicWindowMetrics;
 
+typedef struct MosaicWindowPosition {
+    int32_t x;
+    int32_t y;
+} MosaicWindowPosition;
+
 typedef struct MosaicEvent {
     uint32_t kind;
     uint32_t window_id;
@@ -107,8 +116,13 @@ typedef struct MosaicEvent {
 #define MOSAIC_WINDOW_BORDERLESS  (1u << 2)
 
 uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, uint32_t flags);
+/* Both close and destroy consume the handle. Call exactly one of them. */
+void mosaic_window_close(uint64_t win);
 void mosaic_window_destroy(uint64_t win);
 uint32_t mosaic_window_id(uint64_t win);
+void mosaic_window_focus(uint64_t win);
+void mosaic_window_position(uint64_t win, MosaicWindowPosition *out);
+void mosaic_window_set_position(uint64_t win, int32_t x, int32_t y);
 void mosaic_window_set_title(uint64_t win, const char *title);
 void mosaic_window_set_text_input(uint64_t win, int32_t enabled);
 void mosaic_window_set_text_input_area(uint64_t win, int32_t x, int32_t y, int32_t w, int32_t h, int32_t cursor);

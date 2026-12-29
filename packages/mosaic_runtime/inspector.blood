@@ -1,258 +1,171 @@
-/// Built-in widget-tree inspector, toggled with F12 or Ctrl+Shift+I.
+/// Built-in widget-tree inspector, toggled with F12 or Ctrl+Shift+I: its state, and what pointer
+/// and keyboard input do to it. `inspector_ui.blood` lays the panel out and `inspector_window.blood`
+/// connects it to windows, events, and scenes.
 namespace mosaic_runtime
 
-priv const INSPECTOR_WIDTH: f32 = 320.0
-priv const INSPECTOR_HEADER: f32 = 44.0
-priv const INSPECTOR_ROW: f32 = 22.0
-priv const INSPECTOR_DETAIL: f32 = 262.0
-priv const INSPECTOR_INDENT: f32 = 12.0
 priv const INSPECTOR_WHEEL_STEP: f32 = 48.0
-/// Deeper rows stop indenting so that their labels stay in view.
-priv const INSPECTOR_MAX_INDENT: u32 = 12
+/// Seconds a status message stays up.
+priv const TOAST_SECONDS: f64 = 1.5
+/// Longest pause between the presses of a double click, in seconds.
+priv const DOUBLE_CLICK_SECONDS: f64 = 0.4
 
-/// One element in the inspector's tree list.
-@derive(Eq)
-pub struct InspectorRow {
+priv const KEY_BACKSPACE: u32 = 8
+priv const KEY_ENTER: u32 = 13
+priv const KEY_ESCAPE: u32 = 27
+priv const KEY_DELETE: u32 = 127
+priv const KEY_F12: u32 = 1073741893
+priv const KEY_HOME: u32 = 1073741898
+priv const KEY_END: u32 = 1073741901
+priv const KEY_RIGHT: u32 = 1073741903
+priv const KEY_LEFT: u32 = 1073741904
+priv const KEY_DOWN: u32 = 1073741905
+priv const KEY_UP: u32 = 1073741906
+priv const KEY_PAD_ENTER: u32 = 1073741912
+/// `UiInput` modifier bits.
+priv const MOD_SHIFT: u32 = 1
+priv const MOD_SHORTCUT: u32 = 2
+
+/// Padding, margin, or gap of one element drawn over the app.
+@derive(Copy, Eq)
+pub struct GeometryOverlay {
     pub id: mosaic_widgets.ElementId
-    pub depth: u32
-    pub key: str
-    pub kind_label: str
-    pub rect: mosaic_core.Rect
-    pub visible: bool
-    pub focused: bool
-    pub hovered: bool
-    pub has_transition: bool
-    pub has_backdrop: bool
+    pub kind: mosaic_widgets.AttrOverlayKind
 }
 
-/// Inspector drawer state. `nodes` is a snapshot refreshed on every painted frame.
+/// What a control of the panel does. Indices point into the `rows`, or the attributes of the
+/// `details`, that were current when the panel was laid out.
+@derive(Copy, Eq)
+priv enum ToolAction {
+    Follow
+    Pick
+    ExpandAll
+    CollapseAll
+    Bounds
+    Clear
+    Dock
+    Close
+    Crumb(mosaic_widgets.ElementId)
+    Chevron(u64)
+    Row(u64)
+    Divider
+    Pin
+    Hide
+    Copy(mosaic_widgets.CopyFilter)
+    ResetAll
+    Attr(u64)
+    CopyAttr(u64)
+    EditAttr(u64)
+    ResetAttr(u64)
+    EditField
+}
+
+/// Clickable area of the panel.
+@derive(Copy)
+priv struct ToolHit {
+    rect: mosaic_core.Rect
+    action: ToolAction
+}
+
+/// Drag in progress inside the panel.
+@derive(Copy, Eq)
+priv enum ToolPress {
+    None
+    /// Distance from the top of the divider to the pointer.
+    Divider(f32)
+    EditField
+}
+
+/// Attribute value being edited in place.
+priv struct AttrEdit {
+    id: mosaic_widgets.ElementId
+    name: str
+    buffer: mosaic_widgets.EditBuffer
+    /// Why the last value was refused, or `""`.
+    error: str = ""
+}
+
+/// One step on the way from the root to the selected element.
+priv struct TrailStep {
+    id: mosaic_widgets.ElementId
+    kind: str
+    key: str
+    /// Position among the children of the step before, and how many there were.
+    index: u64
+    siblings: u64
+}
+
+/// Inspector state. `rows` and `details` are snapshots refreshed on every painted frame.
 pub struct InspectorState {
     pub visible: bool = false
+    /// Whether the inspector is a drawer inside the app window instead of a window of its own.
+    pub docked: bool = false
     /// Whether the next click on the app selects an element instead of reaching the app.
     pub picking: bool = false
-    pub selected: Option<mosaic_widgets.ElementId> = .None
-    /// Element under the pointer, in the list or (while picking) in the app.
-    pub hovered: Option<mosaic_widgets.ElementId> = .None
-    pub scroll_y: f32 = 0.0
+    /// Whether the tree follows the element under the pointer. Never takes input from the app.
+    pub follow: bool = true
     /// Whether every visible element is outlined.
     pub show_bounds: bool = false
-    pub nodes: Vec<InspectorRow> = []
-    priv pointer: mosaic_core.Point = mosaic_core.POINT_ZERO
+    pub selected: Option<mosaic_widgets.ElementId> = .None
+    /// Element under the pointer, in the tree or in the app.
+    pub hovered: Option<mosaic_widgets.ElementId> = .None
+    /// Elements that stay outlined on the app.
+    pub pinned: Vec<mosaic_widgets.ElementId> = []
+    pub overlays: Vec<GeometryOverlay> = []
+    pub rows: Vec<mosaic_widgets.TreeRow> = []
+    /// `ElementId.raw` of the rows the user collapsed.
+    pub collapsed: Vec<u64> = []
+    /// `ElementId.raw` of the widgets and components whose internals are listed.
+    pub expanded_internals: Vec<u64> = []
+    /// Path to the selected element, or the hovered one while nothing is selected.
+    pub crumbs: Vec<mosaic_widgets.BreadcrumbItem> = []
+    pub details: Option<mosaic_widgets.ElementDetails> = .None
+    pub tree_scroll: f32 = 0.0
+    pub detail_scroll: f32 = 0.0
+    /// Share of the height that goes to the tree.
+    pub split: f32 = 0.45
+    /// Where the selected element was in the last snapshot.
+    priv trail: Vec<TrailStep> = []
+    /// Root of the last painted tree.
+    priv root: Option<mosaic_widgets.ElementId> = .None
+    /// Content size of the inspector's own window.
+    priv window_size: mosaic_core.Size = mosaic_core.Size { width: 420.0, height: 720.0 }
+    /// Where the panel was last laid out, in the coordinates of the window it is in.
+    priv panel: mosaic_core.Rect = mosaic_core.RECT_ZERO
+    /// Controls of the last painted panel, topmost last.
+    priv hits: Vec<ToolHit> = []
+    /// Advance of one character of the panel font at `TOOL_FONT`.
+    priv char_width: f32 = 6.6
+    /// Pointer over the app, or `.None` while it is elsewhere.
+    priv canvas_pointer: Option<mosaic_core.Point> = .None
+    /// Pointer over the panel, or `.None` while it is elsewhere.
+    priv tool_pointer: Option<mosaic_core.Point> = .None
+    /// Element last revealed because the pointer reached it.
+    priv followed: Option<mosaic_widgets.ElementId> = .None
+    /// Row to scroll into view once the tree is listed again.
+    priv reveal: Option<mosaic_widgets.ElementId> = .None
+    priv edit: Option<AttrEdit> = .None
+    priv press: ToolPress = .None
     /// The press was handled here, so its release must not reach the app.
     priv owns_press: bool = false
+    /// Whether the docked panel was pressed last and takes the navigation keys.
+    priv key_focus: bool = false
+    /// Modifiers held down, as `UiInput` bits. Pointer events do not carry them.
+    priv mods: u32 = 0
+    priv last_press: Option<(ToolAction, f64)> = .None
+    priv toast: str = ""
+    priv toast_until: f64 = 0.0
+    /// Seconds since the runtime opened, as of the last event or frame.
+    priv now: f64 = 0.0
+    /// Text waiting to be put on the clipboard.
+    priv copied: Option<str> = .None
+    /// Whether the clipboard should be inserted into the edited value.
+    priv wants_paste: bool = false
 }
 
-/// Lists `root` and its descendants in tree order, hidden ones included.
-pub fn collect_inspector_rows(ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId) -> Vec<InspectorRow> {
-    let out: Vec<InspectorRow> = []
-    append_inspector_rows(ui, root, 0, mut out)
-    out
-}
-
-priv fn append_inspector_rows(
-    ui: mosaic_widgets.UiTree,
-    id: mosaic_widgets.ElementId,
-    depth: u32,
-    mut out: Vec<InspectorRow>,
-) {
-    let .Some(info) = ui.element_info(id) else { return }
-    out.push(InspectorRow {
-        id,
-        depth,
-        key: info.key.clone(),
-        kind_label: info.kind_label.clone(),
-        rect: info.rect,
-        visible: info.visible,
-        focused: info.focused,
-        hovered: info.hovered,
-        has_transition: info.has_transition,
-        has_backdrop: info.has_backdrop,
-    })
-    for child in ui.children_of(id) {
-        append_inspector_rows(ui, child, depth + 1, mut out)
-    }
-}
-
-/// Drawer rect along the right edge of the viewport.
-priv fn inspector_panel(vp: mosaic_core.Size) -> mosaic_core.Rect {
-    let w = std.f32.min(INSPECTOR_WIDTH, vp.width)
-    mosaic_core.Rect.new(vp.width - w, 0.0, w, vp.height)
-}
-
-priv struct InspectorLayout {
-    panel: mosaic_core.Rect
-    pick: mosaic_core.Rect
-    close: mosaic_core.Rect
-    list: mosaic_core.Rect
-    detail: mosaic_core.Rect
-    hide: mosaic_core.Rect
-    bounds: mosaic_core.Rect
-}
-
-priv fn inspector_layout(vp: mosaic_core.Size) -> InspectorLayout {
-    let panel = inspector_panel(vp)
-    let detail_h = std.f32.min(INSPECTOR_DETAIL, vp.height * 0.5)
-    let detail = mosaic_core.Rect.new(panel.x, panel.max_y() - detail_h, panel.width, detail_h)
-    let list_top = panel.y + INSPECTOR_HEADER
-    let button_y = detail.max_y() - 36.0
-    let button_w = (panel.width - 32.0) * 0.5
-    InspectorLayout {
-        panel,
-        pick: mosaic_core.Rect.new(panel.max_x() - 104.0, panel.y + 9.0, 56.0, 26.0),
-        close: mosaic_core.Rect.new(panel.max_x() - 38.0, panel.y + 9.0, 26.0, 26.0),
-        list: mosaic_core.Rect.new(panel.x, list_top, panel.width, std.f32.max(detail.y - list_top, 0.0)),
-        detail,
-        hide: mosaic_core.Rect.new(panel.x + 12.0, button_y, button_w, 26.0),
-        bounds: mosaic_core.Rect.new(panel.x + 20.0 + button_w, button_y, button_w, 26.0),
-    }
-}
-
-/// Retakes the tree snapshot and forgets elements that no longer exist.
-pub fn InspectorState.refresh(
-    mut st: InspectorState,
-    ui: mosaic_widgets.UiTree,
-    root: mosaic_widgets.ElementId,
-    vp: mosaic_core.Size,
-) {
-    st.nodes = collect_inspector_rows(ui, root)
-    if st.selected is .Some(id) && !ui.alive(id) { st.selected = .None }
-    if st.hovered is .Some(id) && !ui.alive(id) { st.hovered = .None }
-    st.scroll_to(st.scroll_y, vp)
-}
-
-priv fn InspectorState.scroll_to(mut st: InspectorState, y: f32, vp: mosaic_core.Size) {
-    let content = st.nodes.len().to_f32() * INSPECTOR_ROW
-    st.scroll_y = std.f32.clamp(y, 0.0, std.f32.max(content - inspector_layout(vp).list.height, 0.0))
-}
-
-/// Selects `id` and scrolls the list just far enough to show its row.
-priv fn InspectorState.select(mut st: InspectorState, id: mosaic_widgets.ElementId, vp: mosaic_core.Size) {
-    st.selected = .Some(id)
-    let view = inspector_layout(vp).list.height
-    for i in 0..st.nodes.len() {
-        if st.nodes[i].id != id { continue }
-        let top = i.to_f32() * INSPECTOR_ROW
-        if top < st.scroll_y {
-            st.scroll_to(top, vp)
-        } else if top + INSPECTOR_ROW > st.scroll_y + view {
-            st.scroll_to(top + INSPECTOR_ROW - view, vp)
-        }
-        return
-    }
-}
-
-priv fn InspectorState.row_at(
-    st: InspectorState,
-    list: mosaic_core.Rect,
-    pos: mosaic_core.Point,
-) -> Option<mosaic_widgets.ElementId> {
-    if !list.contains(pos) { return .None }
-    let i = std.f32.floor((pos.y - list.y + st.scroll_y) / INSPECTOR_ROW).to_u64()
-    if i < st.nodes.len() { .Some(st.nodes[i].id) } else { .None }
-}
-
-priv fn InspectorState.set_visible(mut st: InspectorState, visible: bool) {
-    st.visible = visible
-    st.picking = false
-    st.hovered = .None
-    st.owns_press = false
-}
-
-priv fn InspectorState.press_panel(
-    mut st: InspectorState,
-    mut ui: mosaic_widgets.UiTree,
-    pos: mosaic_core.Point,
-    vp: mosaic_core.Size,
-) {
-    let at = inspector_layout(vp)
-    if at.close.contains(pos) {
-        st.set_visible(false)
-        // The release still belongs to this press.
-        st.owns_press = true
-    } else if at.pick.contains(pos) {
-        st.picking = !st.picking
-        st.hovered = .None
-    } else if at.bounds.contains(pos) {
-        st.show_bounds = !st.show_bounds
-    } else if at.hide.contains(pos) {
-        if st.selected is .Some(id) && ui.element_info(id) is .Some(info) { ui.set_visible(id, !info.visible) }
-    } else if st.row_at(at.list, pos) is .Some(id) {
-        st.selected = .Some(id)
-    }
-}
-
-/// Offers `input` to the drawer and the element picker. Returns `true` when the app must not see it.
-/// `vp` is the viewport size in layout units.
-pub fn InspectorState.handle_input(
-    mut st: InspectorState,
-    mut ui: mosaic_widgets.UiTree,
-    root: mosaic_widgets.ElementId,
-    input: mosaic_widgets.UiInput,
-    vp: mosaic_core.Size,
-) -> bool {
-    if input is .PointerUp { .. } && st.owns_press {
-        st.owns_press = false
-        return true
-    }
-    if !st.visible { return false }
-    let panel = inspector_panel(vp)
-    match input {
-        .PointerMove(pos) => {
-            st.pointer = pos
-            // A drag that began in the app keeps going there.
-            if ui.captured_element() is .Some(_) { return false }
-            let over_panel = panel.contains(pos)
-            if !over_panel && !st.picking {
-                st.hovered = .None
-                return false
-            }
-            st.hovered = if over_panel {
-                st.row_at(inspector_layout(vp).list, pos)
-            } else {
-                ui.pick_element(root, pos)
-            }
-            // The app would otherwise keep showing the last element as hovered.
-            if ui.hovered_element() is .Some(_) {
-                let _ = ui.dispatch_pointer_move(root, mosaic_core.Point.new(-1.0, -1.0))
-            }
-            true
-        }
-        .PointerDown { pos, button } => {
-            st.pointer = pos
-            if panel.contains(pos) {
-                st.owns_press = true
-                if button == 1 { st.press_panel(mut ui, pos, vp) }
-                return true
-            }
-            if !st.picking { return false }
-            st.owns_press = true
-            if button == 1 {
-                if ui.pick_element(root, pos) is .Some(id) { st.select(id, vp) }
-                st.picking = false
-                st.hovered = .None
-            }
-            true
-        }
-        .MouseWheel { pos: _, delta_x: _, delta_y } => {
-            if !panel.contains(st.pointer) { return false }
-            st.scroll_to(st.scroll_y - delta_y * INSPECTOR_WHEEL_STEP, vp)
-            true
-        }
-        .KeyDown { keycode, mods: _, repeat: _ } => {
-            if keycode != 27 || !st.picking { return false }
-            st.picking = false
-            st.hovered = .None
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Shows or hides the widget-tree inspector.
-pub fn Runtime.set_inspector_visible(mut r: Runtime, visible: bool) {
-    if r.inspector.visible == visible { return }
-    r.inspector.set_visible(visible)
-    r.needs_redraw = true
+/// Whether the value of the `MOSAIC_INSPECT` environment variable asks for the inspector at
+/// startup: `rt.set_inspector_visible(mosaic_runtime.inspector_requested(std.sys.Env.var("MOSAIC_INSPECT")))`.
+pub fn inspector_requested(env_val: Option<str>) -> bool {
+    hud_requested(env_val)
 }
 
 @derive(Copy)
@@ -263,7 +176,7 @@ priv enum DevTool {
 
 /// Developer tool toggled by a key press. `mods` uses `UiInput` bits.
 priv fn dev_tool_shortcut(keycode: u32, mods: u32) -> Option<DevTool> {
-    if keycode == 1073741893 { return .Some(.Inspector) }
+    if keycode == KEY_F12 { return .Some(.Inspector) }
     if (mods & 3) != 3 { return .None }
     match keycode {
         112 | 80 => .Some(.Hud),
@@ -272,242 +185,795 @@ priv fn dev_tool_shortcut(keycode: u32, mods: u32) -> Option<DevTool> {
     }
 }
 
-priv fn yes_no(on: bool) -> str {
-    if on { "yes" } else { "no" }
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+/// Drawer rect along the right edge of the app viewport.
+priv fn inspector_drawer(vp: mosaic_core.Size) -> mosaic_core.Rect {
+    let w = std.f32.min(INSPECTOR_DRAWER_WIDTH, vp.width)
+    mosaic_core.Rect.new(vp.width - w, 0.0, w, vp.height)
 }
 
-priv fn inspector_details(info: mosaic_widgets.ElementInfo) -> Vec<ToolRow> {
-    let key = if info.key.is_empty() { "-" } else { info.key.clone() }
-    let text = if info.text.is_empty() { "-" } else { info.text.replace("\n", " ") }
-    let opacity = std.f32.round(info.opacity * 100.0).to_u64()
-    [
-        ToolRow { label: "id", value: "${info.id.index} (gen ${info.id.gen})" },
-        ToolRow { label: "key", value: move key },
-        ToolRow { label: "x, y", value: "${fixed1(info.rect.x)}, ${fixed1(info.rect.y)}" },
-        ToolRow { label: "w, h", value: "${fixed1(info.rect.width)}, ${fixed1(info.rect.height)}" },
-        ToolRow { label: "opacity", value: "$opacity%" },
-        ToolRow { label: "z_index", value: "${info.z_index}" },
-        ToolRow { label: "overlay", value: yes_no(info.overlay) },
-        ToolRow { label: "clip_children", value: yes_no(info.clip_children) },
-        ToolRow { label: "focusable", value: yes_no(info.focusable) },
-        ToolRow { label: "text", value: move text },
-    ]
+/// Whether `pos` is over the docked drawer. `vp` is the app viewport, both in layout units.
+pub fn InspectorState.panel_contains(st: InspectorState, pos: mosaic_core.Point, vp: mosaic_core.Size) -> bool {
+    st.visible && st.docked && inspector_drawer(vp).contains(pos)
 }
 
-priv struct LabelStyle {
-    ink: mosaic_core.Color
-    spec: mosaic_text.FontSpec
-    /// Longer text ends in an ellipsis. `0.0` means unlimited.
-    max_width: f32
+priv fn inspector_tool_rect(st: InspectorState, vp: mosaic_core.Size) -> mosaic_core.Rect {
+    if st.docked { return inspector_drawer(vp) }
+    mosaic_core.Rect.new(0.0, 0.0, st.window_size.width, st.window_size.height)
 }
 
-priv fn label_style(ink: mosaic_core.Color, weight: u16, max_width: f32) -> LabelStyle {
-    let spec = mosaic_text.FontSpec.mono(11.0, weight)
-    if max_width > 0.0 {
-        spec.overflow = .Ellipsis
-        spec.max_lines = 1
+// ---------------------------------------------------------------------------
+// Snapshot
+// ---------------------------------------------------------------------------
+
+/// Whether a built-in widget only holds content of the app, which should not start out folded.
+priv fn hosts_content(kind_label: str) -> bool {
+    match kind_label {
+        "ScrollView" | "SplitPane" | "Modal" | "Popover" => true,
+        _ => false,
     }
-    LabelStyle { ink, spec: move spec, max_width }
 }
 
-priv fn draw_label(
-    mut r: Runtime,
-    mut scene: mosaic_render.Scene,
-    text: str,
-    pos: mosaic_core.Point,
-    style: LabelStyle,
-) needs { mosaic_text.TextSys } {
-    let scale = r.effective_scale()
-    let _ = r.text.draw_text(mut scene, text, pos, style.spec, .Solid(style.ink), scale, style.max_width)
+priv fn add_raw(mut ids: Vec<u64>, raw: u64) {
+    if !ids.contains(raw) { ids.push(raw) }
 }
 
-/// Draws `text` centered in `rect` over a button outline, filled when `on`.
-priv fn draw_button(
-    mut r: Runtime,
-    mut scene: mosaic_render.Scene,
-    text: str,
-    rect: mosaic_core.Rect,
-    on: bool,
-) needs { mosaic_text.TextSys } {
-    let palette = r.theme().palette
-    scene.push_shape(mosaic_render.Shape {
-        rect,
-        radii: mosaic_render.CornerRadii.all(7.0),
-        fill: .Some(.Solid(if on { palette.accent } else { palette.surface0 })),
-        strokes: [mosaic_render.Stroke.inset(palette.border, 1.0)],
-    })
-    let style = label_style(if on { palette.crust } else { palette.text }, 600, 0.0)
-    let scale = r.effective_scale()
-    let size = r.text.measure(text, style.spec, scale, 0.0)
-    let c = rect.center()
-    draw_label(mut r, mut scene, text, mosaic_core.Point.new(c.x - size.width * 0.5, c.y - size.height * 0.5), style)
+priv fn drop_raw(mut ids: Vec<u64>, raw: u64) {
+    ids.retain { id => id != raw }
 }
 
-/// Tints `rect` on the app canvas and labels it with its size.
-priv fn paint_element_highlight(
-    mut r: Runtime,
-    mut scene: mosaic_render.Scene,
-    rect: mosaic_core.Rect,
-    alpha: f32,
-) needs { mosaic_text.TextSys } {
-    let palette = r.theme().palette
-    let accent = palette.accent
-    scene.push_shape(mosaic_render.Shape {
-        rect,
-        fill: .Some(.Solid(accent.with_alpha(alpha))),
-        strokes: [mosaic_render.Stroke.inset(accent, 1.5)],
-    })
-    let badge_text = "${fixed1(rect.width)}x${fixed1(rect.height)}"
-    let style = label_style(palette.crust, 700, 0.0)
-    let scale = r.effective_scale()
-    let size = r.text.measure(badge_text, style.spec, scale, 0.0)
-    let h = size.height + 6.0
-    // Above the element, or just inside it at the top of the window.
-    let y = if rect.y >= h + 2.0 { rect.y - h - 2.0 } else { std.f32.max(rect.y, 0.0) + 2.0 }
-    let x = std.f32.max(rect.x, 0.0)
-    scene.push_shape(mosaic_render.Shape {
-        rect: mosaic_core.Rect.new(x, y, size.width + 12.0, h),
-        radii: mosaic_render.CornerRadii.all(5.0),
-        fill: .Some(.Solid(accent)),
-    })
-    draw_label(mut r, mut scene, badge_text, mosaic_core.Point.new(x + 6.0, y + 3.0), style)
+priv fn raw_alive(ui: mosaic_widgets.UiTree, raw: u64) -> bool {
+    ui.alive(mosaic_widgets.ElementId { index: (raw & 0xffff_ffff).to_u32(), gen: (raw >> 32).to_u32() })
 }
 
-priv fn paint_canvas_marks(mut r: Runtime, mut scene: mosaic_render.Scene) needs { mosaic_text.TextSys } {
-    let vp = r.viewport_size()
-    let canvas = mosaic_core.Rect.new(0.0, 0.0, inspector_panel(vp).x, vp.height)
-    scene.push_clip(mosaic_render.ClipShape { rect: canvas })
-    if r.inspector.show_bounds {
-        let line = r.theme().palette.accent.with_alpha(0.45)
-        for row in r.inspector.nodes {
-            if !row.visible || row.rect.intersect(canvas) is .None { continue }
-            scene.push_shape(mosaic_render.Shape { rect: row.rect, strokes: [mosaic_render.Stroke.inset(line, 1.0)] })
-        }
-    }
-    let selected = r.inspector.selected
-    let hovered = r.inspector.hovered
-    if selected is .Some(id) {
-        let rect = r.ui.layout_rect(id)
-        paint_element_highlight(mut r, mut scene, rect, 0.24)
-    }
-    if hovered is .Some(id) && hovered != selected {
-        let rect = r.ui.layout_rect(id)
-        paint_element_highlight(mut r, mut scene, rect, 0.14)
-    }
-    scene.pop_clip()
-}
-
-priv fn paint_inspector_row(
-    mut r: Runtime,
-    mut scene: mosaic_render.Scene,
-    row: InspectorRow,
-    rect: mosaic_core.Rect,
-) needs { mosaic_text.TextSys } {
-    let palette = r.theme().palette
-    let is_selected = r.inspector.selected == .Some(row.id)
-    let is_hovered = r.inspector.hovered == .Some(row.id)
-    if is_selected || is_hovered {
-        scene.push_shape(mosaic_render.Shape {
-            rect: mosaic_core.Rect.new(rect.x + 6.0, rect.y, rect.width - 12.0, rect.height),
-            radii: mosaic_render.CornerRadii.all(5.0),
-            fill: .Some(.Solid(palette.accent.with_alpha(if is_selected { 0.30 } else { 0.14 }))),
-        })
-    }
-    let x = rect.x + 14.0 + std.num.min(row.depth, INSPECTOR_MAX_INDENT).to_f32() * INSPECTOR_INDENT
-    // State dots at the right edge: focus, hover, transition, backdrop.
-    let dot_x = rect.max_x() - 16.0
-    let dots: Vec<mosaic_core.Color> = []
-    if row.has_backdrop { dots.push(palette.info) }
-    if row.has_transition { dots.push(palette.warning) }
-    if row.hovered { dots.push(palette.accent_secondary) }
-    if row.focused { dots.push(palette.success) }
-    for color in dots {
-        scene.push_shape(mosaic_render.Shape {
-            rect: mosaic_core.Rect.from_center_half(mosaic_core.Point.new(dot_x, rect.center().y), 3.0, 3.0),
-            radii: mosaic_render.CornerRadii.all(3.0),
-            fill: .Some(.Solid(color)),
-        })
-        dot_x = dot_x - 9.0
-    }
-    let label = if row.key.is_empty() { "${row.kind_label} #${row.id.index}" } else { "${row.kind_label} \"${row.key}\"" }
-    let ink = if row.visible { palette.text } else { palette.overlay1 }
-    let style = label_style(ink, 500, std.f32.max(dot_x - x, 20.0))
-    draw_label(mut r, mut scene, label, mosaic_core.Point.new(x, rect.y + 3.0), style)
-}
-
-priv fn paint_inspector_detail(
-    mut r: Runtime,
-    mut scene: mosaic_render.Scene,
-    at: InspectorLayout,
-) needs { mosaic_text.TextSys } {
-    let palette = r.theme().palette
-    scene.push_shape(mosaic_render.Shape.rect_solid(at.detail, palette.mantle))
-    scene.push_shape(mosaic_render.Shape.rect_solid(
-        mosaic_core.Rect.new(at.detail.x, at.detail.y, at.detail.width, 1.0),
-        palette.border,
-    ))
-    let info: Option<mosaic_widgets.ElementInfo> = if r.inspector.selected is .Some(id) { r.ui.element_info(id) } else { .None }
-    let left = at.detail.x + 14.0
-    let y = at.detail.y + 12.0
-    // Rows stop above the buttons in a short window.
-    scene.push_clip(mosaic_render.ClipShape {
-        rect: mosaic_core.Rect.new(at.detail.x, at.detail.y, at.detail.width, std.f32.max(at.hide.y - 6.0 - at.detail.y, 0.0)),
-    })
-    if info is .Some(e) {
-        draw_label(mut r, mut scene, e.kind_label, mosaic_core.Point.new(left, y), label_style(palette.accent, 700, 0.0))
-        for row in inspector_details(e) {
-            y = y + 18.0
-            draw_label(mut r, mut scene, row.label, mosaic_core.Point.new(left, y), label_style(palette.subtext0, 500, 0.0))
-            let value_w = at.detail.max_x() - 14.0 - left - 104.0
-            draw_label(mut r, mut scene, row.value, mosaic_core.Point.new(left + 104.0, y), label_style(palette.text, 500, value_w))
-        }
-    } else {
-        draw_label(mut r, mut scene, "Select an element", mosaic_core.Point.new(left, y), label_style(palette.subtext0, 500, 0.0))
-    }
-    scene.pop_clip()
-    let hide_label = if info is .Some(e) && !e.visible { "Show" } else { "Hide" }
-    draw_button(mut r, mut scene, hide_label, at.hide, false)
-    let bounds_on = r.inspector.show_bounds
-    draw_button(mut r, mut scene, "Highlight bounds", at.bounds, bounds_on)
-}
-
-/// Paints element highlights over the app and the drawer on top of everything.
-priv fn paint_inspector(
-    mut r: Runtime,
+/// Remembers where `id` is, to find its replacement when the app rebuilds that part of the tree.
+priv fn trail_to(
+    ui: mosaic_widgets.UiTree,
     root: mosaic_widgets.ElementId,
-    mut scene: mosaic_render.Scene,
-) needs { mosaic_text.TextSys } {
-    if !r.inspector.visible { return }
-    let vp = r.viewport_size()
-    r.inspector.refresh(r.ui, root, vp)
-    paint_canvas_marks(mut r, mut scene)
-
-    let palette = r.theme().palette
-    let at = inspector_layout(vp)
-    scene.push_shape(mosaic_render.Shape {
-        rect: at.panel,
-        fill: .Some(.Solid(palette.base.with_alpha(0.97))),
-        shadows: [mosaic_render.Shadow {
-            color: mosaic_core.COLOR_BLACK.with_alpha(0.35),
-            offset: mosaic_core.Vec2.new(-4.0, 0.0),
-            blur: 20.0,
-        }],
-    })
-    let title = "Elements (${r.inspector.nodes.len()})"
-    draw_label(mut r, mut scene, title, mosaic_core.Point.new(at.panel.x + 14.0, at.panel.y + 14.0), label_style(palette.text, 700, 0.0))
-    let picking = r.inspector.picking
-    draw_button(mut r, mut scene, "Pick", at.pick, picking)
-    draw_button(mut r, mut scene, "x", at.close, false)
-
-    scene.push_clip(mosaic_render.ClipShape { rect: at.list })
-    let first = std.f32.floor(r.inspector.scroll_y / INSPECTOR_ROW).to_u64()
-    let count = std.f32.ceil(at.list.height / INSPECTOR_ROW).to_u64() + 1
-    let last = std.num.min(first + count, r.inspector.nodes.len())
-    for i in first..last {
-        let row = r.inspector.nodes[i].clone()
-        let y = at.list.y + i.to_f32() * INSPECTOR_ROW - r.inspector.scroll_y
-        paint_inspector_row(mut r, mut scene, row, mosaic_core.Rect.new(at.list.x, y, at.list.width, INSPECTOR_ROW))
+    id: mosaic_widgets.ElementId,
+) -> Vec<TrailStep> {
+    let steps: Vec<TrailStep> = []
+    for crumb in mosaic_widgets.ancestors_of(ui, root, id) {
+        let .Some(info) = ui.element_info(crumb.id) else { return [] }
+        let siblings: Vec<mosaic_widgets.ElementId> = if steps.is_empty() { [crumb.id] } else { ui.children_of(steps[steps.len() - 1].id) }
+        let .Some(index) = siblings.find_index { s => s == crumb.id } else { return [] }
+        steps.push(TrailStep { id: crumb.id, kind: info.kind_label, key: info.key, index, siblings: siblings.len() })
     }
-    scene.pop_clip()
-    paint_inspector_detail(mut r, mut scene, at)
+    steps
+}
+
+/// Element that now stands where `trail` led, if the tree around it still has the same shape.
+priv fn follow_trail(ui: mosaic_widgets.UiTree, trail: Vec<TrailStep>) -> Option<mosaic_widgets.ElementId> {
+    if trail.is_empty() || !ui.alive(trail[0].id) { return .None }
+    let at = trail[0].id
+    for i in 1..trail.len() {
+        if ui.alive(trail[i].id) {
+            at = trail[i].id
+            continue
+        }
+        let kids = ui.children_of(at)
+        if kids.len() != trail[i].siblings { return .None }
+        let next = kids[trail[i].index]
+        let .Some(info) = ui.element_info(next) else { return .None }
+        if info.kind_label != trail[i].kind || info.key != trail[i].key { return .None }
+        at = next
+    }
+    .Some(at)
+}
+
+/// Moves the selection, with its marks and open editor, to the element that replaced it.
+priv fn InspectorState.reselect(mut st: InspectorState, ui: mosaic_widgets.UiTree) {
+    let .Some(old) = st.selected else { return }
+    if ui.alive(old) { return }
+    st.selected = follow_trail(ui, st.trail)
+    let .Some(id) = st.selected else { return }
+    for i in 0..st.pinned.len() {
+        if st.pinned[i] == old { st.pinned[i] = id }
+    }
+    for i in 0..st.overlays.len() {
+        if st.overlays[i].id == old { st.overlays[i].id = id }
+    }
+    if std.mem.replace(mut st.edit, .None) is .Some(edit) {
+        let target = if edit.id == old { id } else { edit.id }
+        st.edit = .Some(AttrEdit { id: target, name: edit.name.clone(), buffer: edit.buffer.clone(), error: edit.error.clone() })
+    }
+}
+
+/// Forgets everything about elements that no longer exist.
+priv fn InspectorState.prune(mut st: InspectorState, ui: mosaic_widgets.UiTree) {
+    st.reselect(ui)
+    st.pinned.retain { id => ui.alive(id) }
+    st.overlays.retain { o => ui.alive(o.id) }
+    st.collapsed.retain { raw => raw_alive(ui, raw) }
+    st.expanded_internals.retain { raw => raw_alive(ui, raw) }
+}
+
+/// Element that has a row for `id`: itself, or the widget or component whose folded internals it
+/// is part of.
+priv fn InspectorState.folded_owner(
+    st: InspectorState,
+    ui: mosaic_widgets.UiTree,
+    root: mosaic_widgets.ElementId,
+    id: mosaic_widgets.ElementId,
+) -> mosaic_widgets.ElementId {
+    for step in mosaic_widgets.ancestors_of(ui, root, id) {
+        if step.id == root || !(step.boundary is .Widget | .Component) { continue }
+        if st.expanded_internals.contains(step.id.raw()) { continue }
+        let .Some(info) = ui.element_info(step.id) else { continue }
+        if !hosts_content(info.kind_label) { return step.id }
+    }
+    id
+}
+
+/// Opens every branch above `id`, widget internals included.
+priv fn InspectorState.open_path(
+    mut st: InspectorState,
+    ui: mosaic_widgets.UiTree,
+    root: mosaic_widgets.ElementId,
+    id: mosaic_widgets.ElementId,
+) {
+    for step in mosaic_widgets.ancestors_of(ui, root, id) {
+        if step.id == id { break }
+        drop_raw(mut st.collapsed, step.id.raw())
+        if step.boundary is .Widget | .Component { add_raw(mut st.expanded_internals, step.id.raw()) }
+    }
+}
+
+/// Selects `id` and brings its row into view on the next frame.
+priv fn select_and_reveal(
+    mut st: InspectorState,
+    ui: mosaic_widgets.UiTree,
+    root: mosaic_widgets.ElementId,
+    id: mosaic_widgets.ElementId,
+) {
+    if st.selected != .Some(id) { st.detail_scroll = 0.0 }
+    st.selected = .Some(id)
+    st.reveal = .Some(id)
+    st.open_path(ui, root, id)
+}
+
+/// Finds the element under the pointer and lets the tree follow it.
+priv fn InspectorState.track_canvas(mut st: InspectorState, ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId) {
+    let target: Option<mosaic_widgets.ElementId> = if (st.picking || st.follow) && st.canvas_pointer is .Some(p) {
+        ui.pick_element(root, p)
+    } else {
+        .None
+    }
+    st.hovered = target
+    let .Some(id) = target else {
+        st.followed = .None
+        return
+    }
+    // Picking points at the exact element, following at the row that stands for it.
+    let shown = st.folded_owner(ui, root, id)
+    if !st.picking { st.hovered = .Some(shown) }
+    if st.followed == target { return }
+    st.followed = target
+    if st.follow {
+        st.open_path(ui, root, shown)
+        st.reveal = .Some(shown)
+    }
+}
+
+/// Lists the tree, unfolding widgets that merely hold app content.
+priv fn InspectorState.list_rows(mut st: InspectorState, ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId) {
+    loop () {
+        st.rows = mosaic_widgets.collect_inspector_tree(ui, root, st.collapsed, st.expanded_internals)
+        let found = false
+        for row in st.rows {
+            if row.is_boundary_folded && hosts_content(row.kind_label) && !st.expanded_internals.contains(row.id.raw()) {
+                st.expanded_internals.push(row.id.raw())
+                found = true
+            }
+        }
+        if !found { break }
+        continue()
+    }
+}
+
+priv fn InspectorState.row_index(st: InspectorState, id: mosaic_widgets.ElementId) -> Option<u64> {
+    for i in 0..st.rows.len() {
+        if st.rows[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Keeps both panes within their content, and scrolls a row that asked for it into view.
+priv fn InspectorState.settle_scroll(mut st: InspectorState) {
+    let at = tool_layout(st.panel, st.split)
+    let view = at.tree.height
+    if st.reveal is .Some(id) && st.row_index(id) is .Some(i) {
+        let top = i.to_f32() * TOOL_ROW
+        if top < st.tree_scroll {
+            st.tree_scroll = top
+        } else if top + TOOL_ROW > st.tree_scroll + view {
+            st.tree_scroll = top + TOOL_ROW - view
+        }
+    }
+    st.reveal = .None
+    let tree_max = std.f32.max(st.rows.len().to_f32() * TOOL_ROW - view, 0.0)
+    st.tree_scroll = std.f32.clamp(st.tree_scroll, 0.0, tree_max)
+    let detail_max = std.f32.max(detail_height(detail_lines(st)) - at.attrs.height, 0.0)
+    st.detail_scroll = std.f32.clamp(st.detail_scroll, 0.0, detail_max)
+}
+
+/// Retakes the snapshot of the tree and of the selected element. `vp` is the app viewport.
+pub fn InspectorState.refresh(
+    mut st: InspectorState,
+    ui: mosaic_widgets.UiTree,
+    root: mosaic_widgets.ElementId,
+    vp: mosaic_core.Size,
+) {
+    st.root = .Some(root)
+    st.panel = inspector_tool_rect(st, vp)
+    if !st.toast.is_empty() && st.now >= st.toast_until { st.toast = "" }
+    st.prune(ui)
+    st.track_canvas(ui, root)
+    st.list_rows(ui, root)
+    let shown = if st.selected is .Some(_) { st.selected } else { st.hovered }
+    if st.edit is .Some(e) && shown != .Some(e.id) { st.edit = .None }
+    st.crumbs = []
+    st.details = .None
+    if shown is .Some(id) {
+        st.crumbs = mosaic_widgets.ancestors_of(ui, root, id)
+        st.details = mosaic_widgets.inspect_element_details(ui, id)
+    }
+    st.trail = if st.selected is .Some(id) { trail_to(ui, root, id) } else { [] }
+    st.settle_scroll()
+    if st.tool_pointer is .Some(p) && tool_action_at(st, p) is .Some(.Row(_) | .Chevron(_)) {
+        st.hovered = st.tree_row_at(p)
+    }
+}
+
+/// Element whose row is at `p`, by the current scroll position.
+priv fn InspectorState.tree_row_at(st: InspectorState, p: mosaic_core.Point) -> Option<mosaic_widgets.ElementId> {
+    let tree = tool_layout(st.panel, st.split).tree
+    if !tree.contains(p) { return .None }
+    let i = std.f32.floor((p.y - tree.y + st.tree_scroll) / TOOL_ROW).to_u64()
+    if i < st.rows.len() { .Some(st.rows[i].id) } else { .None }
+}
+
+/// Topmost control at `p` as last painted.
+priv fn tool_action_at(st: InspectorState, p: mosaic_core.Point) -> Option<ToolAction> {
+    let n = st.hits.len()
+    for i in 0..n {
+        let hit = st.hits[n - 1 - i]
+        if hit.rect.contains(p) { return .Some(hit.action) }
+    }
+    .None
+}
+
+priv fn inspector_cursor(st: InspectorState) -> mosaic_platform.CursorKind {
+    match st.press {
+        .Divider(_) => return .ResizeNS,
+        .EditField => return .Text,
+        .None => {}
+    }
+    let .Some(p) = st.tool_pointer else { return .Default }
+    match tool_action_at(st, p) {
+        .Some(.Divider) => .ResizeNS,
+        .Some(.EditField) => .Text,
+        .Some(.Row(_)) | .None => .Default,
+        .Some(_) => .Pointer,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+priv fn InspectorState.say(mut st: InspectorState, text: str) {
+    st.toast = text.clone()
+    st.toast_until = st.now + TOAST_SECONDS
+}
+
+/// Milliseconds until the panel has to be painted again by itself, or `-1`.
+priv fn inspector_wake_ms(st: InspectorState) -> i32 {
+    if !st.visible || st.toast.is_empty() { return -1 }
+    std.num.max(((st.toast_until - st.now) * 1000.0).to_i32() + 1, 0)
+}
+
+priv fn set_inspector_state(mut st: InspectorState, visible: bool) {
+    st.visible = visible
+    st.picking = false
+    st.hovered = .None
+    st.followed = .None
+    st.canvas_pointer = .None
+    leave_tool(mut st)
+}
+
+/// Drops everything that depends on where the panel is.
+priv fn leave_tool(mut st: InspectorState) {
+    st.tool_pointer = .None
+    st.edit = .None
+    st.press = .None
+    st.owns_press = false
+    st.key_focus = false
+    st.last_press = .None
+    st.hits = []
+}
+
+priv fn dock_inspector(mut st: InspectorState, docked: bool) {
+    st.docked = docked
+    leave_tool(mut st)
+}
+
+/// Falls back to the drawer because the inspector's own window is not available.
+priv fn dock_unavailable(mut st: InspectorState) {
+    dock_inspector(mut st, true)
+    st.say("No window available, docked")
+}
+
+/// Collapses or expands row `i`, or opens and closes the internals of a widget.
+priv fn InspectorState.toggle_row(mut st: InspectorState, i: u64) {
+    if i >= st.rows.len() || !st.rows[i].has_children { return }
+    let raw = st.rows[i].id.raw()
+    if st.rows[i].is_collapsed || st.rows[i].is_boundary_folded {
+        drop_raw(mut st.collapsed, raw)
+        if st.rows[i].is_boundary_folded { add_raw(mut st.expanded_internals, raw) }
+    } else if st.expanded_internals.contains(raw) && !hosts_content(st.rows[i].kind_label) {
+        drop_raw(mut st.expanded_internals, raw)
+    } else {
+        add_raw(mut st.collapsed, raw)
+    }
+}
+
+priv fn InspectorState.toggle_pin(mut st: InspectorState, id: mosaic_widgets.ElementId) {
+    if st.pinned.contains(id) {
+        st.pinned.retain { p => p != id }
+    } else {
+        st.pinned.push(id)
+    }
+}
+
+priv fn InspectorState.toggle_overlay(mut st: InspectorState, overlay: GeometryOverlay) {
+    if st.overlays.contains(overlay) {
+        st.overlays.retain { o => o != overlay }
+    } else {
+        st.overlays.push(overlay)
+    }
+}
+
+/// Number of things the `Clr` button removes from the app canvas.
+priv fn marked_count(st: InspectorState) -> u64 {
+    st.pinned.len() + st.overlays.len()
+}
+
+priv fn InspectorState.copy_text(mut st: InspectorState, move text: str, what: str) {
+    if text.is_empty() {
+        st.say("Nothing to copy")
+        return
+    }
+    st.copied = .Some(move text)
+    st.say("Copied $what")
+}
+
+/// Hides a visible element or shows a hidden one, undoing an earlier toggle where possible.
+priv fn InspectorState.toggle_hidden(mut st: InspectorState, mut ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId) {
+    let .Some(before) = ui.element_info(id) else { return }
+    let _ = ui.reset_inspector_override(id, "visible")
+    let .Some(after) = ui.element_info(id) else { return }
+    if after.visible == before.visible {
+        let value = if before.visible { "false" } else { "true" }
+        if ui.apply_inspector_override(id, "visible", value) is .Err(message) { st.say(message) }
+    }
+}
+
+priv fn start_attr_edit(mut st: InspectorState, i: u64) {
+    let .Some(d) = st.details else { return }
+    if i >= d.attrs.len() || !d.attrs[i].editable { return }
+    let buffer = mosaic_widgets.EditBuffer.from_str(d.attrs[i].value)
+    buffer.select_all()
+    st.edit = .Some(AttrEdit { id: d.info.id, name: d.attrs[i].name.clone(), buffer: move buffer })
+    st.key_focus = true
+}
+
+/// Applies the edited value, or keeps the editor open with the reason it was refused.
+priv fn InspectorState.commit_edit(mut st: InspectorState, mut ui: mosaic_widgets.UiTree) {
+    let .Some(edit) = std.mem.replace(mut st.edit, .None) else { return }
+    let value = edit.buffer.to_str()
+    match ui.apply_inspector_override(edit.id, edit.name, value) {
+        .Ok(_) => st.say("Applied ${edit.name}"),
+        .Err(message) => {
+            let next = AttrEdit { id: edit.id, name: edit.name.clone(), buffer: edit.buffer.clone(), error: message.clone() }
+            st.edit = .Some(move next)
+        }
+    }
+}
+
+/// Runs an action on the element in the details pane.
+priv fn InspectorState.run_detail(mut st: InspectorState, mut ui: mosaic_widgets.UiTree, action: ToolAction) {
+    let .Some(d) = st.details.clone() else { return }
+    let id = d.info.id
+    match action {
+        .Pin => st.toggle_pin(id),
+        .Hide => st.toggle_hidden(mut ui, id),
+        .ResetAll => {
+            let n = ui.reset_all_inspector_overrides(id)
+            st.say(if n == 1 { "Reset 1 override" } else { "Reset $n overrides" })
+        }
+        .Copy(filter) => {
+            let block = mosaic_widgets.format_copy_block(d, filter)
+            let n = block.lines().len()
+            st.copy_text(move block, if n == 1 { "1 declaration" } else { "$n declarations" })
+        }
+        .Attr(i) if i < d.attrs.len() => {
+            if d.attrs[i].overlay_kind != .None {
+                st.toggle_overlay(GeometryOverlay { id, kind: d.attrs[i].overlay_kind })
+            }
+        }
+        .CopyAttr(i) if i < d.attrs.len() => {
+            st.copy_text(mosaic_widgets.format_attr_decl(d.attrs[i]), d.attrs[i].name)
+        }
+        .EditAttr(i) => start_attr_edit(mut st, i),
+        .ResetAttr(i) if i < d.attrs.len() => {
+            if ui.reset_inspector_override(id, d.attrs[i].name) { st.say("Reset ${d.attrs[i].name}") }
+        }
+        _ => {}
+    }
+}
+
+priv fn InspectorState.run(mut st: InspectorState, mut ui: mosaic_widgets.UiTree, action: ToolAction) {
+    let .Some(root) = st.root else { return }
+    match action {
+        .Follow => { st.follow = !st.follow }
+        .Pick => { st.picking = !st.picking }
+        .ExpandAll => {
+            st.collapsed = []
+            st.expanded_internals = mosaic_widgets.collect_all_branch_ids(ui, root)
+        }
+        .CollapseAll => {
+            st.expanded_internals = []
+            st.collapsed = mosaic_widgets.collect_all_branch_ids(ui, root)
+            // The first level stays, or there would be nothing left to click on.
+            drop_raw(mut st.collapsed, root.raw())
+        }
+        .Bounds => { st.show_bounds = !st.show_bounds }
+        .Clear => {
+            st.pinned = []
+            st.overlays = []
+        }
+        .Dock => {
+            let docked = !st.docked
+            dock_inspector(mut st, docked)
+        }
+        .Close => set_inspector_state(mut st, false),
+        .Crumb(id) => select_and_reveal(mut st, ui, root, id),
+        .Chevron(i) => st.toggle_row(i),
+        .Row(i) => {
+            if i >= st.rows.len() { return }
+            let id = st.rows[i].id
+            if (st.mods & MOD_SHORTCUT) != 0 {
+                st.toggle_pin(id)
+            } else {
+                if st.selected != .Some(id) { st.detail_scroll = 0.0 }
+                st.selected = .Some(id)
+            }
+        }
+        .Divider | .EditField => {}
+        _ => st.run_detail(mut ui, action),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Panel input, in the coordinates of the window the panel is in
+// ---------------------------------------------------------------------------
+
+/// Character of the edited value nearest to `x`.
+priv fn edit_index_at(st: InspectorState, x: f32) -> u64 {
+    let .Some(edit) = st.edit else { return 0 }
+    for hit in st.hits {
+        if hit.action != .EditField { continue }
+        let first = edit_first_char(edit.buffer.cursor, hit.rect.width, st.char_width)
+        let col = std.f32.round((x - hit.rect.x - EDIT_PAD) / st.char_width)
+        return first + std.f32.max(col, 0.0).to_u64()
+    }
+    0
+}
+
+priv fn InspectorState.place_caret(mut st: InspectorState, x: f32, extend: bool) {
+    let index = edit_index_at(st, x)
+    if st.edit is .Some(_) { edit_buffer(mut st, .Caret { index, extend }) }
+}
+
+priv fn tool_move(mut st: InspectorState, pos: mosaic_core.Point) {
+    st.tool_pointer = .Some(pos)
+    st.canvas_pointer = .None
+    match st.press {
+        .Divider(grab) => { st.split = split_at(st.panel, pos.y - grab) }
+        .EditField => st.place_caret(pos.x, true),
+        .None => {}
+    }
+}
+
+priv fn tool_press(mut st: InspectorState, mut ui: mosaic_widgets.UiTree, pos: mosaic_core.Point) {
+    st.tool_pointer = .Some(pos)
+    st.key_focus = true
+    let .Some(action) = tool_action_at(st, pos) else {
+        st.edit = .None
+        return
+    }
+    if action == .EditField {
+        st.press = .EditField
+        let extend = (st.mods & MOD_SHIFT) != 0
+        st.place_caret(pos.x, extend)
+        return
+    }
+    st.edit = .None
+    if action == .Divider {
+        st.press = .Divider(pos.y - tool_layout(st.panel, st.split).divider.y)
+        return
+    }
+    let again = st.last_press is .Some((before, at)) && before == action && st.now - at <= DOUBLE_CLICK_SECONDS
+    st.last_press = if again { .None } else { .Some((action, st.now)) }
+    st.run(mut ui, action)
+    // The overlay toggled by the first press of a double click is back to what it was by now.
+    if again && action is .Attr(i) { start_attr_edit(mut st, i) }
+}
+
+priv fn tool_release(mut st: InspectorState) {
+    st.press = .None
+    st.owns_press = false
+}
+
+/// Scrolls the pane under the pointer.
+priv fn tool_wheel(mut st: InspectorState, delta_y: f32) {
+    let .Some(p) = st.tool_pointer else { return }
+    let at = tool_layout(st.panel, st.split)
+    if p.y < at.divider.y {
+        st.tree_scroll = st.tree_scroll - delta_y * INSPECTOR_WHEEL_STEP
+    } else {
+        st.detail_scroll = st.detail_scroll - delta_y * INSPECTOR_WHEEL_STEP
+    }
+    st.settle_scroll()
+}
+
+/// Change to the edited value.
+priv enum EditStep {
+    Caret { index: u64, extend: bool }
+    Key { keycode: u32, mods: u32 }
+    Insert(str)
+    Preedit(str)
+}
+
+/// Applies `step` to the edited value. An old error goes away with the text it was about.
+priv fn edit_buffer(mut st: InspectorState, step: EditStep) {
+    let .Some(edit) = std.mem.replace(mut st.edit, .None) else { return }
+    let AttrEdit { id, name, buffer, error } = edit
+    let changed = false
+    match step {
+        .Caret { index, extend } => buffer.set_cursor(index, extend),
+        .Key { keycode, mods } => { changed = edit_key(mut buffer, keycode, mods) }
+        .Insert(text) => {
+            buffer.clear_preedit()
+            buffer.insert_str(text.replace("\n", " "))
+            changed = true
+        }
+        .Preedit(text) => buffer.set_preedit(text),
+    }
+    st.edit = .Some(AttrEdit { id, name: move name, buffer: move buffer, error: if changed { "" } else { move error } })
+}
+
+/// Moves the caret or deletes text. Returns whether the text changed.
+priv fn edit_key(mut buffer: mosaic_widgets.EditBuffer, keycode: u32, mods: u32) -> bool {
+    let shift = (mods & MOD_SHIFT) != 0
+    let word = (mods & MOD_SHORTCUT) != 0
+    match keycode {
+        KEY_BACKSPACE => return buffer.backspace(),
+        KEY_DELETE => return buffer.delete_forward(),
+        KEY_LEFT => if word { buffer.move_word_left() } else if shift { buffer.select_left() } else { buffer.move_left() },
+        KEY_RIGHT => if word { buffer.move_word_right() } else if shift { buffer.select_right() } else { buffer.move_right() },
+        KEY_HOME => buffer.set_cursor(0, shift),
+        KEY_END => buffer.set_cursor(buffer.len_chars(), shift),
+        97 | 65 if word => buffer.select_all(),
+        122 | 90 if word => return if shift { buffer.redo() } else { buffer.undo() },
+        120 | 88 if word => return buffer.delete_selection(),
+        _ => {}
+    }
+    false
+}
+
+priv fn InspectorState.edit_key_down(mut st: InspectorState, mut ui: mosaic_widgets.UiTree, keycode: u32, mods: u32) {
+    let shortcut = (mods & MOD_SHORTCUT) != 0
+    match keycode {
+        KEY_ESCAPE => { st.edit = .None }
+        KEY_ENTER | KEY_PAD_ENTER => st.commit_edit(mut ui),
+        118 | 86 if shortcut => { st.wants_paste = true }
+        99 | 67 | 120 | 88 if shortcut => {
+            if st.edit is .Some(edit) && edit.buffer.has_selection() { st.copied = .Some(edit.buffer.selected_str()) }
+            if keycode == 120 || keycode == 88 { edit_buffer(mut st, .Key { keycode, mods }) }
+        }
+        _ => edit_buffer(mut st, .Key { keycode, mods }),
+    }
+}
+
+/// Selects row `i` and scrolls it into view.
+priv fn InspectorState.select_row(mut st: InspectorState, i: u64) {
+    if i >= st.rows.len() { return }
+    let id = st.rows[i].id
+    if st.selected != .Some(id) { st.detail_scroll = 0.0 }
+    st.selected = .Some(id)
+    st.reveal = .Some(id)
+}
+
+/// Row that lists the parent of row `i`.
+priv fn parent_row(rows: Vec<mosaic_widgets.TreeRow>, i: u64) -> Option<u64> {
+    for back in 1..=i {
+        if rows[i - back].depth < rows[i].depth { return .Some(i - back) }
+    }
+    .None
+}
+
+/// Moves through the tree. Returns whether the key was one of the navigation keys.
+priv fn InspectorState.navigate(mut st: InspectorState, keycode: u32) -> bool {
+    let is_nav = keycode == KEY_UP || keycode == KEY_DOWN || keycode == KEY_LEFT || keycode == KEY_RIGHT
+        || keycode == KEY_ENTER || keycode == KEY_PAD_ENTER
+    if !is_nav { return false }
+    if st.rows.is_empty() { return true }
+    let current: Option<u64> = if st.selected is .Some(id) { st.row_index(id) } else { .None }
+    let .Some(i) = current else {
+        st.select_row(0)
+        return true
+    }
+    let open = st.rows[i].has_children && !st.rows[i].is_collapsed && !st.rows[i].is_boundary_folded
+    match keycode {
+        KEY_UP => if i > 0 { st.select_row(i - 1) },
+        KEY_DOWN => st.select_row(i + 1),
+        KEY_LEFT => if open {
+            st.toggle_row(i)
+        } else if parent_row(st.rows, i) is .Some(up) {
+            st.select_row(up)
+        },
+        KEY_RIGHT => if open { st.select_row(i + 1) } else { st.toggle_row(i) },
+        _ => st.toggle_row(i),
+    }
+    true
+}
+
+/// Offers a key press to the panel. Returns whether it was used.
+priv fn tool_key(mut st: InspectorState, mut ui: mosaic_widgets.UiTree, keycode: u32, mods: u32) -> bool {
+    if st.edit is .Some(_) {
+        st.edit_key_down(mut ui, keycode, mods)
+        return true
+    }
+    if keycode == KEY_ESCAPE && st.picking {
+        st.picking = false
+        return true
+    }
+    st.navigate(keycode)
+}
+
+/// Inserts committed text into the edited value. Returns whether there is one.
+priv fn tool_text(mut st: InspectorState, text: str) -> bool {
+    if st.edit is .None { return false }
+    edit_buffer(mut st, .Insert(text.clone()))
+    true
+}
+
+priv fn tool_preedit(mut st: InspectorState, text: str) -> bool {
+    if st.edit is .None { return false }
+    edit_buffer(mut st, .Preedit(text.clone()))
+    true
+}
+
+/// Where text is being edited, with the caret relative to its left edge, for input methods.
+priv fn tool_edit_area(st: InspectorState) -> Option<(mosaic_core.Rect, f32)> {
+    let .Some(edit) = st.edit else { return .None }
+    for hit in st.hits {
+        if hit.action != .EditField { continue }
+        let first = edit_first_char(edit.buffer.cursor, hit.rect.width, st.char_width)
+        return .Some((hit.rect, EDIT_PAD + (edit.buffer.cursor - first).to_f32() * st.char_width))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// App window input
+// ---------------------------------------------------------------------------
+
+/// Notes where the pointer is over the app window. Takes nothing away from the app.
+priv fn track_app_pointer(mut st: InspectorState, pos: mosaic_core.Point, vp: mosaic_core.Size) {
+    st.canvas_pointer = if st.visible && !st.panel_contains(pos, vp) { .Some(pos) } else { .None }
+}
+
+/// The pointer left the app window.
+priv fn leave_app_window(mut st: InspectorState) {
+    st.canvas_pointer = .None
+    if st.docked && st.press == .None { st.tool_pointer = .None }
+    if st.tool_pointer is .None { st.hovered = .None }
+}
+
+/// The pointer left the inspector's own window.
+priv fn leave_tool_window(mut st: InspectorState) {
+    if st.press != .None { return }
+    st.tool_pointer = .None
+    if st.canvas_pointer is .None { st.hovered = .None }
+}
+
+/// The app would otherwise keep showing the last element as hovered.
+priv fn clear_app_hover(mut ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId) {
+    if ui.hovered_element() is .Some(_) {
+        let _ = ui.dispatch_pointer_move(root, mosaic_core.Point.new(-1.0, -1.0))
+    }
+}
+
+/// Offers input of the app window to the docked panel and the element picker. Returns `true` when
+/// the app must not see it. `vp` is the viewport size in layout units.
+pub fn InspectorState.handle_input(
+    mut st: InspectorState,
+    mut ui: mosaic_widgets.UiTree,
+    root: mosaic_widgets.ElementId,
+    input: mosaic_widgets.UiInput,
+    vp: mosaic_core.Size,
+) -> bool {
+    if input is .PointerUp { .. } && st.owns_press {
+        tool_release(mut st)
+        return true
+    }
+    // A pick, close or pop can finish on button-down. Motion before the release
+    // must not hover or drag the app underneath, even if the drawer is gone.
+    if input is .PointerMove(_) && st.owns_press && st.press == .None { return true }
+    if !st.visible { return false }
+    st.root = .Some(root)
+    match input {
+        .PointerMove(pos) => {
+            if st.docked && st.press != .None {
+                tool_move(mut st, pos)
+                return true
+            }
+            track_app_pointer(mut st, pos, vp)
+            // A drag that began in the app keeps going there.
+            if ui.captured_element() is .Some(_) { return false }
+            if st.panel_contains(pos, vp) {
+                tool_move(mut st, pos)
+                clear_app_hover(mut ui, root)
+                return true
+            }
+            if st.docked { st.tool_pointer = .None }
+            if !st.picking { return false }
+            clear_app_hover(mut ui, root)
+            true
+        }
+        .PointerDown { pos, button } => {
+            if st.panel_contains(pos, vp) {
+                if button == 1 { tool_press(mut st, mut ui, pos) }
+                // Closing or undocking resets the press, but its release still belongs here.
+                st.owns_press = true
+                return true
+            }
+            if st.docked {
+                st.key_focus = false
+                st.edit = .None
+            }
+            if !st.picking { return false }
+            st.owns_press = true
+            if button == 1 {
+                if ui.pick_element(root, pos) is .Some(id) { select_and_reveal(mut st, ui, root, id) }
+                st.picking = false
+            }
+            true
+        }
+        .MouseWheel { pos: _, delta_x: _, delta_y } => {
+            if !st.docked || st.tool_pointer is .None { return false }
+            tool_wheel(mut st, delta_y)
+            true
+        }
+        .KeyDown { keycode, mods, repeat: _ } => {
+            if !inspector_takes_keys(st) { return false }
+            if st.docked && st.key_focus {
+                if !tool_key(mut st, mut ui, keycode, mods) && keycode == KEY_ESCAPE {
+                    st.key_focus = false
+                }
+            } else if keycode == KEY_ESCAPE {
+                st.picking = false
+            }
+            true
+        }
+        .PointerUp { .. } => false,
+        .TextInput(text) => (st.docked && tool_text(mut st, text)) || inspector_takes_keys(st),
+        .ImePreedit(text) => (st.docked && tool_preedit(mut st, text)) || inspector_takes_keys(st),
+    }
 }

@@ -1,0 +1,537 @@
+/// Connects the inspector to the outside: its own OS window, the routing of events between that
+/// window and the app, the clipboard, and painting.
+namespace mosaic_runtime
+
+/// Rendering longer than this means the window system holds frames back, as for a hidden window.
+priv const SLOW_FRAME_US: u64 = 50_000
+/// App frames without an inspector frame once two in a row were held back.
+priv const PAUSE_FRAMES: u32 = 60
+/// Frames in a row to ask for when the window has no surface to draw to yet.
+priv const RETRY_FRAMES: u32 = 4
+/// Closed windows whose late events are still recognized.
+priv const RETIRED_WINDOWS: u64 = 8
+
+/// Scene of the inspector window.
+priv struct InspectorFrame {
+    scene: mosaic_render.Scene
+    /// Whether the renderer took it, along with the glyphs it carries.
+    sent: bool = false
+}
+
+priv linear struct InspectorWindow {
+    window: mosaic_platform.Window
+    id: u32
+    renderer: mosaic_render_wgpu.WgpuRenderer
+    metrics: mosaic_platform.WindowMetrics
+    cursor: mosaic_platform.CursorKind
+    text_input: bool
+    text_area: Option<(mosaic_core.Rect, f32)>
+    touch: Option<PrimaryTouch>
+    frame: Option<InspectorFrame>
+    /// Consecutive frames that were held back.
+    slow: u32
+    /// Consecutive frames the renderer could not take.
+    missed: u32
+    /// App frames left to skip.
+    paused: u32
+}
+
+priv fn open_inspector_window(app_title: str) -> InspectorWindow needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+} fails { RuntimeError } {
+    let cfg = mosaic_platform.WindowConfig { width: 420, height: 720, min_width: 340, min_height: 420 }
+    let window = provide { std.mem.Arena } {
+        let title = try { std.ffi.CStr.from_str("Mosaic Inspector — $app_title")? } catch {
+            std.Malformed { .. } => c"Mosaic Inspector"
+        }
+        try { mosaic_platform.Window.open(title, cfg)? } catch {
+            e => fail .Platform(e)
+        }
+    }
+    let metrics = window.metrics()
+    let surface = try { window.surface()? } catch {
+        e => {
+            mosaic_platform.Window.close(move window)
+            fail .Platform(e)
+        }
+    }
+    let renderer = try {
+        mosaic_render_wgpu.WgpuRenderer.for_surface(surface, metrics.physical_width, metrics.physical_height)?
+    } catch {
+        e => {
+            mosaic_platform.Window.close(move window)
+            fail .Renderer(e)
+        }
+    }
+    let id = window.id()
+    InspectorWindow {
+        window: move window,
+        id,
+        renderer: move renderer,
+        metrics,
+        cursor: .Default,
+        text_input: false,
+        text_area: .None,
+        touch: .None,
+        frame: .None,
+        slow: 0,
+        missed: 0,
+        paused: 0,
+    }
+}
+
+priv fn close_inspector_window(move w: InspectorWindow) needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+} {
+    let InspectorWindow {
+        window,
+        id: _,
+        renderer,
+        metrics: _,
+        cursor: _,
+        text_input: _,
+        text_area: _,
+        touch: _,
+        frame: _,
+        slow: _,
+        missed: _,
+        paused: _,
+    } = w
+    mosaic_render_wgpu.WgpuRenderer.close(move renderer)
+    mosaic_platform.Window.close(move window)
+}
+
+// ---------------------------------------------------------------------------
+// Public controls
+// ---------------------------------------------------------------------------
+
+/// Shows or hides the widget-tree inspector. Its window opens or closes on the next event poll.
+pub fn Runtime.set_inspector_visible(mut r: Runtime, visible: bool) {
+    if r.inspector.visible == visible { return }
+    set_inspector_state(mut r.inspector, visible)
+    r.needs_redraw = true
+}
+
+pub fn Runtime.inspector_visible(r: Runtime) -> bool {
+    r.inspector.visible
+}
+
+/// Whether the inspector is a drawer inside the app window. It also becomes one when its own
+/// window cannot be opened.
+pub fn Runtime.inspector_docked(r: Runtime) -> bool {
+    r.inspector.docked
+}
+
+/// Moves the inspector into the app window or out into its own, on the next event poll.
+pub fn Runtime.set_inspector_docked(mut r: Runtime, docked: bool) {
+    if r.inspector.docked == docked { return }
+    dock_inspector(mut r.inspector, docked)
+    r.needs_redraw = true
+}
+
+/// Whether the next click on the app selects an element for the inspector.
+pub fn Runtime.inspector_picking(r: Runtime) -> bool {
+    r.inspector.visible && r.inspector.picking
+}
+
+/// Whether pointer input at `pos` belongs to the inspector. Apps that handle native pointer events
+/// themselves should leave these alone. `pos` is in native logical window coordinates, as in
+/// `mosaic_platform.Event`.
+pub fn Runtime.inspector_captures_pointer(r: Runtime, pos: mosaic_core.Point) -> bool {
+    inspector_takes_pointer(r.inspector, r.ui_point(pos), r.viewport_size())
+}
+
+/// Whether key presses in the app window belong to the inspector, such as the `Esc` that cancels
+/// picking. Apps with shortcuts of their own should check it before handling a key.
+pub fn Runtime.inspector_captures_keyboard(r: Runtime) -> bool {
+    inspector_takes_keys(r.inspector)
+}
+
+/// `inspector_captures_pointer` with `pos` and the viewport `vp` in layout units.
+priv fn inspector_takes_pointer(st: InspectorState, pos: mosaic_core.Point, vp: mosaic_core.Size) -> bool {
+    st.owns_press || (st.visible && (st.picking || st.panel_contains(pos, vp)))
+}
+
+priv fn inspector_takes_keys(st: InspectorState) -> bool {
+    st.visible && (st.picking || (st.docked && st.key_focus))
+}
+
+// ---------------------------------------------------------------------------
+// Event routing
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum EventRoute {
+    App
+    Tool
+    CloseTool
+    ToggleTool
+    Drop
+}
+
+/// Decides who gets an event. `tool_id` is the open inspector window and `retired` the closed ones.
+priv fn route_window_event(we: mosaic_platform.WindowEvent, tool_id: Option<u32>, retired: Vec<u32>) -> EventRoute {
+    if we.window_id != 0 && retired.contains(we.window_id) { return .Drop }
+    let from_tool = we.window_id != 0 && tool_id == .Some(we.window_id)
+    if from_tool && we.requests_close(we.window_id) { return .CloseTool }
+    if we.event is .KeyDown { keycode, mods, repeat, .. } {
+        if dev_tool_shortcut(keycode, widget_modifiers(mods)) is .Some(.Inspector) {
+            return if repeat { .Drop } else { .ToggleTool }
+        }
+    }
+    if from_tool { .Tool } else { .App }
+}
+
+priv fn Runtime.tool_window_id(r: Runtime) -> Option<u32> {
+    if r.tool_windows.is_empty_linear() { .None } else { .Some(r.tool_windows[0].id) }
+}
+
+/// Keeps track of the pointer and modifiers for the inspector while the app gets the event.
+priv fn note_app_event(mut r: Runtime, e: mosaic_platform.Event) {
+    // A pick (or Escape) is input to the tool even though it arrives in the app.
+    // Present the result before an idle app goes back to sleep.
+    if r.inspector.picking && !r.tool_windows.is_empty_linear() {
+        r.tool_windows[0].paused = 0
+    }
+    match e {
+        .PointerMove { pos } => {
+            let at = r.ui_point(pos)
+            let vp = r.viewport_size()
+            track_app_pointer(mut r.inspector, at, vp)
+        }
+        .PointerLeave => leave_app_window(mut r.inspector),
+        .KeyDown { mods, .. } | .KeyUp { mods, .. } => { r.inspector.mods = widget_modifiers(mods) }
+        .FocusChanged { focused } => if !focused { r.inspector.mods = 0 },
+        _ => {}
+    }
+}
+
+/// Handles an event taken from the queue, and returns it when it is for the app.
+priv fn take_window_event(mut r: Runtime, we: mosaic_platform.WindowEvent) -> Option<mosaic_platform.Event> needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+} {
+    let route = route_window_event(we, r.tool_window_id(), r.retired_windows)
+    // Without a tree there is nothing to inspect, and the key may mean something to the app.
+    if route == .ToggleTool && r.inspector.root is .None { route = .App }
+    match route {
+        .App => {
+            note_app_event(mut r, we.event)
+            handle_system_event(mut r, we.event)
+            return .Some(we.event)
+        }
+        .Tool => {
+            let picking = r.inspector.picking
+            handle_tool_event(mut r, we.event)
+            if picking != r.inspector.picking { r.sync_cursor_from_ui() }
+        }
+        .ToggleTool => {
+            let show = !r.inspector.visible
+            r.set_inspector_visible(show)
+            r.sync_cursor_from_ui()
+        }
+        .CloseTool => {
+            r.set_inspector_visible(false)
+            r.sync_cursor_from_ui()
+        }
+        .Drop => {}
+    }
+    .None
+}
+
+/// Next event for the app, after handling those of the inspector window on the way.
+priv fn next_app_event(mut r: Runtime) -> Option<mosaic_platform.Event> needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+} {
+    loop () {
+        let .Some(we) = mosaic_platform.poll_window_event() else { break }
+        if take_window_event(mut r, we) is .Some(e) { return .Some(e) }
+        continue()
+    }
+    sync_inspector_window(mut r)
+    .None
+}
+
+/// Input of the inspector window.
+priv fn handle_tool_event(mut r: Runtime, e: mosaic_platform.Event) needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+} {
+    r.needs_redraw = true
+    r.inspector.now = r.monotonic_secs()
+    r.tool_windows[0].paused = 0
+    match e {
+        .Resized { logical, physical_width, physical_height, scale } => {
+            r.tool_windows[0].metrics.logical_width = logical.width
+            r.tool_windows[0].metrics.logical_height = logical.height
+            r.tool_windows[0].metrics.physical_width = physical_width
+            r.tool_windows[0].metrics.physical_height = physical_height
+            r.tool_windows[0].metrics.scale = scale
+            r.tool_windows[0].renderer.resize(physical_width, physical_height)
+        }
+        .PointerMove { pos } => tool_move(mut r.inspector, pos),
+        .PointerLeave => leave_tool_window(mut r.inspector),
+        .PointerDown { pos, button } => if button == 1 { tool_press(mut r.inspector, mut r.ui, pos) },
+        .PointerUp { .. } => tool_release(mut r.inspector),
+        .Scroll { dy, .. } => tool_wheel(mut r.inspector, dy),
+        .TouchDown { .. } | .TouchMove { .. } | .TouchUp { .. } => {
+            let size = r.tool_windows[0].metrics.logical_size()
+            match touch_input(mut r.tool_windows[0].touch, e, size) {
+                .Some(.PointerDown { pos, .. }) => tool_press(mut r.inspector, mut r.ui, pos),
+                .Some(.PointerMove(pos)) => tool_move(mut r.inspector, pos),
+                .Some(.PointerUp { .. }) => tool_release(mut r.inspector),
+                _ => {}
+            }
+        }
+        .KeyDown { keycode, mods, .. } => {
+            let flags = widget_modifiers(mods)
+            r.inspector.mods = flags
+            if dev_tool_shortcut(keycode, flags) is .Some(.Hud) {
+                let show = !r.hud.visible
+                r.set_hud_visible(show)
+            } else {
+                let _ = tool_key(mut r.inspector, mut r.ui, keycode, flags)
+            }
+        }
+        .KeyUp { mods, .. } => { r.inspector.mods = widget_modifiers(mods) }
+        .FocusChanged { focused } => if !focused { r.inspector.mods = 0 },
+        .TextChar { .. } => {
+            let text = mosaic_platform.last_text_input()
+            let _ = tool_text(mut r.inspector, text)
+        }
+        .TextEditing { .. } => {
+            let text = mosaic_platform.last_preedit() ?? ""
+            let _ = tool_preedit(mut r.inspector, text)
+        }
+        _ => {}
+    }
+    serve_tool_clipboard(mut r)
+}
+
+/// Carries out what the panel asked of the clipboard.
+priv fn serve_tool_clipboard(mut r: Runtime) needs { mosaic_platform.PlatformSys } {
+    if std.mem.replace(mut r.inspector.copied, .None) is .Some(text) { mosaic_platform.set_clipboard(text) }
+    if !r.inspector.wants_paste { return }
+    r.inspector.wants_paste = false
+    if mosaic_platform.get_clipboard() is .Some(text) { let _ = tool_text(mut r.inspector, text) }
+}
+
+// ---------------------------------------------------------------------------
+// Window lifecycle
+// ---------------------------------------------------------------------------
+
+priv fn close_tool_windows(mut r: Runtime) needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+} {
+    loop () {
+        let w = try { r.tool_windows.pop_linear()? } catch {
+            std.NotFound { .. } => break
+        }
+        r.retired_windows.push(w.id)
+        close_inspector_window(move w)
+        continue()
+    }
+    if r.retired_windows.len() > RETIRED_WINDOWS { let _ = (try r.retired_windows.remove(0)).ok() }
+    r.tool_text_stale = true
+}
+
+/// Opens or closes the inspector window to match the state, and keeps its cursor and text input
+/// mode up to date.
+priv fn sync_inspector_window(mut r: Runtime) needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+} {
+    let wanted = r.inspector.visible && !r.inspector.docked && r.inspector.root is .Some(_)
+    let is_open = !r.tool_windows.is_empty_linear()
+    if is_open && !wanted {
+        close_tool_windows(mut r)
+        r.needs_redraw = true
+    } else if wanted && !is_open {
+        open_tool_window(mut r)
+        r.needs_redraw = true
+    }
+    if r.tool_windows.is_empty_linear() { return }
+    let cursor = inspector_cursor(r.inspector)
+    if r.tool_windows[0].cursor != cursor {
+        r.tool_windows[0].cursor = cursor
+        r.tool_windows[0].window.set_cursor(cursor)
+    }
+    let editing = r.inspector.edit is .Some(_)
+    if r.tool_windows[0].text_input != editing {
+        r.tool_windows[0].text_input = editing
+        r.tool_windows[0].text_area = .None
+        r.tool_windows[0].window.set_text_input(editing)
+    }
+    let .Some((rect, caret)) = tool_edit_area(r.inspector) else { return }
+    let area = window_input_area(rect, caret, 1.0)
+    if r.tool_windows[0].text_area == .Some(area) { return }
+    r.tool_windows[0].text_area = .Some(area)
+    r.tool_windows[0].window.set_text_input_area(area.0, area.1)
+}
+
+/// Opens the inspector window, or docks the inspector when that fails.
+priv fn open_tool_window(mut r: Runtime) needs {
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+} {
+    let w = try { open_inspector_window(r.title)? } catch {
+        RuntimeError.Platform(_) | RuntimeError.Renderer(_) | RuntimeError.Text(_) => {
+            r.inspector.now = r.monotonic_secs()
+            dock_unavailable(mut r.inspector)
+            return
+        }
+    }
+    r.tool_windows.push_linear(move w)
+    r.tool_text_stale = true
+}
+
+/// Closes the inspector window's text engine once its glyph atlas is gone, and opens one for a
+/// new window.
+priv fn sync_tool_text(mut r: Runtime) needs { mosaic_text.TextSys, mosaic_platform.PlatformSys } {
+    if r.tool_text_stale {
+        close_tool_text(mut r)
+        r.tool_text_stale = false
+    }
+    if r.tool_windows.is_empty_linear() || !r.tool_text.is_empty_linear() { return }
+    let text = try { mosaic_text.TextEngine.new()? } catch {
+        mosaic_text.TextError.InitFailed => {
+            dock_unavailable(mut r.inspector)
+            return
+        }
+    }
+    r.tool_text.push_linear(move text)
+}
+
+priv fn close_tool_text(mut r: Runtime) needs { mosaic_text.TextSys } {
+    loop () {
+        let text = try { r.tool_text.pop_linear()? } catch {
+            std.NotFound { .. } => break
+        }
+        mosaic_text.TextEngine.close(move text)
+        continue()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------
+
+/// Draws the inspector font at a fixed scale.
+priv fn tool_font(size: f32, weight: u16) -> mosaic_text.FontSpec {
+    mosaic_text.FontSpec.mono(size, weight)
+}
+
+priv fn draw_tool_list(
+    mut text: mosaic_text.TextEngine,
+    mut scene: mosaic_render.Scene,
+    draws: Vec<ToolDraw>,
+    scale: f32,
+) needs { mosaic_text.TextSys } {
+    for draw in draws {
+        match draw {
+            .Box { rect, radius, fill, line } => {
+                let strokes: Vec<mosaic_render.Stroke> = []
+                if line is .Some(color) { strokes.push(mosaic_render.Stroke.inset(color, 1.0)) }
+                let paint: Option<mosaic_render.Paint> = if fill is .Some(color) { .Some(.Solid(color)) } else { .None }
+                scene.push_shape(mosaic_render.Shape {
+                    rect,
+                    radii: mosaic_render.CornerRadii.all(radius),
+                    fill: move paint,
+                    strokes: move strokes,
+                })
+            }
+            .Label { text: label, pos, size, weight, ink } => {
+                let _ = text.draw_text(mut scene, label, pos, tool_font(size, weight), .Solid(ink), scale, 0.0)
+            }
+            .Arrow { center, dir, ink } => {
+                let points: Vec<mosaic_core.Point> = match dir {
+                    .Right => [mosaic_core.Point.new(-1.75, -3.5), mosaic_core.Point.new(1.75, 0.0), mosaic_core.Point.new(-1.75, 3.5)],
+                    .Down => [mosaic_core.Point.new(-3.5, -1.75), mosaic_core.Point.new(0.0, 1.75), mosaic_core.Point.new(3.5, -1.75)],
+                }
+                scene.push_shape(mosaic_render.Shape {
+                    rect: mosaic_core.Rect.from_center_half(center, 4.0, 4.0),
+                    geometry: .Path { points: move points },
+                    strokes: [mosaic_render.Stroke.solid(ink, 1.5)],
+                })
+            }
+            .PushClip(rect) => scene.push_clip(mosaic_render.ClipShape { rect }),
+            .PopClip => scene.pop_clip(),
+        }
+    }
+}
+
+/// Paints marks over the app, and the panel over the app or into the scene of its own window.
+priv fn paint_inspector(
+    mut r: Runtime,
+    root: mosaic_widgets.ElementId,
+    mut scene: mosaic_render.Scene,
+) needs { mosaic_text.TextSys, mosaic_platform.PlatformSys } {
+    r.inspector.root = .Some(root)
+    sync_tool_text(mut r)
+    if !r.inspector.visible { return }
+    let vp = r.viewport_size()
+    let scale = r.effective_scale()
+    r.inspector.now = r.monotonic_secs()
+    let own_window = !r.inspector.docked && !r.tool_windows.is_empty_linear()
+    if own_window { r.inspector.window_size = r.tool_windows[0].metrics.logical_size() }
+    r.inspector.char_width = r.text.measure("MMMMMMMMMM", tool_font(TOOL_FONT, 500), scale, 0.0).width / 10.0
+    r.inspector.refresh(r.ui, root, vp)
+    let skin = ToolSkin { palette: r.theme().palette, dark: r.dark_mode }
+    let marks = build_canvas_marks(r.inspector, r.ui, skin, vp)
+    draw_tool_list(mut r.text, mut scene, marks.draws, scale)
+    if !r.inspector.docked && !own_window { return }
+
+    let ToolFrame { draws, hits, .. } = build_tool_frame(r.inspector, skin)
+    r.inspector.hits = move hits
+    if r.inspector.docked {
+        let panel = r.inspector.panel
+        scene.push_shape(mosaic_render.Shape {
+            rect: panel,
+            fill: .Some(.Solid(skin.palette.base)),
+            shadows: [mosaic_render.Shadow {
+                color: mosaic_core.COLOR_BLACK.with_alpha(0.35),
+                offset: mosaic_core.Vec2.new(-4.0, 0.0),
+                blur: 20.0,
+            }],
+        })
+        draw_tool_list(mut r.text, mut scene, draws, scale)
+        return
+    }
+    if r.tool_windows[0].paused > 0 {
+        r.tool_windows[0].paused = r.tool_windows[0].paused - 1
+        return
+    }
+    let next = mosaic_render.Scene.new(skin.palette.base)
+    // Glyphs are uploaded once, so those of a frame that was never drawn move on to the next one.
+    if std.mem.replace(mut r.tool_windows[0].frame, .None) is .Some(old) && !old.sent {
+        next.glyph_uploads = old.scene.glyph_uploads.clone()
+    }
+    let own_scale = r.tool_windows[0].metrics.scale
+    draw_tool_list(mut r.tool_text[0], mut next, draws, own_scale)
+    r.tool_windows[0].frame = .Some(InspectorFrame { scene: move next })
+}
+
+/// Presents the scene of the inspector window, if there is a new one.
+priv fn present_inspector(mut r: Runtime) needs { mosaic_render_wgpu.WgpuSys } {
+    if r.tool_windows.is_empty_linear() { return }
+    let .Some(frame) = std.mem.replace(mut r.tool_windows[0].frame, .None) else { return }
+    if !frame.sent {
+        let size = r.tool_windows[0].metrics.logical_size()
+        let scale = r.tool_windows[0].metrics.scale
+        let started = mosaic_render_wgpu.WgpuSys.now_us()
+        let sent = r.tool_windows[0].renderer.render_surface(frame.scene, size, scale)
+        let took = mosaic_render_wgpu.WgpuSys.now_us() - started
+        let slow = if took > SLOW_FRAME_US { r.tool_windows[0].slow + 1 } else { 0 }
+        r.tool_windows[0].slow = slow
+        // One slow frame is normal while pipelines are being built.
+        if slow >= 2 { r.tool_windows[0].paused = PAUSE_FRAMES }
+        r.tool_windows[0].missed = if sent { 0 } else { r.tool_windows[0].missed + 1 }
+        if !sent && r.tool_windows[0].missed <= RETRY_FRAMES { r.needs_redraw = true }
+        frame.sent = sent
+    }
+    r.tool_windows[0].frame = .Some(move frame)
+}

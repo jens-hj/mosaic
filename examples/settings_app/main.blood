@@ -1017,7 +1017,7 @@ priv fn run_settings() -> u8 needs {
         .Err(_) => return 1,
     }
     rt.set_hud_visible(mosaic_runtime.hud_requested(std.sys.Env.var("MOSAIC_HUD")))
-    rt.set_inspector_visible(mosaic_runtime.hud_requested(std.sys.Env.var("MOSAIC_INSPECT")))
+    rt.set_inspector_visible(mosaic_runtime.inspector_requested(std.sys.Env.var("MOSAIC_INSPECT")))
 
     let fields = all_fields()
     let prefs = Prefs.defaults()
@@ -1046,6 +1046,8 @@ priv fn run_settings() -> u8 needs {
         let ev_opt = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(active) }
         loop () {
             let .Some(ev) = ev_opt else { break }
+            // Dispatch can end a pick or edit before the app handles Escape.
+            let app_escape = ev is .KeyDown { keycode: 27, .. } && !rt.inspector_captures_keyboard()
             let dismissed_overlay = false
 
             for uev in rt.dispatch_ui_event(view.root, ev) {
@@ -1182,7 +1184,7 @@ priv fn run_settings() -> u8 needs {
                 needs_full_rebuild = true
             }
 
-            if ev is .KeyDown { keycode: 27, scancode: _, mods: _, repeat: _ } {
+            if app_escape {
                 if !dismissed_overlay {
                     if state.show_reset_confirm {
                         state.show_reset_confirm = false

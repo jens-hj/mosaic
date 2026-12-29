@@ -724,7 +724,7 @@ priv fn run_vesper() -> u8 needs {
         .Err(_) => return 1,
     }
     rt.set_hud_visible(mosaic_runtime.hud_requested(std.sys.Env.var("MOSAIC_HUD")))
-    rt.set_inspector_visible(mosaic_runtime.hud_requested(std.sys.Env.var("MOSAIC_INSPECT")))
+    rt.set_inspector_visible(mosaic_runtime.inspector_requested(std.sys.Env.var("MOSAIC_INSPECT")))
 
     let tracks = all_tracks()
     let queue: Vec<u64> = []
@@ -756,7 +756,7 @@ priv fn run_vesper() -> u8 needs {
         loop () {
             let .Some(ev) = ev_opt else { break }
 
-            if ev is .KeyDown { keycode, scancode: _, mods: _, repeat: _ } {
+            if ev is .KeyDown { keycode, .. } && !rt.inspector_captures_keyboard() {
                 if keycode == 27 { rt.running = false }
                 else if (keycode == 116 || keycode == 84) && !rt.ui.focused_is_text_input() {
                     apply_mode_colors(mut state, !state.dark)
@@ -778,7 +778,7 @@ priv fn run_vesper() -> u8 needs {
 
             if ev is .PointerMove { pos } {
                 // WindowControls group hover reveal (red/amber/green + crisp SVG marks)
-                let next_wc = slot_contains(rt.ui, view, "window_controls", rt.ui_point(pos))
+                let next_wc = !rt.inspector_captures_pointer(pos) && slot_contains(rt.ui, view, "window_controls", rt.ui_point(pos))
                 if next_wc != wc_hovered {
                     wc_hovered = next_wc
                     apply_wc_hover(mut rt.ui, dyn, state, wc_hovered)
@@ -788,7 +788,7 @@ priv fn run_vesper() -> u8 needs {
             let ui_events = rt.dispatch_ui_event(view.root, ev)
 
             if ev is .PointerMove { pos } {
-                let draggable = over_titlebar(rt.ui, view, rt.ui_point(pos))
+                let draggable = !rt.inspector_captures_pointer(pos) && over_titlebar(rt.ui, view, rt.ui_point(pos))
                 rt.window.set_cursor_draggable(draggable)
             }
 

@@ -1,0 +1,660 @@
+/// Parsing and canonical formatting of `.mosaic` attribute values for developer tools.
+namespace mosaic_widgets
+
+/// Why a typed attribute value was refused.
+priv struct BadValue {
+    message: str
+}
+
+/// `Style.max_width` and `Style.max_height` at or above this are shown as `none`.
+priv const UNBOUNDED_LENGTH: f32 = 1e9
+
+// ---------------------------------------------------------------------------
+// Formatting
+// ---------------------------------------------------------------------------
+
+/// Shortest decimal form with at most three fractional digits.
+priv fn attr_num(v: f32) -> str {
+    if !std.f32.is_finite(v) { return "0" }
+    let scaled = std.f32.round(std.f32.abs(v) * 1000.0).to_i64()
+    let sign = if v < 0.0 && scaled > 0 { "-" } else { "" }
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    if frac == 0 { return "${sign}${whole}" }
+    let d0 = frac / 100
+    let d1 = (frac / 10) % 10
+    let d2 = frac % 10
+    if d2 != 0 { return "${sign}${whole}.${d0}${d1}${d2}" }
+    if d1 != 0 { return "${sign}${whole}.${d0}${d1}" }
+    "${sign}${whole}.${d0}"
+}
+
+priv fn attr_px(v: f32) -> str {
+    let n = attr_num(v)
+    "${n}px"
+}
+
+priv fn bool_attr(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn limit_attr(v: f32) -> str {
+    if v >= UNBOUNDED_LENGTH { "none" } else { attr_px(v) }
+}
+
+priv fn dim_attr(d: mosaic_layout.Dimension) -> str {
+    match d {
+        .Fill => "fill",
+        .MinContent => "min",
+        .MaxContent => "max",
+        .Auto => "auto",
+        .Px(v) => attr_px(v),
+        .Pct(v) => {
+            let n = attr_num(v)
+            "${n}%"
+        }
+        .Fr(v) => {
+            let n = attr_num(v)
+            "${n}fr"
+        }
+        .Vw(v) => {
+            let n = attr_num(v)
+            "${n}vw"
+        }
+        .Vh(v) => {
+            let n = attr_num(v)
+            "${n}vh"
+        }
+        .Calc { pct, px } => {
+            let share = attr_num(pct)
+            let sign = if px < 0.0 { "-" } else { "+" }
+            let fixed = attr_px(std.f32.abs(px))
+            "calc(${share}% ${sign} ${fixed})"
+        }
+    }
+}
+
+/// `top right bottom left` in the shortest CSS shorthand.
+priv fn edges_attr(e: mosaic_core.Edges) -> str {
+    let top = attr_px(e.top)
+    if e.top == e.right && e.top == e.bottom && e.top == e.left { return top }
+    let right = attr_px(e.right)
+    if e.top == e.bottom && e.left == e.right { return "$top $right" }
+    let bottom = attr_px(e.bottom)
+    let left = attr_px(e.left)
+    "$top $right $bottom $left"
+}
+
+priv fn radii_attr(r: mosaic_render.CornerRadii) -> str {
+    let tl = attr_px(r.tl)
+    if r.tl == r.tr && r.tl == r.br && r.tl == r.bl { return tl }
+    let tr = attr_px(r.tr)
+    let br = attr_px(r.br)
+    let bl = attr_px(r.bl)
+    "$tl $tr $br $bl"
+}
+
+priv fn exponents_attr(e: mosaic_render.CornerExponents) -> str {
+    if e == mosaic_render.CORNER_EXPS_CIRCULAR { return "circle" }
+    if e == mosaic_render.CORNER_EXPS_SQUIRCLE { return "squircle" }
+    if e == mosaic_render.CORNER_EXPS_CHAMFER { return "chamfer" }
+    let tl = attr_num(e.tl)
+    if e.tl == e.tr && e.tl == e.br && e.tl == e.bl { return tl }
+    let tr = attr_num(e.tr)
+    let br = attr_num(e.br)
+    let bl = attr_num(e.bl)
+    "$tl $tr $br $bl"
+}
+
+priv fn degrees_attr(radians: f32) -> str {
+    let n = attr_num(radians * (180.0 / std.f32.PI))
+    "${n}deg"
+}
+
+priv fn push_hex_pair(mut out: str, unit: f32) {
+    let digits = "0123456789abcdef"
+    let v = std.f32.round(std.f32.clamp(unit, 0.0, 1.0) * 255.0).to_u64()
+    std.text.push_scalar(mut out, digits.byte(v / 16).to_u32())
+    std.text.push_scalar(mut out, digits.byte(v % 16).to_u32())
+}
+
+/// `#rrggbb`, `#rrggbbaa` when translucent, or `transparent`.
+priv fn color_attr(c: mosaic_core.Color) -> str {
+    if c.a <= 0.0 { return "transparent" }
+    let out = "#"
+    push_hex_pair(mut out, srgb_channel(c.r))
+    push_hex_pair(mut out, srgb_channel(c.g))
+    push_hex_pair(mut out, srgb_channel(c.b))
+    if std.f32.round(c.a * 255.0) < 255.0 { push_hex_pair(mut out, c.a) }
+    out
+}
+
+priv fn stops_attr(stops: Vec<mosaic_render.ColorStop>) -> str {
+    let parts: Vec<str> = Vec.with_capacity(stops.len())
+    for stop in stops {
+        let color = color_attr(stop.color)
+        let at = attr_num(stop.offset * 100.0)
+        parts.push("$color ${at}%")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn paint_attr(p: mosaic_render.Paint) -> str {
+    match p {
+        .Solid(c) => color_attr(c),
+        .LinearGradient { stops, .. } => {
+            let list = stops_attr(stops)
+            "linear-gradient($list)"
+        }
+        .LinearGradientAngle { angle_deg, stops, .. } => {
+            let angle = attr_num(angle_deg)
+            let list = stops_attr(stops)
+            "linear-gradient(${angle}deg, $list)"
+        }
+        .RadialGradient { stops, .. } => {
+            let list = stops_attr(stops)
+            "radial-gradient($list)"
+        }
+        .AngularGradient { stops, .. } => {
+            let list = stops_attr(stops)
+            "conic-gradient($list)"
+        }
+        .DiamondGradient { stops, .. } => {
+            let list = stops_attr(stops)
+            "diamond-gradient($list)"
+        }
+        .MeshGradient { cols, rows, .. } => {
+            let c = cols.to_u64()
+            let r = rows.to_u64()
+            "mesh-gradient(${c}x${r})"
+        }
+        .Stack { layers } => {
+            let n = layers.len()
+            "paint-stack($n)"
+        }
+    }
+}
+
+priv fn optional_paint_attr(p: Option<mosaic_render.Paint>) -> str {
+    match p {
+        .Some(paint) => paint_attr(paint),
+        .None => "none",
+    }
+}
+
+priv fn strokes_attr(strokes: Vec<mosaic_render.Stroke>) -> str {
+    if strokes.is_empty() { return "none" }
+    let parts: Vec<str> = Vec.with_capacity(strokes.len())
+    for s in strokes {
+        let width = attr_px(s.width)
+        let paint = paint_attr(s.paint)
+        parts.push("$width $paint")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn shadows_attr(shadows: Vec<mosaic_render.Shadow>) -> str {
+    if shadows.is_empty() { return "none" }
+    let parts: Vec<str> = Vec.with_capacity(shadows.len())
+    for s in shadows {
+        let x = attr_px(s.offset.x)
+        let y = attr_px(s.offset.y)
+        let blur = attr_px(s.blur)
+        let spread = attr_px(s.spread)
+        let color = color_attr(s.color)
+        parts.push("$x $y $blur $spread $color")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn direction_attr(d: mosaic_layout.Direction) -> str {
+    match d {
+        .Row => "row",
+        .Col => "col",
+        .Stack => "stack",
+        .Grid => "grid",
+    }
+}
+
+priv fn align_attr(a: mosaic_layout.Align) -> str {
+    match a {
+        .Start => "start",
+        .Center => "center",
+        .End => "end",
+        .Stretch => "stretch",
+    }
+}
+
+priv fn justify_attr(j: mosaic_layout.Justify) -> str {
+    match j {
+        .Start => "start",
+        .Center => "center",
+        .End => "end",
+        .SpaceBetween => "between",
+        .SpaceAround => "around",
+        .SpaceEvenly => "evenly",
+    }
+}
+
+priv fn place_attr(p: Option<mosaic_layout.Place>) -> str {
+    let .Some(place) = p else { return "auto" }
+    match place {
+        .TopLeft => "top-left",
+        .TopCenter => "top-center",
+        .TopRight => "top-right",
+        .CenterLeft => "center-left",
+        .Center => "center",
+        .CenterRight => "center-right",
+        .BottomLeft => "bottom-left",
+        .BottomCenter => "bottom-center",
+        .BottomRight => "bottom-right",
+    }
+}
+
+priv fn role_attr(role: AccessibilityRole) -> str {
+    match role {
+        .None => "none",
+        .Window => "window",
+        .Group => "group",
+        .Button => "button",
+        .Text => "text",
+        .TextInput => "input",
+        .Checkbox => "checkbox",
+        .RadioButton => "radio",
+        .Slider => "slider",
+        .Switch => "switch",
+        .List => "list",
+        .ListItem => "list-item",
+        .Tab => "tab",
+        .Dialog => "dialog",
+        .Image => "image",
+        .ColorWell => "color-well",
+    }
+}
+
+priv fn cursor_attr(c: ElementCursor) -> str {
+    match c {
+        .Default => "default",
+        .Pointer => "pointer",
+        .Text => "text",
+        .Grab => "grab",
+        .Grabbing => "grabbing",
+        .ResizeH => "resize-h",
+        .ResizeV => "resize-v",
+        .NotAllowed => "not-allowed",
+    }
+}
+
+priv fn text_align_attr(side: u8) -> str {
+    match side {
+        1 => "center",
+        2 => "right",
+        _ => "left",
+    }
+}
+
+priv fn motion_attr(t: mosaic_core.Transition) -> str {
+    match t {
+        .Instant => "instant",
+        .Timed { duration, .. } => {
+            let ms = attr_num(duration * 1000.0)
+            "${ms}ms"
+        }
+        .Spring(_) => "spring",
+    }
+}
+
+/// Double-quoted text with `"`, `\`, and line breaks escaped. `unquoted_attr` reads it back.
+priv fn quoted_attr(text: str) -> str {
+    let body = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+    "\"$body\""
+}
+
+/// Text of a quoted value. Anything else is returned as it was typed.
+priv fn unquoted_attr(raw: str) -> str {
+    if raw.len() < 2 || !raw.starts_with("\"") || !raw.ends_with("\"") { return raw.clone() }
+    let inner = raw[1..raw.len() - 1].clone()
+    let out = ""
+    let escaped = false
+    for ch in inner.chars() {
+        if escaped {
+            std.text.push_scalar(mut out, if ch == 110 { 10 } else { ch })
+            escaped = false
+        } else if ch == 92 {
+            escaped = true
+        } else {
+            std.text.push_scalar(mut out, ch)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+/// Message for a value that is none of the `wanted` forms.
+priv fn expected_attr(wanted: str, raw: str) -> str {
+    "expected $wanted, got `$raw`"
+}
+
+priv fn without_suffix(s: str, suffix: str) -> Option<str> {
+    if !s.ends_with(suffix) { return .None }
+    .Some(s[0..s.len() - suffix.len()].trim())
+}
+
+priv fn parse_attr_num(raw: str) -> f32 fails { BadValue } {
+    let .Some(v) = (try std.num.parse_f64(raw)).ok() else {
+        fail BadValue { message: expected_attr("a number", raw) }
+    }
+    let n = v.to_f32()
+    if !std.f32.is_finite(n) { fail BadValue { message: expected_attr("a finite number", raw) } }
+    n
+}
+
+/// A length in logical pixels, with or without `px`.
+priv fn parse_attr_px(raw: str) -> f32 fails { BadValue } {
+    parse_attr_num(without_suffix(raw, "px") ?? raw.clone())?
+}
+
+/// `parse_attr_px` for sizes that cannot be negative.
+priv fn parse_attr_length(raw: str) -> f32 fails { BadValue } {
+    let v = parse_attr_px(raw)?
+    if v < 0.0 { fail BadValue { message: "`$raw` must not be negative" } }
+    v
+}
+
+/// `0.0..=1.0`, also written as a percentage.
+priv fn parse_attr_fraction(raw: str) -> f32 fails { BadValue } {
+    let v = if without_suffix(raw, "%") is .Some(share) {
+        parse_attr_num(share)? / 100.0
+    } else {
+        parse_attr_num(raw)?
+    }
+    if v < 0.0 || v > 1.0 { fail BadValue { message: expected_attr("0 to 1 or 0% to 100%", raw) } }
+    v
+}
+
+priv fn parse_attr_bool(raw: str) -> bool fails { BadValue } {
+    match raw {
+        "true" => true,
+        "false" => false,
+        _ => fail BadValue { message: expected_attr("true or false", raw) },
+    }
+}
+
+priv fn parse_attr_whole(raw: str) -> i32 fails { BadValue } {
+    let v = parse_attr_num(raw)?
+    if v != std.f32.round(v) || std.f32.abs(v) > 1000000.0 {
+        fail BadValue { message: expected_attr("a whole number", raw) }
+    }
+    v.to_i32()
+}
+
+/// Grid span of at least one track.
+priv fn parse_attr_span(raw: str) -> u32 fails { BadValue } {
+    let v = parse_attr_whole(raw)?
+    if v < 1 || v > 1000 { fail BadValue { message: expected_attr("a span from 1 to 1000", raw) } }
+    v.to_u32()
+}
+
+/// Space- or comma-separated parts of a shorthand value.
+priv fn attr_parts(raw: str) -> Vec<str> {
+    let pieces = raw.replace(",", " ").split(" ")
+    let out: Vec<str> = Vec.with_capacity(pieces.len())
+    for piece in pieces {
+        if !piece.is_empty() { out.push(piece.clone()) }
+    }
+    out
+}
+
+/// One to four lengths expanded like CSS, clockwise from the top (or top left corner).
+priv fn parse_attr_quad(raw: str) -> [f32; 4] fails { BadValue } {
+    let parts = attr_parts(raw)
+    let n = parts.len()
+    if n == 0 || n > 4 { fail BadValue { message: expected_attr("one to four lengths", raw) } }
+    let a = parse_attr_px(parts[0])?
+    if n == 1 { return [a, a, a, a] }
+    let b = parse_attr_px(parts[1])?
+    if n == 2 { return [a, b, a, b] }
+    let c = parse_attr_px(parts[2])?
+    if n == 3 { return [a, b, c, b] }
+    let d = parse_attr_px(parts[3])?
+    [a, b, c, d]
+}
+
+/// `parse_attr_quad` for insets and radii that cannot be negative.
+priv fn parse_attr_insets(raw: str) -> [f32; 4] fails { BadValue } {
+    let q = parse_attr_quad(raw)?
+    if q[0] < 0.0 || q[1] < 0.0 || q[2] < 0.0 || q[3] < 0.0 {
+        fail BadValue { message: "`$raw` must not be negative" }
+    }
+    q
+}
+
+/// One length for both values, or two.
+priv fn parse_attr_pair(raw: str) -> (f32, f32) fails { BadValue } {
+    let parts = attr_parts(raw)
+    let n = parts.len()
+    if n == 0 || n > 2 { fail BadValue { message: expected_attr("one or two lengths", raw) } }
+    let first = parse_attr_length(parts[0])?
+    if n == 1 { return (first, first) }
+    (first, parse_attr_length(parts[1])?)
+}
+
+/// `calc(50% - 12px)`, with the two terms in either order.
+priv fn parse_attr_calc(raw: str) -> mosaic_layout.Dimension fails { BadValue } {
+    let inner = raw[5..raw.len() - 1].clone()
+    let parts = attr_parts(inner)
+    if parts.len() != 3 || (parts[1] != "+" && parts[1] != "-") {
+        fail BadValue { message: expected_attr("calc(50% - 12px)", raw) }
+    }
+    let sign: f32 = if parts[1] == "-" { -1.0 } else { 1.0 }
+    if without_suffix(parts[0], "%") is .Some(share) {
+        let pct = parse_attr_num(share)?
+        let px = parse_attr_px(parts[2])? * sign
+        return .Calc { pct, px }
+    }
+    let .Some(share) = without_suffix(parts[2], "%") else {
+        fail BadValue { message: expected_attr("calc(50% - 12px)", raw) }
+    }
+    let px = parse_attr_px(parts[0])?
+    let pct = parse_attr_num(share)? * sign
+    .Calc { pct, px }
+}
+
+priv fn parse_attr_dim(raw: str) -> mosaic_layout.Dimension fails { BadValue } {
+    let keyword: Option<mosaic_layout.Dimension> = match raw {
+        "fill" => .Some(.Fill),
+        "auto" => .Some(.Auto),
+        "min" | "min-content" => .Some(.MinContent),
+        "max" | "max-content" => .Some(.MaxContent),
+        _ => .None,
+    }
+    if keyword is .Some(d) { return d }
+    if raw.starts_with("calc(") && raw.ends_with(")") { return parse_attr_calc(raw)? }
+    if without_suffix(raw, "%") is .Some(s) { return .Pct(parse_attr_length(s)?) }
+    if without_suffix(raw, "fr") is .Some(s) { return .Fr(parse_attr_length(s)?) }
+    if without_suffix(raw, "vw") is .Some(s) { return .Vw(parse_attr_length(s)?) }
+    if without_suffix(raw, "vh") is .Some(s) { return .Vh(parse_attr_length(s)?) }
+    let .Some(px) = (try parse_attr_length(raw)).ok() else {
+        fail BadValue { message: expected_attr("a size such as 120px, 50%, 1fr, auto, or fill", raw) }
+    }
+    .Px(px)
+}
+
+priv fn named_attr_color(name: str) -> Option<u32> {
+    match name {
+        "black" => .Some(0x000000),
+        "white" => .Some(0xffffff),
+        "red" => .Some(0xff0000),
+        "green" => .Some(0x008000),
+        "lime" => .Some(0x00ff00),
+        "blue" => .Some(0x0000ff),
+        "yellow" => .Some(0xffff00),
+        "orange" => .Some(0xffa500),
+        "purple" => .Some(0x800080),
+        "pink" => .Some(0xffc0cb),
+        "cyan" | "aqua" => .Some(0x00ffff),
+        "magenta" | "fuchsia" => .Some(0xff00ff),
+        "gray" | "grey" => .Some(0x808080),
+        "silver" => .Some(0xc0c0c0),
+        "maroon" => .Some(0x800000),
+        "olive" => .Some(0x808000),
+        "navy" => .Some(0x000080),
+        "teal" => .Some(0x008080),
+        "brown" => .Some(0xa52a2a),
+        "gold" => .Some(0xffd700),
+        "indigo" => .Some(0x4b0082),
+        "violet" => .Some(0xee82ee),
+        _ => .None,
+    }
+}
+
+/// `#RGB` and `#RGBA` with every digit doubled.
+priv fn widened_hex(raw: str) -> str {
+    let out = "#"
+    for i in 1..raw.len() {
+        let digit = raw.byte(i).to_u32()
+        std.text.push_scalar(mut out, digit)
+        std.text.push_scalar(mut out, digit)
+    }
+    out
+}
+
+priv fn parse_attr_channel(raw: str) -> f32 fails { BadValue } {
+    let v = parse_attr_num(raw)?
+    if v < 0.0 || v > 255.0 { fail BadValue { message: expected_attr("a channel from 0 to 255", raw) } }
+    v / 255.0
+}
+
+/// Hex, `rgb()`, `rgba()`, `transparent`, and common CSS color names.
+priv fn parse_attr_color(raw: str) -> mosaic_core.Color fails { BadValue } {
+    if raw == "transparent" { return mosaic_core.COLOR_TRANSPARENT }
+    if named_attr_color(raw) is .Some(hex) { return mosaic_core.Color.from_hex(hex) }
+    if raw.starts_with("#") {
+        let hex = if raw.len() == 4 || raw.len() == 5 { widened_hex(raw) } else { raw.clone() }
+        if parse_hex_color(hex) is .Some(c) { return c }
+    }
+    let skip: u64 = if raw.starts_with("rgba(") { 5 } else if raw.starts_with("rgb(") { 4 } else { 0 }
+    if skip > 0 && raw.ends_with(")") {
+        let inner = raw[skip..raw.len() - 1].clone()
+        let parts = attr_parts(inner)
+        if parts.len() == 3 || parts.len() == 4 {
+            let r = parse_attr_channel(parts[0])?
+            let g = parse_attr_channel(parts[1])?
+            let b = parse_attr_channel(parts[2])?
+            let a = if parts.len() == 4 { parse_attr_fraction(parts[3])? } else { 1.0 }
+            return mosaic_core.Color.from_srgb(r, g, b, a)
+        }
+    }
+    fail BadValue { message: expected_attr("a color such as #3b82f6, rgba(59, 130, 246, 0.5), or white", raw) }
+}
+
+/// The layout engine has no reversed flow, so the reverse keywords are refused by name.
+priv fn parse_attr_direction(raw: str) -> mosaic_layout.Direction fails { BadValue } {
+    match raw {
+        "row" => .Row,
+        "col" | "column" => .Col,
+        "stack" => .Stack,
+        "grid" => .Grid,
+        "row-reverse" | "col-reverse" | "column-reverse" => fail BadValue {
+            message: "the layout engine does not support `$raw`",
+        },
+        _ => fail BadValue { message: expected_attr("row, col, stack, or grid", raw) },
+    }
+}
+
+priv fn parse_attr_wrap(raw: str) -> bool fails { BadValue } {
+    match raw {
+        "wrap" | "true" => true,
+        "nowrap" | "false" => false,
+        "wrap-reverse" => fail BadValue { message: "the layout engine does not support `$raw`" },
+        _ => fail BadValue { message: expected_attr("nowrap or wrap", raw) },
+    }
+}
+
+priv fn parse_attr_justify(raw: str) -> mosaic_layout.Justify fails { BadValue } {
+    match raw {
+        "start" => .Start,
+        "center" => .Center,
+        "end" => .End,
+        "between" | "space-between" => .SpaceBetween,
+        "around" | "space-around" => .SpaceAround,
+        "evenly" | "space-evenly" => .SpaceEvenly,
+        _ => fail BadValue { message: expected_attr("start, center, end, between, around, or evenly", raw) },
+    }
+}
+
+priv fn parse_attr_align(raw: str) -> mosaic_layout.Align fails { BadValue } {
+    match raw {
+        "start" => .Start,
+        "center" => .Center,
+        "end" => .End,
+        "stretch" => .Stretch,
+        "baseline" => fail BadValue { message: "the layout engine does not support `$raw`" },
+        _ => fail BadValue { message: expected_attr("start, center, end, or stretch", raw) },
+    }
+}
+
+priv fn parse_attr_exponents(raw: str) -> mosaic_render.CornerExponents fails { BadValue } {
+    match raw {
+        "circle" | "circular" => mosaic_render.CORNER_EXPS_CIRCULAR,
+        "squircle" => mosaic_render.CORNER_EXPS_SQUIRCLE,
+        "chamfer" => mosaic_render.CORNER_EXPS_CHAMFER,
+        _ => {
+            let q = parse_attr_quad(raw)?
+            if q[0] < 0.1 || q[1] < 0.1 || q[2] < 0.1 || q[3] < 0.1 {
+                fail BadValue { message: "corner exponents must be at least 0.1" }
+            }
+            quad_exps(q)
+        }
+    }
+}
+
+/// Radians from `45deg`, a bare number of degrees, or `0.785rad`.
+priv fn parse_attr_angle(raw: str) -> f32 fails { BadValue } {
+    if without_suffix(raw, "rad") is .Some(s) { return parse_attr_num(s)? }
+    parse_attr_num(without_suffix(raw, "deg") ?? raw.clone())? * (std.f32.PI / 180.0)
+}
+
+priv fn parse_attr_weight(raw: str) -> u16 fails { BadValue } {
+    match raw {
+        "thin" => 100,
+        "light" => 300,
+        "normal" | "regular" => 400,
+        "medium" => 500,
+        "semibold" => 600,
+        "bold" => 700,
+        "black" => 900,
+        _ => {
+            let v = parse_attr_num(raw)?
+            if v < 100.0 || v > 900.0 {
+                fail BadValue { message: expected_attr("a weight from 100 to 900, normal, medium, semibold, or bold", raw) }
+            }
+            v.to_u16()
+        }
+    }
+}
+
+priv fn parse_attr_text_align(raw: str) -> u8 fails { BadValue } {
+    match raw {
+        "left" | "start" => 0,
+        "center" => 1,
+        "right" | "end" => 2,
+        _ => fail BadValue { message: expected_attr("left, center, or right", raw) },
+    }
+}
+
+/// Multiple of the font size from `1.4`, `140%`, or a pixel height such as `20px`.
+priv fn parse_attr_line_height(raw: str, font_size: f32) -> f32 fails { BadValue } {
+    let v = if without_suffix(raw, "px") is .Some(px) {
+        parse_attr_num(px)? / std.f32.max(font_size, 1.0)
+    } else if without_suffix(raw, "%") is .Some(share) {
+        parse_attr_num(share)? / 100.0
+    } else {
+        parse_attr_num(raw)?
+    }
+    if v <= 0.0 { fail BadValue { message: expected_attr("a positive line height", raw) } }
+    v
+}

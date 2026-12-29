@@ -63,12 +63,20 @@ priv fn element_text(ui: UiTree, idx: u64) -> str {
     out
 }
 
+/// Whether the element sets a property transition or has something in motion.
+priv fn has_motion(ui: UiTree, idx: u64) -> bool {
+    let unset = ElementTransition {}
+    ui.elements[idx].animating || ui.elements[idx].transition != unset
+}
+
+priv fn has_filter(ui: UiTree, idx: u64) -> bool {
+    ui.elements[idx].visual.backdrop is .Some(_) || ui.elements[idx].visual.filter_chain is .Some(_)
+}
+
 /// Describes `id`, or `.None` once it has been removed.
 pub fn UiTree.element_info(ui: UiTree, id: ElementId) -> Option<ElementInfo> {
     if !ui.alive(id) { return .None }
     let idx = id.index.to_u64()
-    let unset = ElementTransition {}
-    let animated = ui.elements[idx].animating || ui.elements[idx].transition != unset
     .Some(ElementInfo {
         id,
         key: ui.elements[idx].key.clone(),
@@ -84,8 +92,8 @@ pub fn UiTree.element_info(ui: UiTree, id: ElementId) -> Option<ElementInfo> {
         z_index: ui.elements[idx].z_index,
         overlay: is_promoted(ui, idx),
         clip_children: ui.elements[idx].visual.clip_children,
-        has_transition: animated,
-        has_backdrop: ui.elements[idx].visual.backdrop is .Some(_) || ui.elements[idx].visual.filter_chain is .Some(_),
+        has_transition: has_motion(ui, idx),
+        has_backdrop: has_filter(ui, idx),
         text: element_text(ui, idx),
     })
 }

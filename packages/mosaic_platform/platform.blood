@@ -133,6 +133,13 @@ pub fn WindowMetrics.system_theme(m: WindowMetrics) -> SystemTheme {
 
 @repr(C)
 @derive(Copy, Eq)
+priv struct WindowPosition {
+    x: i32 = 0
+    y: i32 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
 priv struct RawEvent {
     kind: u32 = 0
     window_id: u32 = 0
@@ -153,9 +160,15 @@ pub struct WindowEvent {
     pub event: Event
 }
 
+/// Exact target match. Pass 0 to check for an application-wide quit request.
+pub fn WindowEvent.requests_close(we: WindowEvent, window_id: u32) -> bool {
+    we.window_id == window_id && we.event is .Quit
+}
+
 /// Platform input and lifecycle event.
 @derive(Copy, Eq)
 pub enum Event {
+    /// Close the originating window, or quit the application when window_id is 0.
     Quit
     Resized {
         logical: mosaic_core.Size
@@ -164,6 +177,7 @@ pub enum Event {
         scale: f32
     }
     PointerMove { pos: mosaic_core.Point }
+    PointerLeave
     PointerDown { pos: mosaic_core.Point, button: u32 }
     PointerUp { pos: mosaic_core.Point, button: u32 }
     Scroll {
@@ -212,6 +226,9 @@ pub extern service PlatformSys {
     fn window_create(title: std.ffi.CStr, width: i32, height: i32, flags: u32) -> u64 = "mosaic_window_create"
     fn window_destroy(win: u64) = "mosaic_window_destroy"
     fn window_id(win: u64) -> u32 = "mosaic_window_id"
+    fn window_focus(win: u64) = "mosaic_window_focus"
+    fn window_position(win: u64, mut out: WindowPosition) = "mosaic_window_position"
+    fn window_set_position(win: u64, x: i32, y: i32) = "mosaic_window_set_position"
     fn window_set_title(win: u64, title: std.ffi.CStr) = "mosaic_window_set_title"
     fn window_set_text_input(win: u64, enabled: i32) = "mosaic_window_set_text_input"
     fn window_set_text_input_area(
@@ -273,6 +290,23 @@ pub fn Window.close(move w: Window) needs { PlatformSys } {
 /// Returns the stable OS window identifier for multi-window event routing.
 pub fn Window.id(w: Window) -> u32 needs { PlatformSys } {
     PlatformSys.window_id(w.raw)
+}
+
+/// Ask the window manager to raise and focus this window.
+pub fn Window.focus(w: Window) needs { PlatformSys } {
+    PlatformSys.window_focus(w.raw)
+}
+
+/// Last reported desktop coordinates, or (0, 0) when unavailable.
+pub fn Window.position(w: Window) -> (i32, i32) needs { PlatformSys } {
+    let out = WindowPosition {}
+    PlatformSys.window_position(w.raw, mut out)
+    (out.x, out.y)
+}
+
+/// Request desktop coordinates. The compositor may ignore or adjust them.
+pub fn Window.set_position(w: Window, x: i32, y: i32) needs { PlatformSys } {
+    PlatformSys.window_set_position(w.raw, x, y)
 }
 
 pub fn Window.set_title(w: Window, title: std.ffi.CStr) needs { PlatformSys } {
@@ -428,8 +462,14 @@ priv fn decode_event(raw: RawEvent) -> Option<Event> {
         14 => .Some(.TouchDown { finger_id: raw.u0, nx: raw.a, ny: raw.b, pressure: raw.c }),
         15 => .Some(.TouchMove { finger_id: raw.u0, nx: raw.a, ny: raw.b, pressure: raw.c }),
         16 => .Some(.TouchUp { finger_id: raw.u0, nx: raw.a, ny: raw.b, pressure: raw.c }),
+        17 => .Some(.PointerLeave),
         _ => .None,
     }
+}
+
+priv fn decode_window_event(raw: RawEvent) -> Option<WindowEvent> {
+    let .Some(event) = decode_event(raw) else { return .None }
+    .Some(WindowEvent { window_id: raw.window_id, event })
 }
 
 pub fn poll_window_event() -> Option<WindowEvent> needs { PlatformSys } {
@@ -437,10 +477,7 @@ pub fn poll_window_event() -> Option<WindowEvent> needs { PlatformSys } {
     if PlatformSys.poll_event(mut raw) == 0 {
         return .None
     }
-    match decode_event(raw) {
-        .Some(ev) => .Some(WindowEvent { window_id: raw.window_id, event: ev }),
-        .None => .None,
-    }
+    decode_window_event(raw)
 }
 
 pub fn wait_window_event(timeout_ms: i32) -> Option<WindowEvent> needs { PlatformSys } {
@@ -448,12 +485,10 @@ pub fn wait_window_event(timeout_ms: i32) -> Option<WindowEvent> needs { Platfor
     if PlatformSys.wait_event(timeout_ms, mut raw) == 0 {
         return .None
     }
-    match decode_event(raw) {
-        .Some(ev) => .Some(WindowEvent { window_id: raw.window_id, event: ev }),
-        .None => .None,
-    }
+    decode_window_event(raw)
 }
 
+/// Single-window convenience. Use poll_window_event() to preserve the target.
 pub fn poll_event() -> Option<Event> needs { PlatformSys } {
     match poll_window_event() {
         .Some(we) => .Some(we.event),
@@ -461,6 +496,7 @@ pub fn poll_event() -> Option<Event> needs { PlatformSys } {
     }
 }
 
+/// Single-window convenience. Use wait_window_event() to preserve the target.
 pub fn wait_event(timeout_ms: i32) -> Option<Event> needs { PlatformSys } {
     match wait_window_event(timeout_ms) {
         .Some(we) => .Some(we.event),
@@ -491,6 +527,27 @@ test "window defaults and resize ABI codes" {
 test "text commits retain the first scalar in the event" {
     let raw = RawEvent { kind: 12, window_id: 11, u0: 128578 }
     assert decode_event(raw) == .Some(.TextChar { codepoint: 128578 })
+}
+
+test "pointer leave preserves its window without requesting close" {
+    let leave = decode_window_event(RawEvent { kind: 17, window_id: 22 })
+    assert leave == .Some(WindowEvent { window_id: 22, event: .PointerLeave })
+    assert decode_window_event(RawEvent { kind: 0, window_id: 22 }) is .None
+    let event = WindowEvent { window_id: 22, event: .PointerLeave }
+    assert !event.requests_close(22)
+}
+
+test "window close and application quit have distinct targets" {
+    let close = WindowEvent { window_id: 22, event: .Quit }
+    let quit = WindowEvent { window_id: 0, event: .Quit }
+    assert decode_window_event(RawEvent { kind: 1, window_id: 22 }) == .Some(close)
+    assert decode_window_event(RawEvent { kind: 1 }) == .Some(quit)
+    assert close.requests_close(22)
+    assert !close.requests_close(11) && !close.requests_close(0)
+    assert quit.requests_close(0) && !quit.requests_close(22)
+    let theme = WindowEvent { window_id: 0, event: .ThemeChanged { theme: .Dark } }
+    assert decode_window_event(RawEvent { kind: 9, u0: 2 }) == .Some(theme)
+    assert !theme.requests_close(0)
 }
 
 test "surface handle kind, cursor code, and multi-window event decoding" {

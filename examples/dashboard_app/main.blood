@@ -2361,7 +2361,7 @@ priv fn run_relay() -> u8 needs {
         .Err(_) => return 1,
     }
     rt.set_hud_visible(mosaic_runtime.hud_requested(std.sys.Env.var("MOSAIC_HUD")))
-    rt.set_inspector_visible(mosaic_runtime.hud_requested(std.sys.Env.var("MOSAIC_INSPECT")))
+    rt.set_inspector_visible(mosaic_runtime.inspector_requested(std.sys.Env.var("MOSAIC_INSPECT")))
 
     let vp0 = rt.viewport_size()
     let state = ViewState.new()
@@ -2392,6 +2392,8 @@ priv fn run_relay() -> u8 needs {
     let structural_dirty = false
     let geometry_dirty = false
     let active = true
+    // Picking and closing the drawer both finish on press. Keep the matching release off the board.
+    let inspector_swallowed_press = false
     let next_tick_s: f64 = rt.monotonic_secs() + 1.0
 
     loop () {
@@ -2417,6 +2419,7 @@ priv fn run_relay() -> u8 needs {
         loop () {
             let .Some(ev) = ev_opt else { break }
             let pass_to_ui = true
+            let inspector_keys = rt.inspector_captures_keyboard()
 
             match ev {
                 .ThemeChanged { theme: _ } => {
@@ -2425,8 +2428,9 @@ priv fn run_relay() -> u8 needs {
                         structural_dirty = true
                     }
                 }
-                .PointerDown { pos, button } => {
-                    if button == 1 && app.wide_mode {
+                .PointerDown { pos, button: 1 } => {
+                    inspector_swallowed_press = rt.inspector_captures_pointer(pos)
+                    if !inspector_swallowed_press && app.wide_mode {
                         let ui_pos = rt.ui_point(pos)
                         if !hit_is_control(rt.ui, view.root, dom, ui_pos) {
                             let local_pos = mosaic_core.Point.new(ui_pos.x - 1.0, ui_pos.y - 1.0)
@@ -2464,7 +2468,7 @@ priv fn run_relay() -> u8 needs {
                         }
                     }
                 }
-                .PointerMove { pos } => {
+                .PointerMove { pos } if !inspector_swallowed_press => {
                     if app.wide_mode {
                         let ui_pos = rt.ui_point(pos)
                         let local_pos = mosaic_core.Point.new(ui_pos.x - 1.0, ui_pos.y - 1.0)
@@ -2495,6 +2499,9 @@ priv fn run_relay() -> u8 needs {
                         }
                     }
                 }
+                .PointerUp { button: 1, .. } if inspector_swallowed_press => {
+                    inspector_swallowed_press = false
+                }
                 .PointerUp { pos, button } => {
                     // The release always reaches the UI tree too: the press that armed a card drag
                     // did, and the tree must let go of what it captured.
@@ -2514,7 +2521,7 @@ priv fn run_relay() -> u8 needs {
                         }
                     }
                 }
-                .KeyDown { keycode, scancode: _, mods, repeat: _ } => {
+                .KeyDown { keycode, mods, .. } if !inspector_keys => {
                     // SDL_Keymod: either Shift, and either Ctrl or Cmd.
                     let shift = (mods & 0x0003) != 0
                     let ctrl = (mods & (0x00c0 | 0x0c00)) != 0
@@ -2648,8 +2655,9 @@ priv fn run_relay() -> u8 needs {
 
             if ev is .PointerMove { pos } {
                 let ui_pos = rt.ui_point(pos)
-                rt.window.set_cursor_draggable(over_drag_rail(rt.ui, app, dom, ui_pos))
-                if app.wide_mode && !app.board.is_interacting() {
+                let captured = inspector_swallowed_press || rt.inspector_captures_pointer(pos)
+                rt.window.set_cursor_draggable(!captured && over_drag_rail(rt.ui, app, dom, ui_pos))
+                if !captured && app.wide_mode && !app.board.is_interacting() {
                     if idle_board_cursor(rt.ui, view.root, app, dom, ui_pos) is .Some(cursor) {
                         rt.set_cursor(cursor)
                     }

@@ -88,3 +88,386 @@ test "elements can be described, counted, and picked without being interactive" 
     ui.remove_element(label)
     assert ui.element_info(label) is .None
 }
+
+// ---------------------------------------------------------------------------
+// Inspector tree, details, and overrides
+// ---------------------------------------------------------------------------
+
+/// Root holding a panel, with a button around a label and a leaf in it, and a last sibling.
+@derive(Copy)
+priv struct InspectedIds {
+    root: ElementId
+    panel: ElementId
+    button: ElementId
+    label: ElementId
+    leaf: ElementId
+    last: ElementId
+}
+
+priv fn mount_inspected(mut ui: UiTree) -> InspectedIds {
+    let root = ui.container(mosaic_layout.Style.col())
+    let panel = ui.container(mosaic_layout.Style {
+        direction: .Row,
+        width: .Px(200.0),
+        height: .Px(100.0),
+        padding: mosaic_core.Edges.all(12.0),
+        gap: 8.0,
+    })
+    let button = ui.button(mosaic_layout.Style.fixed(60.0, 24.0), Visual.none())
+    let label = ui.container(mosaic_layout.Style.fixed(40.0, 20.0))
+    let leaf = ui.container(mosaic_layout.Style.fixed(20.0, 20.0))
+    let last = ui.container(mosaic_layout.Style.fixed(10.0, 10.0))
+    ui.set_key(panel, "panel")
+    ui.set_text(label, "Save")
+    ui.set_text_style(root, InheritedTextStyle { font_size: .Some(20.0) })
+    ui.set_children(button, [label])
+    ui.set_children(panel, [button, leaf])
+    ui.set_children(root, [panel, last])
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 300.0))
+    InspectedIds { root, panel, button, label, leaf, last }
+}
+
+priv fn row_ids(rows: Vec<TreeRow>) -> Vec<ElementId> {
+    let ids: Vec<ElementId> = Vec.with_capacity(rows.len())
+    for row in rows { ids.push(row.id) }
+    ids
+}
+
+priv fn style_now(ui: UiTree, id: ElementId) -> mosaic_layout.Style {
+    ui.layout.style_of(ui.elements[id.index.to_u64()].layout_node)
+}
+
+priv fn accepts(mut ui: UiTree, id: ElementId, prop: str, raw: str) -> bool {
+    ui.apply_inspector_override(id, prop, raw).is_ok()
+}
+
+/// Error for a refused override, or `""` when it was accepted.
+priv fn refusal(mut ui: UiTree, id: ElementId, prop: str, raw: str) -> str {
+    match ui.apply_inspector_override(id, prop, raw) {
+        .Ok(_) => "",
+        .Err(message) => message.clone(),
+    }
+}
+
+priv fn origin_name(origin: AttrOrigin) -> str {
+    match origin {
+        .Explicit => "explicit",
+        .Reactive => "reactive",
+        .Inherited => "inherited",
+        .Implementation => "implementation",
+        .Inspector => "inspector",
+        .Default => "default",
+    }
+}
+
+/// `value origin` of one attribute, such as `200px explicit`, or `missing`.
+priv fn attr_summary(ui: UiTree, id: ElementId, name: str) -> str {
+    let .Some(details) = inspect_element_details(ui, id) else { return "missing" }
+    for attr in details.attrs {
+        if attr.name == name {
+            let origin = origin_name(attr.origin)
+            return "${attr.value} ${origin}"
+        }
+    }
+    "missing"
+}
+
+priv fn copied(ui: UiTree, id: ElementId, filter: CopyFilter) -> str {
+    let .Some(details) = inspect_element_details(ui, id) else { return "missing" }
+    format_copy_block(details, filter)
+}
+
+priv fn has_line(block: str, line: str) -> bool {
+    "\n$block\n".contains("\n$line\n")
+}
+
+test "the inspector tree folds widget internals and honors collapsed rows" {
+    let ui = UiTree.new()
+    let t = mount_inspected(mut ui)
+    let rows = collect_inspector_tree(ui, t.root, [], [])
+    assert row_ids(rows) == [t.root, t.panel, t.button, t.leaf, t.last]
+    assert rows[0].boundary == .Root && rows[0].depth == 0 && rows[0].child_count == 2
+    assert rows[1].key == "panel" && rows[1].has_children && !rows[1].is_boundary_folded
+    assert rows[2].boundary == .Widget && rows[2].debug_name == "Button"
+    assert rows[2].is_boundary_folded && rows[2].child_count == 1 && !rows[2].is_internal
+    assert !rows[3].has_children && !rows[3].is_collapsed
+
+    let open = collect_inspector_tree(ui, t.root, [], [t.button.raw()])
+    assert row_ids(open) == [t.root, t.panel, t.button, t.label, t.leaf, t.last]
+    assert !open[2].is_boundary_folded && open[3].is_internal && open[3].depth == 3
+    assert !open[4].is_internal
+
+    let closed = collect_inspector_tree(ui, t.root, [t.panel.raw()], [t.button.raw()])
+    assert row_ids(closed) == [t.root, t.panel, t.last]
+    assert closed[1].is_collapsed && closed[1].child_count == 2
+
+    let all = collect_all_branch_ids(ui, t.root)
+    assert all == [t.root.raw(), t.panel.raw(), t.button.raw()]
+    assert collect_inspector_tree(ui, t.root, all, []).len() == 1
+}
+
+test "components fold like widgets while containers stay open" {
+    let ui = UiTree.new()
+    let t = mount_inspected(mut ui)
+    ui.set_boundary(t.panel, .Component)
+    ui.set_debug_name(t.panel, "Card")
+    ui.set_debug_source(t.panel, "card.mosaic", 12, 3)
+    let rows = collect_inspector_tree(ui, t.root, [], [])
+    assert row_ids(rows) == [t.root, t.panel, t.last]
+    assert rows[1].is_boundary_folded && rows[1].debug_name == "Card"
+    ui.set_boundary(t.panel, .Container)
+    assert collect_inspector_tree(ui, t.root, [], []).len() == 5
+
+    let .Some(details) = inspect_element_details(ui, t.panel) else {
+        assert false
+        return
+    }
+    assert details.debug_source == .Some(DebugSource { file: "card.mosaic", line: 12, col: 3 })
+    assert details.debug_name == "Card" && details.boundary == .Container
+}
+
+test "guide masks mark the columns that continue below a row" {
+    let ui = UiTree.new()
+    let t = mount_inspected(mut ui)
+    let rows = collect_inspector_tree(ui, t.root, [], [t.button.raw()])
+    let masks: Vec<u64> = Vec.with_capacity(rows.len())
+    for row in rows { masks.push(row.guide_mask) }
+    assert masks == [0, 1, 3, 3, 1, 0]
+}
+
+test "tree rows report hidden subtrees and overrides" {
+    let ui = UiTree.new()
+    let t = mount_inspected(mut ui)
+    ui.set_visible(t.panel, false)
+    assert accepts(mut ui, t.last, "opacity", "0.5")
+    let rows = collect_inspector_tree(ui, t.root, [], [])
+    assert !rows[0].is_hidden && rows[1].is_hidden && rows[3].is_hidden && !rows[4].is_hidden
+    assert rows[4].has_overrides && !rows[1].has_overrides
+}
+
+test "breadcrumbs run from the root to the element" {
+    let ui = UiTree.new()
+    let t = mount_inspected(mut ui)
+    let path = ancestors_of(ui, t.root, t.label)
+    assert path.len() == 4
+    assert path[0].id == t.root && path[0].boundary == .Root
+    assert path[1].label == "panel" && path[2].label == "Button" && path[3].label == "Text"
+    assert ancestors_of(ui, t.panel, t.panel).len() == 1
+    assert ancestors_of(ui, t.panel, t.last).is_empty()
+}
+
+test "details resolve attributes of every group with their origin" {
+    let ui = UiTree.new()
+    let graph = mosaic_core.ReactiveGraph.new()
+    let t = mount_inspected(mut ui)
+    let opacity = graph.create_f32(0.5)
+    ui.bind_opacity(t.leaf, opacity)
+    assert ui.flush_reactive(mut graph) == 1
+
+    assert attr_summary(ui, t.panel, "key") == "panel explicit"
+    assert attr_summary(ui, t.panel, "direction") == "row explicit"
+    assert attr_summary(ui, t.panel, "width") == "200px explicit"
+    assert attr_summary(ui, t.panel, "min-width") == "0px default"
+    assert attr_summary(ui, t.panel, "max-width") == "none default"
+    assert attr_summary(ui, t.panel, "pad") == "12px explicit"
+    assert attr_summary(ui, t.panel, "gap") == "8px explicit"
+    assert attr_summary(ui, t.panel, "fill") == "none default"
+    assert attr_summary(ui, t.panel, "visible") == "true default"
+    assert attr_summary(ui, t.root, "font-size") == "20px explicit"
+    assert attr_summary(ui, t.panel, "font-size") == "20px inherited"
+    assert attr_summary(ui, t.panel, "font-weight") == "400 default"
+    assert attr_summary(ui, t.leaf, "opacity") == "0.5 reactive"
+    assert attr_summary(ui, t.label, "text") == "Save implementation"
+    assert accepts(mut ui, t.panel, "width", "50%")
+    assert attr_summary(ui, t.panel, "width") == "50% inspector"
+
+    ui.remove_element(t.last)
+    assert inspect_element_details(ui, t.last) is .None
+}
+
+test "details carry box geometry, overlays, and all five groups" {
+    let ui = UiTree.new()
+    let t = mount_inspected(mut ui)
+    let .Some(details) = inspect_element_details(ui, t.panel) else {
+        assert false
+        return
+    }
+    assert details.pad_top == 12.0 && details.pad_right == 12.0
+    assert details.pad_bottom == 12.0 && details.pad_left == 12.0
+    assert details.margin_top == 0.0 && details.row_gap == 8.0 && details.col_gap == 8.0
+    assert details.child_rects == [ui.layout_rect(t.button), ui.layout_rect(t.leaf)]
+    assert details.override_count == 0 && details.attrs.len() >= 40
+    let groups: Vec<AttrGroup> = Vec.with_capacity(5)
+    for attr in details.attrs {
+        if !groups.contains(attr.group) { groups.push(attr.group) }
+        if attr.name == "pad" { assert attr.overlay_kind == .Padding && attr.editable }
+        if attr.name == "row-gap" { assert attr.overlay_kind == .RowGap }
+        if attr.name == "width" { assert attr.effect == "computed 200×100" }
+        if attr.name == "key" { assert !attr.editable }
+    }
+    assert groups == [.Semantics, .Layout, .Visual, .Typography, .Behavior]
+}
+
+test "size overrides accept every dimension form" {
+    let ui = UiTree.new()
+    let t = mount_inspected(mut ui)
+    assert accepts(mut ui, t.panel, "width", "120px") && style_now(ui, t.panel).width == .Px(120.0)
+    assert accepts(mut ui, t.panel, "width", "50%") && style_now(ui, t.panel).width == .Pct(50.0)
+    assert accepts(mut ui, t.panel, "width", "auto") && style_now(ui, t.panel).width == .Auto
+    assert accepts(mut ui, t.panel, "width", "fill") && style_now(ui, t.panel).width == .Fill
+    assert accepts(mut ui, t.panel, "h", "2fr") && style_now(ui, t.panel).height == .Fr(2.0)
+    let .Some(details) = inspect_element_details(ui, t.panel) else {
+        assert false
+        return
+    }
+    assert details.override_count == 2
+    assert ui.reset_inspector_override(t.panel, "width")
+    assert style_now(ui, t.panel).width == .Px(200.0)
+    assert !ui.reset_inspector_override(t.panel, "width")
+}
+
+test "edge overrides expand like CSS shorthands" {
+    let ui = UiTree.new()
+    let t = mount_inspected(mut ui)
+    assert accepts(mut ui, t.panel, "pad", "12")
+    assert style_now(ui, t.panel).padding == mosaic_core.Edges.all(12.0)
+    assert accepts(mut ui, t.panel, "pad", "8 16")
+    assert style_now(ui, t.panel).padding == mosaic_core.Edges.new(8.0, 16.0, 8.0, 16.0)
+    assert accepts(mut ui, t.panel, "margin", "4 8 12 16")
+    assert style_now(ui, t.panel).margin == mosaic_core.Edges.new(4.0, 8.0, 12.0, 16.0)
+    assert accepts(mut ui, t.panel, "pad-x", "2px")
+    assert style_now(ui, t.panel).padding == mosaic_core.Edges.new(8.0, 2.0, 8.0, 2.0)
+    assert ui.reset_inspector_override(t.panel, "pad")
+    assert style_now(ui, t.panel).padding == mosaic_core.Edges.all(12.0)
+}
+
+test "color overrides accept hex, rgba, and transparent" {
+    let ui = UiTree.new()
+    let t = mount_inspected(mut ui)
+    assert accepts(mut ui, t.panel, "fill", "#ff00aa")
+    assert attr_summary(ui, t.panel, "fill") == "#ff00aa inspector"
+    assert accepts(mut ui, t.panel, "fill", "rgba(255, 0, 0, 0.5)")
+    let half_red = mosaic_core.Color.from_srgb(1.0, 0.0, 0.0, 0.5)
+    assert ui.elements[t.panel.index.to_u64()].visual.fill == .Some(.Solid(half_red))
+    assert accepts(mut ui, t.panel, "fill", "transparent")
+    assert attr_summary(ui, t.panel, "fill") == "transparent inspector"
+    assert accepts(mut ui, t.label, "color", "#00ff00")
+    assert ui.resolved_text_style(t.label).font_color == mosaic_core.Color.from_hex(0x00ff00)
+}
+
+test "boolean, enum, and typography overrides reach the element" {
+    let ui = UiTree.new()
+    let t = mount_inspected(mut ui)
+    let idx = t.label.index.to_u64()
+    assert accepts(mut ui, t.panel, "visible", "false") && !ui.elements[t.panel.index.to_u64()].visible
+    assert accepts(mut ui, t.panel, "clip", "true") && ui.elements[t.panel.index.to_u64()].visual.clip_children
+    assert accepts(mut ui, t.panel, "justify", "between") && style_now(ui, t.panel).justify == .SpaceBetween
+    assert accepts(mut ui, t.panel, "align", "center") && style_now(ui, t.panel).align == .Center
+    assert accepts(mut ui, t.panel, "direction", "column") && style_now(ui, t.panel).direction == .Col
+    assert accepts(mut ui, t.label, "text", "\"Send now\"") && ui.text_of(t.label) == .Some("Send now")
+    assert accepts(mut ui, t.label, "font-size", "24px")
+    assert accepts(mut ui, t.label, "font-weight", "bold")
+    assert accepts(mut ui, t.label, "line-height", "1.5")
+    assert accepts(mut ui, t.label, "text-align", "center") && ui.elements[idx].text_align == 1
+    let font = ui.resolved_text_style(t.label)
+    assert font.font_size == 24.0 && font.font_weight == 700 && font.line_height == 1.5
+}
+
+test "refused overrides explain themselves and change nothing" {
+    let ui = UiTree.new()
+    let t = mount_inspected(mut ui)
+    let before = style_now(ui, t.panel)
+    assert refusal(mut ui, t.panel, "width", "wide") == "expected a size such as 120px, 50%, 1fr, auto, or fill, got `wide`"
+    assert refusal(mut ui, t.panel, "pad", "1 2 3 4 5") == "expected one to four lengths, got `1 2 3 4 5`"
+    assert refusal(mut ui, t.panel, "visible", "maybe") == "expected true or false, got `maybe`"
+    assert refusal(mut ui, t.panel, "fill", "#12").starts_with("expected a color")
+    assert refusal(mut ui, t.panel, "opacity", "2").starts_with("expected 0 to 1")
+    assert refusal(mut ui, t.panel, "direction", "row-reverse") == "the layout engine does not support `row-reverse`"
+    assert refusal(mut ui, t.panel, "position", "absolute").contains("stack")
+    assert refusal(mut ui, t.panel, "banana", "1") == "`banana` cannot be overridden"
+    assert refusal(mut ui, t.panel, "width", "") == "`width` needs a value"
+    assert style_now(ui, t.panel) == before && !ui.has_inspector_overrides(t.panel)
+    ui.remove_element(t.last)
+    assert refusal(mut ui, t.last, "width", "1px") == "the element no longer exists"
+}
+
+test "resetting restores the exact baseline" {
+    let ui = UiTree.new()
+    let t = mount_inspected(mut ui)
+    let style = style_now(ui, t.label)
+    let visual = ui.elements[t.label.index.to_u64()].visual.clone()
+    let font = ui.resolved_text_style(t.label)
+    assert accepts(mut ui, t.label, "width", "50%")
+    assert accepts(mut ui, t.label, "pad", "3")
+    assert accepts(mut ui, t.label, "pad-y", "9")
+    assert accepts(mut ui, t.label, "gap", "4 6")
+    assert accepts(mut ui, t.label, "fill", "red")
+    assert accepts(mut ui, t.label, "radii", "6")
+    assert accepts(mut ui, t.label, "font-size", "30")
+    assert accepts(mut ui, t.label, "text", "Other")
+    assert ui.reset_all_inspector_overrides(t.label) == 8
+    assert style_now(ui, t.label) == style
+    assert ui.elements[t.label.index.to_u64()].visual == visual
+    assert ui.resolved_text_style(t.label) == font
+    assert ui.text_of(t.label) == .Some("Save") && !ui.has_inspector_overrides(t.label)
+    assert ui.reset_all_inspector_overrides(t.label) == 0
+
+    assert accepts(mut ui, t.leaf, "width", "1px") && accepts(mut ui, t.last, "width", "2px")
+    assert ui.clear_all_inspector_overrides() == 2
+    assert style_now(ui, t.leaf).width == .Px(20.0) && style_now(ui, t.last).width == .Px(10.0)
+}
+
+test "overrides survive reactive updates and app writes" {
+    let ui = UiTree.new()
+    let graph = mosaic_core.ReactiveGraph.new()
+    let t = mount_inspected(mut ui)
+    let idx = t.leaf.index.to_u64()
+    let opacity = graph.create_f32(0.5)
+    ui.bind_opacity(t.leaf, opacity)
+    let _ = ui.flush_reactive(mut graph)
+    assert accepts(mut ui, t.leaf, "opacity", "25%") && ui.elements[idx].visual.opacity == 0.25
+
+    let _ = graph.set_f32(opacity, 0.75)
+    let _ = ui.flush_reactive(mut graph)
+    assert ui.elements[idx].visual.opacity == 0.25
+    assert attr_summary(ui, t.leaf, "opacity") == "0.25 inspector"
+    assert ui.reset_inspector_override(t.leaf, "opacity")
+    assert ui.elements[idx].visual.opacity == 0.75
+    assert attr_summary(ui, t.leaf, "opacity") == "0.75 reactive"
+
+    // The app replacing the whole style changes what a reset restores.
+    assert accepts(mut ui, t.leaf, "width", "90px")
+    ui.set_style(t.leaf, mosaic_layout.Style.fixed(33.0, 20.0))
+    let _ = ui.flush_reactive(mut graph)
+    assert style_now(ui, t.leaf).width == .Px(90.0)
+    assert ui.reset_inspector_override(t.leaf, "width")
+    assert style_now(ui, t.leaf).width == .Px(33.0)
+}
+
+test "declarations are canonical and text is quoted" {
+    let ui = UiTree.new()
+    let t = mount_inspected(mut ui)
+    assert accepts(mut ui, t.panel, "pad", "12 16")
+    assert copied(ui, t.panel, .Overrides) == "pad: 12px 16px"
+    assert accepts(mut ui, t.label, "text", "Say \"hi\"")
+    assert copied(ui, t.label, .Overrides) == "text: \"Say \\\"hi\\\"\""
+}
+
+test "copy blocks filter by origin and merge equal gaps" {
+    let ui = UiTree.new()
+    let t = mount_inspected(mut ui)
+    let all = copied(ui, t.panel, .All)
+    assert has_line(all, "direction: row") && has_line(all, "width: 200px") && has_line(all, "pad: 12px")
+    assert has_line(all, "gap: 8px") && !all.contains("row-gap") && !all.contains("col-gap")
+    assert has_line(all, "font-size: 20px") && !all.contains("min-width")
+    assert has_line(copied(ui, t.panel, .Inherited), "font-size: 20px")
+    assert copied(ui, t.panel, .Overrides).is_empty()
+
+    assert accepts(mut ui, t.panel, "row-gap", "12px") && accepts(mut ui, t.panel, "fill", "#ff00aa")
+    assert copied(ui, t.panel, .Overrides) == "row-gap: 12px\nfill: #ff00aa"
+    let authored = copied(ui, t.panel, .Authored)
+    assert has_line(authored, "col-gap: 8px") && has_line(authored, "width: 200px")
+    assert !authored.contains("row-gap") && !authored.contains("fill:") && !authored.contains("font-size")
+    assert accepts(mut ui, t.panel, "col-gap", "12px")
+    assert copied(ui, t.panel, .Overrides) == "gap: 12px\nfill: #ff00aa"
+}

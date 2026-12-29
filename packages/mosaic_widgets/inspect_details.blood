@@ -1,0 +1,734 @@
+/// Resolved attributes of one element for developer tools: canonical names and values, where each
+/// one comes from, box geometry, and copyable `.mosaic` declarations.
+namespace mosaic_widgets
+
+/// Section of the attribute list.
+@derive(Copy, Eq)
+pub enum AttrGroup {
+    Semantics
+    Layout
+    Visual
+    Typography
+    Behavior
+}
+
+/// Where the value of an attribute comes from.
+@derive(Copy, Eq)
+pub enum AttrOrigin {
+    /// Set by the app on this element.
+    Explicit
+    /// Driven by a bound state.
+    Reactive
+    /// Taken from an ancestor.
+    Inherited
+    /// Set by the widget or component this element belongs to.
+    Implementation
+    /// Overridden from a developer tool.
+    Inspector
+    Default
+}
+
+/// Canvas overlay that illustrates an attribute.
+@derive(Copy, Eq)
+pub enum AttrOverlayKind {
+    None
+    Padding
+    Margin
+    RowGap
+    ColGap
+    Gap
+}
+
+/// One resolved attribute.
+@derive(Eq)
+pub struct InspectedAttr {
+    pub group: AttrGroup
+    /// Canonical name, such as `pad` or `font-size`.
+    pub name: str
+    /// Canonical value, such as `12px 16px`. Unquoted for text.
+    pub value: str
+    /// Short note on what the value amounts to, or `""`.
+    pub effect: str
+    pub origin: AttrOrigin
+    /// Whether `UiTree.apply_inspector_override` accepts this attribute here.
+    pub editable: bool
+    pub is_overridden: bool
+    pub overlay_kind: AttrOverlayKind
+}
+
+/// Everything the details pane shows about one element. The box edges and gaps are the displayed
+/// ones, transitions included, while `attrs` holds the values they are heading for.
+@derive(Eq)
+pub struct ElementDetails {
+    pub info: ElementInfo
+    pub debug_name: str
+    pub boundary: BoundaryKind
+    pub debug_source: Option<DebugSource>
+    pub role_label: str
+    pub a11y_label: str
+    pub pad_top: f32
+    pub pad_right: f32
+    pub pad_bottom: f32
+    pub pad_left: f32
+    pub margin_top: f32
+    pub margin_right: f32
+    pub margin_bottom: f32
+    pub margin_left: f32
+    pub row_gap: f32
+    pub col_gap: f32
+    /// On-screen rects of the visible children in tree order.
+    pub child_rects: Vec<mosaic_core.Rect>
+    pub override_count: u64
+    pub attrs: Vec<InspectedAttr>
+}
+
+/// Which attributes `format_copy_block` keeps.
+@derive(Copy, Eq)
+pub enum CopyFilter {
+    /// Everything that is not a default.
+    All
+    /// Values set by the app on this element.
+    Authored
+    Reactive
+    Inherited
+    /// Values set from a developer tool.
+    Overrides
+}
+
+/// Origin of a value before overrides are considered.
+@derive(Copy, Eq)
+priv enum AttrBasis {
+    Default
+    Authored
+    Reactive
+    Inherited
+}
+
+/// An attribute about to be listed.
+priv struct AttrDraft {
+    group: AttrGroup
+    name: str
+    value: str
+    basis: AttrBasis
+    effect: str = ""
+    overlay: AttrOverlayKind = .None
+}
+
+/// The attribute list being built for one element.
+priv struct AttrWriter {
+    /// Origin of values set directly on the element.
+    authored: AttrOrigin
+    /// Attribute names with an active override.
+    overridden: Vec<str>
+    /// Whether the text belongs to a text input and cannot be overridden.
+    text_locked: bool
+    attrs: Vec<InspectedAttr>
+}
+
+/// Inheritable typography property.
+@derive(Copy, Eq)
+priv enum FontField {
+    Family
+    Size
+    Weight
+    Italic
+    Color
+    Spacing
+    LineHeight
+}
+
+priv fn push_attr(mut w: AttrWriter, move draft: AttrDraft) {
+    let AttrDraft { group, name, value, basis, effect, overlay } = draft
+    let is_overridden = w.overridden.contains(name)
+    let origin: AttrOrigin = if is_overridden {
+        .Inspector
+    } else {
+        match basis {
+            .Default => .Default,
+            .Authored => w.authored,
+            .Reactive => .Reactive,
+            .Inherited => .Inherited,
+        }
+    }
+    let editable = is_overridable(name) && !(w.text_locked && name == "text")
+    w.attrs.push(InspectedAttr { group, name, value, effect, origin, editable, is_overridden, overlay_kind: overlay })
+}
+
+priv fn basis_unless(is_default: bool) -> AttrBasis {
+    if is_default { .Default } else { .Authored }
+}
+
+/// Basis of a value that `property` may be bound to.
+priv fn bound_basis(ui: UiTree, id: ElementId, property: BoundProperty, rest: AttrBasis) -> AttrBasis {
+    if has_reactive_binding(ui, id, property) { .Reactive } else { rest }
+}
+
+/// Names marked as overridden. An override of a shorthand covers its longhands and the reverse,
+/// except that one longhand does not cover the other.
+priv fn covered_attributes(ui: UiTree, id: ElementId) -> Vec<str> {
+    let props = overridden_properties(ui, id)
+    let out: Vec<str> = Vec.with_capacity(props.len() * 3)
+    for prop in props {
+        out.push(prop.clone())
+        match prop {
+            "pad-x" | "pad-y" => { out.push("pad") }
+            "row-gap" | "col-gap" => { out.push("gap") }
+            "gap" => {
+                out.push("row-gap")
+                out.push("col-gap")
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether the children of `idx` come from the app although the element is a built-in widget.
+priv fn hosts_app_content(ui: UiTree, idx: u64) -> bool {
+    match ui.elements[idx].widget {
+        .ScrollView { .. } => true,
+        .SplitPane { .. } => true,
+        .Modal { .. } => true,
+        .Popover { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether a widget or component above `id` created it.
+priv fn is_implementation(ui: UiTree, id: ElementId) -> bool {
+    for anc in ui.ancestors(id) {
+        if anc == id { continue }
+        let idx = anc.index.to_u64()
+        if hides_internals(ui.elements[idx].boundary) && !hosts_app_content(ui, idx) { return true }
+    }
+    false
+}
+
+/// Describes `id` with all of its resolved attributes, or `.None` once it has been removed.
+pub fn inspect_element_details(ui: UiTree, id: ElementId) -> Option<ElementDetails> {
+    let .Some(info) = ui.element_info(id) else { return .None }
+    let idx = id.index.to_u64()
+    let shown = ui.layout.style_of(ui.elements[idx].layout_node)
+    let child_rects: Vec<mosaic_core.Rect> = Vec.with_capacity(ui.elements[idx].children.len())
+    for c in ui.elements[idx].children {
+        if ui.alive(c) && ui.elements[c.index.to_u64()].visible { child_rects.push(ui.layout_rect(c)) }
+    }
+    let w = AttrWriter {
+        authored: if is_implementation(ui, id) { .Implementation } else { .Explicit },
+        overridden: covered_attributes(ui, id),
+        text_locked: ui.elements[idx].widget is .TextInput { .. },
+        attrs: Vec.with_capacity(72),
+    }
+    push_semantics(ui, id, mut w)
+    push_layout(ui, id, mut w)
+    push_visual(ui, id, mut w)
+    push_typography(ui, id, info.text, mut w)
+    push_behavior(ui, id, mut w)
+    let AttrWriter { authored: _, overridden: _, text_locked: _, attrs } = w
+    .Some(ElementDetails {
+        info: move info,
+        debug_name: ui.elements[idx].debug_name.clone(),
+        boundary: ui.elements[idx].boundary,
+        debug_source: ui.elements[idx].debug_source.clone(),
+        role_label: role_attr(ui.elements[idx].a11y_role),
+        a11y_label: ui.elements[idx].a11y_label.clone(),
+        pad_top: shown.padding.top,
+        pad_right: shown.padding.right,
+        pad_bottom: shown.padding.bottom,
+        pad_left: shown.padding.left,
+        margin_top: shown.margin.top,
+        margin_right: shown.margin.right,
+        margin_bottom: shown.margin.bottom,
+        margin_left: shown.margin.left,
+        row_gap: shown.row_gap ?? shown.gap,
+        col_gap: shown.col_gap ?? shown.gap,
+        child_rects: move child_rects,
+        override_count: overridden_properties(ui, id).len(),
+        attrs: move attrs,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Semantics
+// ---------------------------------------------------------------------------
+
+priv fn push_semantic(mut w: AttrWriter, name: str, move value: str, basis: AttrBasis) {
+    push_attr(mut w, AttrDraft { group: .Semantics, name: name.clone(), value: move value, basis })
+}
+
+priv fn push_semantics(ui: UiTree, id: ElementId, mut w: AttrWriter) {
+    let idx = id.index.to_u64()
+    let role = ui.elements[idx].a11y_role
+    let label = ui.elements[idx].a11y_label.clone()
+    let key = ui.elements[idx].key.clone()
+    let st = ui.elements[idx].a11y_state
+    let label_basis = basis_unless(label.is_empty())
+    let key_basis = basis_unless(key.is_empty())
+    push_semantic(mut w, "role", role_attr(role), basis_unless(role == .Group))
+    push_semantic(mut w, "label", move label, label_basis)
+    push_semantic(mut w, "key", move key, key_basis)
+    if st.selected { push_semantic(mut w, "selected", "true", .Authored) }
+    if st.toggled is .Some(on) { push_semantic(mut w, "toggled", bool_attr(on), .Authored) }
+    if st.expanded is .Some(on) { push_semantic(mut w, "expanded", bool_attr(on), .Authored) }
+    if st.value_num is .Some(v) {
+        let low = attr_num(st.min_num ?? 0.0)
+        let high = attr_num(st.max_num ?? 1.0)
+        push_attr(mut w, AttrDraft {
+            group: .Semantics,
+            name: "value",
+            value: attr_num(v),
+            basis: .Authored,
+            effect: "from $low to $high",
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+
+priv fn push_layout_attr(mut w: AttrWriter, name: str, move value: str, is_default: bool) {
+    push_attr(mut w, AttrDraft {
+        group: .Layout,
+        name: name.clone(),
+        value: move value,
+        basis: basis_unless(is_default),
+    })
+}
+
+priv fn optional_px(v: Option<f32>) -> str {
+    if v is .Some(n) { attr_px(n) } else { "auto" }
+}
+
+priv fn push_layout(ui: UiTree, id: ElementId, mut w: AttrWriter) {
+    let st = authored_style(ui, id.index.to_u64())
+    let std_style = mosaic_layout.Style {}
+    let rect = ui.layout_rect(id)
+    let shown_w = attr_num(rect.width)
+    let shown_h = attr_num(rect.height)
+    push_layout_attr(mut w, "direction", direction_attr(st.direction), st.direction == std_style.direction)
+    push_attr(mut w, AttrDraft {
+        group: .Layout,
+        name: "width",
+        value: dim_attr(st.width),
+        basis: basis_unless(st.width == std_style.width),
+        effect: "computed ${shown_w}×${shown_h}",
+    })
+    push_attr(mut w, AttrDraft {
+        group: .Layout,
+        name: "height",
+        value: dim_attr(st.height),
+        basis: basis_unless(st.height == std_style.height),
+        effect: "computed ${shown_w}×${shown_h}",
+    })
+    push_layout_attr(mut w, "min-width", attr_px(st.min_width), st.min_width == std_style.min_width)
+    push_layout_attr(mut w, "max-width", limit_attr(st.max_width), st.max_width == std_style.max_width)
+    push_layout_attr(mut w, "min-height", attr_px(st.min_height), st.min_height == std_style.min_height)
+    push_layout_attr(mut w, "max-height", limit_attr(st.max_height), st.max_height == std_style.max_height)
+    push_spacing(st, mut w)
+    push_layout_attr(mut w, "wrap", if st.wrap { "wrap" } else { "nowrap" }, !st.wrap)
+    push_layout_attr(mut w, "justify", justify_attr(st.justify), st.justify == std_style.justify)
+    push_layout_attr(mut w, "align", align_attr(st.align), st.align == std_style.align)
+    push_layout_attr(
+        mut w,
+        "align-self",
+        if st.align_self is .Some(a) { align_attr(a) } else { "auto" },
+        st.align_self is .None,
+    )
+    push_layout_attr(mut w, "grow", attr_num(st.grow), st.grow == std_style.grow)
+    push_layout_attr(mut w, "shrink", attr_num(st.shrink), st.shrink == std_style.shrink)
+    push_layout_attr(mut w, "basis", dim_attr(st.basis), st.basis == std_style.basis)
+    push_placement(st, mut w)
+    push_layout_attr(mut w, "col-span", attr_num(st.grid_col_span.to_f32()), st.grid_col_span == 1)
+    push_layout_attr(mut w, "row-span", attr_num(st.grid_row_span.to_f32()), st.grid_row_span == 1)
+    if !st.grid_cols.is_empty() { push_layout_attr(mut w, "grid-cols", tracks_attr(st.grid_cols), false) }
+    if !st.grid_rows.is_empty() { push_layout_attr(mut w, "grid-rows", tracks_attr(st.grid_rows), false) }
+    if st.aspect_ratio is .Some(ratio) { push_layout_attr(mut w, "aspect-ratio", attr_num(ratio), false) }
+    if st.safe_area != mosaic_layout.SAFE_NONE { push_layout_attr(mut w, "safe-area", safe_area_attr(st.safe_area), false) }
+}
+
+priv fn push_spacing(st: mosaic_layout.Style, mut w: AttrWriter) {
+    let row = st.row_gap ?? st.gap
+    let col = st.col_gap ?? st.gap
+    let row_text = attr_px(row)
+    let col_text = attr_px(col)
+    push_attr(mut w, AttrDraft {
+        group: .Layout,
+        name: "pad",
+        value: edges_attr(st.padding),
+        basis: basis_unless(st.padding == mosaic_core.EDGES_ZERO),
+        overlay: .Padding,
+    })
+    push_attr(mut w, AttrDraft {
+        group: .Layout,
+        name: "margin",
+        value: edges_attr(st.margin),
+        basis: basis_unless(st.margin == mosaic_core.EDGES_ZERO),
+        overlay: .Margin,
+    })
+    push_attr(mut w, AttrDraft {
+        group: .Layout,
+        name: "gap",
+        value: if row == col { row_text.clone() } else { "$row_text $col_text" },
+        basis: basis_unless(row == 0.0 && col == 0.0),
+        overlay: .Gap,
+    })
+    push_attr(mut w, AttrDraft {
+        group: .Layout,
+        name: "row-gap",
+        value: move row_text,
+        basis: basis_unless(row == 0.0),
+        overlay: .RowGap,
+    })
+    push_attr(mut w, AttrDraft {
+        group: .Layout,
+        name: "col-gap",
+        value: move col_text,
+        basis: basis_unless(col == 0.0),
+        overlay: .ColGap,
+    })
+}
+
+priv fn push_placement(st: mosaic_layout.Style, mut w: AttrWriter) {
+    let pinned = st.inset_x is .Some(_) || st.inset_y is .Some(_) || st.inset_right is .Some(_) || st.inset_bottom is .Some(_)
+    let top = optional_px(st.inset_y)
+    let right = optional_px(st.inset_right)
+    let bottom = optional_px(st.inset_bottom)
+    let left = optional_px(st.inset_x)
+    push_attr(mut w, AttrDraft {
+        group: .Layout,
+        name: "position",
+        value: if pinned { "absolute" } else { "relative" },
+        basis: basis_unless(!pinned),
+        effect: if pinned { "top $top, right $right, bottom $bottom, left $left" } else { "" },
+    })
+    push_layout_attr(mut w, "place", place_attr(st.place), st.place is .None)
+    if st.translate != mosaic_core.VEC2_ZERO {
+        let x = attr_px(st.translate.x)
+        let y = attr_px(st.translate.y)
+        push_layout_attr(mut w, "translate", "$x $y", false)
+    }
+}
+
+/// Grid tracks such as `80px 1fr minmax(120px, 2fr)`.
+priv fn tracks_attr(tracks: Vec<mosaic_layout.TrackSize>) -> str {
+    let parts: Vec<str> = Vec.with_capacity(tracks.len())
+    for track in tracks {
+        let part = match track {
+            .Px(v) => attr_px(v),
+            .Fr(v) => dim_attr(.Fr(v)),
+            .Auto => "auto",
+            .MinContent => "min",
+            .MaxContent => "max",
+            .Minmax { min_px, max_fr } => {
+                let low = attr_px(min_px)
+                let high = dim_attr(.Fr(max_fr))
+                "minmax($low, $high)"
+            }
+        }
+        parts.push(move part)
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn safe_area_attr(mask: u8) -> str {
+    if mask == mosaic_layout.SAFE_ALL { return "all" }
+    let sides: Vec<str> = Vec.with_capacity(4)
+    if (mask & mosaic_layout.SAFE_TOP) != 0 { sides.push("top") }
+    if (mask & mosaic_layout.SAFE_RIGHT) != 0 { sides.push("right") }
+    if (mask & mosaic_layout.SAFE_BOTTOM) != 0 { sides.push("bottom") }
+    if (mask & mosaic_layout.SAFE_LEFT) != 0 { sides.push("left") }
+    std.text.join(sides, " ")
+}
+
+// ---------------------------------------------------------------------------
+// Visual
+// ---------------------------------------------------------------------------
+
+priv fn push_visual_attr(mut w: AttrWriter, name: str, move value: str, is_default: bool) {
+    push_attr(mut w, AttrDraft {
+        group: .Visual,
+        name: name.clone(),
+        value: move value,
+        basis: basis_unless(is_default),
+    })
+}
+
+priv fn push_visual(ui: UiTree, id: ElementId, mut w: AttrWriter) {
+    let idx = id.index.to_u64()
+    let vis = ui.elements[idx].visual.clone()
+    let covered = vis.fill is .Some(_) && is_glass(vis)
+    push_attr(mut w, AttrDraft {
+        group: .Visual,
+        name: "fill",
+        value: optional_paint_attr(vis.fill),
+        basis: bound_basis(ui, id, .Fill, basis_unless(vis.fill is .None)),
+        effect: if covered { "hidden by the glass backdrop" } else { "" },
+    })
+    if vis.hover_fill is .Some(p) { push_visual_attr(mut w, "hover-fill", paint_attr(p), false) }
+    if vis.press_fill is .Some(p) { push_visual_attr(mut w, "press-fill", paint_attr(p), false) }
+    push_attr(mut w, AttrDraft {
+        group: .Visual,
+        name: "opacity",
+        value: attr_num(vis.opacity),
+        basis: bound_basis(ui, id, .Opacity, basis_unless(vis.opacity == 1.0)),
+    })
+    push_visual_attr(mut w, "radii", radii_attr(vis.radii), vis.radii == mosaic_render.CORNER_RADII_ZERO)
+    push_visual_attr(mut w, "corner-exponents", exponents_attr(vis.exps), vis.exps == mosaic_render.CORNER_EXPS_CIRCULAR)
+    push_visual_attr(mut w, "rotation", degrees_attr(vis.rotation), vis.rotation == 0.0)
+    push_visual_attr(mut w, "stroke", strokes_attr(vis.strokes), vis.strokes.is_empty())
+    if vis.focus_stroke is .Some(ring) { push_visual_attr(mut w, "focus-stroke", strokes_attr([ring.clone()]), false) }
+    push_visual_attr(mut w, "shadow", shadows_attr(vis.shadows), vis.shadows.is_empty())
+    push_glass(vis, mut w)
+    if vis.mask is .Some(_) { push_visual_attr(mut w, "mask", "set", false) }
+    if vis.image is .Some(img) {
+        let image_key = img.key
+        push_visual_attr(mut w, "image", "$image_key", false)
+    }
+    if vis.icon is .Some(icon) {
+        let shapes = icon.primitives.len()
+        push_visual_attr(mut w, "icon", "$shapes shapes", false)
+    }
+    if vis.icon_color is .Some(c) { push_visual_attr(mut w, "icon-color", color_attr(c), false) }
+    let z = ui.elements[idx].z_index.to_i64()
+    push_visual_attr(mut w, "z-index", "$z", z == 0)
+    push_visual_attr(mut w, "overlay", bool_attr(ui.elements[idx].overlay), !ui.elements[idx].overlay)
+}
+
+priv fn push_glass(vis: Visual, mut w: AttrWriter) {
+    let value = "none"
+    let effect = ""
+    if vis.backdrop is .Some(backdrop) {
+        value = attr_px(backdrop.blur_sigma)
+        effect = "glass blur $value"
+        if backdrop.refraction is .Some(_) { effect.push(", refracting") }
+        if backdrop.tint is .Some(c) {
+            let tint = color_attr(c)
+            effect.push(", tint $tint")
+        }
+    }
+    push_attr(mut w, AttrDraft {
+        group: .Visual,
+        name: "blur",
+        value: move value,
+        basis: basis_unless(vis.backdrop is .None),
+        effect: move effect,
+    })
+    if vis.filter_chain is .Some(chain) {
+        let passes = chain.ops.len()
+        push_visual_attr(mut w, "filter", "$passes passes", false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typography
+// ---------------------------------------------------------------------------
+
+priv fn sets_font_field(style: InheritedTextStyle, field: FontField) -> bool {
+    match field {
+        .Family => style.font_family is .Some(_),
+        .Size => style.font_size is .Some(_),
+        .Weight => style.font_weight is .Some(_),
+        .Italic => style.font_italic is .Some(_),
+        .Color => style.font_color is .Some(_),
+        .Spacing => style.letter_spacing is .Some(_),
+        .LineHeight => style.line_height is .Some(_),
+    }
+}
+
+/// Whether `id` sets `field` itself, takes it from an ancestor, or falls back to the default.
+priv fn font_basis(ui: UiTree, id: ElementId, field: FontField) -> AttrBasis {
+    for anc in ui.ancestors(id) {
+        if sets_font_field(ui.elements[anc.index.to_u64()].text_style, field) {
+            return if anc == id { .Authored } else { .Inherited }
+        }
+    }
+    .Default
+}
+
+priv fn push_font_attr(mut w: AttrWriter, name: str, move value: str, basis: AttrBasis) {
+    push_attr(mut w, AttrDraft { group: .Typography, name: name.clone(), value: move value, basis })
+}
+
+priv fn push_typography(ui: UiTree, id: ElementId, text: str, mut w: AttrWriter) {
+    let idx = id.index.to_u64()
+    let font = ui.resolved_text_style(id)
+    push_font_attr(mut w, "text", text.clone(), bound_basis(ui, id, .Text, basis_unless(text.is_empty())))
+    push_font_attr(mut w, "font-family", font.font_family.clone(), font_basis(ui, id, .Family))
+    push_font_attr(mut w, "font-size", attr_px(font.font_size), font_basis(ui, id, .Size))
+    push_font_attr(mut w, "font-weight", attr_num(font.font_weight.to_f32()), font_basis(ui, id, .Weight))
+    push_font_attr(mut w, "font-style", if font.font_italic { "italic" } else { "normal" }, font_basis(ui, id, .Italic))
+    let line = attr_px(font.font_size * font.line_height)
+    push_attr(mut w, AttrDraft {
+        group: .Typography,
+        name: "line-height",
+        value: attr_num(font.line_height),
+        basis: font_basis(ui, id, .LineHeight),
+        effect: "$line per line",
+    })
+    push_font_attr(mut w, "letter-spacing", attr_px(font.letter_spacing), font_basis(ui, id, .Spacing))
+    push_font_attr(mut w, "text-color", color_attr(font.font_color), font_basis(ui, id, .Color))
+    let side = ui.elements[idx].text_align
+    push_font_attr(mut w, "text-align", text_align_attr(side), basis_unless(side == 0))
+    let wraps = ui.elements[idx].text_wrap
+    push_font_attr(mut w, "text-wrap", bool_attr(wraps), basis_unless(!wraps))
+    let max_lines = ui.elements[idx].text_max_lines
+    let limit = if max_lines == 0 { "none" } else { attr_num(max_lines.to_f32()) }
+    push_font_attr(mut w, "max-lines", move limit, basis_unless(max_lines == 0))
+    let cut = ui.elements[idx].text_ellipsis
+    push_font_attr(mut w, "ellipsis", bool_attr(cut), basis_unless(!cut))
+    let decoration = ui.elements[idx].text_decoration
+    push_font_attr(mut w, "text-decoration", decoration_attr(decoration), basis_unless(decoration == 0))
+}
+
+priv fn decoration_attr(kind: u8) -> str {
+    match kind {
+        1 => "underline",
+        2 => "line-through",
+        3 => "underline line-through",
+        _ => "none",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Behavior
+// ---------------------------------------------------------------------------
+
+priv fn push_behavior_attr(mut w: AttrWriter, name: str, move value: str, basis: AttrBasis) {
+    push_attr(mut w, AttrDraft { group: .Behavior, name: name.clone(), value: move value, basis })
+}
+
+priv fn push_behavior(ui: UiTree, id: ElementId, mut w: AttrWriter) {
+    let idx = id.index.to_u64()
+    let visible = ui.elements[idx].visible
+    let clips = ui.elements[idx].visual.clip_children
+    let focusable = ui.elements[idx].focusable
+    let hits = ui.elements[idx].hit_testable
+    let disabled = ui.elements[idx].disabled
+    let cursor = ui.elements[idx].cursor
+    push_behavior_attr(mut w, "visible", bool_attr(visible), bound_basis(ui, id, .Visible, basis_unless(visible)))
+    push_behavior_attr(mut w, "clip-children", bool_attr(clips), basis_unless(!clips))
+    push_behavior_attr(mut w, "focusable", bool_attr(focusable), basis_unless(!focusable))
+    push_behavior_attr(mut w, "hit-testable", bool_attr(hits), basis_unless(!hits))
+    push_behavior_attr(mut w, "disabled", bool_attr(disabled), basis_unless(!disabled))
+    push_behavior_attr(mut w, "cursor", cursor_attr(cursor), basis_unless(cursor == .Default))
+    if ui.elements[idx].tooltip is .Some(tip) { push_behavior_attr(mut w, "tooltip", tip.clone(), .Authored) }
+    push_transition(ui, id, mut w)
+    push_theme_scope(ui, id, mut w)
+}
+
+priv fn note_transition(mut out: str, name: str, tr: Option<mosaic_core.Transition>) {
+    let .Some(t) = tr else { return }
+    if !out.is_empty() { out.push(", ") }
+    let motion = motion_attr(t)
+    out.push("$name $motion")
+}
+
+/// `opacity 200ms, fill spring`, or `""` when nothing is set.
+priv fn transition_attr(tr: ElementTransition) -> str {
+    let out = ""
+    note_transition(mut out, "opacity", tr.opacity)
+    note_transition(mut out, "translate", tr.translate)
+    note_transition(mut out, "fill", tr.fill)
+    note_transition(mut out, "width", tr.width)
+    note_transition(mut out, "height", tr.height)
+    note_transition(mut out, "pad", tr.padding)
+    note_transition(mut out, "margin", tr.margin)
+    note_transition(mut out, "gap", tr.gap)
+    note_transition(mut out, "rotation", tr.rotation)
+    note_transition(mut out, "radii", tr.radii)
+    note_transition(mut out, "corner-exponents", tr.exponents)
+    note_transition(mut out, "stroke", tr.strokes)
+    note_transition(mut out, "shadow", tr.shadows)
+    note_transition(mut out, "text-color", tr.font_color)
+    note_transition(mut out, "font-size", tr.font_size)
+    note_transition(mut out, "blur", tr.filters)
+    out
+}
+
+/// Transitions handed down by the nearest ancestor that does so, or `""`.
+priv fn inherited_transition_attr(ui: UiTree, id: ElementId) -> str {
+    for anc in ui.ancestors(id) {
+        if anc == id { continue }
+        let idx = anc.index.to_u64()
+        if ui.elements[idx].inherited_transition is .Some(tr) { return transition_attr(tr) }
+        if ui.elements[idx].transition.cascade { return transition_attr(ui.elements[idx].transition) }
+    }
+    ""
+}
+
+priv fn push_transition(ui: UiTree, id: ElementId, mut w: AttrWriter) {
+    let own = transition_attr(ui.elements[id.index.to_u64()].transition)
+    if !own.is_empty() {
+        push_behavior_attr(mut w, "transition", move own, .Authored)
+        return
+    }
+    let handed_down = inherited_transition_attr(ui, id)
+    if handed_down.is_empty() {
+        push_behavior_attr(mut w, "transition", "none", .Default)
+    } else {
+        push_behavior_attr(mut w, "transition", move handed_down, .Inherited)
+    }
+}
+
+priv fn push_theme_scope(ui: UiTree, id: ElementId, mut w: AttrWriter) {
+    let scope = ui.theme_scope_of(id)
+    let index = scope.index.to_u64()
+    let basis: AttrBasis = if scope == mosaic_core.THEME_SCOPE_ROOT {
+        .Default
+    } else if ui.elements[id.index.to_u64()].theme_scope is .Some(_) {
+        .Authored
+    } else {
+        .Inherited
+    }
+    push_behavior_attr(mut w, "theme-scope", if basis == .Default { "root" } else { "#$index" }, basis)
+}
+
+// ---------------------------------------------------------------------------
+// Copying
+// ---------------------------------------------------------------------------
+
+/// Canonical declaration such as `pad: 12px 16px`. Free text is quoted.
+pub fn format_attr_decl(attr: InspectedAttr) -> str {
+    let value = match attr.name {
+        "text" | "label" | "key" | "tooltip" | "font-family" => quoted_attr(attr.value),
+        _ => attr.value.clone(),
+    }
+    "${attr.name}: ${value}"
+}
+
+/// Whether `name` describes the element without being something to declare.
+priv fn is_readout(name: str) -> bool {
+    match name {
+        "selected" | "toggled" | "expanded" | "value" | "mask" | "image" | "icon" | "filter" | "theme-scope" => true,
+        _ => false,
+    }
+}
+
+priv fn copy_keeps(filter: CopyFilter, origin: AttrOrigin) -> bool {
+    match filter {
+        .All => origin != .Default,
+        .Authored => origin == .Explicit || origin == .Implementation,
+        .Reactive => origin == .Reactive,
+        .Inherited => origin == .Inherited,
+        .Overrides => origin == .Inspector,
+    }
+}
+
+/// Declarations of the attributes `filter` keeps, one per line. Equal row and column gaps become
+/// a single `gap`, and different ones are listed separately.
+pub fn format_copy_block(details: ElementDetails, filter: CopyFilter) -> str {
+    let lines: Vec<str> = Vec.with_capacity(details.attrs.len())
+    let gaps: Vec<str> = Vec.with_capacity(2)
+    for attr in details.attrs {
+        if attr.name == "row-gap" || attr.name == "col-gap" { gaps.push(attr.value.clone()) }
+    }
+    let one_gap = gaps.len() == 2 && gaps[0] == gaps[1]
+    for attr in details.attrs {
+        if is_readout(attr.name) || !copy_keeps(filter, attr.origin) { continue }
+        if attr.name == "gap" && !one_gap { continue }
+        if (attr.name == "row-gap" || attr.name == "col-gap") && one_gap { continue }
+        lines.push(format_attr_decl(attr))
+    }
+    std.text.join(lines, "\n")
+}

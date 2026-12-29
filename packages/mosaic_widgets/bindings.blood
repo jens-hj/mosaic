@@ -50,6 +50,24 @@ priv fn bind_property(mut ui: UiTree, id: ElementId, property: BoundProperty, st
     ui.bindings.entries.push(PropertyBinding { id, property, state, applied: .None })
 }
 
+/// Whether a live state drives `property` of `id`.
+priv fn has_reactive_binding(ui: UiTree, id: ElementId, property: BoundProperty) -> bool {
+    for entry in ui.bindings.entries {
+        if entry.id == id && entry.property == property { return true }
+    }
+    false
+}
+
+/// Inspector override slot that `property` writes to.
+priv fn bound_slot(property: BoundProperty) -> str {
+    match property {
+        .Text => "text",
+        .Fill => "fill",
+        .Opacity => "opacity",
+        .Visible => "visible",
+    }
+}
+
 /// Shows the value of `state_id` as the text of `id`. Numbers and booleans are formatted.
 pub fn UiTree.bind_text(mut ui: UiTree, id: ElementId, state_id: mosaic_core.StateId) {
     bind_property(mut ui, id, .Text, state_id)
@@ -116,11 +134,14 @@ priv fn apply_binding(
 
 /// Writes every bound state that changed since the last flush to its element, touching nothing
 /// else. Returns how many properties were patched. Bindings of removed elements or states are
-/// dropped.
+/// dropped. Inspector overrides stay on top of the written values.
 pub fn UiTree.flush_reactive(mut ui: UiTree, mut graph: mosaic_core.ReactiveGraph) -> u64 {
     // Run queued effects first, since they may write bound states.
     graph.flush()
-    if !ui.bindings.fresh && graph.version() == ui.bindings.seen_version { return 0 }
+    if !ui.bindings.fresh && graph.version() == ui.bindings.seen_version {
+        ui.reapply_inspector_overrides()
+        return 0
+    }
     ui.bindings.fresh = false
     ui.bindings.seen_version = graph.version()
     let kept: Vec<PropertyBinding> = Vec.with_capacity(ui.bindings.entries.len())
@@ -131,6 +152,7 @@ pub fn UiTree.flush_reactive(mut ui: UiTree, mut graph: mosaic_core.ReactiveGrap
         let same = if entry.applied is .Some(prev) { prev == value } else { false }
         if !same && apply_binding(mut ui, entry.id, entry.property, value) {
             patched += 1
+            adopt_app_value(mut ui, entry.id, bound_slot(entry.property))
         }
         kept.push(PropertyBinding {
             id: entry.id,
@@ -140,6 +162,7 @@ pub fn UiTree.flush_reactive(mut ui: UiTree, mut graph: mosaic_core.ReactiveGrap
         })
     }
     ui.bindings.entries = move kept
+    ui.reapply_inspector_overrides()
     patched
 }
 

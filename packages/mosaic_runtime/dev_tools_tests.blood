@@ -61,17 +61,105 @@ priv fn inspector_fixture(mut ui: mosaic_widgets.UiTree) -> InspectorFixture {
     InspectorFixture { root, card, button, vp }
 }
 
-test "inspector snapshot lists the tree in order with depth, key, and kind" {
+/// Takes a snapshot and lays the panel out, as painting does.
+priv fn paint_panel(mut st: InspectorState, ui: mosaic_widgets.UiTree, f: InspectorFixture) -> ToolFrame {
+    st.refresh(ui, f.root, f.vp)
+    let frame = build_tool_frame(st, ToolSkin { palette: mosaic_core.Theme.dark().palette, dark: true })
+    st.hits = frame.hits.clone()
+    frame
+}
+
+priv fn hit_center(st: InspectorState, action: ToolAction) -> Option<mosaic_core.Point> {
+    for hit in st.hits {
+        if hit.action == action { return .Some(hit.rect.center()) }
+    }
+    .None
+}
+
+/// Clicks a control in the inspector's own window and paints again.
+priv fn click_tool(mut st: InspectorState, mut ui: mosaic_widgets.UiTree, f: InspectorFixture, action: ToolAction) -> bool {
+    let _ = paint_panel(mut st, ui, f)
+    let .Some(p) = hit_center(st, action) else { return false }
+    // Rows also hold their chevron, so aim right of it.
+    let at = if action is .Row(_) { mosaic_core.Point.new(p.x + 60.0, p.y) } else { p }
+    tool_press(mut st, mut ui, at)
+    tool_release(mut st)
+    let _ = paint_panel(mut st, ui, f)
+    true
+}
+
+priv fn attr_index(st: InspectorState, name: str) -> Option<u64> {
+    let .Some(d) = st.details else { return .None }
+    d.attrs.find_index { a => a.name == name }
+}
+
+priv fn frame_has_label(frame: ToolFrame, text: str) -> bool {
+    for draw in frame.draws {
+        if draw is .Label { text: shown, .. } && shown == text { return true }
+    }
+    false
+}
+
+/// Fails a test whose control or attribute is not there.
+priv fn missing() { assert false }
+
+priv fn event_of(window_id: u32, event: mosaic_platform.Event) -> mosaic_platform.WindowEvent {
+    mosaic_platform.WindowEvent { window_id, event }
+}
+
+priv fn key_down(keycode: u32, mods: u32, repeat: bool) -> mosaic_platform.Event {
+    .KeyDown { keycode, scancode: 0, mods, repeat }
+}
+
+test "the inspector lists the tree and starts as a window that follows the pointer" {
     let ui = mosaic_widgets.UiTree.new()
     let f = inspector_fixture(mut ui)
-    ui.set_visible(f.button, false)
-    let rows = collect_inspector_rows(ui, f.root)
-    assert rows.len() == 3
-    assert rows[0].id == f.root && rows[0].depth == 0
-    assert rows[1].id == f.card && rows[1].depth == 1 && rows[1].key == "card"
-    assert rows[2].id == f.button && rows[2].depth == 2 && rows[2].kind_label == "Button"
-    assert !rows[2].visible
-    assert rows[1].rect.width == 200.0 && rows[1].rect.height == 100.0
+    let st = InspectorState { visible: true }
+    assert st.follow && !st.docked && !st.picking
+    let frame = paint_panel(mut st, ui, f)
+    assert st.rows.len() == 3
+    assert st.rows[0].id == f.root && st.rows[2].id == f.button && st.rows[2].depth == 2
+    assert st.panel == mosaic_core.Rect.new(0.0, 0.0, 420.0, 720.0)
+    assert frame_has_label(frame, "Dock") && frame_has_label(frame, "\"card\"")
+    assert inspector_requested(.Some("1")) && !inspector_requested(.Some("0")) && !inspector_requested(.None)
+}
+
+test "events of the inspector window stay there and the toggle works from both windows" {
+    let tool: Option<u32> = .Some(7)
+    let gone: Vec<u32> = [5]
+    let at = mosaic_core.Point.new(3.0, 4.0)
+    assert route_window_event(event_of(1, .PointerMove { pos: at }), tool, gone) == .App
+    assert route_window_event(event_of(7, .PointerMove { pos: at }), tool, gone) == .Tool
+    assert route_window_event(event_of(7, .PointerLeave), tool, gone) == .Tool
+    assert route_window_event(event_of(7, .Quit), tool, gone) == .CloseTool
+    assert route_window_event(event_of(1, .Quit), tool, gone) == .App
+    assert route_window_event(event_of(0, .Quit), tool, gone) == .App
+    assert route_window_event(event_of(5, .Quit), tool, gone) == .Drop
+    // SDL reports the left Ctrl and Shift keys as 0x40 and 0x01.
+    for id in [1u32, 7u32] {
+        assert route_window_event(event_of(id, key_down(KEY_F12, 0, false)), tool, gone) == .ToggleTool
+        assert route_window_event(event_of(id, key_down(105, 0x41, false)), tool, gone) == .ToggleTool
+        assert route_window_event(event_of(id, key_down(KEY_F12, 0, true)), tool, gone) == .Drop
+    }
+    assert route_window_event(event_of(1, key_down(KEY_F12, 0, false)), .None, []) == .ToggleTool
+    assert route_window_event(event_of(1, key_down(105, 0x40, false)), .None, []) == .App
+}
+
+test "pointer capture covers picking in both modes and the drawer only when docked" {
+    let vp = mosaic_core.Size.new(1000.0, 600.0)
+    let inside = mosaic_core.Point.new(990.0, 300.0)
+    let outside = mosaic_core.Point.new(100.0, 300.0)
+    let st = InspectorState { visible: true }
+    assert !inspector_takes_pointer(st, inside, vp) && !inspector_takes_keys(st)
+    st.picking = true
+    assert inspector_takes_pointer(st, outside, vp) && inspector_takes_keys(st)
+    st.picking = false
+    st.docked = true
+    assert inspector_takes_pointer(st, inside, vp) && !inspector_takes_pointer(st, outside, vp)
+    st.owns_press = true
+    assert inspector_takes_pointer(st, outside, vp)
+    set_inspector_state(mut st, false)
+    assert !inspector_takes_pointer(st, inside, vp)
 }
 
 test "picking selects the element under the pointer without clicking it" {
@@ -81,61 +169,314 @@ test "picking selects the element under the pointer without clicking it" {
     st.refresh(ui, f.root, f.vp)
     let p = ui.layout_rect(f.button).center()
     assert st.handle_input(mut ui, f.root, .PointerMove(p), f.vp)
+    st.refresh(ui, f.root, f.vp)
     assert st.hovered == .Some(f.button)
     assert st.handle_input(mut ui, f.root, .PointerDown { pos: p, button: 1 }, f.vp)
     assert st.selected == .Some(f.button) && !st.picking
     assert ui.captured_element() is .None
     // The release belongs to the pick, and later input goes to the app again.
+    assert inspector_takes_pointer(st, p, f.vp)
+    assert st.handle_input(mut ui, f.root, .PointerMove(p), f.vp)
     assert st.handle_input(mut ui, f.root, .PointerUp { pos: p, button: 1 }, f.vp)
+    assert !inspector_takes_pointer(st, p, f.vp)
     assert !st.handle_input(mut ui, f.root, .PointerDown { pos: p, button: 1 }, f.vp)
 
     st.picking = true
-    assert st.handle_input(mut ui, f.root, .KeyDown { keycode: 27, mods: 0, repeat: false }, f.vp)
+    assert st.handle_input(mut ui, f.root, .KeyDown { keycode: KEY_ESCAPE, mods: 0, repeat: false }, f.vp)
     assert !st.picking
 }
 
-test "the inspector drawer selects rows and toggles the selected element" {
+test "following reveals the element under the pointer and leaves the app its input" {
+    let ui = mosaic_widgets.UiTree.new()
+    let f = inspector_fixture(mut ui)
+    let st = InspectorState { visible: true, collapsed: [f.card.raw()] }
+    st.refresh(ui, f.root, f.vp)
+    assert st.rows.len() == 2
+    let p = ui.layout_rect(f.button).center()
+    assert !st.handle_input(mut ui, f.root, .PointerMove(p), f.vp)
+    st.refresh(ui, f.root, f.vp)
+    assert st.hovered == .Some(f.button) && st.rows.len() == 3
+    assert !st.handle_input(mut ui, f.root, .PointerDown { pos: p, button: 1 }, f.vp)
+    assert st.selected is .None
+
+    leave_app_window(mut st)
+    st.refresh(ui, f.root, f.vp)
+    assert st.hovered is .None
+    st.follow = false
+    st.collapsed = [f.card.raw()]
+    assert !st.handle_input(mut ui, f.root, .PointerMove(p), f.vp)
+    st.refresh(ui, f.root, f.vp)
+    assert st.hovered is .None && st.rows.len() == 2
+}
+
+test "rows select, pin, collapse, and highlight what they stand for" {
+    let ui = mosaic_widgets.UiTree.new()
+    let f = inspector_fixture(mut ui)
+    let st = InspectorState { visible: true }
+    assert click_tool(mut st, mut ui, f, .Row(1))
+    assert st.selected == .Some(f.card) && st.crumbs.len() == 2 && st.details is .Some(_)
+    st.mods = MOD_SHORTCUT
+    assert click_tool(mut st, mut ui, f, .Row(2))
+    assert st.selected == .Some(f.card) && st.pinned == [f.button]
+    st.mods = 0
+    assert st.hovered == .Some(f.button)
+    assert click_tool(mut st, mut ui, f, .Clear)
+    assert st.pinned.is_empty() && hit_center(st, .Clear) is .None
+
+    assert click_tool(mut st, mut ui, f, .Chevron(1))
+    assert st.rows.len() == 2 && st.rows[1].is_collapsed
+    assert click_tool(mut st, mut ui, f, .ExpandAll)
+    assert st.rows.len() == 3
+    assert click_tool(mut st, mut ui, f, .CollapseAll)
+    assert st.rows.len() == 2
+    assert click_tool(mut st, mut ui, f, .Crumb(f.root))
+    assert st.selected == .Some(f.root)
+}
+
+test "arrow keys walk the tree and open and close branches" {
     let ui = mosaic_widgets.UiTree.new()
     let f = inspector_fixture(mut ui)
     let st = InspectorState { visible: true }
     st.refresh(ui, f.root, f.vp)
-    let at = inspector_layout(f.vp)
-    let second_row = mosaic_core.Point.new(at.list.x + 40.0, at.list.y + INSPECTOR_ROW * 1.5)
-    assert st.handle_input(mut ui, f.root, .PointerDown { pos: second_row, button: 1 }, f.vp)
-    assert st.selected == .Some(f.card)
-    assert st.handle_input(mut ui, f.root, .PointerDown { pos: at.hide.center(), button: 1 }, f.vp)
+    assert tool_key(mut st, mut ui, KEY_DOWN, 0) && st.selected == .Some(f.root)
+    assert tool_key(mut st, mut ui, KEY_DOWN, 0) && tool_key(mut st, mut ui, KEY_DOWN, 0)
+    assert st.selected == .Some(f.button)
+    assert tool_key(mut st, mut ui, KEY_LEFT, 0) && st.selected == .Some(f.card)
+    assert tool_key(mut st, mut ui, KEY_LEFT, 0)
     st.refresh(ui, f.root, f.vp)
-    assert !st.nodes[1].visible
-    assert st.handle_input(mut ui, f.root, .PointerDown { pos: at.bounds.center(), button: 1 }, f.vp)
-    assert st.show_bounds
-    assert st.handle_input(mut ui, f.root, .PointerDown { pos: at.pick.center(), button: 1 }, f.vp)
-    assert st.picking
-
-    ui.remove_element(f.card)
+    assert st.rows.len() == 2
+    assert tool_key(mut st, mut ui, KEY_ENTER, 0)
     st.refresh(ui, f.root, f.vp)
-    assert st.selected is .None && st.nodes.len() == 1
-
-    assert st.handle_input(mut ui, f.root, .PointerDown { pos: at.close.center(), button: 1 }, f.vp)
-    assert !st.visible
-    assert st.handle_input(mut ui, f.root, .PointerUp { pos: at.close.center(), button: 1 }, f.vp)
-    assert !st.handle_input(mut ui, f.root, .PointerMove(at.list.center()), f.vp)
+    assert st.rows.len() == 3
+    assert !tool_key(mut st, mut ui, 97, 0)
 }
 
-test "the inspector list scrolls within its content" {
+test "docked tree navigation takes precedence over app shortcuts until Escape" {
+    let ui = mosaic_widgets.UiTree.new()
+    let f = inspector_fixture(mut ui)
+    let st = InspectorState { visible: true, docked: true }
+    let _ = paint_panel(mut st, ui, f)
+    let .Some(row) = hit_center(st, .Row(0)) else { return missing() }
+    assert st.handle_input(mut ui, f.root, .PointerDown { pos: row, button: 1 }, f.vp)
+    assert st.handle_input(mut ui, f.root, .PointerUp { pos: row, button: 1 }, f.vp)
+    assert inspector_takes_keys(st)
+    assert st.handle_input(mut ui, f.root, .KeyDown { keycode: KEY_DOWN, mods: 0, repeat: false }, f.vp)
+    assert st.selected == .Some(f.card)
+    assert st.handle_input(mut ui, f.root, .TextInput("t"), f.vp)
+    assert st.handle_input(mut ui, f.root, .KeyDown { keycode: KEY_ESCAPE, mods: 0, repeat: false }, f.vp)
+    assert !inspector_takes_keys(st)
+}
+
+test "attributes are edited in place and reset again" {
+    let ui = mosaic_widgets.UiTree.new()
+    let f = inspector_fixture(mut ui)
+    let st = InspectorState { visible: true, selected: .Some(f.card), split: 0.2 }
+    let _ = paint_panel(mut st, ui, f)
+    let .Some(i) = attr_index(st, "width") else { return missing() }
+    start_attr_edit(mut st, i)
+    assert st.edit is .Some(e) && e.buffer.has_selection()
+    let _ = paint_panel(mut st, ui, f)
+    assert tool_edit_area(st) is .Some(_)
+    assert tool_text(mut st, "bogus") && tool_key(mut st, mut ui, KEY_ENTER, 0)
+    assert st.edit is .Some(e) && !e.error.is_empty()
+    let lines = detail_lines(st)
+    let _ = paint_panel(mut st, ui, f)
+    assert detail_lines(st).len() == lines.len() && !ui.has_inspector_overrides(f.card)
+
+    assert tool_key(mut st, mut ui, 97, MOD_SHORTCUT)
+    assert tool_text(mut st, "240") && tool_key(mut st, mut ui, KEY_ENTER, 0)
+    assert st.edit is .None && ui.has_inspector_overrides(f.card) && !st.toast.is_empty()
+    ui.compute_layout(f.root, f.vp)
+    assert ui.layout_rect(f.card).width == 240.0
+
+    // Esc leaves the editor and nothing else.
+    let _ = paint_panel(mut st, ui, f)
+    start_attr_edit(mut st, i)
+    assert tool_key(mut st, mut ui, KEY_ESCAPE, 0)
+    assert st.edit is .None && st.visible
+    assert click_tool(mut st, mut ui, f, .ResetAll)
+    assert !ui.has_inspector_overrides(f.card)
+}
+
+test "a double click on an attribute opens the editor" {
+    let ui = mosaic_widgets.UiTree.new()
+    let f = inspector_fixture(mut ui)
+    let st = InspectorState { visible: true, selected: .Some(f.card), split: 0.2 }
+    let _ = paint_panel(mut st, ui, f)
+    let .Some(i) = attr_index(st, "width") else { return missing() }
+    assert click_tool(mut st, mut ui, f, .Attr(i))
+    assert st.edit is .None
+    st.now = 5.0
+    assert click_tool(mut st, mut ui, f, .Attr(i))
+    assert st.edit is .None
+    st.now = 5.2
+    assert click_tool(mut st, mut ui, f, .Attr(i))
+    assert st.edit is .Some(_)
+}
+
+test "the selection moves to the element that replaces a rebuilt one" {
+    let ui = mosaic_widgets.UiTree.new()
+    let f = inspector_fixture(mut ui)
+    let st = InspectorState { visible: true, selected: .Some(f.button), pinned: [f.button], split: 0.2 }
+    let _ = paint_panel(mut st, ui, f)
+    let .Some(i) = attr_index(st, "width") else { return missing() }
+    start_attr_edit(mut st, i)
+    ui.remove_element(f.button)
+    let fresh = ui.button(mosaic_layout.Style.fixed(90.0, 30.0), mosaic_widgets.Visual.none())
+    ui.set_children(f.card, [fresh])
+    ui.compute_layout(f.root, f.vp)
+    let _ = paint_panel(mut st, ui, f)
+    assert st.selected == .Some(fresh) && st.pinned == [fresh]
+    assert st.edit is .Some(e) && e.id == fresh
+
+    // Nothing takes its place now.
+    ui.remove_element(fresh)
+    ui.set_children(f.card, [])
+    let _ = paint_panel(mut st, ui, f)
+    assert st.selected is .None && st.edit is .None && st.pinned.is_empty()
+}
+
+test "copy buttons fill the clipboard and leave a message for a moment" {
+    let ui = mosaic_widgets.UiTree.new()
+    let f = inspector_fixture(mut ui)
+    let st = InspectorState { visible: true, selected: .Some(f.card) }
+    assert click_tool(mut st, mut ui, f, .Copy(.All))
+    assert st.copied is .Some(text) && text.contains("width")
+    assert !st.toast.is_empty() && inspector_wake_ms(st) > 1000
+    st.now = 2.0
+    let _ = paint_panel(mut st, ui, f)
+    assert st.toast.is_empty() && inspector_wake_ms(st) == -1
+}
+
+test "hiding an element is undone by showing it" {
+    let ui = mosaic_widgets.UiTree.new()
+    let f = inspector_fixture(mut ui)
+    let st = InspectorState { visible: true, selected: .Some(f.button) }
+    assert click_tool(mut st, mut ui, f, .Hide)
+    assert ui.element_info(f.button) is .Some(info) && !info.visible
+    assert click_tool(mut st, mut ui, f, .Hide)
+    assert ui.element_info(f.button) is .Some(info) && info.visible
+    assert !ui.has_inspector_overrides(f.button)
+}
+
+test "docking moves the panel into the app window and closing gives input back" {
+    let ui = mosaic_widgets.UiTree.new()
+    let f = inspector_fixture(mut ui)
+    let st = InspectorState { visible: true }
+    assert click_tool(mut st, mut ui, f, .Dock)
+    assert st.docked && st.panel == inspector_drawer(f.vp)
+    let over = st.panel.center()
+    assert st.handle_input(mut ui, f.root, .PointerMove(over), f.vp)
+    let wheel: mosaic_widgets.UiInput = .MouseWheel { pos: mosaic_core.POINT_ZERO, delta_x: 0.0, delta_y: -1.0 }
+    assert st.handle_input(mut ui, f.root, wheel, f.vp)
+    let .Some(close) = hit_center(st, .Close) else { return missing() }
+    assert st.handle_input(mut ui, f.root, .PointerDown { pos: close, button: 1 }, f.vp)
+    assert !st.visible && inspector_cursor(st) == .Default
+    assert st.handle_input(mut ui, f.root, .PointerMove(over), f.vp)
+    assert st.handle_input(mut ui, f.root, .PointerUp { pos: close, button: 1 }, f.vp)
+    assert !inspector_takes_pointer(st, close, f.vp)
+    assert !st.handle_input(mut ui, f.root, .PointerMove(over), f.vp)
+
+    dock_unavailable(mut st)
+    assert st.docked && !st.toast.is_empty()
+}
+
+test "the divider follows the pointer and leaves room for both panes" {
+    let ui = mosaic_widgets.UiTree.new()
+    let f = inspector_fixture(mut ui)
+    let st = InspectorState { visible: true }
+    let _ = paint_panel(mut st, ui, f)
+    let .Some(grip) = hit_center(st, .Divider) else { return missing() }
+    tool_move(mut st, grip)
+    assert inspector_cursor(st) == .ResizeNS
+    tool_press(mut st, mut ui, grip)
+    tool_move(mut st, mosaic_core.Point.new(grip.x, grip.y + 50.0))
+    let _ = paint_panel(mut st, ui, f)
+    let .Some(moved) = hit_center(st, .Divider) else { return missing() }
+    assert std.f32.abs(moved.y - grip.y - 50.0) < 0.5
+    tool_move(mut st, mosaic_core.Point.new(grip.x, -500.0))
+    assert tool_layout(st.panel, st.split).tree.height >= TOOL_ROW * 3.0 - 0.1
+    tool_move(mut st, mosaic_core.Point.new(grip.x, 5000.0))
+    assert tool_layout(st.panel, st.split).attrs.height >= ATTR_HEIGHT * 3.0 - 0.1
+    tool_release(mut st)
+    assert st.press == .None
+}
+
+test "the tree scrolls within its content and reveals the selected row" {
     let ui = mosaic_widgets.UiTree.new()
     let vp = mosaic_core.Size.new(800.0, 600.0)
     let root = ui.container(mosaic_layout.Style.col())
     let kids: Vec<mosaic_widgets.ElementId> = []
     for _ in 0..60 { kids.push(ui.container(mosaic_layout.Style.fixed(10.0, 4.0))) }
+    let last = kids[59]
     ui.set_children(root, move kids)
     ui.compute_layout(root, vp)
     let st = InspectorState { visible: true }
     st.refresh(ui, root, vp)
-    let list = inspector_layout(vp).list
-    assert st.handle_input(mut ui, root, .PointerMove(list.center()), vp)
-    let wheel: mosaic_widgets.UiInput = .MouseWheel { pos: mosaic_core.POINT_ZERO, delta_x: 0.0, delta_y: -1.0 }
-    assert st.handle_input(mut ui, root, wheel, vp)
-    assert st.scroll_y == INSPECTOR_WHEEL_STEP
-    for _ in 0..100 { let _ = st.handle_input(mut ui, root, wheel, vp) }
-    assert st.scroll_y == 61.0 * INSPECTOR_ROW - list.height
+    let tree = tool_layout(st.panel, st.split).tree
+    tool_move(mut st, tree.center())
+    tool_wheel(mut st, -1.0)
+    assert st.tree_scroll == INSPECTOR_WHEEL_STEP
+    for _ in 0..100 { tool_wheel(mut st, -1.0) }
+    let most = 61.0 * TOOL_ROW - tree.height
+    assert std.f32.abs(st.tree_scroll - most) < 0.1
+    st.tree_scroll = 0.0
+    select_and_reveal(mut st, ui, root, last)
+    st.refresh(ui, root, vp)
+    assert std.f32.abs(st.tree_scroll - most) < 0.1
+}
+
+test "the toolbar fits the narrowest window" {
+    let ui = mosaic_widgets.UiTree.new()
+    let f = inspector_fixture(mut ui)
+    let st = InspectorState { visible: true, pinned: [f.card, f.button], window_size: mosaic_core.Size.new(340.0, 420.0) }
+    let _ = paint_panel(mut st, ui, f)
+    let edge: f32 = 0.0
+    for hit in st.hits {
+        if hit.rect.y < TOOLBAR_HEIGHT { edge = std.f32.max(edge, hit.rect.max_x()) }
+    }
+    assert edge > 300.0 && edge <= 340.0
+}
+
+test "geometry overlays cover padding, margins, and the space between children" {
+    let outer = mosaic_core.Rect.new(10.0, 10.0, 100.0, 50.0)
+    let bands = edge_bands(outer, mosaic_core.Edges.new(5.0, 0.0, 5.0, 20.0))
+    assert bands.len() == 3
+    assert bands[2] == mosaic_core.Rect.new(10.0, 15.0, 20.0, 40.0)
+    let (rows, cols) = child_gaps([
+        mosaic_core.Rect.new(0.0, 0.0, 30.0, 20.0),
+        mosaic_core.Rect.new(40.0, 0.0, 30.0, 20.0),
+        mosaic_core.Rect.new(0.0, 28.0, 30.0, 20.0),
+    ])
+    assert cols == [mosaic_core.Rect.new(30.0, 0.0, 10.0, 20.0)]
+    assert rows.len() == 1 && rows[0].y == 20.0 && rows[0].height == 8.0
+}
+
+test "canvas marks show pins, selection, and bounds of visible elements only" {
+    let ui = mosaic_widgets.UiTree.new()
+    let f = inspector_fixture(mut ui)
+    let st = InspectorState { visible: true, selected: .Some(f.card), pinned: [f.button] }
+    st.refresh(ui, f.root, f.vp)
+    let skin = ToolSkin { palette: mosaic_core.Theme.dark().palette, dark: true }
+    let frame = build_canvas_marks(st, ui, skin, f.vp)
+    assert frame_has_label(frame, "200.0×100.0")
+    let rects: Vec<mosaic_core.Rect> = []
+    collect_bounds(ui, f.root, mut rects)
+    assert rects.len() == 3
+    ui.set_visible(f.card, false)
+    rects = []
+    collect_bounds(ui, f.root, mut rects)
+    assert rects.len() == 1
+}
+
+test "long labels end in an ellipsis and tabs become spaces" {
+    assert cut_text("ScrollView", 6) == "Scrol…"
+    assert cut_text("a\tb", 3) == "a b"
+    assert cut_text("abc", 3) == "abc" && cut_text("abc", 0) == ""
+    assert edit_first_char(3, 108.0, 10.0) == 0 && edit_first_char(25, 108.0, 10.0) == 15
+}
+
+test "text requests keep the line height of their style" {
+    let style = mosaic_widgets.ResolvedTextStyle { line_height: 1.8 }
+    assert font_spec_from_resolved(style).line_height == 1.8
 }

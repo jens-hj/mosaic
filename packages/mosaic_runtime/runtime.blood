@@ -134,6 +134,15 @@ pub linear struct Runtime {
     pub hud: PerfHudState
     /// Widget-tree inspector. Toggle with F12, Ctrl+Shift+I, or `set_inspector_visible`.
     pub inspector: InspectorState
+    priv title: str
+    /// The inspector's own window while it is open, at most one.
+    priv tool_windows: Vec<InspectorWindow>
+    /// Text engine that shapes for that window's glyph atlas, at most one.
+    priv tool_text: Vec<mosaic_text.TextEngine>
+    /// Whether `tool_text` belongs to a window that is gone.
+    priv tool_text_stale: bool
+    /// Ids of closed inspector windows, whose last events may still arrive.
+    priv retired_windows: Vec<u32>
     /// Snapshot that the next `sync_accessibility` is compared with.
     priv prev_a11y: mosaic_widgets.AccessibilityTree
     /// `theme_blend` value that `design` was last filled from.
@@ -218,6 +227,11 @@ pub fn Runtime.open(
         needs_redraw: true,
         hud: PerfHudState {},
         inspector: InspectorState {},
+        title: (try title.to_str()).ok() ?? "Mosaic",
+        tool_windows: Vec.new_linear<InspectorWindow>(),
+        tool_text: Vec.new_linear<mosaic_text.TextEngine>(),
+        tool_text_stale: false,
+        retired_windows: [],
         prev_a11y: mosaic_widgets.AccessibilityTree.empty(),
         design_blend: blend,
         current_cursor: .Default,
@@ -235,6 +249,8 @@ pub fn Runtime.close(move r: Runtime) needs {
     mosaic_render_wgpu.WgpuSys,
     mosaic_text.TextSys,
 } {
+    close_tool_text(mut r)
+    close_tool_windows(mut r)
     let Runtime {
         window,
         window_id: _,
@@ -257,6 +273,11 @@ pub fn Runtime.close(move r: Runtime) needs {
         needs_redraw: _,
         hud: _,
         inspector: _,
+        title: _,
+        tool_windows,
+        tool_text,
+        tool_text_stale: _,
+        retired_windows: _,
         prev_a11y: _,
         design_blend: _,
         current_cursor: _,
@@ -266,6 +287,9 @@ pub fn Runtime.close(move r: Runtime) needs {
         start_ns: _,
         prev_ns: _,
     } = r
+    // Both are empty by now.
+    tool_text.drain_with { move t => mosaic_text.TextEngine.close(move t) }
+    tool_windows.drain_with { move w => close_inspector_window(move w) }
     mosaic_text.TextEngine.close(move text)
     mosaic_render_wgpu.WgpuRenderer.close(move renderer)
     mosaic_platform.Window.close(move window)
@@ -352,14 +376,29 @@ priv fn native_cursor(cursor: mosaic_widgets.ElementCursor, edges: u8) -> mosaic
 
 /// Maps the UI cursor and resize edge mask onto the native OS cursor.
 pub fn Runtime.sync_cursor_from_ui(mut r: Runtime) needs { mosaic_platform.PlatformSys } {
+    if r.inspector.visible && r.ui.captured_element() is .None {
+        if r.inspector.docked && r.inspector.tool_pointer is .Some(_) {
+            r.set_cursor(inspector_cursor(r.inspector))
+            return
+        }
+        if r.inspector.picking {
+            r.set_cursor(.Crosshair)
+            return
+        }
+    }
     let edges = r.ui.active_resize_edges()
     r.set_cursor(native_cursor(r.ui.active_cursor(), edges))
+}
+
+/// Where the docked inspector edits text, if it does.
+priv fn Runtime.docked_edit_area(r: Runtime) -> Option<(mosaic_core.Rect, f32)> {
+    if r.inspector.docked { tool_edit_area(r.inspector) } else { .None }
 }
 
 /// Automatically enables/disables OS SDL text-input events whenever a `TextInput` or `CodeEditor` gains or loses focus
 /// or the find bar opens or closes.
 priv fn Runtime.sync_text_input_mode(mut r: Runtime) needs { mosaic_platform.PlatformSys } {
-    let want = r.ui.focused_is_text_input() || r.ui.find.open
+    let want = r.ui.focused_is_text_input() || r.ui.find.open || r.docked_edit_area() is .Some(_)
     if want != r.text_input_active {
         r.text_input_active = want
         r.text_input_area = .None
@@ -382,7 +421,10 @@ priv fn window_input_area(rect: mosaic_core.Rect, cursor: f32, zoom: f32) -> (mo
 
 priv fn Runtime.sync_text_input_area(mut r: Runtime) needs { mosaic_platform.PlatformSys } {
     if !r.text_input_active { return }
-    let target: Option<(mosaic_core.Rect, f32)> = if r.ui.find.open {
+    let docked = r.docked_edit_area()
+    let target: Option<(mosaic_core.Rect, f32)> = if docked is .Some(_) {
+        docked
+    } else if r.ui.find.open {
         .Some((r.ui.find.bar_rect(r.viewport_size()), 0.0))
     } else {
         r.ui.focused_text_input_area()
@@ -412,7 +454,7 @@ priv fn font_spec_from_req(req: mosaic_widgets.TextShapeReq) -> mosaic_text.Font
         size: req.style.font_size,
         weight: req.style.font_weight,
         italic: req.style.font_italic,
-        line_height: 1.35,
+        line_height: req.style.line_height,
         letter_spacing: req.style.letter_spacing,
         align,
         overflow,
@@ -427,7 +469,7 @@ priv fn font_spec_from_resolved(style: mosaic_widgets.ResolvedTextStyle) -> mosa
         size: style.font_size,
         weight: style.font_weight,
         italic: style.font_italic,
-        line_height: 1.35,
+        line_height: style.line_height,
         letter_spacing: style.letter_spacing,
         align: .Left,
         overflow: .Clip,
@@ -717,6 +759,16 @@ pub fn Runtime.layout_and_paint(
     }
 
     // 8. Developer tools above everything else.
+    r.paint_dev_tools(root, mut scene)
+}
+
+/// Paints the inspector and HUD for hosts that lay out and paint their own tree.
+/// Hosts using `layout_and_paint` already get this pass.
+pub fn Runtime.paint_dev_tools(
+    mut r: Runtime,
+    root: mosaic_widgets.ElementId,
+    mut scene: mosaic_render.Scene,
+) needs { mosaic_text.TextSys, mosaic_platform.PlatformSys } {
     paint_inspector(mut r, root, mut scene)
     paint_hud(mut r, mut scene)
 }
@@ -782,6 +834,14 @@ pub fn Runtime.dispatch_ui_event(
     ev: mosaic_platform.Event,
 ) -> Vec<mosaic_widgets.UiEvent> needs { mosaic_platform.PlatformSys, mosaic_text.TextSys } {
     let vp = r.viewport_size()
+    r.inspector.now = r.monotonic_secs()
+    if ev is .KeyDown { mods, .. } | .KeyUp { mods, .. } { r.inspector.mods = widget_modifiers(mods) }
+    if ev is .PointerLeave {
+        leave_app_window(mut r.inspector)
+        // A drag keeps going outside the window.
+        if r.ui.captured_element() is .None { clear_app_hover(mut r.ui, root) }
+        r.needs_redraw = true
+    }
     let input_opt: Option<mosaic_widgets.UiInput> = match ev {
         .PointerMove { pos } => .Some(.PointerMove(r.ui_point(pos))),
         .PointerDown { pos, button } => .Some(.PointerDown { pos: r.ui_point(pos), button }),
@@ -815,6 +875,9 @@ pub fn Runtime.dispatch_ui_event(
             let key: mosaic_widgets.UiInput = .KeyDown { keycode, mods: flags, repeat }
             if r.inspector.handle_input(mut r.ui, root, key, vp) {
                 r.needs_redraw = true
+                serve_tool_clipboard(mut r)
+                r.sync_text_input_mode()
+                r.sync_cursor_from_ui()
                 return []
             }
             if r.ui.dispatch_find_input(root, key, vp) {
@@ -879,6 +942,8 @@ pub fn Runtime.dispatch_ui_event(
             }
             if !(inp is .KeyDown { .. }) && r.inspector.handle_input(mut r.ui, root, inp, vp) {
                 r.needs_redraw = true
+                serve_tool_clipboard(mut r)
+                r.sync_text_input_mode()
                 r.sync_cursor_from_ui()
                 return []
             }
@@ -933,7 +998,7 @@ pub fn Runtime.set_cursor(mut r: Runtime, cursor: mosaic_platform.CursorKind) ne
     }
 }
 
-priv fn Runtime.handle_system_event(mut r: Runtime, e: mosaic_platform.Event) needs {
+priv fn handle_system_event(mut r: Runtime, e: mosaic_platform.Event) needs {
     mosaic_render_wgpu.WgpuSys,
 } {
     r.needs_redraw = true
@@ -959,15 +1024,13 @@ priv fn Runtime.handle_system_event(mut r: Runtime, e: mosaic_platform.Event) ne
 }
 
 /// Polls the next platform event and handles automatic window resize, quit, and system theme sync.
+/// Events of the inspector's own window are handled here and never returned.
 pub fn Runtime.poll_event(mut r: Runtime) -> Option<mosaic_platform.Event> needs {
     mosaic_platform.PlatformSys,
     mosaic_render_wgpu.WgpuSys,
 } {
-    let ev = mosaic_platform.poll_event()
-    if ev is .Some(e) {
-        r.handle_system_event(e)
-    }
-    ev
+    sync_inspector_window(mut r)
+    next_app_event(mut r)
 }
 
 /// Returns elapsed monotonic seconds since `Runtime.open`.
@@ -987,7 +1050,8 @@ priv fn sooner(a: i32, b: i32) -> i32 {
 
 /// Blocks on OS events when idle up to `max_wait_ms` (`< 0` = wait indefinitely),
 /// waking immediately on input or when `animating` is true, and in time for the tooltip delay,
-/// caret blink, scrollbar fade, and the next driver in `ticks`.
+/// caret blink, scrollbar fade, and the next driver in `ticks`. Events of the inspector's own window
+/// are handled here and never returned.
 pub fn Runtime.wait_event_if_idle_timeout(
     mut r: Runtime,
     animating: bool,
@@ -996,23 +1060,25 @@ pub fn Runtime.wait_event_if_idle_timeout(
     mosaic_platform.PlatformSys,
     mosaic_render_wgpu.WgpuSys,
 } {
+    sync_inspector_window(mut r)
     let busy = animating || r.needs_redraw || r.ui.is_dirty() || r.reactive.is_dirty() || r.clock.frame_count < 2
-    let ev = if busy {
-        mosaic_platform.poll_event()
+    let received = if busy {
+        mosaic_platform.poll_window_event()
     } else {
         let tooltip_ms: i32 = if r.tooltip.target is .Some(_) && !r.tooltip.visible { 16 } else { -1 }
         let asleep_at = r.monotonic_secs()
-        let own_ms = sooner(sooner(tooltip_ms, r.ui.next_wake_ms()), r.ticks.next_wake_ms(asleep_at))
-        let waited = mosaic_platform.wait_event(sooner(own_ms, max_wait_ms))
+        r.inspector.now = asleep_at
+        let tool_ms = sooner(tooltip_ms, inspector_wake_ms(r.inspector))
+        let own_ms = sooner(sooner(tool_ms, r.ui.next_wake_ms()), r.ticks.next_wake_ms(asleep_at))
+        let waited = mosaic_platform.wait_window_event(sooner(own_ms, max_wait_ms))
         // Reset frame clock anchor after sleeping so the next frame has a clean dt.
         r.prev_ns = mosaic_platform.now_ns()
         r.ui.advance_idle((r.monotonic_secs() - asleep_at).to_f32())
         waited
     }
-    if ev is .Some(e) {
-        r.handle_system_event(e)
-    }
-    ev
+    let .Some(we) = received else { return .None }
+    if take_window_event(mut r, we) is .Some(e) { return .Some(e) }
+    next_app_event(mut r)
 }
 
 /// Blocks on OS events when idle (0% CPU/GPU usage) and wakes immediately on input or animation.
@@ -1068,5 +1134,6 @@ pub fn Runtime.present(mut r: Runtime, mut scene: mosaic_render.Scene) needs {
     }
     r.clock.frame_count = r.clock.frame_count + 1
     r.needs_redraw = false
+    present_inspector(mut r)
     let _ = r.ui.take_dirty()
 }

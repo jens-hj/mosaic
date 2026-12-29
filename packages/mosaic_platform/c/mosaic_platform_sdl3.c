@@ -9,6 +9,7 @@
 #endif
 
 #define MOSAIC_CURSOR_COUNT (MOSAIC_CURSOR_RESIZE_NESW + 1)
+#define MOSAIC_CURSOR_PROPERTY "mosaic.cursor_kind"
 
 typedef struct MosaicWindowSlot {
     SDL_Window *window;
@@ -23,9 +24,11 @@ static int g_sdl_refcount = 0;
 static SDL_Cursor *g_cursors[MOSAIC_CURSOR_COUNT] = {0};
 static char g_last_preedit[512] = {0};
 static uint32_t g_last_preedit_len = 0;
+static SDL_WindowID g_preedit_window = 0;
 static char g_last_text_input[512] = {0};
 static size_t g_last_text_input_len = 0;
 static char *g_long_text_input = NULL;
+static SDL_WindowID g_text_input_window = 0;
 
 static uint32_t translate_theme(SDL_SystemTheme t) {
     const char *override = getenv("MOSAIC_THEME");
@@ -118,32 +121,44 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
     return (uint64_t)(uintptr_t)slot;
 }
 
-void mosaic_window_destroy(uint64_t handle) {
+void mosaic_window_close(uint64_t handle) {
     if (handle == 0) {
         return;
     }
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    SDL_WindowID id = SDL_GetWindowID(slot->window);
+    if (slot->csd_resize_border_px > 0 || slot->csd_cursor_draggable) {
+        SDL_SetWindowHitTest(slot->window, NULL, NULL);
+    }
 #ifdef __APPLE__
     if (slot->metal_view) {
         SDL_Metal_DestroyView(slot->metal_view);
         slot->metal_view = NULL;
     }
 #endif
-    if (slot->window) {
-        SDL_DestroyWindow(slot->window);
-        slot->window = NULL;
-    }
+    /* SDL owns the title and window properties. The callback data lives until
+     * destruction completes. Only invalidate text owned by this window. */
+    SDL_DestroyWindow(slot->window);
     free(slot);
-    if (g_sdl_refcount > 0) {
-        g_sdl_refcount--;
-        if (g_sdl_refcount == 0) {
-            destroy_cached_cursors();
-            SDL_free(g_long_text_input);
-            g_long_text_input = NULL;
-            g_last_text_input_len = 0;
-            SDL_Quit();
-        }
+    g_sdl_refcount--;
+    if (g_preedit_window == id || g_sdl_refcount == 0) {
+        g_last_preedit_len = 0;
+        g_preedit_window = 0;
     }
+    if (g_text_input_window == id || g_sdl_refcount == 0) {
+        SDL_free(g_long_text_input);
+        g_long_text_input = NULL;
+        g_last_text_input_len = 0;
+        g_text_input_window = 0;
+    }
+    if (g_sdl_refcount == 0) {
+        destroy_cached_cursors();
+        SDL_Quit();
+    }
+}
+
+void mosaic_window_destroy(uint64_t handle) {
+    mosaic_window_close(handle);
 }
 
 uint32_t mosaic_window_id(uint64_t handle) {
@@ -152,6 +167,31 @@ uint32_t mosaic_window_id(uint64_t handle) {
     }
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
     return slot->window ? (uint32_t)SDL_GetWindowID(slot->window) : 0u;
+}
+
+void mosaic_window_focus(uint64_t handle) {
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    if (slot && slot->window) {
+        SDL_RaiseWindow(slot->window);
+    }
+}
+
+void mosaic_window_position(uint64_t handle, MosaicWindowPosition *out) {
+    if (!out) return;
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    int x = 0, y = 0;
+    if (slot && slot->window) {
+        SDL_GetWindowPosition(slot->window, &x, &y);
+    }
+    out->x = x;
+    out->y = y;
+}
+
+void mosaic_window_set_position(uint64_t handle, int32_t x, int32_t y) {
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    if (slot && slot->window) {
+        SDL_SetWindowPosition(slot->window, x, y);
+    }
 }
 
 void mosaic_window_set_title(uint64_t handle, const char *title) {
@@ -191,8 +231,12 @@ void mosaic_window_set_text_input_area(uint64_t handle, int32_t x, int32_t y, in
     SDL_SetTextInputArea(slot->window, &r, cursor);
 }
 
-void mosaic_window_set_cursor(uint64_t handle, uint32_t cursor_kind) {
-    (void)handle;
+/* SDL's active cursor is global. Ignore queued enters for windows that have
+ * already lost mouse focus, and restore the new window's last requested shape. */
+static void apply_window_cursor(SDL_Window *window) {
+    if (!window || window != SDL_GetMouseFocus()) return;
+    uint32_t cursor_kind = (uint32_t)SDL_GetNumberProperty(
+        SDL_GetWindowProperties(window), MOSAIC_CURSOR_PROPERTY, MOSAIC_CURSOR_DEFAULT);
     if (cursor_kind >= MOSAIC_CURSOR_COUNT) {
         cursor_kind = MOSAIC_CURSOR_DEFAULT;
     }
@@ -201,6 +245,14 @@ void mosaic_window_set_cursor(uint64_t handle, uint32_t cursor_kind) {
     }
     if (g_cursors[cursor_kind]) {
         SDL_SetCursor(g_cursors[cursor_kind]);
+    }
+}
+
+void mosaic_window_set_cursor(uint64_t handle, uint32_t cursor_kind) {
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    if (slot && slot->window) {
+        SDL_SetNumberProperty(SDL_GetWindowProperties(slot->window), MOSAIC_CURSOR_PROPERTY, cursor_kind);
+        apply_window_cursor(slot->window);
     }
 }
 
@@ -456,15 +508,29 @@ void mosaic_window_metrics(uint64_t handle, MosaicWindowMetrics *out) {
     out->theme = translate_theme(SDL_GetSystemTheme());
 }
 
+static bool has_keyboard_focus(SDL_WindowID id) {
+    SDL_Window *focused = SDL_GetKeyboardFocus();
+    return focused && SDL_GetWindowID(focused) == id;
+}
+
 static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
     memset(out, 0, sizeof(*out));
     switch (ev->type) {
         case SDL_EVENT_QUIT:
-            out->kind = MOSAIC_EVENT_QUIT;
+            out->kind = MOSAIC_EV_CLOSE_REQUESTED;
             out->window_id = 0;
             return 1;
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-            out->kind = MOSAIC_EVENT_QUIT;
+            if (!ev->window.windowID) return 0;
+            out->kind = MOSAIC_EV_CLOSE_REQUESTED;
+            out->window_id = (uint32_t)ev->window.windowID;
+            return 1;
+
+        case SDL_EVENT_WINDOW_MOUSE_ENTER:
+            apply_window_cursor(SDL_GetWindowFromID(ev->window.windowID));
+            return 0;
+        case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+            out->kind = MOSAIC_EV_POINTER_LEAVE;
             out->window_id = (uint32_t)ev->window.windowID;
             return 1;
 
@@ -510,7 +576,8 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
             return 1;
 
         case SDL_EVENT_WINDOW_FOCUS_LOST:
-            SDL_CaptureMouse(false);
+            /* SDL releases capture on focus loss. A queued event must not
+             * release capture acquired since then by another window. */
             out->kind = MOSAIC_EVENT_FOCUS_CHANGED;
             out->window_id = (uint32_t)ev->window.windowID;
             out->u0 = 0;
@@ -533,7 +600,9 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
 
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             if (ev->button.which == SDL_TOUCH_MOUSEID) return 0;
-            SDL_CaptureMouse(true);
+            if (has_keyboard_focus(ev->button.windowID)) {
+                SDL_CaptureMouse(true);
+            }
             out->kind = MOSAIC_EVENT_POINTER_DOWN;
             out->window_id = (uint32_t)ev->button.windowID;
             out->a = ev->button.x;
@@ -543,7 +612,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
 
         case SDL_EVENT_MOUSE_BUTTON_UP:
             if (ev->button.which == SDL_TOUCH_MOUSEID) return 0;
-            if (SDL_GetMouseState(NULL, NULL) == 0) {
+            if (has_keyboard_focus(ev->button.windowID) && SDL_GetMouseState(NULL, NULL) == 0) {
                 SDL_CaptureMouse(false);
             }
             out->kind = MOSAIC_EVENT_POINTER_UP;
@@ -585,6 +654,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
             if (ev->text.text && ev->text.text[0] != '\0') {
                 const char *text = ev->text.text;
                 remember_text_input(text);
+                g_text_input_window = ev->text.windowID;
                 out->kind = MOSAIC_EVENT_TEXT_CHAR;
                 out->window_id = (uint32_t)ev->text.windowID;
                 out->u0 = SDL_StepUTF8(&text, NULL);
@@ -599,6 +669,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out) {
             memcpy(g_last_preedit, txt, len);
             g_last_preedit[len] = '\0';
             g_last_preedit_len = (uint32_t)len;
+            g_preedit_window = ev->edit.windowID;
             out->kind = MOSAIC_EVENT_TEXT_EDITING;
             out->window_id = (uint32_t)ev->edit.windowID;
             out->u0 = (uint32_t)(ev->edit.start >= 0 ? ev->edit.start : 0);

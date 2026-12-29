@@ -1,0 +1,880 @@
+/// Layout and content of the inspector panel as a plain list of things to draw, together with the
+/// areas that react to the pointer. Text is monospaced, so its width follows from its length and
+/// nothing here needs a text engine or a window.
+namespace mosaic_runtime
+
+priv const INSPECTOR_DRAWER_WIDTH: f32 = 360.0
+priv const TOOL_FONT: f32 = 11.0
+priv const TOOL_SMALL: f32 = 9.0
+priv const TOOL_ROW: f32 = 22.0
+priv const TOOL_INDENT: f32 = 12.0
+/// Deeper rows stop indenting so that their labels stay in view.
+priv const TOOL_MAX_INDENT: u32 = 14
+priv const TOOL_MARGIN: f32 = 8.0
+priv const TOOL_GAP: f32 = 4.0
+priv const TOOLBAR_HEIGHT: f32 = 36.0
+priv const CRUMBS_HEIGHT: f32 = 24.0
+priv const DIVIDER_HEIGHT: f32 = 7.0
+priv const DETAIL_HEADER: f32 = 100.0
+priv const BUTTON_HEIGHT: f32 = 20.0
+priv const GROUP_HEIGHT: f32 = 24.0
+priv const ATTR_HEIGHT: f32 = 20.0
+priv const ERROR_HEIGHT: f32 = 18.0
+/// Space between the edge of the inline editor and its text.
+priv const EDIT_PAD: f32 = 4.0
+/// Longest text worth cutting to size.
+priv const LABEL_MAX_CHARS: u64 = 400
+
+/// Panes of the panel from top to bottom.
+priv struct ToolLayout {
+    toolbar: mosaic_core.Rect
+    crumbs: mosaic_core.Rect
+    tree: mosaic_core.Rect
+    divider: mosaic_core.Rect
+    /// Identity and buttons of the shown element.
+    header: mosaic_core.Rect
+    /// Scrolling attribute list.
+    attrs: mosaic_core.Rect
+}
+
+/// Height the two panes share, without the divider.
+priv fn panes_height(panel: mosaic_core.Rect) -> f32 {
+    std.f32.max(panel.height - TOOLBAR_HEIGHT - CRUMBS_HEIGHT - DIVIDER_HEIGHT, 0.0)
+}
+
+/// Height of the tree for `split`, leaving both panes usable.
+priv fn tree_height(panes: f32, split: f32) -> f32 {
+    let least = std.f32.min(TOOL_ROW * 3.0, panes * 0.3)
+    let most = panes - std.f32.min(DETAIL_HEADER + ATTR_HEIGHT * 3.0, panes * 0.6)
+    std.f32.clamp(panes * split, least, most)
+}
+
+/// Share of the tree when the top of the divider is dragged to `y`.
+priv fn split_at(panel: mosaic_core.Rect, y: f32) -> f32 {
+    let panes = panes_height(panel)
+    if panes <= 0.0 { return 0.5 }
+    let wanted = (y - panel.y - TOOLBAR_HEIGHT - CRUMBS_HEIGHT) / panes
+    tree_height(panes, wanted) / panes
+}
+
+priv fn tool_layout(panel: mosaic_core.Rect, split: f32) -> ToolLayout {
+    let x = panel.x
+    let w = panel.width
+    let panes = panes_height(panel)
+    let toolbar = mosaic_core.Rect.new(x, panel.y, w, TOOLBAR_HEIGHT)
+    let crumbs = mosaic_core.Rect.new(x, toolbar.max_y(), w, CRUMBS_HEIGHT)
+    let tree = mosaic_core.Rect.new(x, crumbs.max_y(), w, tree_height(panes, split))
+    let divider = mosaic_core.Rect.new(x, tree.max_y(), w, DIVIDER_HEIGHT)
+    let rest = panes - tree.height
+    let header = mosaic_core.Rect.new(x, divider.max_y(), w, std.f32.min(DETAIL_HEADER, rest))
+    let attrs = mosaic_core.Rect.new(x, header.max_y(), w, rest - header.height)
+    ToolLayout { toolbar, crumbs, tree, divider, header, attrs }
+}
+
+// ---------------------------------------------------------------------------
+// Attribute list
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum DetailLineKind {
+    Group(mosaic_widgets.AttrGroup)
+    Attr(u64)
+    /// Why the value above was refused.
+    Error
+}
+
+/// One line of the attribute list. `y` counts from the top of the list.
+@derive(Copy)
+priv struct DetailLine {
+    kind: DetailLineKind
+    y: f32
+    height: f32
+}
+
+priv fn detail_lines(st: InspectorState) -> Vec<DetailLine> {
+    let .Some(d) = st.details else { return [] }
+    let lines: Vec<DetailLine> = Vec.with_capacity(d.attrs.len() + 6)
+    let y: f32 = 0.0
+    let group: Option<mosaic_widgets.AttrGroup> = .None
+    for i in 0..d.attrs.len() {
+        if group != .Some(d.attrs[i].group) {
+            group = .Some(d.attrs[i].group)
+            lines.push(DetailLine { kind: .Group(d.attrs[i].group), y, height: GROUP_HEIGHT })
+            y += GROUP_HEIGHT
+        }
+        lines.push(DetailLine { kind: .Attr(i), y, height: ATTR_HEIGHT })
+        y += ATTR_HEIGHT
+        if st.edit is .Some(e) && e.name == d.attrs[i].name && !e.error.is_empty() {
+            lines.push(DetailLine { kind: .Error, y, height: ERROR_HEIGHT })
+            y += ERROR_HEIGHT
+        }
+    }
+    lines
+}
+
+priv fn detail_height(lines: Vec<DetailLine>) -> f32 {
+    if lines.is_empty() { return 0.0 }
+    let last = lines[lines.len() - 1]
+    last.y + last.height + TOOL_MARGIN
+}
+
+priv fn group_title(group: mosaic_widgets.AttrGroup) -> str {
+    match group {
+        .Semantics => "SEMANTICS",
+        .Layout => "LAYOUT",
+        .Visual => "VISUAL",
+        .Typography => "TYPOGRAPHY",
+        .Behavior => "BEHAVIOR",
+    }
+}
+
+priv fn origin_badge(origin: mosaic_widgets.AttrOrigin) -> str {
+    match origin {
+        .Explicit => "EXP",
+        .Reactive => "REA",
+        .Inherited => "INH",
+        .Implementation => "IMP",
+        .Inspector => "OVR",
+        .Default => "DEF",
+    }
+}
+
+/// First character shown by an inline editor `width` wide, so that the caret stays inside.
+priv fn edit_first_char(cursor: u64, width: f32, char_width: f32) -> u64 {
+    let fits = std.f32.floor(std.f32.max(width - EDIT_PAD * 2.0, 0.0) / char_width).to_u64()
+    if cursor > fits { cursor - fits } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Colors
+// ---------------------------------------------------------------------------
+
+/// Colors of the panel: the app's palette plus accents it has no name for.
+priv struct ToolSkin {
+    palette: mosaic_core.Palette
+    dark: bool
+}
+
+/// Catppuccin color `slot` of blue, mauve, green, peach, teal, and yellow.
+priv fn ToolSkin.hue(skin: ToolSkin, slot: u32) -> mosaic_core.Color {
+    let hex: u32 = if skin.dark {
+        match slot % 6 { 0 => 0x89b4fa, 1 => 0xcba6f7, 2 => 0xa6e3a1, 3 => 0xfab387, 4 => 0x94e2d5, _ => 0xf9e2af }
+    } else {
+        match slot % 6 { 0 => 0x1e66f5, 1 => 0x8839ef, 2 => 0x40a02b, 3 => 0xfe640b, 4 => 0x179299, _ => 0xdf8e1d }
+    }
+    mosaic_core.Color.from_hex(hex)
+}
+
+priv const HUE_BLUE: u32 = 0
+priv const HUE_MAUVE: u32 = 1
+priv const HUE_GREEN: u32 = 2
+priv const HUE_PEACH: u32 = 3
+priv const HUE_TEAL: u32 = 4
+priv const HUE_YELLOW: u32 = 5
+
+priv fn ToolSkin.origin_ink(skin: ToolSkin, origin: mosaic_widgets.AttrOrigin) -> mosaic_core.Color {
+    match origin {
+        .Explicit => skin.hue(HUE_BLUE),
+        .Reactive => skin.hue(HUE_GREEN),
+        .Inherited => skin.palette.danger,
+        .Implementation => skin.hue(HUE_TEAL),
+        .Inspector => skin.hue(HUE_PEACH),
+        .Default => skin.palette.overlay1,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Draw list
+// ---------------------------------------------------------------------------
+
+/// Direction an arrow points in.
+@derive(Copy, Eq)
+priv enum ToolArrow {
+    Right
+    Down
+}
+
+priv enum ToolDraw {
+    Box { rect: mosaic_core.Rect, radius: f32, fill: Option<mosaic_core.Color>, line: Option<mosaic_core.Color> }
+    Label { text: str, pos: mosaic_core.Point, size: f32, weight: u16, ink: mosaic_core.Color }
+    Arrow { center: mosaic_core.Point, dir: ToolArrow, ink: mosaic_core.Color }
+    PushClip(mosaic_core.Rect)
+    PopClip
+}
+
+/// The panel being laid out.
+priv struct ToolFrame {
+    draws: Vec<ToolDraw>
+    hits: Vec<ToolHit>
+    /// Controls outside do not react.
+    clip: mosaic_core.Rect
+    char_width: f32
+    pointer: Option<mosaic_core.Point>
+}
+
+/// Style of one piece of text.
+@derive(Copy)
+priv struct ToolInk {
+    color: mosaic_core.Color
+    weight: u16 = 500
+    size: f32 = TOOL_FONT
+}
+
+priv fn text_columns(text: str) -> u64 {
+    count_chars(text)
+}
+
+priv fn ToolFrame.advance(f: ToolFrame, size: f32) -> f32 {
+    f.char_width * size / TOOL_FONT
+}
+
+priv fn ToolFrame.width_of(f: ToolFrame, text: str, size: f32) -> f32 {
+    text_columns(text).to_f32() * f.advance(size)
+}
+
+/// `text` on one line, cut to `columns` characters with an ellipsis.
+priv fn cut_text(text: str, columns: u64) -> str {
+    let most = std.num.min(columns, LABEL_MAX_CHARS)
+    let out = ""
+    let n: u64 = 0
+    for ch in text.chars() {
+        if n >= most {
+            if n == 0 { return "" }
+            // Trade the last character for the ellipsis.
+            let short = ""
+            let kept: u64 = 0
+            for c in out.chars() {
+                if kept + 1 >= most { break }
+                std.text.push_char(mut short, c)
+                kept += 1
+            }
+            short.push("…")
+            return short
+        }
+        if ch < 32 { out.push(" ") } else { std.text.push_char(mut out, ch) }
+        n += 1
+    }
+    out
+}
+
+priv fn ToolFrame.fill(mut f: ToolFrame, rect: mosaic_core.Rect, radius: f32, color: mosaic_core.Color) {
+    f.draws.push(.Box { rect, radius, fill: .Some(color), line: .None })
+}
+
+/// Writes `text` centered on `y`, no wider than `max_width`, and returns the x where it ends.
+priv fn ToolFrame.label(mut f: ToolFrame, text: str, x: f32, y: f32, max_width: f32, ink: ToolInk) -> f32 {
+    let advance = f.advance(ink.size)
+    let shown = cut_text(text, std.f32.floor(std.f32.max(max_width, 0.0) / advance + 0.01).to_u64())
+    if shown.is_empty() { return x }
+    let end = x + f.width_of(shown, ink.size)
+    // Monospaced lines are 1.4 times as high as their font size.
+    let pos = mosaic_core.Point.new(x, y - ink.size * 0.7)
+    f.draws.push(.Label { text: move shown, pos, size: ink.size, weight: ink.weight, ink: ink.color })
+    end
+}
+
+priv fn ToolFrame.hit(mut f: ToolFrame, rect: mosaic_core.Rect, action: ToolAction) {
+    if rect.intersect(f.clip) is .Some(seen) { f.hits.push(ToolHit { rect: seen, action }) }
+}
+
+priv fn ToolFrame.is_over(f: ToolFrame, rect: mosaic_core.Rect) -> bool {
+    f.pointer is .Some(p) && rect.contains(p) && f.clip.contains(p)
+}
+
+priv fn ToolFrame.open_clip(mut f: ToolFrame, rect: mosaic_core.Rect) {
+    f.clip = rect
+    f.draws.push(.PushClip(rect))
+}
+
+priv fn ToolFrame.close_clip(mut f: ToolFrame, panel: mosaic_core.Rect) {
+    f.clip = panel
+    f.draws.push(.PopClip)
+}
+
+/// Button to lay out at `x`, centered on `y`.
+priv struct ToolButton {
+    text: str
+    x: f32
+    y: f32
+    pad: f32 = 7.0
+    height: f32 = BUTTON_HEIGHT
+    size: f32 = TOOL_FONT
+    on: bool = false
+    /// Whether it only shows its text until the pointer is over it.
+    quiet: bool = false
+    action: ToolAction
+}
+
+priv fn ToolFrame.button(mut f: ToolFrame, skin: ToolSkin, b: ToolButton) -> mosaic_core.Rect {
+    let w = f.width_of(b.text, b.size) + b.pad * 2.0
+    let rect = mosaic_core.Rect.new(b.x, b.y - b.height * 0.5, w, b.height)
+    let over = f.is_over(rect)
+    let fill = if b.on {
+        skin.palette.accent
+    } else if over {
+        skin.palette.surface1
+    } else {
+        skin.palette.surface0
+    }
+    if !b.quiet || over || b.on {
+        f.draws.push(.Box {
+            rect,
+            radius: 5.0,
+            fill: .Some(fill),
+            line: if b.quiet { .None } else { .Some(skin.palette.border) },
+        })
+    }
+    let ink = if b.on { skin.palette.crust } else if b.quiet && !over { skin.palette.overlay1 } else { skin.palette.text }
+    let _ = f.label(b.text, b.x + b.pad, b.y, w, ToolInk { color: ink, weight: 600, size: b.size })
+    f.hit(rect, b.action)
+    rect
+}
+
+/// Buttons from left to right starting at `x`. Returns where the next one would go.
+priv fn ToolFrame.button_row(mut f: ToolFrame, skin: ToolSkin, x: f32, y: f32, pad: f32, items: Vec<(str, bool, ToolAction)>) -> f32 {
+    let at = x
+    for item in items {
+        let rect = f.button(skin, ToolButton { text: item.0.clone(), x: at, y, pad, on: item.1, action: item.2 })
+        at = rect.max_x() + TOOL_GAP
+    }
+    at
+}
+
+// ---------------------------------------------------------------------------
+// Panel
+// ---------------------------------------------------------------------------
+
+/// Lays out the whole panel from the last snapshot.
+priv fn build_tool_frame(st: InspectorState, skin: ToolSkin) -> ToolFrame {
+    let f = ToolFrame {
+        draws: [],
+        hits: [],
+        clip: st.panel,
+        char_width: st.char_width,
+        pointer: if st.press == .None { st.tool_pointer } else { .None },
+    }
+    let at = tool_layout(st.panel, st.split)
+    f.fill(st.panel, 0.0, skin.palette.base)
+    build_toolbar(mut f, st, skin, at.toolbar)
+    build_crumbs(mut f, st, skin, at.crumbs)
+    build_tree(mut f, st, skin, at.tree)
+    build_detail_header(mut f, st, skin, at.header)
+    build_attrs(mut f, st, skin, at.attrs)
+    build_divider(mut f, st, skin, at.divider)
+    build_toast(mut f, st, skin)
+    f
+}
+
+priv fn build_toolbar(mut f: ToolFrame, st: InspectorState, skin: ToolSkin, bar: mosaic_core.Rect) {
+    f.fill(bar, 0.0, skin.palette.mantle)
+    let marked = marked_count(st)
+    let items: Vec<(str, bool, ToolAction)> = [
+        ("Follow", st.follow, .Follow),
+        ("Pick", st.picking, .Pick),
+        ("Exp", false, .ExpandAll),
+        ("Col", false, .CollapseAll),
+        ("Bnd", st.show_bounds, .Bounds),
+    ]
+    if marked > 0 { items.push(("Clr($marked)", false, .Clear)) }
+    items.push((if st.docked { "Pop" } else { "Dock" }, false, .Dock))
+    items.push(("×", false, .Close))
+    // Everything has to fit the narrowest window, so the padding gives way first.
+    let columns: u64 = 0
+    for item in items { columns += text_columns(item.0) }
+    let n = items.len().to_f32()
+    let free = bar.width - TOOL_MARGIN * 2.0 - TOOL_GAP * (n - 1.0) - columns.to_f32() * f.char_width
+    let pad = std.f32.clamp(free / (n * 2.0), 1.0, 8.0)
+    let _ = f.button_row(skin, bar.x + TOOL_MARGIN, bar.center().y, pad, items)
+}
+
+priv fn build_crumbs(mut f: ToolFrame, st: InspectorState, skin: ToolSkin, bar: mosaic_core.Rect) {
+    f.fill(bar, 0.0, skin.palette.crust)
+    f.open_clip(bar)
+    let y = bar.center().y
+    let separator = f.char_width + 8.0
+    // The end of a long path matters most, so it is the start that scrolls away.
+    let total: f32 = 0.0
+    for crumb in st.crumbs { total += f.width_of(crumb.label, TOOL_FONT) + separator }
+    let x = bar.x + TOOL_MARGIN - std.f32.max(total - separator + TOOL_MARGIN * 2.0 - bar.width, 0.0)
+    if st.crumbs.is_empty() {
+        let _ = f.label("No element selected", x, y, bar.width, ToolInk { color: skin.palette.overlay1 })
+    }
+    for i in 0..st.crumbs.len() {
+        if i > 0 {
+            f.draws.push(.Arrow { center: mosaic_core.Point.new(x - separator * 0.5, y), dir: .Right, ink: skin.palette.overlay1 })
+        }
+        let w = f.width_of(st.crumbs[i].label, TOOL_FONT)
+        let rect = mosaic_core.Rect.new(x - 2.0, bar.y + 2.0, w + 4.0, bar.height - 4.0)
+        let last = i + 1 == st.crumbs.len()
+        if f.is_over(rect) { f.fill(rect, 4.0, skin.palette.surface0) }
+        let ink = if last { skin.palette.accent } else { skin.palette.subtext1 }
+        let _ = f.label(st.crumbs[i].label, x, y, w, ToolInk { color: ink, weight: if last { 700 } else { 500 } })
+        f.hit(rect, .Crumb(st.crumbs[i].id))
+        x += w + separator
+    }
+    f.close_clip(st.panel)
+}
+
+/// Thumb along the right edge of a scrolling pane.
+priv fn build_scrollbar(mut f: ToolFrame, skin: ToolSkin, view: mosaic_core.Rect, content: f32, offset: f32) {
+    if content <= view.height || view.height <= 0.0 { return }
+    let h = std.f32.max(view.height * view.height / content, 16.0)
+    let y = view.y + (view.height - h) * std.f32.clamp(offset / (content - view.height), 0.0, 1.0)
+    f.fill(mosaic_core.Rect.new(view.max_x() - 5.0, y, 3.0, h), 1.5, skin.palette.surface2)
+}
+
+priv fn build_tree(mut f: ToolFrame, st: InspectorState, skin: ToolSkin, view: mosaic_core.Rect) {
+    f.open_clip(view)
+    let first = std.f32.floor(st.tree_scroll / TOOL_ROW).to_u64()
+    let count = std.f32.ceil(view.height / TOOL_ROW).to_u64() + 1
+    for i in first..std.num.min(first + count, st.rows.len()) {
+        let y = view.y + i.to_f32() * TOOL_ROW - st.tree_scroll
+        build_tree_row(mut f, st, skin, i, mosaic_core.Rect.new(view.x, y, view.width, TOOL_ROW))
+    }
+    build_scrollbar(mut f, skin, view, st.rows.len().to_f32() * TOOL_ROW, st.tree_scroll)
+    f.close_clip(st.panel)
+}
+
+/// Vertical guides of the branches a row is in, and the elbow that leads to it.
+priv fn build_guides(mut f: ToolFrame, skin: ToolSkin, depth: u32, mask: u64, rect: mosaic_core.Rect) {
+    let bit: u64 = 1
+    for col in 0..std.num.min(depth, TOOL_MAX_INDENT) {
+        let goes_on = (mask & (bit << col.to_u64())) != 0
+        let own = col + 1 == depth
+        if !goes_on && !own { continue }
+        let x = rect.x + TOOL_MARGIN + col.to_f32() * TOOL_INDENT + 7.0
+        let mid = rect.center().y
+        let color = skin.hue(col).with_alpha(0.6)
+        let bottom = if goes_on { rect.max_y() } else { mid + 0.5 }
+        f.fill(mosaic_core.Rect.new(x, rect.y, 1.0, bottom - rect.y), 0.0, color)
+        if own { f.fill(mosaic_core.Rect.new(x + 1.0, mid - 0.5, TOOL_INDENT - 8.0, 1.0), 0.0, color) }
+    }
+}
+
+/// Small rounded tag. Returns the x after it.
+priv fn build_pill(mut f: ToolFrame, text: str, x: f32, y: f32, limit: f32, color: mosaic_core.Color) -> f32 {
+    let w = f.width_of(text, TOOL_SMALL) + 8.0
+    if x + w > limit { return x }
+    f.fill(mosaic_core.Rect.new(x, y - 7.0, w, 14.0), 4.0, color.with_alpha(0.18))
+    let _ = f.label(text, x + 4.0, y, w, ToolInk { color, weight: 600, size: TOOL_SMALL })
+    x + w + TOOL_GAP
+}
+
+priv fn boundary_tag(boundary: mosaic_widgets.BoundaryKind) -> str {
+    match boundary {
+        .Root => "root",
+        .Widget => "Widget",
+        .Component => "Component",
+        .Container | .None => "",
+    }
+}
+
+priv fn build_tree_row(mut f: ToolFrame, st: InspectorState, skin: ToolSkin, i: u64, rect: mosaic_core.Rect) {
+    let palette = skin.palette
+    let row = st.rows[i]
+    let y = rect.center().y
+    let is_selected = st.selected == .Some(row.id)
+    let pinned = st.pinned.contains(row.id)
+    if is_selected {
+        f.fill(rect, 0.0, palette.accent.with_alpha(0.28))
+    } else if st.hovered == .Some(row.id) {
+        f.fill(rect, 0.0, palette.surface0)
+    }
+    if pinned { f.fill(mosaic_core.Rect.new(rect.x, rect.y, 3.0, rect.height), 0.0, pin_color()) }
+    f.hit(rect, .Row(i))
+    build_guides(mut f, skin, row.depth, row.guide_mask, rect)
+
+    let x = rect.x + TOOL_MARGIN + std.num.min(row.depth, TOOL_MAX_INDENT).to_f32() * TOOL_INDENT
+    if row.has_children {
+        let closed = row.is_collapsed || row.is_boundary_folded
+        let advanced = row.is_boundary_folded || (st.expanded_internals.contains(row.id.raw()) && !hosts_content(row.kind_label))
+        let ink = if advanced { skin.hue(HUE_PEACH) } else { palette.subtext1 }
+        f.draws.push(.Arrow { center: mosaic_core.Point.new(x + 7.0, y), dir: if closed { .Right } else { .Down }, ink })
+        f.hit(mosaic_core.Rect.new(x - 2.0, rect.y, 18.0, rect.height), .Chevron(i))
+    }
+    x += 17.0
+
+    // States sit at the right edge, out of the way of the label.
+    let dot_x = rect.max_x() - 14.0
+    let dots: Vec<mosaic_core.Color> = []
+    if row.has_backdrop { dots.push(palette.info) }
+    if row.has_transition { dots.push(palette.warning) }
+    if row.is_hovered { dots.push(palette.accent_secondary) }
+    if row.is_focused { dots.push(palette.success) }
+    for color in dots {
+        f.fill(mosaic_core.Rect.from_center_half(mosaic_core.Point.new(dot_x, y), 3.0, 3.0), 3.0, color)
+        dot_x = dot_x - 9.0
+    }
+    let limit = dot_x - 2.0
+    if row.has_overrides {
+        f.fill(mosaic_core.Rect.from_center_half(mosaic_core.Point.new(x + 3.0, y), 3.0, 3.0), 3.0, skin.hue(HUE_PEACH))
+        x += 10.0
+    }
+    let kind_ink = if row.is_hidden {
+        palette.overlay1
+    } else if row.is_internal {
+        palette.subtext0
+    } else {
+        palette.text
+    }
+    let gap = f.char_width
+    x = f.label(row.kind_label, x, y, limit - x, ToolInk { color: kind_ink, weight: 600 }) + gap
+    if !row.debug_name.is_empty() && row.debug_name != row.kind_label {
+        x = f.label(row.debug_name, x, y, limit - x, ToolInk { color: skin.hue(HUE_MAUVE) }) + gap
+    }
+    if !row.key.is_empty() {
+        x = f.label("\"${row.key}\"", x, y, limit - x, ToolInk { color: skin.hue(HUE_GREEN) }) + gap
+    } else if row.debug_name.is_empty() || row.debug_name == row.kind_label {
+        x = f.label("#${row.id.index}", x, y, limit - x, ToolInk { color: palette.overlay1 }) + gap
+    }
+    let tag = boundary_tag(row.boundary)
+    if !tag.is_empty() { x = build_pill(mut f, tag, x, y, limit, boundary_ink(skin, row.boundary)) }
+    if row.is_hidden { x = build_pill(mut f, "hidden", x, y, limit, palette.overlay1) }
+    if row.has_children && (row.is_collapsed || row.is_boundary_folded) {
+        let _ = f.label("${row.child_count}", x, y, limit - x, ToolInk { color: palette.overlay1, size: TOOL_SMALL })
+    }
+}
+
+priv fn boundary_ink(skin: ToolSkin, boundary: mosaic_widgets.BoundaryKind) -> mosaic_core.Color {
+    match boundary {
+        .Widget => skin.hue(HUE_PEACH),
+        .Component => skin.hue(HUE_MAUVE),
+        _ => skin.hue(HUE_BLUE),
+    }
+}
+
+/// Lavender of pinned elements, the same in the tree and on the app.
+priv fn pin_color() -> mosaic_core.Color {
+    mosaic_core.Color.from_hex(0xc4b5fd)
+}
+
+priv fn build_divider(mut f: ToolFrame, st: InspectorState, skin: ToolSkin, rect: mosaic_core.Rect) {
+    let active = f.is_over(rect) || st.press is .Divider(_)
+    f.fill(rect, 0.0, if active { skin.palette.surface2 } else { skin.palette.surface0 })
+    let c = rect.center()
+    f.fill(mosaic_core.Rect.from_center_half(c, 14.0, 1.0), 1.0, if active { skin.palette.accent } else { skin.palette.overlay0 })
+    f.hit(rect, .Divider)
+}
+
+/// `Button #12 "save"`.
+priv fn element_label(info: mosaic_widgets.ElementInfo, debug_name: str) -> str {
+    let name = if !info.key.is_empty() {
+        " \"${info.key}\""
+    } else if !debug_name.is_empty() && debug_name != info.kind_label {
+        " $debug_name"
+    } else {
+        ""
+    }
+    "${info.kind_label} #${info.id.index}$name"
+}
+
+priv fn build_detail_header(mut f: ToolFrame, st: InspectorState, skin: ToolSkin, rect: mosaic_core.Rect) {
+    let palette = skin.palette
+    f.fill(rect, 0.0, palette.mantle)
+    f.open_clip(rect)
+    let left = rect.x + TOOL_MARGIN
+    let width = rect.width - TOOL_MARGIN * 2.0
+    if st.details is .Some(d) {
+        let info = d.info
+        let _ = f.label(element_label(info, d.debug_name), left, rect.y + 16.0, width, ToolInk { color: palette.accent, weight: 700, size: 12.0 })
+        let place = "${fixed1(info.rect.width)}×${fixed1(info.rect.height)} at ${fixed1(info.rect.x)}, ${fixed1(info.rect.y)}"
+        let x = f.label(place, left, rect.y + 34.0, width, ToolInk { color: palette.subtext0 }) + f.char_width * 2.0
+        if d.debug_source is .Some(src) {
+            let _ = f.label("${src.file}:${src.line}", x, rect.y + 34.0, left + width - x, ToolInk { color: skin.hue(HUE_TEAL) })
+        }
+        let shown: Vec<(str, bool, ToolAction)> = [
+            (if st.pinned.contains(info.id) { "Pinned" } else { "Pin" }, st.pinned.contains(info.id), .Pin),
+            (if info.visible { "Hide" } else { "Show" }, !info.visible, .Hide),
+        ]
+        if d.override_count > 0 { shown.push(("Reset all (${d.override_count})", false, .ResetAll)) }
+        let _ = f.button_row(skin, left, rect.y + 56.0, 7.0, shown)
+        let after = f.label("Copy", left, rect.y + 82.0, width, ToolInk { color: palette.subtext0 }) + f.char_width
+        let _ = f.button_row(skin, after, rect.y + 82.0, 7.0, [
+            ("All", false, .Copy(.All)),
+            ("Authored", false, .Copy(.Authored)),
+            ("Overrides", false, .Copy(.Overrides)),
+        ])
+    } else {
+        let _ = f.label("Select an element in the tree, or use Pick.", left, rect.y + 20.0, width, ToolInk { color: palette.subtext0 })
+    }
+    f.fill(mosaic_core.Rect.new(rect.x, rect.max_y() - 1.0, rect.width, 1.0), 0.0, palette.border)
+    f.close_clip(st.panel)
+}
+
+priv fn build_attrs(mut f: ToolFrame, st: InspectorState, skin: ToolSkin, view: mosaic_core.Rect) {
+    let .Some(d) = st.details else { return }
+    f.open_clip(view)
+    let lines = detail_lines(st)
+    for line in lines {
+        let rect = mosaic_core.Rect.new(view.x, view.y + line.y - st.detail_scroll, view.width, line.height)
+        if rect.intersect(view) is .None { continue }
+        let y = rect.center().y
+        match line.kind {
+            .Group(group) => {
+                let _ = f.label(group_title(group), rect.x + TOOL_MARGIN, y + 2.0, rect.width, ToolInk { color: skin.palette.subtext0, weight: 700, size: TOOL_SMALL })
+            }
+            .Attr(i) => build_attr_row(mut f, st, skin, d.info.id, d.attrs[i], i, rect),
+            .Error => {
+                let message = if st.edit is .Some(e) { e.error.clone() } else { "" }
+                let x = rect.x + TOOL_MARGIN + 30.0
+                let _ = f.label(message, x, y, rect.max_x() - TOOL_MARGIN - x, ToolInk { color: skin.palette.danger })
+            }
+        }
+    }
+    build_scrollbar(mut f, skin, view, detail_height(lines), st.detail_scroll)
+    f.close_clip(st.panel)
+}
+
+priv fn build_attr_row(
+    mut f: ToolFrame,
+    st: InspectorState,
+    skin: ToolSkin,
+    id: mosaic_widgets.ElementId,
+    attr: mosaic_widgets.InspectedAttr,
+    i: u64,
+    rect: mosaic_core.Rect,
+) {
+    let palette = skin.palette
+    let y = rect.center().y
+    let over = f.is_over(rect)
+    if st.overlays.contains(GeometryOverlay { id, kind: attr.overlay_kind }) {
+        f.fill(rect, 0.0, overlay_color(attr.overlay_kind).with_alpha(0.22))
+    } else if over {
+        f.fill(rect, 0.0, palette.surface0.with_alpha(0.6))
+    }
+    f.hit(rect, .Attr(i))
+    let badge_ink = skin.origin_ink(attr.origin)
+    let badge = mosaic_core.Rect.new(rect.x + TOOL_MARGIN, y - 6.5, f.width_of("EXP", TOOL_SMALL) + 6.0, 13.0)
+    f.fill(badge, 3.0, badge_ink.with_alpha(0.18))
+    let _ = f.label(origin_badge(attr.origin), badge.x + 3.0, y, badge.width, ToolInk { color: badge_ink, weight: 700, size: TOOL_SMALL })
+    let x = badge.max_x() + 6.0
+    let right = rect.max_x() - TOOL_MARGIN
+    let name_ink = ToolInk { color: if attr.origin == .Default { palette.overlay1 } else { palette.subtext1 } }
+    if st.edit is .Some(e) && e.name == attr.name {
+        x = f.label("${attr.name}:", x, y, right - x, name_ink) + f.char_width
+        build_editor(mut f, skin, e, mosaic_core.Rect.new(x, rect.y + 1.0, std.f32.max(right - x, 20.0), rect.height - 2.0))
+        return
+    }
+
+    // Row buttons from the right edge inwards.
+    let edge = right
+    let buttons: Vec<(str, ToolAction)> = [("copy", .CopyAttr(i))]
+    if attr.is_overridden { buttons.push(("reset", .ResetAttr(i))) }
+    if attr.editable && over { buttons.push(("edit", .EditAttr(i))) }
+    for item in buttons {
+        let w = f.width_of(item.0, TOOL_SMALL) + 6.0
+        edge = edge - w
+        let _ = f.button(skin, ToolButton { text: item.0.clone(), x: edge, y, pad: 3.0, height: 15.0, size: TOOL_SMALL, quiet: true, action: item.1 })
+        edge = edge - 2.0
+    }
+    x = f.label("${attr.name}:", x, y, edge - x, name_ink) + f.char_width
+    let value_ink = if attr.origin == .Default { palette.overlay1 } else { palette.text }
+    x = f.label(if attr.value.is_empty() { "-" } else { attr.value }, x, y, edge - x, ToolInk { color: value_ink, weight: 600 }) + f.char_width
+    if !attr.effect.is_empty() {
+        let _ = f.label("// ${attr.effect}", x, y, edge - x, ToolInk { color: palette.overlay0 })
+    }
+}
+
+/// Inline editor with selection and caret.
+priv fn build_editor(mut f: ToolFrame, skin: ToolSkin, e: AttrEdit, rect: mosaic_core.Rect) {
+    let palette = skin.palette
+    let line = if e.error.is_empty() { palette.accent } else { palette.danger }
+    f.draws.push(.Box { rect, radius: 3.0, fill: .Some(palette.crust), line: .Some(line) })
+    f.hit(rect, .EditField)
+    let outer = f.clip
+    let .Some(inner) = rect.intersect(outer) else { return }
+    f.draws.push(.PushClip(inner))
+    let first = edit_first_char(e.buffer.cursor, rect.width, f.char_width)
+    let x = rect.x + EDIT_PAD - first.to_f32() * f.char_width
+    if e.buffer.has_selection() {
+        let (lo, hi) = e.buffer.selection_range()
+        let from = x + lo.to_f32() * f.char_width
+        f.fill(mosaic_core.Rect.new(from, rect.y + 2.0, (hi - lo).to_f32() * f.char_width, rect.height - 4.0), 0.0, palette.accent.with_alpha(0.35))
+    }
+    // Not cut to size: the clip hides what does not fit.
+    let text = e.buffer.text_with_preedit()
+    let _ = f.label(text, x, rect.center().y, 1e6, ToolInk { color: palette.text })
+    let caret = x + e.buffer.cursor.to_f32() * f.char_width
+    f.fill(mosaic_core.Rect.new(caret, rect.y + 2.0, 1.5, rect.height - 4.0), 0.0, palette.accent)
+    f.draws.push(.PopClip)
+}
+
+priv fn build_toast(mut f: ToolFrame, st: InspectorState, skin: ToolSkin) {
+    if st.toast.is_empty() { return }
+    let panel = st.panel
+    let w = std.f32.min(f.width_of(st.toast, TOOL_FONT) + 24.0, panel.width - TOOL_MARGIN * 2.0)
+    let rect = mosaic_core.Rect.new(panel.center().x - w * 0.5, panel.max_y() - 38.0, w, 26.0)
+    f.draws.push(.Box { rect, radius: 8.0, fill: .Some(skin.palette.surface1), line: .Some(skin.palette.accent) })
+    let _ = f.label(st.toast, rect.x + 12.0, rect.center().y, w - 24.0, ToolInk { color: skin.palette.text, weight: 600 })
+}
+
+// ---------------------------------------------------------------------------
+// Geometry overlays
+// ---------------------------------------------------------------------------
+
+/// Yellow for padding, orange for margin, teal for gaps.
+priv fn overlay_color(kind: mosaic_widgets.AttrOverlayKind) -> mosaic_core.Color {
+    match kind {
+        .Padding => mosaic_core.Color.from_hex(0xf9e2af),
+        .Margin => mosaic_core.Color.from_hex(0xfab387),
+        .RowGap | .ColGap | .Gap | .None => mosaic_core.Color.from_hex(0x94e2d5),
+    }
+}
+
+/// Bands between `outer` and what is left of it after `edges`, without empty ones.
+priv fn edge_bands(outer: mosaic_core.Rect, edges: mosaic_core.Edges) -> Vec<mosaic_core.Rect> {
+    let top = std.f32.clamp(edges.top, 0.0, outer.height)
+    let bottom = std.f32.clamp(edges.bottom, 0.0, outer.height - top)
+    let left = std.f32.clamp(edges.left, 0.0, outer.width)
+    let right = std.f32.clamp(edges.right, 0.0, outer.width - left)
+    let middle = outer.height - top - bottom
+    let bands: Vec<mosaic_core.Rect> = [
+        mosaic_core.Rect.new(outer.x, outer.y, outer.width, top),
+        mosaic_core.Rect.new(outer.x, outer.max_y() - bottom, outer.width, bottom),
+        mosaic_core.Rect.new(outer.x, outer.y + top, left, middle),
+        mosaic_core.Rect.new(outer.max_x() - right, outer.y + top, right, middle),
+    ]
+    bands.retain { band => !band.is_empty() }
+    bands
+}
+
+/// Space between neighbors in `kids`: `.0` holds the gaps between rows, `.1` between columns.
+priv fn child_gaps(kids: Vec<mosaic_core.Rect>) -> (Vec<mosaic_core.Rect>, Vec<mosaic_core.Rect>) {
+    let rows: Vec<mosaic_core.Rect> = []
+    let cols: Vec<mosaic_core.Rect> = []
+    if kids.is_empty() { return (rows, cols) }
+    for i in 1..kids.len() {
+        let a = kids[i - 1]
+        let b = kids[i]
+        // Reversed directions list the later neighbor first.
+        let across = std.f32.min(a.max_y(), b.max_y()) > std.f32.max(a.y, b.y)
+        if across {
+            let (l, r) = if a.x <= b.x { (a, b) } else { (b, a) }
+            let top = std.f32.min(a.y, b.y)
+            let gap = mosaic_core.Rect.new(l.max_x(), top, r.x - l.max_x(), std.f32.max(a.max_y(), b.max_y()) - top)
+            if gap.width > 0.1 { cols.push(gap) }
+        } else {
+            let (up, low) = if a.y <= b.y { (a, b) } else { (b, a) }
+            let left = std.f32.min(a.x, b.x)
+            let gap = mosaic_core.Rect.new(left, up.max_y(), std.f32.max(a.max_x(), b.max_x()) - left, low.y - up.max_y())
+            if gap.height > 0.1 { rows.push(gap) }
+        }
+    }
+    (rows, cols)
+}
+
+/// Areas of the app that illustrate one attribute of `d`.
+priv fn overlay_rects(d: mosaic_widgets.ElementDetails, kind: mosaic_widgets.AttrOverlayKind) -> Vec<mosaic_core.Rect> {
+    match kind {
+        .None => [],
+        .Padding => edge_bands(d.info.rect, mosaic_core.Edges.new(d.pad_top, d.pad_right, d.pad_bottom, d.pad_left)),
+        .Margin => {
+            let m = mosaic_core.Edges.new(
+                std.f32.max(d.margin_top, 0.0),
+                std.f32.max(d.margin_right, 0.0),
+                std.f32.max(d.margin_bottom, 0.0),
+                std.f32.max(d.margin_left, 0.0),
+            )
+            let r = d.info.rect
+            edge_bands(
+                mosaic_core.Rect.new(r.x - m.left, r.y - m.top, r.width + m.horizontal(), r.height + m.vertical()),
+                m,
+            )
+        }
+        .RowGap => child_gaps(d.child_rects).0,
+        .ColGap => child_gaps(d.child_rects).1,
+        .Gap => {
+            let (rows, cols) = child_gaps(d.child_rects)
+            for rect in cols { rows.push(rect) }
+            rows
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Marks on the app
+// ---------------------------------------------------------------------------
+
+/// Rects of all visible elements, floating ones included.
+priv fn collect_bounds(ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId, mut out: Vec<mosaic_core.Rect>) {
+    if ui.element_info(id) is .Some(info) && info.visible {
+        if !info.rect.is_empty() { out.push(info.rect) }
+        for child in ui.children_of(id) { collect_bounds(ui, child, mut out) }
+    }
+}
+
+/// Outline, optional tint, and label of one element on the app.
+@derive(Copy)
+priv struct CanvasMark {
+    color: mosaic_core.Color
+    tint: f32
+}
+
+/// Marks `rect` on the app and labels it with `text`.
+priv fn draw_canvas_mark(
+    mut f: ToolFrame,
+    rect: mosaic_core.Rect,
+    text: str,
+    mark: CanvasMark,
+    canvas: mosaic_core.Rect,
+) {
+    if rect.is_empty() { return }
+    f.draws.push(.Box {
+        rect,
+        radius: 0.0,
+        fill: if mark.tint > 0.0 { .Some(mark.color.with_alpha(mark.tint)) } else { .None },
+        line: .Some(mark.color),
+    })
+    let w = f.width_of(text, TOOL_FONT) + 12.0
+    let h: f32 = 20.0
+    // Above the element, or just inside it at the top of the window.
+    let y = if rect.y >= h + 2.0 { rect.y - h - 2.0 } else { std.f32.max(rect.y, 0.0) + 2.0 }
+    let x = std.f32.max(std.f32.min(rect.x, canvas.max_x() - w), 0.0)
+    f.fill(mosaic_core.Rect.new(x, y, w, h), 5.0, mark.color)
+    let ink = mosaic_core.Color.from_hex(0x11111b)
+    let _ = f.label(text, x + 6.0, y + h * 0.5, w, ToolInk { color: ink, weight: 700 })
+}
+
+priv fn size_badge(rect: mosaic_core.Rect) -> str {
+    "${fixed1(rect.width)}×${fixed1(rect.height)}"
+}
+
+/// Everything the inspector shows on top of the app itself.
+priv fn build_canvas_marks(st: InspectorState, ui: mosaic_widgets.UiTree, skin: ToolSkin, vp: mosaic_core.Size) -> ToolFrame {
+    let right = if st.docked { inspector_drawer(vp).x } else { vp.width }
+    let canvas = mosaic_core.Rect.new(0.0, 0.0, right, vp.height)
+    let f = ToolFrame { draws: [], hits: [], clip: canvas, char_width: st.char_width, pointer: .None }
+    f.open_clip(canvas)
+    if st.show_bounds && st.root is .Some(root) {
+        let rects: Vec<mosaic_core.Rect> = []
+        collect_bounds(ui, root, mut rects)
+        let line = skin.palette.accent.with_alpha(0.45)
+        for rect in rects {
+            if rect.intersect(canvas) is .None { continue }
+            f.draws.push(.Box { rect, radius: 0.0, fill: .None, line: .Some(line) })
+        }
+    }
+    for overlay in st.overlays {
+        let .Some(d) = mosaic_widgets.inspect_element_details(ui, overlay.id) else { continue }
+        let color = overlay_color(overlay.kind)
+        for rect in overlay_rects(d, overlay.kind) {
+            f.draws.push(.Box { rect, radius: 0.0, fill: .Some(color.with_alpha(0.4)), line: .Some(color.with_alpha(0.9)) })
+        }
+    }
+    for id in st.pinned {
+        let .Some(info) = ui.element_info(id) else { continue }
+        let mark = CanvasMark { color: pin_color(), tint: 0.0 }
+        draw_canvas_mark(mut f, info.rect, element_label(info, ""), mark, canvas)
+    }
+    let accent = skin.palette.accent
+    if st.selected is .Some(id) {
+        let rect = ui.layout_rect(id)
+        draw_canvas_mark(mut f, rect, size_badge(rect), CanvasMark { color: accent, tint: 0.22 }, canvas)
+    }
+    if st.hovered is .Some(id) && st.hovered != st.selected {
+        let rect = ui.layout_rect(id)
+        draw_canvas_mark(mut f, rect, size_badge(rect), CanvasMark { color: accent, tint: 0.12 }, canvas)
+    }
+    f.close_clip(canvas)
+    f
+}

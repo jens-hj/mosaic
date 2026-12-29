@@ -1,0 +1,668 @@
+/// Temporary property overrides for developer tools. The app's own value of every overridden
+/// property is kept beside it, so a reset restores it exactly, and values the app writes while an
+/// override is active are remembered instead of lost.
+namespace mosaic_widgets
+
+/// One active override, in the order it was applied.
+priv struct InspectorOverride {
+    id: ElementId
+    prop: str
+    raw: str
+}
+
+/// The app's value of one slot that has at least one active override. Shorthands and their
+/// longhands (`pad` and `pad-x`, `gap` and `row-gap`) share a slot.
+priv struct OverrideBaseline {
+    id: ElementId
+    slot: str
+    /// Value to restore.
+    source: SlotValue
+    /// Value last written by the override. Anything else found there was written by the app.
+    applied: SlotValue
+}
+
+/// Typed value of one overridable slot.
+@derive(Eq)
+priv enum SlotValue {
+    Dim(mosaic_layout.Dimension)
+    Num(f32)
+    OptNum(Option<f32>)
+    Insets(mosaic_core.Edges)
+    Gaps { gap: f32, row: Option<f32>, col: Option<f32> }
+    Flow(mosaic_layout.Direction)
+    Flag(bool)
+    Main(mosaic_layout.Justify)
+    Cross(mosaic_layout.Align)
+    OptCross(Option<mosaic_layout.Align>)
+    Span(u32)
+    Order(i32)
+    Offsets { x: Option<f32>, y: Option<f32>, right: Option<f32>, bottom: Option<f32> }
+    Fill(Option<mosaic_render.Paint>)
+    Radii(mosaic_render.CornerRadii)
+    Exponents(mosaic_render.CornerExponents)
+    Glass(Option<mosaic_render.BackdropFilter>)
+    Content { text: Option<str>, spans: Vec<mosaic_text.InlineSpan> }
+    Weight(Option<u16>)
+    Ink(Option<mosaic_core.Color>)
+    Side(u8)
+    Label(str)
+}
+
+/// Part of an element that holds a slot.
+@derive(Copy, Eq)
+priv enum SlotOwner {
+    Layout
+    Visual
+    Typography
+    State
+}
+
+/// Canonical name of a property, accepting underscores and common shorthands.
+priv fn canonical_property(name: str) -> str {
+    let dashed = name.trim().replace("_", "-")
+    match dashed {
+        "w" => "width",
+        "h" => "height",
+        "min-w" => "min-width",
+        "max-w" => "max-width",
+        "min-h" => "min-height",
+        "max-h" => "max-height",
+        "padding" => "pad",
+        "column-gap" => "col-gap",
+        "column-span" => "col-span",
+        "self-align" => "align-self",
+        "bg" => "fill",
+        "radius" => "radii",
+        "exponent" => "corner-exponents",
+        "rotate" => "rotation",
+        "z" => "z-index",
+        "clip" => "clip-children",
+        "color" | "font-color" => "text-color",
+        _ => dashed.clone(),
+    }
+}
+
+/// Whether the canonical property `prop` can be overridden at all.
+priv fn is_overridable(prop: str) -> bool {
+    match prop {
+        "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
+        | "pad" | "pad-x" | "pad-y" | "margin" | "gap" | "row-gap" | "col-gap"
+        | "grow" | "shrink" | "basis" | "direction" | "wrap" | "justify" | "align"
+        | "align-self" | "position" | "col-span" | "row-span"
+        | "fill" | "opacity" | "radii" | "corner-exponents" | "rotation" | "z-index"
+        | "overlay" | "blur"
+        | "text" | "font-size" | "font-weight" | "line-height" | "letter-spacing"
+        | "text-color" | "text-align"
+        | "visible" | "clip-children" | "focusable" | "hit-testable" | "label" | "disabled" => true,
+        _ => false,
+    }
+}
+
+/// Slot a canonical property writes to.
+priv fn override_slot(prop: str) -> str {
+    match prop {
+        "pad-x" | "pad-y" => "pad",
+        "row-gap" | "col-gap" => "gap",
+        _ => prop.clone(),
+    }
+}
+
+priv fn slot_owner(slot: str) -> SlotOwner {
+    match slot {
+        "fill" | "opacity" | "radii" | "corner-exponents" | "rotation" | "blur" | "clip-children" => .Visual,
+        "text" | "font-size" | "font-weight" | "line-height" | "letter-spacing" | "text-color" | "text-align" => .Typography,
+        "overlay" | "visible" | "focusable" | "hit-testable" | "label" | "disabled" => .State,
+        _ => .Layout,
+    }
+}
+
+/// The style last set by the app or an override. The layout tree holds the displayed one, which
+/// differs while a property transition or a slide effect is running.
+priv fn authored_style(ui: UiTree, idx: u64) -> mosaic_layout.Style {
+    let style = ui.layout.style_of(ui.elements[idx].layout_node)
+    style.width = ui.elements[idx].anim.dim_w
+    style.height = ui.elements[idx].anim.dim_h
+    style.min_width = ui.elements[idx].anim.min_w
+    style.min_height = ui.elements[idx].anim.min_h
+    style.gap = ui.elements[idx].anim.anim_gap.target
+    style.padding = quad_edges(ui.elements[idx].anim.anim_padding.to)
+    style.margin = quad_edges(ui.elements[idx].anim.anim_margin.to)
+    style.translate = mosaic_core.Vec2.new(
+        ui.elements[idx].anim.anim_tx.target,
+        ui.elements[idx].anim.anim_ty.target,
+    )
+    style
+}
+
+// ---------------------------------------------------------------------------
+// Reading and writing slots
+// ---------------------------------------------------------------------------
+
+priv fn read_slot(ui: UiTree, idx: u64, slot: str) -> SlotValue {
+    match slot_owner(slot) {
+        .Layout => read_layout_slot(authored_style(ui, idx), slot),
+        .Visual => read_visual_slot(ui, idx, slot),
+        .Typography => read_typography_slot(ui, idx, slot),
+        .State => read_state_slot(ui, idx, slot),
+    }
+}
+
+priv fn read_layout_slot(st: mosaic_layout.Style, slot: str) -> SlotValue {
+    match slot {
+        "width" => .Dim(st.width),
+        "height" => .Dim(st.height),
+        "basis" => .Dim(st.basis),
+        "min-width" => .Num(st.min_width),
+        "max-width" => .Num(st.max_width),
+        "min-height" => .Num(st.min_height),
+        "max-height" => .Num(st.max_height),
+        "grow" => .Num(st.grow),
+        "shrink" => .Num(st.shrink),
+        "pad" => .Insets(st.padding),
+        "margin" => .Insets(st.margin),
+        "gap" => .Gaps { gap: st.gap, row: st.row_gap, col: st.col_gap },
+        "direction" => .Flow(st.direction),
+        "wrap" => .Flag(st.wrap),
+        "justify" => .Main(st.justify),
+        "align" => .Cross(st.align),
+        "align-self" => .OptCross(st.align_self),
+        "col-span" => .Span(st.grid_col_span),
+        "row-span" => .Span(st.grid_row_span),
+        "position" => .Offsets { x: st.inset_x, y: st.inset_y, right: st.inset_right, bottom: st.inset_bottom },
+        _ => .Order(st.z_index),
+    }
+}
+
+priv fn read_visual_slot(ui: UiTree, idx: u64, slot: str) -> SlotValue {
+    match slot {
+        "fill" => .Fill(ui.elements[idx].visual.fill.clone()),
+        "opacity" => .Num(ui.elements[idx].visual.opacity),
+        "radii" => .Radii(ui.elements[idx].visual.radii),
+        "corner-exponents" => .Exponents(ui.elements[idx].visual.exps),
+        "rotation" => .Num(ui.elements[idx].visual.rotation),
+        "blur" => .Glass(ui.elements[idx].visual.backdrop.clone()),
+        _ => .Flag(ui.elements[idx].visual.clip_children),
+    }
+}
+
+priv fn read_typography_slot(ui: UiTree, idx: u64, slot: str) -> SlotValue {
+    match slot {
+        "text" => .Content {
+            text: ui.elements[idx].text_content.clone(),
+            spans: ui.elements[idx].rich_spans.clone(),
+        },
+        "font-size" => .OptNum(ui.elements[idx].text_style.font_size),
+        "font-weight" => .Weight(ui.elements[idx].text_style.font_weight),
+        "line-height" => .OptNum(ui.elements[idx].text_style.line_height),
+        "letter-spacing" => .OptNum(ui.elements[idx].text_style.letter_spacing),
+        "text-color" => .Ink(ui.elements[idx].text_style.font_color),
+        _ => .Side(ui.elements[idx].text_align),
+    }
+}
+
+priv fn read_state_slot(ui: UiTree, idx: u64, slot: str) -> SlotValue {
+    match slot {
+        "overlay" => .Flag(ui.elements[idx].overlay),
+        "visible" => .Flag(ui.elements[idx].visible),
+        "focusable" => .Flag(ui.elements[idx].focusable),
+        "hit-testable" => .Flag(ui.elements[idx].hit_testable),
+        "disabled" => .Flag(ui.elements[idx].disabled),
+        _ => .Label(ui.elements[idx].a11y_label.clone()),
+    }
+}
+
+priv fn write_slot(mut ui: UiTree, id: ElementId, slot: str, value: SlotValue) {
+    match slot_owner(slot) {
+        .Layout => write_layout_slot(mut ui, id, slot, value),
+        .Visual => write_visual_slot(mut ui, id, value, slot),
+        .Typography => write_typography_slot(mut ui, id, slot, value),
+        .State => write_state_slot(mut ui, id, slot, value),
+    }
+    ui.dirty = true
+}
+
+priv fn put_layout_slot(mut st: mosaic_layout.Style, slot: str, value: SlotValue) {
+    match value {
+        .Dim(d) => match slot {
+            "width" => { st.width = d }
+            "height" => { st.height = d }
+            _ => { st.basis = d }
+        },
+        .Num(n) => match slot {
+            "min-width" => { st.min_width = n }
+            "max-width" => { st.max_width = n }
+            "min-height" => { st.min_height = n }
+            "max-height" => { st.max_height = n }
+            "grow" => { st.grow = n }
+            _ => { st.shrink = n }
+        },
+        .Insets(e) => if slot == "margin" { st.margin = e } else { st.padding = e },
+        .Gaps { gap, row, col } => {
+            st.gap = gap
+            st.row_gap = row
+            st.col_gap = col
+        }
+        .Flow(d) => { st.direction = d }
+        .Flag(on) => { st.wrap = on }
+        .Main(j) => { st.justify = j }
+        .Cross(a) => { st.align = a }
+        .OptCross(a) => { st.align_self = a }
+        .Span(n) => if slot == "row-span" { st.grid_row_span = n } else { st.grid_col_span = n },
+        .Order(z) => { st.z_index = z }
+        .Offsets { x, y, right, bottom } => {
+            st.inset_x = x
+            st.inset_y = y
+            st.inset_right = right
+            st.inset_bottom = bottom
+        }
+        _ => {}
+    }
+}
+
+priv fn write_layout_slot(mut ui: UiTree, id: ElementId, slot: str, value: SlotValue) {
+    let idx = id.index.to_u64()
+    let node = ui.elements[idx].layout_node
+    let before = ui.layout.style_of(node)
+    let next = authored_style(ui, idx)
+    put_layout_slot(mut next, slot, value)
+    ui.set_style(id, move next)
+    // A split pane sizes its children directly in the layout tree, and that must survive.
+    let shown = ui.layout.style_of(node)
+    if slot != "width" { shown.width = before.width }
+    if slot != "height" { shown.height = before.height }
+    ui.layout.set_style(node, move shown)
+}
+
+priv fn write_visual_slot(mut ui: UiTree, id: ElementId, value: SlotValue, slot: str) {
+    let next = ui.elements[id.index.to_u64()].visual.clone()
+    match value {
+        .Fill(paint) => { next.fill = paint.clone() }
+        .Num(n) => if slot == "opacity" { next.opacity = n } else { next.rotation = n },
+        .Radii(r) => { next.radii = r }
+        .Exponents(e) => { next.exps = e }
+        .Glass(backdrop) => { next.backdrop = backdrop.clone() }
+        .Flag(on) => { next.clip_children = on }
+        _ => {}
+    }
+    ui.set_visual(id, move next)
+}
+
+priv fn write_typography_slot(mut ui: UiTree, id: ElementId, slot: str, value: SlotValue) {
+    let idx = id.index.to_u64()
+    if value is .Content { text, spans } {
+        write_content(mut ui, id, text, spans)
+        return
+    }
+    if value is .Side(side) {
+        ui.elements[idx].text_align = side
+        mark_text_dirty(mut ui, id)
+        return
+    }
+    let next = ui.elements[idx].text_style.clone()
+    match value {
+        .OptNum(n) => match slot {
+            "font-size" => { next.font_size = n }
+            "line-height" => { next.line_height = n }
+            _ => { next.letter_spacing = n }
+        },
+        .Weight(w) => { next.font_weight = w }
+        .Ink(c) => { next.font_color = c }
+        _ => {}
+    }
+    ui.set_text_style(id, move next)
+}
+
+/// Restores plain text, rich text, or no text at all.
+priv fn write_content(mut ui: UiTree, id: ElementId, text: Option<str>, spans: Vec<mosaic_text.InlineSpan>) {
+    if !spans.is_empty() {
+        ui.set_rich_text(id, spans.clone())
+        return
+    }
+    if text is .Some(t) {
+        ui.set_text(id, t)
+        return
+    }
+    let idx = id.index.to_u64()
+    ui.elements[idx].text_content = .None
+    ui.elements[idx].text_run = .None
+    ui.elements[idx].text_dirty = false
+    ui.elements[idx].decoration_rects.clear()
+    ui.layout.set_intrinsic_size(ui.elements[idx].layout_node, mosaic_core.SIZE_ZERO)
+}
+
+priv fn write_state_slot(mut ui: UiTree, id: ElementId, slot: str, value: SlotValue) {
+    let idx = id.index.to_u64()
+    if value is .Label(text) {
+        ui.elements[idx].a11y_label = text.clone()
+        return
+    }
+    let .Flag(on) = value else { return }
+    match slot {
+        "overlay" => ui.set_overlay(id, on),
+        "visible" => ui.set_visible(id, on),
+        "hit-testable" => ui.set_hit_testable(id, on),
+        "disabled" => ui.set_disabled(id, on),
+        _ => {
+            ui.elements[idx].focusable = on
+            if !on && ui.is_focused(id) { ui.set_focused(.None) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+/// Typed value of `prop: raw`. `base` is the slot's value without this override, which longhands
+/// change only in part.
+priv fn parse_property(
+    ui: UiTree,
+    id: ElementId,
+    prop: str,
+    raw: str,
+    base: SlotValue,
+) -> SlotValue fails { BadValue } {
+    match slot_owner(override_slot(prop)) {
+        .Layout => parse_layout_property(ui, id, prop, raw, base)?,
+        .Visual => parse_visual_property(ui, id, prop, raw, base)?,
+        .Typography => parse_typography_property(ui, id, prop, raw)?,
+        .State => if prop == "label" { .Label(unquoted_attr(raw)) } else { .Flag(parse_attr_bool(raw)?) },
+    }
+}
+
+priv fn parse_layout_property(
+    ui: UiTree,
+    id: ElementId,
+    prop: str,
+    raw: str,
+    base: SlotValue,
+) -> SlotValue fails { BadValue } {
+    match prop {
+        "width" | "height" | "basis" => .Dim(parse_attr_dim(raw)?),
+        "min-width" | "min-height" => .Num(if raw == "none" || raw == "auto" { 0.0 } else { parse_attr_length(raw)? }),
+        "max-width" | "max-height" => .Num(if raw == "none" { UNBOUNDED_LENGTH } else { parse_attr_length(raw)? }),
+        "grow" | "shrink" => .Num(parse_attr_length(raw)?),
+        "pad" => .Insets(quad_edges(parse_attr_insets(raw)?)),
+        "margin" => .Insets(quad_edges(parse_attr_quad(raw)?)),
+        "pad-x" | "pad-y" => {
+            let (first, second) = parse_attr_pair(raw)?
+            let edges = if base is .Insets(e) { e } else { mosaic_core.EDGES_ZERO }
+            if prop == "pad-x" {
+                edges.left = first
+                edges.right = second
+            } else {
+                edges.top = first
+                edges.bottom = second
+            }
+            .Insets(edges)
+        }
+        "gap" => {
+            let (row, col) = parse_attr_pair(raw)?
+            if row == col { return .Gaps { gap: row, row: .None, col: .None } }
+            .Gaps { gap: row, row: .Some(row), col: .Some(col) }
+        }
+        "row-gap" | "col-gap" => {
+            let v = parse_attr_length(raw)?
+            let .Gaps { gap, row, col } = base else { return .Gaps { gap: v, row: .None, col: .None } }
+            if prop == "row-gap" { .Gaps { gap, row: .Some(v), col } } else { .Gaps { gap, row, col: .Some(v) } }
+        }
+        "direction" => .Flow(parse_attr_direction(raw)?),
+        "wrap" => .Flag(parse_attr_wrap(raw)?),
+        "justify" => .Main(parse_attr_justify(raw)?),
+        "align" => .Cross(parse_attr_align(raw)?),
+        "align-self" => .OptCross(if raw == "auto" { .None } else { .Some(parse_attr_align(raw)?) }),
+        "col-span" | "row-span" => .Span(parse_attr_span(raw)?),
+        "position" => parse_position(ui, id, raw, base)?,
+        _ => .Order(parse_attr_whole(raw)?),
+    }
+}
+
+/// Whether `id` is laid out by a stack, the only container that honors explicit offsets.
+priv fn in_stack(ui: UiTree, id: ElementId) -> bool {
+    let .Some(parent) = ui.elements[id.index.to_u64()].parent else { return false }
+    if !ui.alive(parent) { return false }
+    ui.layout.style_of(ui.elements[parent.index.to_u64()].layout_node).direction == .Stack
+}
+
+/// `absolute` pins the element to explicit offsets, the top left corner unless it has some.
+priv fn parse_position(ui: UiTree, id: ElementId, raw: str, base: SlotValue) -> SlotValue fails { BadValue } {
+    if raw == "relative" { return .Offsets { x: .None, y: .None, right: .None, bottom: .None } }
+    if raw != "absolute" { fail BadValue { message: expected_attr("relative or absolute", raw) } }
+    if !in_stack(ui, id) { fail BadValue { message: "`position: absolute` needs a parent with `direction: stack`" } }
+    if base is .Offsets { x, y, right, bottom } {
+        if x is .Some(_) || y is .Some(_) || right is .Some(_) || bottom is .Some(_) { return base.clone() }
+    }
+    .Offsets { x: .Some(0.0), y: .Some(0.0), right: .None, bottom: .None }
+}
+
+priv fn parse_visual_property(
+    ui: UiTree,
+    id: ElementId,
+    prop: str,
+    raw: str,
+    base: SlotValue,
+) -> SlotValue fails { BadValue } {
+    match prop {
+        "fill" => .Fill(if raw == "none" { .None } else { .Some(.Solid(parse_attr_color(raw)?)) }),
+        "opacity" => .Num(parse_attr_fraction(raw)?),
+        "radii" => .Radii(quad_radii(parse_attr_insets(raw)?)),
+        "corner-exponents" => .Exponents(parse_attr_exponents(raw)?),
+        "rotation" => .Num(parse_attr_angle(raw)?),
+        "blur" => parse_blur(ui, id, raw, base)?,
+        _ => .Flag(parse_attr_bool(raw)?),
+    }
+}
+
+/// Blur of the element's own backdrop, or of a plain new one. Glass covers the fill, so a new
+/// backdrop is tinted with it.
+priv fn parse_blur(ui: UiTree, id: ElementId, raw: str, base: SlotValue) -> SlotValue fails { BadValue } {
+    if raw == "none" { return .Glass(.None) }
+    let sigma = parse_attr_length(raw)?
+    if base is .Glass(.Some(backdrop)) {
+        let next = backdrop.clone()
+        next.blur_sigma = sigma
+        return .Glass(.Some(move next))
+    }
+    if sigma == 0.0 { return .Glass(.None) }
+    let tint: Option<mosaic_core.Color> = match ui.elements[id.index.to_u64()].visual.fill {
+        .Some(.Solid(c)) => .Some(c),
+        _ => .None,
+    }
+    .Glass(.Some(mosaic_render.BackdropFilter {
+        rect: mosaic_core.RECT_ZERO,
+        blur_sigma: sigma,
+        gloss: 0.0,
+        tint,
+    }))
+}
+
+priv fn parse_typography_property(ui: UiTree, id: ElementId, prop: str, raw: str) -> SlotValue fails { BadValue } {
+    let inherit = raw == "inherit"
+    match prop {
+        "text" => {
+            if ui.elements[id.index.to_u64()].widget is .TextInput { .. } {
+                fail BadValue { message: "a text input shows its own edit buffer" }
+            }
+            .Content { text: .Some(unquoted_attr(raw)), spans: [] }
+        }
+        "font-size" => .OptNum(if inherit { .None } else { .Some(parse_font_size(raw)?) }),
+        "font-weight" => .Weight(if inherit { .None } else { .Some(parse_attr_weight(raw)?) }),
+        "line-height" => {
+            let size = ui.resolved_text_style(id).font_size
+            .OptNum(if inherit { .None } else { .Some(parse_attr_line_height(raw, size)?) })
+        }
+        "letter-spacing" => .OptNum(if inherit { .None } else { .Some(parse_attr_px(raw)?) }),
+        "text-color" => .Ink(if inherit { .None } else { .Some(parse_attr_color(raw)?) }),
+        _ => .Side(parse_attr_text_align(raw)?),
+    }
+}
+
+priv fn parse_font_size(raw: str) -> f32 fails { BadValue } {
+    let v = parse_attr_px(raw)?
+    if v < 1.0 || v > 1000.0 { fail BadValue { message: expected_attr("a font size from 1px to 1000px", raw) } }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Override engine
+// ---------------------------------------------------------------------------
+
+priv fn baseline_index(ui: UiTree, id: ElementId, slot: str) -> Option<u64> {
+    for i in 0..ui.inspector_baselines.len() {
+        if ui.inspector_baselines[i].id == id && ui.inspector_baselines[i].slot == slot { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes over a value the app wrote on top of the override in baseline `at` as the one to
+/// restore. Returns whether there was one, in which case the override has to be written again.
+priv fn absorb_app_write(mut ui: UiTree, at: u64) -> bool {
+    let idx = ui.inspector_baselines[at].id.index.to_u64()
+    let current = read_slot(ui, idx, ui.inspector_baselines[at].slot)
+    if current == ui.inspector_baselines[at].applied { return false }
+    ui.inspector_baselines[at].source = move current
+    true
+}
+
+/// Records that the app itself just wrote `slot`, even if it wrote the overriding value.
+priv fn adopt_app_value(mut ui: UiTree, id: ElementId, slot: str) {
+    let .Some(at) = baseline_index(ui, id, slot) else { return }
+    let current = read_slot(ui, id.index.to_u64(), slot)
+    ui.inspector_baselines[at].source = move current
+}
+
+/// Writes the app's value of `slot` with every remaining override applied in order. Without any,
+/// the slot is handed back to the app.
+priv fn replay_slot(mut ui: UiTree, id: ElementId, slot: str) {
+    let .Some(at) = baseline_index(ui, id, slot) else { return }
+    let value = ui.inspector_baselines[at].source.clone()
+    let overridden = false
+    for i in 0..ui.inspector_overrides.len() {
+        if ui.inspector_overrides[i].id != id { continue }
+        let prop = ui.inspector_overrides[i].prop.clone()
+        if override_slot(prop) != slot { continue }
+        overridden = true
+        let raw = ui.inspector_overrides[i].raw.clone()
+        // The value was accepted once, so a refusal now means the tree around it has changed.
+        if (try parse_property(ui, id, prop, raw, value)).ok() is .Some(next) { value = next.clone() }
+    }
+    write_slot(mut ui, id, slot, value)
+    if overridden {
+        let applied = read_slot(ui, id.index.to_u64(), slot)
+        ui.inspector_baselines[at].applied = move applied
+    } else {
+        ui.inspector_baselines.retain { b => !(b.id == id && b.slot == slot) }
+    }
+}
+
+/// Forgets every override of an element that is being removed.
+priv fn drop_inspector_overrides(mut ui: UiTree, id: ElementId) {
+    if ui.inspector_overrides.is_empty() { return }
+    ui.inspector_overrides.retain { o => o.id != id }
+    ui.inspector_baselines.retain { b => b.id != id }
+}
+
+/// Canonical names of the overridden properties of `id`, oldest first.
+priv fn overridden_properties(ui: UiTree, id: ElementId) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(ui.inspector_overrides.len())
+    for o in ui.inspector_overrides {
+        if o.id == id { out.push(o.prop.clone()) }
+    }
+    out
+}
+
+/// Temporarily replaces one property of a live element, written like in `.mosaic` source
+/// (`pad: 12px 16px` is `prop` `"pad"` and `raw_val` `"12px 16px"`). A later override of the same
+/// property replaces the earlier one. On an error, which says what was expected, nothing changes.
+pub fn UiTree.apply_inspector_override(mut ui: UiTree, id: ElementId, prop: str, raw_val: str) -> Result<(), str> {
+    if !ui.alive(id) { return .Err("the element no longer exists") }
+    let name = canonical_property(prop)
+    if !is_overridable(name) { return .Err("`$name` cannot be overridden") }
+    let raw = raw_val.trim()
+    if raw.is_empty() && name != "text" && name != "label" { return .Err("`$name` needs a value") }
+    let slot = override_slot(name)
+    let current = read_slot(ui, id.index.to_u64(), slot)
+    if (try parse_property(ui, id, name, raw, current)).err() is .Some(bad) { return .Err(bad.message.clone()) }
+
+    if baseline_index(ui, id, slot) is .Some(at) {
+        let _ = absorb_app_write(mut ui, at)
+    } else {
+        ui.inspector_baselines.push(OverrideBaseline {
+            id,
+            slot: slot.clone(),
+            source: current.clone(),
+            applied: current.clone(),
+        })
+    }
+    ui.inspector_overrides.retain { o => !(o.id == id && o.prop == name) }
+    ui.inspector_overrides.push(InspectorOverride { id, prop: name.clone(), raw: raw.clone() })
+    replay_slot(mut ui, id, slot)
+    .Ok(())
+}
+
+/// Removes one override and restores the app's value. Resetting a shorthand (`pad`, `gap`) also
+/// removes its longhands, and resetting a longhand that is set through its shorthand removes that.
+/// Returns whether there was anything to remove.
+pub fn UiTree.reset_inspector_override(mut ui: UiTree, id: ElementId, prop: str) -> bool {
+    if !ui.alive(id) { return false }
+    let name = canonical_property(prop)
+    let slot = override_slot(name)
+    let .Some(at) = baseline_index(ui, id, slot) else { return false }
+    let _ = absorb_app_write(mut ui, at)
+    let before = ui.inspector_overrides.len()
+    let whole = name == slot
+    ui.inspector_overrides.retain { o => o.id != id || (o.prop != name && !(whole && override_slot(o.prop) == slot)) }
+    if ui.inspector_overrides.len() == before {
+        ui.inspector_overrides.retain { o => o.id != id || o.prop != slot }
+    }
+    replay_slot(mut ui, id, slot)
+    ui.inspector_overrides.len() != before
+}
+
+/// Removes every override of `id` and returns how many there were.
+pub fn UiTree.reset_all_inspector_overrides(mut ui: UiTree, id: ElementId) -> u64 {
+    if !ui.alive(id) { return 0 }
+    let before = ui.inspector_overrides.len()
+    let slots: Vec<str> = Vec.with_capacity(ui.inspector_baselines.len())
+    for b in ui.inspector_baselines {
+        if b.id == id { slots.push(b.slot.clone()) }
+    }
+    ui.inspector_overrides.retain { o => o.id != id }
+    for slot in slots {
+        if baseline_index(ui, id, slot) is .Some(at) { let _ = absorb_app_write(mut ui, at) }
+        replay_slot(mut ui, id, slot)
+    }
+    before - ui.inspector_overrides.len()
+}
+
+/// Removes every override in the tree and returns how many there were.
+pub fn UiTree.clear_all_inspector_overrides(mut ui: UiTree) -> u64 {
+    let ids: Vec<ElementId> = Vec.with_capacity(ui.inspector_overrides.len())
+    for o in ui.inspector_overrides {
+        if !ids.contains(o.id) { ids.push(o.id) }
+    }
+    let removed: u64 = 0
+    for id in ids {
+        removed += ui.reset_all_inspector_overrides(id)
+    }
+    removed
+}
+
+pub fn UiTree.has_inspector_overrides(ui: UiTree, id: ElementId) -> bool {
+    for o in ui.inspector_overrides {
+        if o.id == id { return true }
+    }
+    false
+}
+
+/// Writes overrides again wherever the app has changed an overridden property, keeping the app's
+/// new value for the reset. `flush_reactive` does this every frame, and it costs nothing without
+/// overrides.
+pub fn UiTree.reapply_inspector_overrides(mut ui: UiTree) {
+    for at in 0..ui.inspector_baselines.len() {
+        if !absorb_app_write(mut ui, at) { continue }
+        let id = ui.inspector_baselines[at].id
+        let slot = ui.inspector_baselines[at].slot.clone()
+        replay_slot(mut ui, id, slot)
+    }
+}

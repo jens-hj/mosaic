@@ -1,0 +1,191 @@
+/// Flattened element tree for developer tools: collapsing, folding of widget and component
+/// internals, guide lines, and breadcrumbs.
+namespace mosaic_widgets
+
+/// One visible line of the inspector tree.
+@derive(Eq)
+pub struct TreeRow {
+    pub id: ElementId
+    /// Levels below the inspected root.
+    pub depth: u32
+    pub kind_label: str
+    pub key: str
+    /// Name from `UiTree.set_debug_name`, or `""`.
+    pub debug_name: str
+    /// Accessibility role, such as `button`.
+    pub role_label: str
+    pub boundary: BoundaryKind
+    pub has_children: bool
+    pub child_count: u64
+    /// Whether the user collapsed this row. Its children are left out.
+    pub is_collapsed: bool
+    /// Whether the children are left out because they are widget or component internals.
+    pub is_boundary_folded: bool
+    /// Whether the element is inside an unfolded widget or component.
+    pub is_internal: bool
+    /// Bit `d` is set when the vertical guide in column `d` continues below this row. Column
+    /// `depth - 1` belongs to the row itself: set for a row with later siblings, clear for a last
+    /// child. Levels past 64 have no guides.
+    pub guide_mask: u64
+    pub is_focused: bool
+    pub is_hovered: bool
+    pub has_transition: bool
+    pub has_backdrop: bool
+    pub has_overrides: bool
+    /// Whether the element or one of its ancestors is hidden.
+    pub is_hidden: bool
+}
+
+/// One step of the path from the inspected root to an element.
+@derive(Eq)
+pub struct BreadcrumbItem {
+    pub id: ElementId
+    /// Debug name, else key, else kind.
+    pub label: str
+    pub boundary: BoundaryKind
+    pub role_label: str
+}
+
+/// Where a row sits in the walk of the tree.
+@derive(Copy)
+priv struct TreeWalk {
+    root: ElementId
+    depth: u32 = 0
+    guides: u64 = 0
+    internal: bool = false
+    hidden: bool = false
+}
+
+/// The handle packed into one integer, as the `collapsed` and `expanded_internals` lists hold it.
+/// Later elements never reuse it.
+pub fn ElementId.raw(id: ElementId) -> u64 {
+    let high = id.gen.to_u64() << 32
+    high | id.index.to_u64()
+}
+
+/// Boundary of `id`. The inspected root counts as `.Root` unless it has one of its own.
+priv fn boundary_under(ui: UiTree, id: ElementId, root: ElementId) -> BoundaryKind {
+    let own = ui.elements[id.index.to_u64()].boundary
+    if own == .None && id == root { .Root } else { own }
+}
+
+/// Whether the children of such a boundary are implementation details.
+priv fn hides_internals(boundary: BoundaryKind) -> bool {
+    boundary == .Widget || boundary == .Component
+}
+
+/// Lists the tree under `root` in display order. `collapsed` holds the `ElementId.raw` of rows
+/// whose children the user hid. Children of widgets and components stay folded unless their raw
+/// id is in `expanded_internals`. The root itself is never folded.
+pub fn collect_inspector_tree(
+    ui: UiTree,
+    root: ElementId,
+    collapsed: Vec<u64>,
+    expanded_internals: Vec<u64>,
+) -> Vec<TreeRow> {
+    let rows: Vec<TreeRow> = []
+    collect_tree_rows(ui, root, TreeWalk { root }, collapsed, expanded_internals, mut rows)
+    rows
+}
+
+priv fn collect_tree_rows(
+    ui: UiTree,
+    id: ElementId,
+    walk: TreeWalk,
+    collapsed: Vec<u64>,
+    expanded_internals: Vec<u64>,
+    mut rows: Vec<TreeRow>,
+) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    let kids = ui.children_of(id)
+    let count = kids.len()
+    let boundary = boundary_under(ui, id, walk.root)
+    let private_kids = walk.depth > 0 && hides_internals(boundary)
+    let is_collapsed = count > 0 && collapsed.contains(id.raw())
+    let is_boundary_folded = count > 0 && private_kids && !expanded_internals.contains(id.raw())
+    let is_hidden = walk.hidden || !ui.elements[idx].visible
+    rows.push(TreeRow {
+        id,
+        depth: walk.depth,
+        kind_label: element_kind_label(ui, idx),
+        key: ui.elements[idx].key.clone(),
+        debug_name: ui.elements[idx].debug_name.clone(),
+        role_label: role_attr(ui.elements[idx].a11y_role),
+        boundary,
+        has_children: count > 0,
+        child_count: count,
+        is_collapsed,
+        is_boundary_folded,
+        is_internal: walk.internal,
+        guide_mask: walk.guides,
+        is_focused: ui.is_focused(id),
+        is_hovered: ui.is_hovered(id),
+        has_transition: has_motion(ui, idx),
+        has_backdrop: has_filter(ui, idx),
+        has_overrides: ui.has_inspector_overrides(id),
+        is_hidden,
+    })
+    if is_collapsed || is_boundary_folded { return }
+    let bit: u64 = 1
+    let column: u64 = if walk.depth < 64 { bit << walk.depth } else { 0 }
+    for i in 0..count {
+        let next = TreeWalk {
+            root: walk.root,
+            depth: walk.depth + 1,
+            guides: if i + 1 < count { walk.guides | column } else { walk.guides },
+            internal: walk.internal || private_kids,
+            hidden: is_hidden,
+        }
+        collect_tree_rows(ui, kids[i], next, collapsed, expanded_internals, mut rows)
+    }
+}
+
+/// Path from `root` down to `target`, both included, for clickable breadcrumbs. Empty when
+/// `target` is not inside `root`.
+pub fn ancestors_of(ui: UiTree, root: ElementId, target: ElementId) -> Vec<BreadcrumbItem> {
+    let chain = ui.ancestors(target)
+    let top: Option<u64> = .None
+    for i in 0..chain.len() {
+        if chain[i] == root {
+            top = .Some(i)
+            break
+        }
+    }
+    let .Some(last) = top else { return [] }
+    let path: Vec<BreadcrumbItem> = Vec.with_capacity(last + 1)
+    for step in 0..=last {
+        let id = chain[last - step]
+        let idx = id.index.to_u64()
+        path.push(BreadcrumbItem {
+            id,
+            label: element_title(ui, idx),
+            boundary: boundary_under(ui, id, root),
+            role_label: role_attr(ui.elements[idx].a11y_role),
+        })
+    }
+    path
+}
+
+priv fn element_title(ui: UiTree, idx: u64) -> str {
+    if !ui.elements[idx].debug_name.is_empty() { return ui.elements[idx].debug_name.clone() }
+    if !ui.elements[idx].key.is_empty() { return ui.elements[idx].key.clone() }
+    element_kind_label(ui, idx)
+}
+
+/// `ElementId.raw` of every element under `root` that has children, folded internals and `root`
+/// included. As the `collapsed` list it collapses the whole tree.
+pub fn collect_all_branch_ids(ui: UiTree, root: ElementId) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    collect_branches(ui, root, mut ids)
+    ids
+}
+
+priv fn collect_branches(ui: UiTree, id: ElementId, mut ids: Vec<u64>) {
+    let kids = ui.children_of(id)
+    if kids.is_empty() { return }
+    ids.push(id.raw())
+    for c in kids {
+        collect_branches(ui, c, mut ids)
+    }
+}

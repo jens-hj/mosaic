@@ -829,7 +829,7 @@ priv fn run_postbox() -> u8 needs {
         .Err(_) => return 1,
     }
     rt.set_hud_visible(mosaic_runtime.hud_requested(std.sys.Env.var("MOSAIC_HUD")))
-    rt.set_inspector_visible(mosaic_runtime.hud_requested(std.sys.Env.var("MOSAIC_INSPECT")))
+    rt.set_inspector_visible(mosaic_runtime.inspector_requested(std.sys.Env.var("MOSAIC_INSPECT")))
 
     let store = MailStore.new()
     let state = ViewState.new()
@@ -860,7 +860,7 @@ priv fn run_postbox() -> u8 needs {
         }
         loop () {
             let .Some(ev) = ev_opt else { break }
-            if ev is .KeyDown { keycode, scancode: _, mods: _, repeat: _ } {
+            if ev is .KeyDown { keycode, .. } && !rt.inspector_captures_keyboard() {
                 if keycode == 27 {
                     if state.show_composer {
                         state.show_composer = false
@@ -880,7 +880,7 @@ priv fn run_postbox() -> u8 needs {
                     dirty = true
                 }
             }
-            if ev is .PointerDown { pos, button } && button == 1 && store.move_popover_open {
+            if ev is .PointerDown { pos, button } && button == 1 && store.move_popover_open && !rt.inspector_captures_pointer(pos) {
                 let point = rt.ui_point(pos)
                 let in_menu = match view.slots.lookup("move_menu") {
                     .Some(mid) => rt.ui.layout_rect(mid).contains(point),

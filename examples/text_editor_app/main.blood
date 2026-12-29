@@ -1019,7 +1019,7 @@ priv fn run_nocturne() -> u8 needs {
         .Err(_) => return 1,
     }
     rt.set_hud_visible(mosaic_runtime.hud_requested(std.sys.Env.var("MOSAIC_HUD")))
-    rt.set_inspector_visible(mosaic_runtime.hud_requested(std.sys.Env.var("MOSAIC_INSPECT")))
+    rt.set_inspector_visible(mosaic_runtime.inspector_requested(std.sys.Env.var("MOSAIC_INSPECT")))
 
     let project = ProjectModel.seeded()
     let pending_discard: Option<PendingDiscard> = .None
@@ -1061,6 +1061,10 @@ priv fn run_nocturne() -> u8 needs {
             let .Some(ev) = ev_opt else { break }
 
             // Handle system theme sync, responsive breakpoint transitions & zero-gap panel edge resize drags.
+            let inspector_pointer = match ev {
+                .PointerDown { pos, .. } | .PointerMove { pos } => rt.inspector_captures_pointer(pos),
+                _ => false,
+            }
             let handled_resize = false
             match ev {
                 .ThemeChanged { theme: _ } => {
@@ -1069,7 +1073,7 @@ priv fn run_nocturne() -> u8 needs {
                         dirty = true
                     }
                 }
-                .PointerDown { pos, button } if button == 1 => {
+                .PointerDown { pos, button: 1 } if !inspector_pointer => {
                     let point = rt.ui_point(pos)
                     if hit_explorer_edge(rt.ui, view, state, point) {
                         dragging_explorer = true
@@ -1084,6 +1088,9 @@ priv fn run_nocturne() -> u8 needs {
                         rt.set_cursor(.ResizeEW)
                         handled_resize = true
                     }
+                }
+                .PointerMove { .. } if inspector_pointer && !dragging_explorer && !dragging_outline => {
+                    rt.window.set_cursor_draggable(false)
                 }
                 .PointerMove { pos } => {
                     let point = rt.ui_point(pos)
@@ -1138,7 +1145,7 @@ priv fn run_nocturne() -> u8 needs {
 
             // Global keyboard shortcuts (Escape, Ctrl+F, Ctrl+S, Ctrl+Shift+T).
             let consumed_shortcut = false
-            if ev is .KeyDown { keycode, scancode: _, mods, repeat: _ } {
+            if ev is .KeyDown { keycode, mods, .. } && !rt.inspector_captures_keyboard() {
                 let shift = (mods & 1) != 0
                 let ctrl = (mods & 2) != 0
                 if keycode == 27 {
@@ -1422,7 +1429,7 @@ priv fn run_nocturne() -> u8 needs {
                 }
             }
             // Show horizontal resize cursor when hovering within ±4px of Explorer/Outline edges.
-            if ev is .PointerMove { pos } {
+            if ev is .PointerMove { pos } && !inspector_pointer {
                 let point = rt.ui_point(pos)
                 if hit_explorer_edge(rt.ui, view, state, point) || hit_outline_edge(rt.ui, view, state, point) {
                     rt.set_cursor(.ResizeEW)

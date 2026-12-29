@@ -31,6 +31,8 @@ pub struct InheritedTextStyle {
     pub font_italic: Option<bool> = .None
     pub font_color: Option<mosaic_core.Color> = .None
     pub letter_spacing: Option<f32> = .None
+    /// Multiple of the font size.
+    pub line_height: Option<f32> = .None
 }
 
 /// Resolved typography values after walking an element's ancestor chain.
@@ -42,6 +44,7 @@ pub struct ResolvedTextStyle {
     pub font_italic: bool = false
     pub font_color: mosaic_core.Color = mosaic_core.COLOR_WHITE
     pub letter_spacing: f32 = 0.0
+    pub line_height: f32 = 1.35
 }
 
 /// Event dispatch context supporting pointer claim, click suppression, and bubble stop.
@@ -140,6 +143,28 @@ pub struct InputOutcome {
     pub dirty: bool = false
 }
 
+/// Role of an element in the source tree, which developer tools fold by.
+@derive(Copy, Eq)
+pub enum BoundaryKind {
+    /// An ordinary element.
+    None
+    Root
+    /// Root of an app-defined component.
+    Component
+    /// Root of a built-in widget.
+    Widget
+    /// An authored container.
+    Container
+}
+
+/// Source position that created an element.
+@derive(Eq)
+pub struct DebugSource {
+    pub file: str
+    pub line: u32
+    pub col: u32
+}
+
 priv struct ElementNode {
     gen: u32
     alive: bool
@@ -207,6 +232,10 @@ priv struct ElementNode {
     /// `0` means nothing has been cached yet.
     cached_visual_epoch: u64
     cached_focus_ring: bool
+    /// Name shown by developer tools, such as `Button`.
+    debug_name: str = ""
+    boundary: BoundaryKind = .None
+    debug_source: Option<DebugSource> = .None
 }
 
 /// Retained UI tree owning reactive scopes, incremental layout, pointer state, transitions, and focus.
@@ -240,6 +269,10 @@ pub struct UiTree {
     priv press_count: u32
     priv last_press_time: f64
     priv last_press_pos: mosaic_core.Point
+    /// Active developer-tool overrides in the order they were applied.
+    priv inspector_overrides: Vec<InspectorOverride>
+    /// The app's own value of every overridden slot.
+    priv inspector_baselines: Vec<OverrideBaseline>
 }
 
 pub fn UiTree.new() -> UiTree {
@@ -266,6 +299,8 @@ pub fn UiTree.new() -> UiTree {
         press_count: 0,
         last_press_time: 0.0,
         last_press_pos: mosaic_core.POINT_ZERO,
+        inspector_overrides: [],
+        inspector_baselines: [],
     }
 }
 
@@ -425,7 +460,9 @@ pub fn UiTree.container(mut ui: UiTree, move style: mosaic_layout.Style) -> Elem
 
 /// Composable interactive button element (hit-testable and keyboard-focusable).
 pub fn UiTree.button(mut ui: UiTree, move style: mosaic_layout.Style, move visual: Visual) -> ElementId {
-    ui.add_element(move style, move visual, INTERACTION_BUTTON)
+    let id = ui.add_element(move style, move visual, INTERACTION_BUTTON)
+    tag_widget(mut ui, id, "Button")
+    id
 }
 
 /// Removes an element, recursively disposing its descendants, reactive scopes, and layout nodes.
@@ -465,6 +502,7 @@ priv fn UiTree.dispose_subtree(mut ui: UiTree, id: ElementId) {
     for c in children {
         ui.dispose_subtree(c)
     }
+    drop_inspector_overrides(mut ui, id)
     if ui.hovered is .Some(h) && h == id { ui.hovered = .None }
     if ui.captured is .Some(c) && c == id { ui.captured = .None }
     if ui.focused is .Some(f) && f == id { ui.focused = .None }
@@ -486,6 +524,9 @@ priv fn UiTree.dispose_subtree(mut ui: UiTree, id: ElementId) {
     ui.elements[idx].widget = .None
     ui.elements[idx].input = InputState {}
     ui.elements[idx].key = ""
+    ui.elements[idx].debug_name = ""
+    ui.elements[idx].boundary = .None
+    ui.elements[idx].debug_source = .None
     ui.elements[idx].disabled = false
     ui.elements[idx].animating = false
     ui.elements[idx].exiting = false
@@ -657,6 +698,31 @@ pub fn UiTree.key_of(ui: UiTree, id: ElementId) -> str {
     ui.elements[id.index.to_u64()].key.clone()
 }
 
+/// Names an element for developer tools, such as `SearchField`.
+pub fn UiTree.set_debug_name(mut ui: UiTree, id: ElementId, name: str) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].debug_name = name.clone()
+}
+
+/// Marks an element as the root of a component, widget, or container for developer tools, which
+/// fold what is inside components and widgets.
+pub fn UiTree.set_boundary(mut ui: UiTree, id: ElementId, kind: BoundaryKind) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].boundary = kind
+}
+
+/// Records where in the source an element was created.
+pub fn UiTree.set_debug_source(mut ui: UiTree, id: ElementId, file: str, line: u32, col: u32) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].debug_source = .Some(DebugSource { file: file.clone(), line, col })
+}
+
+/// Marks a built-in widget for developer tools.
+priv fn tag_widget(mut ui: UiTree, id: ElementId, name: str) {
+    ui.set_boundary(id, .Widget)
+    ui.set_debug_name(id, name)
+}
+
 /// Disables or enables an element subtree (disabled subtrees skip hit-testing/focus and paint at 0.45x opacity).
 pub fn UiTree.set_disabled(mut ui: UiTree, id: ElementId, disabled: bool) {
     if !ui.alive(id) { return }
@@ -812,6 +878,7 @@ pub fn UiTree.resolved_text_style(ui: UiTree, id: ElementId) -> ResolvedTextStyl
     let has_italic = false
     let has_color = false
     let has_spacing = false
+    let has_line = false
     loop (cur: Option<ElementId> = .Some(id)) {
         let .Some(eid) = cur else { break }
         if !ui.alive(eid) { break }
@@ -841,7 +908,11 @@ pub fn UiTree.resolved_text_style(ui: UiTree, id: ElementId) -> ResolvedTextStyl
             out.letter_spacing = ls
             has_spacing = true
         }
-        if has_fam && has_size && has_weight && has_italic && has_color && has_spacing {
+        if !has_line && ts.line_height is .Some(lh) {
+            out.line_height = lh
+            has_line = true
+        }
+        if has_fam && has_size && has_weight && has_italic && has_color && has_spacing && has_line {
             break
         }
         continue(ui.elements[eidx].parent)
