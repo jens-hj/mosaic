@@ -115,8 +115,13 @@ test-web: build-wasm
     MOSAIC_WASM="$PWD/build/mosaic_web.wasm" node --test --test-reporter=tap web/*.test.mjs | \
         awk '{ print } /^# pass [1-9][0-9]*$/ { passed=1 } /^# skipped 0$/ { complete=1 } END { if (!passed || !complete) exit 1 }'
 
-# Native X11 smoke tests on llvmpipe
+# Native X11 and AT-SPI smoke tests on llvmpipe. They depend on timing, so run them one at a time.
 smoke-window:
     mkdir -p build
-    blood build counter_mosaic.main -o build/counter_mosaic
+    for path in examples/*/; do app=$(basename "$path"); blood build "$app.main" -o "build/$app"; done
+    blood build mosaic_preview.main -o build/mosaic_preview
     scripts/window-smoke.sh
+    python3 tools/mosaic_compile/window_smoke.py build
+    python3 tools/mosaic_preview/smoke.py build/mosaic_preview
+    python3 packages/mosaic_runtime/test_atspi.py build/counter_mosaic
+    scripts/validate-examples.sh

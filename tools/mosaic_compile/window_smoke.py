@@ -2,10 +2,12 @@
 
 usage: nix develop -c python3 tools/mosaic_compile/window_smoke.py [BIN_DIR] [--shots DIR]
 
-BIN_DIR (default `build`) holds the built `counter_mosaic` and `glass_mosaic`.
+BIN_DIR (default `build`) holds the built `counter_mosaic`, `glass_mosaic`, `music_app`,
+`dashboard_app` and `text_editor_app`.
 """
 
 import argparse
+import ctypes
 import os
 import struct
 import subprocess
@@ -142,6 +144,79 @@ def counter_zoom(bins, shots):
         check(counted.crop(window) != start.crop(window), "= did not count")
 
 
+class MoveRequests:
+    """Counts the requests to move a window that apps send to the window manager."""
+
+    CLIENT_MESSAGE = 33
+    EVENT_MASK = 1 << 11
+    SUBSTRUCTURE_NOTIFY = 1 << 19
+
+    def __init__(self):
+        self.xcb = ctypes.CDLL("libxcb.so.1")
+        self.free = ctypes.CDLL(None).free
+        self.free.argtypes = [ctypes.c_void_p]
+        for name in ("xcb_connect", "xcb_get_setup", "xcb_poll_for_event", "xcb_intern_atom_reply"):
+            getattr(self.xcb, name).restype = ctypes.c_void_p
+        self.connection = ctypes.c_void_p(self.xcb.xcb_connect(None, None))
+        if self.xcb.xcb_connection_has_error(self.connection):
+            raise RuntimeError("no X connection")
+        name = b"_NET_WM_MOVERESIZE"
+        cookie = self.xcb.xcb_intern_atom(self.connection, 0, len(name), name)
+        reply = self.xcb.xcb_intern_atom_reply(self.connection, cookie, None)
+        self.atom = struct.unpack_from("=I", ctypes.string_at(reply, 12), 8)[0]
+        self.free(reply)
+        mask = ctypes.c_uint32(self.SUBSTRUCTURE_NOTIFY)
+        self.xcb.xcb_change_window_attributes(self.connection, self.root(), self.EVENT_MASK, ctypes.byref(mask))
+        self.xcb.xcb_flush(self.connection)
+
+    def root(self):
+        """The first screen of the setup, which follows the vendor name and the pixmap formats."""
+        setup = self.xcb.xcb_get_setup(self.connection)
+        head = ctypes.string_at(setup, 40)
+        vendor, formats = struct.unpack_from("=H", head, 24)[0], head[29]
+        return struct.unpack("=I", ctypes.string_at(setup + 40 + (vendor + 3) // 4 * 4 + 8 * formats, 4))[0]
+
+    def take(self, seconds):
+        """The number of requests until the first one, or until the time is up."""
+        end, count = time.monotonic() + seconds, 0
+        while not count and time.monotonic() < end:
+            while event := self.xcb.xcb_poll_for_event(self.connection):
+                data = ctypes.string_at(event, 32)
+                self.free(event)
+                count += data[0] & 0x7F == self.CLIENT_MESSAGE and struct.unpack_from("=I", data, 8)[0] == self.atom
+            time.sleep(0.02)
+        return count
+
+
+def title_bars(bins, shots):
+    """R-PLT-02: a press on a title bar moves the window, and one on its controls does not."""
+    for name, title, bar, control in (
+        ("music_app", "Vesper", (200, 75), (650, 80)),
+        ("dashboard_app", "Relay", (450, 49), (810, 49)),
+        ("text_editor_app", "Nocturne", (640, 19), (1220, 19)),
+    ):
+        with App(bins / name, title, shots) as app:
+            moves = MoveRequests()
+
+            def press(point):
+                app.move(*point)
+                app.xdotool("mousedown", "1")
+                app.xdotool("mouseup", "1")
+
+            # The regions follow the first layout, which may come after the window.
+            deadline = time.monotonic() + TIMEOUT_SECONDS
+            press(bar)
+            while not moves.take(0.5):
+                check(time.monotonic() < deadline, f"{name}: the title bar does not move the window")
+                press(bar)
+            # A slow start answers several presses at once.
+            while moves.take(0.5): pass
+            press(control)
+            check(not moves.take(0.5), f"{name}: a control moves the window")
+            press(bar)
+            check(moves.take(5), f"{name}: the title bar stopped moving the window")
+
+
 def run_in_xvfb():
     """Runs this script again on an X server of its own."""
     with tempfile.TemporaryDirectory() as pixels:
@@ -163,7 +238,7 @@ if __name__ == "__main__":
     if options.shots:
         options.shots.mkdir(parents=True, exist_ok=True)
     failures = 0
-    for scenario in (slider_drag, counter_zoom):
+    for scenario in (slider_drag, counter_zoom, title_bars):
         try:
             scenario(options.bins, options.shots)
             print(f"ok {scenario.__name__}")
