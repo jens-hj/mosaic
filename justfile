@@ -130,11 +130,11 @@ smoke-window:
     mkdir -p build
     for path in examples/*/; do app=$(basename "$path"); blood build "$app.main" -o "build/$app"; done
     blood build mosaic_preview.main -o build/mosaic_preview
-    scripts/window-smoke.sh
-    python3 tools/mosaic_compile/window_smoke.py build
-    python3 tools/mosaic_preview/smoke.py build/mosaic_preview
-    python3 packages/mosaic_runtime/test_atspi.py build/counter_mosaic
-    scripts/validate-examples.sh
+    env MOSAIC_HEADLESS=0 scripts/window-smoke.sh
+    env MOSAIC_HEADLESS=0 python3 tools/mosaic_compile/window_smoke.py build
+    env MOSAIC_HEADLESS=0 python3 tools/mosaic_preview/smoke.py build/mosaic_preview
+    env MOSAIC_HEADLESS=0 python3 packages/mosaic_runtime/test_atspi.py build/counter_mosaic
+    env MOSAIC_HEADLESS=0 scripts/validate-examples.sh
 
 # Show what Linux can about the other targets. Compiling proves neither linking nor running.
 check-portability:

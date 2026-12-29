@@ -112,7 +112,11 @@ Known differences from the native renderer:
 
 ## Headless rendering
 
-Agents should always use `MOSAIC_HEADLESS=1` or `just render-headless` to run, test and capture apps unless the user explicitly asks for a visible window. A virtual window needs no SDL video, Wayland, X11 or accessibility session. Windows share an in-memory clipboard. On Linux, headless startup sets `NODEVICE_SELECT=1` for the process so Mesa cannot probe displays during adapter selection. Unset the flag or use `0` or `false` for normal windows.
+Agent runs default to headless testing. When `nix develop` detects a Codex, Claude Code or Gemini CLI session, it sets `MOSAIC_HEADLESS=1`, defaults to five frames and selects llvmpipe on Linux. This covers `just run`, the other app recipes, `blood run` and direct executable launches. Other agents can use `MOSAIC_AGENT=1 nix develop`. Set overrides before entering the shell. Use `MOSAIC_HEADLESS=0` only when the user explicitly requests a visible window.
+
+Ordinary developer shells keep their windowed defaults. `just test` uses headless windows for everyone, with the SDL queue fixture using its dummy driver. `just smoke-window` still exercises real windows on private Xvfb servers.
+
+A virtual window needs no SDL video, Wayland, X11 or accessibility session. Windows share an in-memory clipboard. On Linux, headless startup sets `NODEVICE_SELECT=1` for the process so Mesa cannot probe displays during adapter selection. Unset the flag or use `0` or `false` for normal windows.
 
 ```sh
 nix develop -c just render-headless music_app /tmp/music.png
@@ -120,7 +124,7 @@ MOSAIC_HEADLESS_EVENTS='wait:2;key:+;resize:800,600' nix develop -c just render-
 nix develop -c just render-headless mosaic_preview /tmp/preview.png 3 ./examples/counter_mosaic/counter.mosaic
 ```
 
-Pass a package name or executable path, a PNG path, a frame count (default 5), then any app arguments. On Linux the recipe uses llvmpipe. Set `MOSAIC_HEADLESS_GPU=1` to allow the normal Vulkan adapter selection. Direct runs use the normal adapter unless you select an ICD. For example, inside `nix develop` after `just build`:
+Pass a package name or executable path, a PNG path, a frame count (default 5), then any app arguments. On Linux the recipe uses llvmpipe. Set `MOSAIC_HEADLESS_GPU=1` to allow the normal Vulkan adapter selection. Outside an agent shell, direct runs use the normal adapter unless you select an ICD. For example, inside `nix develop` after `just build`:
 
 ```sh
 env -u DISPLAY -u WAYLAND_DISPLAY VK_DRIVER_FILES="$MOSAIC_LVP_ICD" \
