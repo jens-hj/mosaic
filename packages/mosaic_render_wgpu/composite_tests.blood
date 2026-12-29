@@ -1,0 +1,156 @@
+namespace mosaic_render_wgpu
+
+// R-PIX-01
+test "a first foreground filter populates the root and an isolated parent" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(100, 100)?
+        defer WgpuRenderer.close(move r)
+        for isolated in [false, true] {
+            let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            let rect = mosaic_core.Rect.new(0.0, 0.0, 100.0, 100.0)
+            if isolated {
+                scene.push_layer(mosaic_render.LayerDesc {})
+            }
+            scene.push_foreground_backdrop(mosaic_render.BackdropFilter { rect, blur_sigma: 1.0 })
+            scene.push_shape(mosaic_render.Shape.rect_solid(rect, mosaic_core.COLOR_WHITE))
+            scene.pop_foreground_backdrop()
+            if isolated {
+                scene.pop_layer()
+            }
+            let pixels = draw_pixels(mut r, scene, 100, 100)?
+            assert rgba_at(pixels, 100, 50, 50) == (255, 255, 255, 255)
+        }
+    }
+}
+
+// R-PIX-04
+test "all twelve nested layer opacities apply in both paths" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(24, 24)?
+        defer WgpuRenderer.close(move r)
+        for offscreen in [false, true] {
+            let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            for _ in 0..12 {
+                scene.push_layer(mosaic_render.LayerDesc { opacity: 0.9 })
+            }
+            scene.push_shape(mosaic_render.Shape.rect_solid(
+                mosaic_core.Rect.new(0.0, 0.0, 24.0, 24.0), mosaic_core.COLOR_WHITE,
+            ))
+            for _ in 0..12 {
+                scene.pop_layer()
+            }
+            if offscreen {
+                force_offscreen(mut scene, 24)
+            }
+            let pixels = draw_pixels(mut r, scene, 24, 24)?
+            let (red, green, blue, alpha) = rgba_at(pixels, 24, 12, 12)
+            // Linear 0.9^12 is sRGB 145, with quantisation at each pass.
+            assert red >= 142 && red <= 148 && red == green && red == blue && alpha == 255
+        }
+    }
+}
+
+test "empty foreground cannot pop an outer filter before its sibling" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(32, 16)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        scene.push_layer(mosaic_render.LayerDesc {})
+        scene.push_foreground_backdrop(mosaic_render.BackdropFilter {
+            rect: mosaic_core.Rect.new(0.0, 0.0, 32.0, 16.0), blur_sigma: 0.0,
+            translate: mosaic_core.Vec2.new(16.0, 0.0),
+        })
+        scene.push_foreground_backdrop(mosaic_render.BackdropFilter {
+            rect: mosaic_core.Rect.new(0.0, 0.0, 0.0, 0.0),
+        })
+        scene.pop_foreground_backdrop()
+        scene.push_shape(mosaic_render.Shape.rect_solid(
+            mosaic_core.Rect.new(4.0, 0.0, 8.0, 16.0), mosaic_core.COLOR_WHITE,
+        ))
+        scene.pop_foreground_backdrop()
+        scene.pop_layer()
+        let pixels = draw_pixels(mut r, scene, 32, 16)?
+        assert rgba_at(pixels, 32, 8, 8) == (0, 0, 0, 255)
+        assert rgba_at(pixels, 32, 24, 8) == (255, 255, 255, 255)
+    }
+}
+
+// R-PIX-05
+test "translucent clear and source over use premultiplied linear colour" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(32, 16)?
+        defer WgpuRenderer.close(move r)
+        for offscreen in [false, true] {
+            let scene = mosaic_render.Scene.new(mosaic_core.Color.rgba(1.0, 0.0, 0.0, 0.25))
+            scene.push_shape(mosaic_render.Shape.rect_solid(
+                mosaic_core.Rect.new(16.0, 0.0, 16.0, 16.0), mosaic_core.Color.rgba(0.0, 1.0, 0.0, 0.5),
+            ))
+            if offscreen {
+                force_offscreen(mut scene, 32)
+            }
+            let pixels = draw_pixels(mut r, scene, 32, 16)?
+            let (r0, g0, b0, a0) = rgba_at(pixels, 32, 8, 8)
+            assert r0 >= 136 && r0 <= 138 && g0 == 0 && b0 == 0 && a0 == 64
+            // Linear RGBA (0.125, 0.5, 0, 0.625) encoded into an sRGB attachment.
+            let (r1, g1, b1, a1) = rgba_at(pixels, 32, 24, 8)
+            assert r1 >= 98 && r1 <= 100 && g1 >= 187 && g1 <= 189 && b1 == 0 && a1 >= 159 && a1 <= 160
+        }
+    }
+}
+
+// R-PIX-06
+priv fn translated_overlay() -> mosaic_render.Scene {
+    let overlay = mosaic_render.Scene.overlay()
+    overlay.push_backdrop(mosaic_render.BackdropFilter {
+        rect: mosaic_core.Rect.new(16.0, 0.0, 16.0, 16.0), blur_sigma: 0.0,
+        translate: mosaic_core.Vec2.new(16.0, 0.0),
+    })
+    overlay
+}
+
+test "loading glass requires a source but plain direct load does not" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(32, 16)?
+        defer WgpuRenderer.close(move r)
+        assert draw_frame(mut r, mosaic_render.Scene.overlay(), 32, 16)
+        assert !draw_frame(mut r, translated_overlay(), 32, 16)
+    }
+}
+
+test "loading glass samples supplied host pixels and does not blend the canvas twice" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(32, 16)?
+        defer WgpuRenderer.close(move r)
+        let host = mosaic_render.Scene.new(mosaic_core.Color.rgba(0.0, 0.0, 1.0, 0.5))
+        host.push_shape(mosaic_render.Shape.rect_solid(
+            mosaic_core.Rect.new(1.0, 0.0, 12.0, 16.0), mosaic_core.Color.rgb(1.0, 0.0, 0.0),
+        ))
+        assert draw_frame(mut r, host, 32, 16)
+        let view = r.headless_view()
+        let source = r.headless_texture()
+        assert r.encode_into_with_source(view, source, 32, 16, translated_overlay(), mosaic_core.Size.new(32.0, 16.0), 1.0)
+        let pixels = r.read_pixels(32, 16)?
+        assert rgba_at(pixels, 32, 24, 8) == (255, 0, 0, 255)
+        let (_, _, _, alpha) = rgba_at(pixels, 32, 14, 8)
+        assert alpha == 128
+    }
+}
+
+test "crossed layer and foreground pops reject the frame without changing the target" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(16, 16)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_WHITE)
+        assert draw_frame(mut r, scene, 16, 16)
+        scene.clear(mosaic_core.COLOR_BLACK)
+        scene.push_layer(mosaic_render.LayerDesc {})
+        scene.push_foreground_backdrop(mosaic_render.BackdropFilter {
+            rect: mosaic_core.Rect.new(0.0, 0.0, 16.0, 16.0),
+        })
+        scene.pop_layer()
+        scene.pop_foreground_backdrop()
+        assert !draw_frame(mut r, scene, 16, 16)
+        let pixels = r.read_pixels(16, 16)?
+        assert rgba_at(pixels, 16, 8, 8) == (255, 255, 255, 255)
+    }
+}

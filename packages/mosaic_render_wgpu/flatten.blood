@@ -219,6 +219,16 @@ pub struct DrawBatchGpu {
     pub start: u32 = 0
     pub count: u32 = 0
     pub pad: u32 = 0
+    /// CPU-only identity check for the dynamic pipeline slot in displacement.z.
+    pub key_hash: u64 = 0
+}
+
+@derive(Copy)
+priv enum OpenGroup {
+    Layer(u32)
+    Foreground { index: u32, key_hash: u64 }
+    Empty
+    Invalid
 }
 
 /// Pending dynamically synthesized WGSL backdrop pipeline request.
@@ -246,8 +256,7 @@ pub struct FlattenedScene {
     pub dynamic_backdrops: Vec<DynamicBackdropReq>
     pub batches: Vec<DrawBatchGpu>
     priv clip_stack: Vec<Option<mosaic_render.ClipShape>>
-    priv layer_stack: Vec<u32>
-    priv fg_backdrop_stack: Vec<u32>
+    priv groups: Vec<OpenGroup>
     /// Outlines of the `.Behind` siblings sharing the current snapshot; empty when no run is open.
     priv behind_rects: Vec<mosaic_core.Rect>
     /// Target depth that snapshot was taken at (at most one entry).
@@ -274,8 +283,7 @@ pub fn FlattenedScene.new() -> FlattenedScene {
         dynamic_backdrops: [],
         batches: [],
         clip_stack: [],
-        layer_stack: [],
-        fg_backdrop_stack: [],
+        groups: [],
         behind_rects: [],
         behind_depth: [],
         culled_draws: [],
@@ -513,7 +521,7 @@ priv fn FlattenedScene.is_culled(
 }
 
 priv fn FlattenedScene.target_depth(f: FlattenedScene) -> u32 {
-    (f.layer_stack.len() + f.fg_backdrop_stack.len()).to_u32()
+    f.groups.len().to_u32()
 }
 
 priv fn FlattenedScene.end_behind_run(mut f: FlattenedScene) {
@@ -667,7 +675,7 @@ priv fn pack_light_slots(light: mosaic_render.Light) -> [[f32; 4]; 4] {
 
 /// Flattens `scene` into reusable GPU arrays without allocating new buffers when capacity suffices.
 pub fn FlattenedScene.flatten_scaled(mut f: FlattenedScene, scene: mosaic_render.Scene, scale: f32) {
-    f.flatten_with_scale(scene, if scale > 0.0 { scale } else { 1.0 }, .None)
+    f.flatten_with_scale(scene, if scale > 0.0 { scale } else { 1.0 }, .None, true)
 }
 
 /// Like `flatten_scaled`, also culling every draw that misses the logical `viewport` at the origin.
@@ -677,16 +685,36 @@ pub fn FlattenedScene.flatten_in_viewport(
     scale: f32,
     viewport: mosaic_core.Size,
 ) {
+    flatten_frame(mut f, scene, scale, viewport, true)
+}
+
+priv fn flatten_frame(
+    mut f: FlattenedScene,
+    scene: mosaic_render.Scene,
+    scale: f32,
+    viewport: mosaic_core.Size,
+    include_uploads: bool,
+) {
     let vp: Option<mosaic_core.Rect> = if viewport.is_empty() {
         .None
     } else {
         .Some(mosaic_core.Rect.new(0.0, 0.0, viewport.width, viewport.height))
     }
-    f.flatten_with_scale(scene, if scale > 0.0 { scale } else { 1.0 }, vp)
+    f.flatten_with_scale(scene, if scale > 0.0 { scale } else { 1.0 }, vp, include_uploads)
 }
 
 pub fn FlattenedScene.flatten(mut f: FlattenedScene, scene: mosaic_render.Scene) {
-    f.flatten_with_scale(scene, 1.0, .None)
+    f.flatten_with_scale(scene, 1.0, .None, true)
+}
+
+priv fn pack_upload(
+    mut headers: Vec<TextureUploadHeaderGpu>, mut bytes: Vec<u8>,
+    key: u64, width: u32, height: u32, pixels: [u8],
+) {
+    headers.push(TextureUploadHeaderGpu { key, width, height, pixel_offset: bytes.len().to_u32() })
+    for px in pixels {
+        bytes.push(px)
+    }
 }
 
 priv fn FlattenedScene.flatten_with_scale(
@@ -694,6 +722,7 @@ priv fn FlattenedScene.flatten_with_scale(
     scene: mosaic_render.Scene,
     scale: f32,
     viewport: Option<mosaic_core.Rect>,
+    include_uploads: bool,
 ) {
     f.shapes.clear()
     f.path_points.clear()
@@ -711,40 +740,20 @@ priv fn FlattenedScene.flatten_with_scale(
     f.dynamic_backdrops.clear()
     f.batches.clear()
     f.clip_stack.clear()
-    f.layer_stack.clear()
-    f.fg_backdrop_stack.clear()
+    f.groups.clear()
     f.end_behind_run()
     f.culled_draws.clear()
 
     // Ensure at least 1 dummy point so the `path_points` storage buffer is always non-empty.
     f.path_points.push(PathPointGpu {})
 
-    for up in scene.glyph_uploads {
-        let offset = f.glyph_upload_pixels.len().to_u32()
-        for px in up.pixels {
-            f.glyph_upload_pixels.push(px)
+    if include_uploads {
+        for up in scene.glyph_uploads {
+            pack_upload(mut f.glyph_uploads, mut f.glyph_upload_pixels, up.key, up.width, up.height, up.pixels)
         }
-        f.glyph_uploads.push(TextureUploadHeaderGpu {
-            key: up.key,
-            width: up.width,
-            height: up.height,
-            pixel_offset: offset,
-            pad: 0,
-        })
-    }
-
-    for up in scene.image_uploads {
-        let offset = f.image_upload_pixels.len().to_u32()
-        for px in up.rgba {
-            f.image_upload_pixels.push(px)
+        for up in scene.image_uploads {
+            pack_upload(mut f.image_uploads, mut f.image_upload_pixels, up.key, up.width, up.height, up.rgba)
         }
-        f.image_uploads.push(TextureUploadHeaderGpu {
-            key: up.key,
-            width: up.width,
-            height: up.height,
-            pixel_offset: offset,
-            pad: 0,
-        })
     }
 
     // Reserve slot 0 so `paint_index == 0` is always the flat-color fast path.
@@ -837,14 +846,15 @@ priv fn FlattenedScene.flatten_with_scale(
                     lc.mask_range = [op_start, f.mask_ops.len().to_u32() - op_start, 0, 0]
                 }
                 f.layers.push(move lc)
-                f.layer_stack.push(lidx)
+                f.groups.push(.Layer(lidx))
                 f.batches.push(DrawBatchGpu { kind: 4, start: lidx, count: 1, pad: 0 })
             }
             .PopLayer => {
-                if !f.layer_stack.is_empty() {
-                    let lidx = f.layer_stack.pop() ?? 0
+                if (f.groups.pop() ?? .Invalid) is .Layer(lidx) {
                     f.batches.push(DrawBatchGpu { kind: 5, start: lidx, count: 1, pad: 0 })
                     f.leave_target()
+                } else {
+                    f.groups.push(.Invalid)
                 }
             }
             .Shape(sh) => {
@@ -863,10 +873,13 @@ priv fn FlattenedScene.flatten_with_scale(
                 f.flatten_backdrop(bd, true, viewport)
             }
             .PopForegroundBackdrop => {
-                if !f.fg_backdrop_stack.is_empty() {
-                    let bidx = f.fg_backdrop_stack.pop() ?? 0
-                    f.batches.push(DrawBatchGpu { kind: 7, start: bidx, count: 1, pad: 0 })
-                    f.leave_target()
+                match f.groups.pop() ?? .Invalid {
+                    .Foreground { index, key_hash } => {
+                        f.batches.push(DrawBatchGpu { kind: 7, start: index, count: 1, key_hash })
+                        f.leave_target()
+                    }
+                    .Empty => {}
+                    _ => f.groups.push(.Invalid),
                 }
             }
         }
@@ -1145,6 +1158,9 @@ priv fn FlattenedScene.flatten_backdrop(
     let center = bd.rect.center()
     let half = bd.rect.half_size()
     if half.x <= 0.0 || half.y <= 0.0 {
+        if foreground {
+            f.groups.push(.Empty)
+        }
         return
     }
     // A foreground group still has to open its target to stay balanced with its pop.
@@ -1289,22 +1305,23 @@ priv fn FlattenedScene.flatten_backdrop(
 
     let bidx = f.backdrops.len().to_u32()
     f.backdrops.push(move p)
+    let key_hash: u64 = 0
     if custom_disp_prog is .Some(_) || custom_surf_prog is .Some(_) || custom_kernel_spec is .Some(_) {
         if synthesize_backdrop_wgsl(custom_disp_prog, custom_surf_prog, custom_kernel_spec) is .Some(wgsl) {
-            let h = fnv1a_str(wgsl)
+            key_hash = fnv1a_str(wgsl)
             f.dynamic_backdrops.push(DynamicBackdropReq {
                 backdrop_idx: bidx.to_u64(),
-                key_hash: h,
+                key_hash,
                 wgsl: move wgsl,
             })
         }
     }
     if foreground {
-        f.fg_backdrop_stack.push(bidx)
-        f.batches.push(DrawBatchGpu { kind: 6, start: bidx, count: 1, pad: 0 })
+        f.groups.push(.Foreground { index: bidx, key_hash })
+        f.batches.push(DrawBatchGpu { kind: 6, start: bidx, count: 1, key_hash })
         return
     }
     let source_bits = f.backdrop_source_bits(bd)
-    f.batches.push(DrawBatchGpu { kind: 1, start: bidx, count: 1, pad: source_bits })
+    f.batches.push(DrawBatchGpu { kind: 1, start: bidx, count: 1, pad: source_bits, key_hash })
     f.flatten_backdrop_trim(bd, viewport)
 }

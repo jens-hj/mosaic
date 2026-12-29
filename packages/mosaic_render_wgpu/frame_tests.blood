@@ -1,0 +1,403 @@
+namespace mosaic_render_wgpu
+
+priv fn draw_frame(
+    mut r: WgpuRenderer, scene: mosaic_render.Scene, w: u32, h: u32,
+) -> bool needs { WgpuSys } {
+    let view = r.headless_view()
+    r.encode_into(view, w, h, scene, mosaic_core.Size.new(w.to_f32(), h.to_f32()), 1.0)
+}
+
+priv fn draw_pixels(
+    mut r: WgpuRenderer, scene: mosaic_render.Scene, w: u32, h: u32,
+) -> Vec<u8> needs { WgpuSys } fails { RenderError } {
+    if !draw_frame(mut r, scene, w, h) {
+        fail .FrameFailed
+    }
+    r.read_pixels(w, h)?
+}
+
+priv fn glyph_bitmap(key: u64, side: u32) -> mosaic_render.GlyphUpload {
+    mosaic_render.GlyphUpload {
+        key, width: side, height: side, pixels: Vec.filled<u8>(side.to_u64() * side.to_u64(), 255),
+    }
+}
+
+priv fn draw_glyph(mut scene: mosaic_render.Scene, key: u64, x: f32) {
+    scene.push_text(mosaic_render.TextRun {
+        glyphs: [mosaic_render.PositionedGlyph { key, rect: mosaic_core.Rect.new(x, 0.0, 8.0, 8.0) }],
+    })
+}
+
+priv fn red_pixel(key: u64) -> mosaic_render.ImageUpload {
+    mosaic_render.ImageUpload { key, width: 1, height: 1, rgba: [255, 0, 0, 255] }
+}
+
+// R-GPU-01. The retry has no uploads, as when a runtime has already drained its raster queue.
+priv fn failed_reservation(nth: i32, offscreen: bool) -> bool needs { WgpuSys } fails { RenderError } {
+    let r = WgpuRenderer.headless(16, 8)?
+    defer WgpuRenderer.close(move r)
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    scene.push_glyph_upload(glyph_bitmap(41, 8))
+    scene.push_image_upload(red_pixel(42))
+    draw_glyph(mut scene, 41, 0.0)
+    scene.push_image(mosaic_render.ImageDraw { key: 42, rect: mosaic_core.Rect.new(8.0, 0.0, 8.0, 8.0) })
+    if offscreen {
+        for _ in 0..9 {
+            force_offscreen(mut scene, 16)
+        }
+    }
+    WgpuSys.test_fail_alloc(nth)
+    let ok = draw_frame(mut r, scene, 16, 8)
+    WgpuSys.test_fail_alloc(0)
+    if ok {
+        return false
+    }
+    scene.glyph_uploads.clear()
+    scene.image_uploads.clear()
+    let pixels = draw_pixels(mut r, scene, 16, 8)?
+    rgba_at(pixels, 16, 4, 4) == (255, 255, 255, 255) && rgba_at(pixels, 16, 12, 4) == (255, 0, 0, 255)
+}
+
+test "failed glyph scratch growth rejects the frame and preserves both uploads" {
+    provide { WgpuSys } {
+        assert failed_reservation(1, false)?
+        assert failed_reservation(1, true)?
+    }
+}
+
+test "failed image scratch growth rejects the frame and preserves both uploads" {
+    provide { WgpuSys } {
+        assert failed_reservation(2, false)?
+        assert failed_reservation(2, true)?
+    }
+}
+
+test "failed backdrop scratch growth rejects the frame and preserves both uploads" {
+    provide { WgpuSys } {
+        assert failed_reservation(3, true)?
+    }
+}
+
+test "failed blur scratch growth rejects the frame and preserves both uploads" {
+    provide { WgpuSys } {
+        assert failed_reservation(4, true)?
+    }
+}
+
+test "failed level scratch growth rejects the frame and preserves both uploads" {
+    provide { WgpuSys } {
+        assert failed_reservation(5, true)?
+    }
+}
+
+test "a rejected target retains pending uploads for the next frame" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(16, 8)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        scene.push_glyph_upload(glyph_bitmap(41, 8))
+        scene.push_image_upload(red_pixel(42))
+        assert !r.encode_into(0, 16, 8, scene, mosaic_core.Size.new(16.0, 8.0), 1.0)
+        scene.clear(mosaic_core.COLOR_BLACK)
+        draw_glyph(mut scene, 41, 0.0)
+        scene.push_image(mosaic_render.ImageDraw { key: 42, rect: mosaic_core.Rect.new(8.0, 0.0, 8.0, 8.0) })
+        let pixels = draw_pixels(mut r, scene, 16, 8)?
+        assert rgba_at(pixels, 16, 4, 4) == (255, 255, 255, 255)
+        assert rgba_at(pixels, 16, 12, 4) == (255, 0, 0, 255)
+    }
+}
+
+// R-GPU-02. Two 1100px squares cannot share a 2048px shelf or fit on consecutive rows.
+test "atlas overflow preserves resident draws and both new uploads" {
+    provide { WgpuSys } {
+        for offscreen in [false, true] {
+            let r = WgpuRenderer.headless(24, 8)?
+            defer WgpuRenderer.close(move r)
+            let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            scene.push_glyph_upload(glyph_bitmap(1, 8))
+            draw_glyph(mut scene, 1, 0.0)
+            if offscreen {
+                force_offscreen(mut scene, 24)
+            }
+            assert draw_frame(mut r, scene, 24, 8)
+            scene.glyph_uploads.clear()
+            for i in 2u64..4 {
+                scene.push_glyph_upload(glyph_bitmap(i, 1100))
+                draw_glyph(mut scene, i, (i - 1).to_f32() * 8.0)
+            }
+            let pixels = draw_pixels(mut r, scene, 24, 8)?
+            assert rgba_at(pixels, 24, 4, 4) == (255, 255, 255, 255)
+            assert rgba_at(pixels, 24, 12, 4) == (255, 255, 255, 255)
+            assert rgba_at(pixels, 24, 20, 4) == (255, 255, 255, 255)
+            scene.glyph_uploads.clear()
+            let again = draw_pixels(mut r, scene, 24, 8)?
+            assert again == pixels
+        }
+    }
+}
+
+test "atlas index grows past sixteen thousand glyphs without dropping keys" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(8, 8)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        // Grow an already-populated table. Keep each validation-layer submission small.
+        for batch in 0u64..32 {
+            for i in 0u64..512 {
+                scene.push_glyph_upload(glyph_bitmap(batch * 512 + i, 1))
+            }
+            assert draw_frame(mut r, scene, 8, 8)
+            scene.glyph_uploads.clear()
+        }
+        scene.push_glyph_upload(glyph_bitmap(16384, 1))
+        draw_glyph(mut scene, 16384, 0.0)
+        let pixels = draw_pixels(mut r, scene, 8, 8)?
+        let (red, _, _, _) = rgba_at(pixels, 8, 4, 4)
+        assert red > 200
+        scene.clear(mosaic_core.COLOR_BLACK)
+        draw_glyph(mut scene, 0, 0.0)
+        let first = draw_pixels(mut r, scene, 8, 8)?
+        assert first == pixels
+    }
+}
+
+// R-GPU-03. Program i displaces by i rows in a ramp. Reading the wrong slot changes the pixel.
+priv fn program_scene(first: u32, count: u32) -> mosaic_render.Scene {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    let ramp: Vec<u8> = []
+    for row in 0u32..80 {
+        ramp.push((row * 3).to_u8())
+        ramp.push(0)
+        ramp.push(0)
+        ramp.push(255)
+    }
+    scene.push_image_upload(mosaic_render.ImageUpload { key: 81, width: 1, height: 80, rgba: move ramp })
+    scene.push_image(mosaic_render.ImageDraw { key: 81, rect: mosaic_core.Rect.new(0.0, 0.0, 420.0, 80.0) })
+    for i in first..(first + count) {
+        scene.push_backdrop(mosaic_render.BackdropFilter {
+            rect: mosaic_core.Rect.new(i.to_f32() * 6.0, 0.0, 6.0, 8.0),
+            blur_sigma: 0.0,
+            displacement: .Some(mosaic_render.Displacement {
+                kind: .Custom, amplitude: 80.0,
+                custom_program: .Some(mosaic_render.FieldProgram.new("vec2<f32>(0.0, ${i}.0 / 80.0)")),
+            }),
+        })
+    }
+    scene
+}
+
+test "glass program reuse after sixty five distinct frames selects the original pipeline" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(420, 80)?
+        defer WgpuRenderer.close(move r)
+        let first = draw_pixels(mut r, program_scene(0, 1), 420, 80)?
+        for i in 1u32..65 {
+            assert draw_frame(mut r, program_scene(i, 1), 420, 80)
+        }
+        let again = draw_pixels(mut r, program_scene(0, 1), 420, 80)?
+        assert rgba_at(again, 420, 3, 4) == rgba_at(first, 420, 3, 4)
+    }
+}
+
+test "seventy glass programs in one frame each sample the requested row" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(420, 80)?
+        defer WgpuRenderer.close(move r)
+        let pixels = draw_pixels(mut r, program_scene(0, 70), 420, 80)?
+        for i in 0u32..70 {
+            let (red, _, _, _) = rgba_at(pixels, 420, i * 6 + 3, 4)
+            let expected = (i + 4) * 3
+            assert red.to_u32() + 1 >= expected && red.to_u32() <= expected + 1
+        }
+    }
+}
+
+// R-GPU-04
+test "three hundred images remain visible in the same frame" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(600, 4)?
+        defer WgpuRenderer.close(move r)
+        for offscreen in [false, true] {
+            let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            for i in 0u64..300 {
+                scene.push_image_upload(red_pixel(i))
+                scene.push_image(mosaic_render.ImageDraw {
+                    key: i, rect: mosaic_core.Rect.new(i.to_f32() * 2.0, 0.0, 2.0, 4.0),
+                })
+            }
+            if offscreen {
+                force_offscreen(mut scene, 600)
+            }
+            let pixels = draw_pixels(mut r, scene, 600, 4)?
+            for i in 0u32..300 {
+                assert rgba_at(pixels, 600, i * 2 + 1, 2) == (255, 0, 0, 255)
+            }
+        }
+    }
+}
+
+test "new pixels replace a resident image at equal and changed dimensions" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(8, 8)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        scene.push_image_upload(red_pixel(1))
+        scene.push_image(mosaic_render.ImageDraw { key: 1, rect: mosaic_core.Rect.new(0.0, 0.0, 8.0, 8.0) })
+        assert draw_frame(mut r, scene, 8, 8)
+        scene.image_uploads.clear()
+        scene.push_image_upload(mosaic_render.ImageUpload { key: 1, width: 1, height: 1, rgba: [0, 255, 0, 255] })
+        let green = draw_pixels(mut r, scene, 8, 8)?
+        assert rgba_at(green, 8, 4, 4) == (0, 255, 0, 255)
+        force_offscreen(mut scene, 8)
+        scene.image_uploads.clear()
+        scene.push_image_upload(mosaic_render.ImageUpload {
+            key: 1, width: 2, height: 1, rgba: [0, 0, 255, 255, 0, 0, 255, 255],
+        })
+        let blue = draw_pixels(mut r, scene, 8, 8)?
+        assert rgba_at(blue, 8, 4, 4) == (0, 0, 255, 255)
+    }
+}
+
+test "prepare requests an evicted glyph once and supply restores it without flattening again" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(16, 8)?
+        defer WgpuRenderer.close(move r)
+        let size = mosaic_core.Size.new(16.0, 8.0)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        scene.push_glyph_upload(glyph_bitmap(11, 1100))
+        assert r.render_surface(scene, size, 1.0)
+        scene.clear(mosaic_core.COLOR_BLACK)
+        scene.push_glyph_upload(glyph_bitmap(12, 1100))
+        draw_glyph(mut scene, 12, 0.0)
+        assert r.render_surface(scene, size, 1.0)
+        scene.clear(mosaic_core.COLOR_BLACK)
+        draw_glyph(mut scene, 11, 0.0)
+        draw_glyph(mut scene, 11, 8.0)
+        let missing = r.prepare(scene, size, 1.0)
+        assert missing.glyphs == [11]
+        r.supply_glyphs([glyph_bitmap(11, 8)])
+        assert r.present()
+        let pixels = r.read_pixels(16, 8)?
+        assert rgba_at(pixels, 16, 4, 4) == (255, 255, 255, 255)
+        assert rgba_at(pixels, 16, 12, 4) == (255, 255, 255, 255)
+        assert !r.present()
+    }
+}
+
+test "image budget evicts only least recently used unprotected keys and prepare reports misses" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(16, 8)?
+        defer WgpuRenderer.close(move r)
+        let size = mosaic_core.Size.new(16.0, 8.0)
+        r.set_image_budget(4)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        scene.push_image_upload(red_pixel(31))
+        assert r.render_surface(scene, size, 1.0)
+        scene.clear(mosaic_core.COLOR_BLACK)
+        scene.push_image_upload(red_pixel(32))
+        assert r.render_surface(scene, size, 1.0)
+        scene.clear(mosaic_core.COLOR_BLACK)
+        assert r.render_surface(scene, size, 1.0)
+        assert r.render_surface(scene, size, 1.0)
+        scene.push_image(mosaic_render.ImageDraw { key: 31, rect: mosaic_core.Rect.new(0.0, 0.0, 8.0, 8.0) })
+        scene.push_image(mosaic_render.ImageDraw { key: 32, rect: mosaic_core.Rect.new(8.0, 0.0, 8.0, 8.0) })
+        let missing = r.prepare(scene, size, 1.0)
+        assert missing.images == [31]
+        r.supply_images([red_pixel(31)])
+        assert r.present()
+        let pixels = r.read_pixels(16, 8)?
+        assert rgba_at(pixels, 16, 4, 4) == (255, 0, 0, 255)
+        assert rgba_at(pixels, 16, 12, 4) == (255, 0, 0, 255)
+    }
+}
+
+test "failed growth over existing scratch leaves the target intact and prepared frame retryable" {
+    provide { WgpuSys } {
+        let size = mosaic_core.Size.new(16.0, 8.0)
+        let r = WgpuRenderer.headless(16, 8)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        draw_glyph(mut scene, 1, 0.0)
+        let image = mosaic_render.ImageDraw { key: 2, rect: mosaic_core.Rect.new(8.0, 0.0, 8.0, 8.0) }
+        scene.push_image(image)
+        assert draw_frame(mut r, scene, 16, 8)
+        scene.push_glyph_upload(glyph_bitmap(1, 8))
+        scene.push_image_upload(red_pixel(2))
+        for _ in 0..256 {
+            draw_glyph(mut scene, 1, 0.0)
+            scene.push_image(image)
+        }
+        let required = r.prepare(scene, size, 1.0)
+        assert required.glyphs.is_empty() && required.images.is_empty()
+        // Fail glyph scratch first. Each retry grows the previous failed reservation,
+        // then fails the next one (image scratch, GPU glyph buffer, GPU image buffer).
+        for nth in [1i32, 2, 2, 2] {
+            WgpuSys.test_fail_alloc(nth)
+            assert !r.present()
+            let before = r.read_pixels(16, 8)?
+            assert rgba_at(before, 16, 4, 4) == (0, 0, 0, 255)
+            assert rgba_at(before, 16, 12, 4) == (0, 0, 0, 255)
+        }
+        assert r.present()
+        let pixels = r.read_pixels(16, 8)?
+        assert rgba_at(pixels, 16, 4, 4) == (255, 255, 255, 255)
+        assert rgba_at(pixels, 16, 12, 4) == (255, 0, 0, 255)
+    }
+}
+
+test "an oversized glyph rejects the frame and can be superseded before retry" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(8, 8)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        scene.push_glyph_upload(mosaic_render.GlyphUpload {
+            key: 77, width: 131072, height: 1, pixels: Vec.filled<u8>(131072, 255),
+        })
+        draw_glyph(mut scene, 77, 0.0)
+        assert !draw_frame(mut r, scene, 8, 8)
+        r.supply_glyphs([glyph_bitmap(77, 8)])
+        assert r.present()
+        let pixels = r.read_pixels(8, 8)?
+        assert rgba_at(pixels, 8, 4, 4) == (255, 255, 255, 255)
+    }
+}
+
+test "an incomplete image cannot borrow the next upload's bytes" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(8, 8)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        scene.push_image_upload(mosaic_render.ImageUpload { key: 1, width: 1, height: 1, rgba: [255] })
+        scene.push_image_upload(red_pixel(2))
+        assert !draw_frame(mut r, scene, 8, 8)
+        r.supply_images([red_pixel(1)])
+        assert r.present()
+    }
+}
+
+test "image masks request missing keys once and protect resident textures under budget pressure" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(8, 8)?
+        defer WgpuRenderer.close(move r)
+        let size = mosaic_core.Size.new(8.0, 8.0)
+        let rect = mosaic_core.Rect.new(0.0, 0.0, 8.0, 8.0)
+        r.set_image_budget(0)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        for _ in 0..2 {
+            scene.push_layer(mosaic_render.LayerDesc { mask: .Some(mosaic_render.MaskSpec { bounds: rect, image_key: 99 }) })
+            scene.push_shape(mosaic_render.Shape.rect_solid(rect, mosaic_core.COLOR_WHITE))
+            scene.pop_layer()
+        }
+        let missing = r.prepare(scene, size, 1.0)
+        assert missing.images == [99]
+        r.supply_images([red_pixel(99)])
+        assert r.present()
+        for _ in 0..4 {
+            let resident = r.prepare(scene, size, 1.0)
+            assert resident.images.is_empty()
+            assert r.present()
+        }
+        let pixels = r.read_pixels(8, 8)?
+        assert rgba_at(pixels, 8, 4, 4) == (255, 255, 255, 255)
+    }
+}
