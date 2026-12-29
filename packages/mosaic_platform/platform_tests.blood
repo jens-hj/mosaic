@@ -1,0 +1,290 @@
+namespace mosaic_platform
+
+priv extern service SdlTest {
+    fn take_error() -> i32 = "mosaic_platform_test_take_error"
+    fn dummy() = "mosaic_platform_test_dummy"
+    fn flush() = "mosaic_platform_test_flush"
+    fn commit(id: u32, text: std.ffi.CStr) -> i32 = "mosaic_platform_test_commit"
+    fn preedit(id: u32, text: std.ffi.CStr, start: i32, length: i32) -> i32 = "mosaic_platform_test_preedit"
+    fn push(id: u32, kind: u32, touch: u64, finger: u64) -> i32 = "mosaic_platform_test_push"
+}
+
+priv fn dummy_window() -> Window needs { PlatformSys, SdlTest } fails { PlatformError } {
+    SdlTest.dummy()
+    let w = Window.open(c"test", WindowConfig {})?
+    SdlTest.flush()
+    w
+}
+
+priv fn payload_of(event: Option<Event>) -> u32 {
+    match event {
+        .Some(.TextChar { payload, .. }) => payload,
+        .Some(.TextEditing { payload, .. }) => payload,
+        _ => 0,
+    }
+}
+
+priv fn down_id(event: Option<Event>) -> u32 {
+    match event {
+        .Some(.TouchDown { finger_id, .. }) => finger_id,
+        _ => 0,
+    }
+}
+
+test "preedit preserves 171 three-byte scalars" {
+    provide { PlatformSys, SdlTest, std.mem.Arena } {
+        let w = dummy_window()?
+        defer Window.close(move w)
+        let text = ""
+        for _ in 0..171 { text.push("あ") }
+        let cstr = std.ffi.CStr.from_str(text)?
+        assert SdlTest.preedit(w.id(), cstr, 169, 2) == 1
+        assert SdlTest.preedit(w.id(), c"次", 2, 1) == 1
+        let first = poll_event()
+        let second = poll_event()
+        assert first is .Some(.TextEditing { cursor: 169, length: 2, .. })
+        assert second is .Some(.TextEditing { cursor: 1, length: 0, .. })
+        assert event_text(payload_of(first)) == .Some(text)
+        assert event_text(payload_of(second)) == .Some("次")
+        assert last_preedit() == .Some("次")
+    }
+}
+
+test "batched commits have different payloads" {
+    provide { PlatformSys, SdlTest } {
+        let w = dummy_window()?
+        defer Window.close(move w)
+        assert SdlTest.commit(w.id(), c"abc") == 1
+        assert SdlTest.commit(w.id(), c"ade") == 1
+        let first = poll_event()
+        let second = poll_event()
+        assert first != second
+        assert event_text(payload_of(first)) == .Some("abc")
+        assert event_text(payload_of(second)) == .Some("ade")
+        assert last_text_input() == "ade"
+    }
+}
+
+test "editing selection clamps to scalars" {
+    provide { PlatformSys, SdlTest } {
+        let w = dummy_window()?
+        defer Window.close(move w)
+        assert SdlTest.preedit(w.id(), c"あ🙂", 1, 100) == 1
+        assert poll_event() is .Some(.TextEditing { cursor: 1, length: 1 })
+    }
+}
+
+test "another window retains its resize and close" {
+    provide { PlatformSys, SdlTest } {
+        let a = dummy_window()?
+        defer Window.close(move a)
+        let b = dummy_window()?
+        defer Window.close(move b)
+        assert SdlTest.push(b.id(), 2, 0, 0) == 1
+        assert SdlTest.push(b.id(), 1, 0, 0) == 1
+        assert SdlTest.push(a.id(), 1, 0, 0) == 1
+        assert SdlTest.push(0, 1, 0, 0) == 1
+        let qa: u64 = 0
+        let qb: u64 = 0
+        let quit = WindowEvent { window_id: 0, event: .Quit }
+        assert wait_window_event_for([a.id()], mut qa, 100) == .Some(WindowEvent { window_id: a.id(), event: .Quit })
+        assert poll_window_event_for([a.id()], mut qa) == .Some(quit)
+        assert poll_window_event_for([a.id()], mut qa).is_none()
+        let resize = poll_window_event_for([b.id()], mut qb)
+        assert resize is .Some(WindowEvent { event: .Resized { .. }, .. })
+        assert wait_window_event_for([b.id()], mut qb, 0) == .Some(WindowEvent { window_id: b.id(), event: .Quit })
+        assert wait_window_event_for([b.id()], mut qb, 0) == .Some(quit)
+        assert poll_window_event_for([b.id()], mut qb).is_none()
+        assert qa == 1 && qb == 1
+    }
+}
+
+test "touch identities include the high half" {
+    provide { PlatformSys, SdlTest } {
+        let w = dummy_window()?
+        defer Window.close(move w)
+        assert SdlTest.push(w.id(), 14, 1, 1) == 1
+        assert SdlTest.push(w.id(), 14, 1, 4294967297) == 1
+        assert SdlTest.push(w.id(), 14, 4294967297, 1) == 1
+        assert SdlTest.push(w.id(), 15, 1, 1) == 1
+        assert SdlTest.push(w.id(), 16, 1, 4294967297) == 1
+        let first = down_id(poll_event())
+        let second = down_id(poll_event())
+        let third = down_id(poll_event())
+        assert first != 0 && second != 0 && third != 0
+        assert first != second && second != third && first != third
+        assert poll_event() == .Some(.TouchMove { finger_id: first, nx: 0.0, ny: 0.0, pressure: 0.0 })
+        assert poll_event() == .Some(.TouchUp { finger_id: second, nx: 0.0, ny: 0.0, pressure: 0.0 })
+    }
+}
+
+test "finger cancel reaches the client" {
+    provide { PlatformSys, SdlTest } {
+        let w = dummy_window()?
+        defer Window.close(move w)
+        assert SdlTest.push(w.id(), 14, 1, 1) == 1
+        assert SdlTest.push(w.id(), 18, 1, 1) == 1
+        assert SdlTest.push(w.id(), 14, 2, 2) == 1
+        let first = down_id(poll_event())
+        assert first != 0
+        assert poll_event() == .Some(.TouchCancel { finger_id: first })
+        assert down_id(poll_event()) == first
+    }
+}
+
+test "pinch reaches the client" {
+    provide { PlatformSys, SdlTest } {
+        let w = dummy_window()?
+        defer Window.close(move w)
+        assert SdlTest.push(w.id(), 19, 0, 0) == 1
+        assert SdlTest.push(w.id(), 19, 1, 0) == 1
+        assert SdlTest.push(w.id(), 19, 2, 0) == 1
+        assert poll_event() == .Some(.Pinch { phase: .Begin, scale: 1.25 })
+        assert poll_event() == .Some(.Pinch { phase: .Update, scale: 1.25 })
+        assert poll_event() == .Some(.Pinch { phase: .End, scale: 1.25 })
+    }
+}
+
+test "safe area reaches the client" {
+    provide { PlatformSys, SdlTest } {
+        let w = dummy_window()?
+        defer Window.close(move w)
+        assert SdlTest.push(w.id(), 20, 0, 0) == 1
+        assert poll_window_event() == .Some(WindowEvent { window_id: w.id(), event: .SafeAreaChanged })
+    }
+}
+
+priv fn open_borderless() needs { PlatformSys } fails { PlatformError } {
+    let w = Window.open(c"csd", WindowConfig { borderless: true })?
+    Window.close(move w)
+}
+
+test "borderless open reports unavailable hit tests" {
+    provide { PlatformSys, SdlTest } {
+        SdlTest.dummy()
+        assert (try open_borderless()) is .Err(.HitTestUnavailable)
+    }
+}
+
+test "failed registration retries and preserves disabled state" {
+    provide { PlatformSys, SdlTest } {
+        let w = dummy_window()?
+        defer Window.close(move w)
+        assert !w.set_csd_resize_border(6)
+        assert SdlTest.take_error() == 1
+        assert !w.set_cursor_draggable(true)
+        assert SdlTest.take_error() == 1
+        let title = mosaic_core.Rect.new(0.0, 0.0, 100.0, 30.0)
+        let button = mosaic_core.Rect.new(70.0, 0.0, 30.0, 30.0)
+        assert !w.set_drag_regions([title], [button])
+        assert SdlTest.take_error() == 1
+        assert w.set_csd_resize_border(0)
+        assert w.set_drag_regions([], [])
+    }
+}
+
+test "cleared composition stays distinct from expired text" {
+    provide { PlatformSys, SdlTest } {
+        let w = dummy_window()?
+        defer Window.close(move w)
+        assert event_text(0).is_none()
+        assert SdlTest.preedit(w.id(), c"", -1, -1) == 1
+        for _ in 0..256 { assert SdlTest.commit(w.id(), c"commit") == 1 }
+        let first = payload_of(poll_event())
+        for _ in 0..255 { assert poll_event() is .Some(.TextChar { .. }) }
+        assert event_text(first) == .Some("")
+        assert poll_event() is .Some(.TextChar { .. })
+        assert event_text(first).is_none()
+    }
+}
+
+test "deferred text survives ring turnover and expires at close" {
+    provide { PlatformSys, SdlTest } {
+        let a = dummy_window()?
+        defer Window.close(move a)
+        let b = dummy_window()?
+        let id = b.id()
+        let seen: u64 = 0
+        assert SdlTest.commit(id, c"queued") == 1
+        assert SdlTest.push(id, 1, 0, 0) == 1
+        for _ in 0..256 { assert SdlTest.commit(a.id(), c"present") == 1 }
+        for _ in 0..256 { assert poll_window_event_for([a.id()], mut seen).is_some() }
+        let queued = payload_of(poll_event())
+        assert event_text(queued) == .Some("queued")
+        Window.close(move b)
+        assert event_text(queued).is_none()
+        assert poll_window_event_for([id], mut seen).is_none()
+    }
+}
+
+test "deferred moves coalesce without crossing global quits" {
+    provide { PlatformSys, SdlTest } {
+        let a = dummy_window()?
+        defer Window.close(move a)
+        let b = dummy_window()?
+        defer Window.close(move b)
+        let qa: u64 = 0
+        let qb: u64 = 0
+        let quit = WindowEvent { window_id: 0, event: .Quit }
+        for i in 0..3 { assert SdlTest.push(b.id(), 3, i, 0) == 1 }
+        assert SdlTest.push(0, 1, 0, 0) == 1
+        assert SdlTest.push(b.id(), 3, 5, 0) == 1
+        assert SdlTest.push(0, 1, 0, 0) == 1
+        assert poll_window_event_for([a.id()], mut qa) == .Some(quit)
+        assert poll_window_event_for([a.id()], mut qa) == .Some(quit)
+        let before = WindowEvent { window_id: b.id(), event: .PointerMove { pos: mosaic_core.Point.new(2.0, 0.0) } }
+        let after = WindowEvent { window_id: b.id(), event: .PointerMove { pos: mosaic_core.Point.new(5.0, 0.0) } }
+        assert poll_window_event_for([b.id()], mut qb) == .Some(before)
+        assert poll_window_event_for([b.id()], mut qb) == .Some(quit)
+        assert poll_window_event_for([b.id()], mut qb) == .Some(after)
+        assert poll_window_event_for([b.id()], mut qb) == .Some(quit)
+        assert poll_window_event_for([b.id()], mut qb).is_none()
+    }
+}
+
+test "at capacity discard the oldest move before a resize or close" {
+    provide { PlatformSys, SdlTest } {
+        let a = dummy_window()?
+        defer Window.close(move a)
+        let b = dummy_window()?
+        defer Window.close(move b)
+        let seen: u64 = 0
+        assert SdlTest.push(b.id(), 1, 0, 0) == 1
+        assert SdlTest.push(b.id(), 3, 1, 0) == 1
+        assert SdlTest.push(b.id(), 2, 0, 0) == 1
+        assert SdlTest.push(b.id(), 3, 5, 0) == 1
+        for _ in 0..4093 { assert SdlTest.push(b.id(), 20, 0, 0) == 1 }
+        assert poll_window_event_for([a.id()], mut seen).is_none()
+        assert poll_event() is .Some(.Quit)
+        assert poll_event() is .Some(.Resized { .. })
+        assert poll_event() == .Some(.PointerMove { pos: mosaic_core.Point.new(5.0, 0.0) })
+        for _ in 0..4093 { assert poll_event() is .Some(.SafeAreaChanged) }
+        assert poll_event().is_none()
+    }
+}
+
+test "close drops raw SDL events still waiting to be polled" {
+    provide { PlatformSys, SdlTest } {
+        let a = dummy_window()?
+        defer Window.close(move a)
+        let b = dummy_window()?
+        let id = b.id()
+        let seen: u64 = 0
+        assert SdlTest.push(id, 1, 0, 0) == 1
+        assert SdlTest.commit(id, c"pending") == 1
+        Window.close(move b)
+        assert poll_window_event_for([id], mut seen).is_none()
+    }
+}
+
+test "cancel without a target still goes to the contact owner" {
+    provide { PlatformSys, SdlTest } {
+        let w = dummy_window()?
+        defer Window.close(move w)
+        assert SdlTest.push(w.id(), 14, 1, 1) == 1
+        assert SdlTest.push(0, 18, 1, 1) == 1
+        let first = down_id(poll_event())
+        assert first != 0
+        assert poll_window_event() == .Some(WindowEvent { window_id: w.id(), event: .TouchCancel { finger_id: first } })
+    }
+}

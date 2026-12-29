@@ -165,6 +165,13 @@ pub fn WindowEvent.requests_close(we: WindowEvent, window_id: u32) -> bool {
     we.window_id == window_id && we.event is .Quit
 }
 
+@derive(Copy, Eq)
+pub enum PinchPhase {
+    Begin
+    Update
+    End
+}
+
 /// Platform input and lifecycle event.
 @derive(Copy, Eq)
 pub enum Event {
@@ -192,20 +199,26 @@ pub enum Event {
     ThemeChanged { theme: SystemTheme }
     FocusChanged { focused: bool }
     RedrawRequested
-    /// First scalar of a commit. Read `last_text_input()` for the whole string.
-    TextChar { codepoint: u32 }
-    /// IME composition updated; call `last_preedit()` to read the UTF-8 composition text.
-    TextEditing { cursor: u32, length: u32 }
+    /// First scalar of a commit. Use `event_text(payload)` for the whole string.
+    TextChar { codepoint: u32, payload: u32 = 0 }
+    /// IME composition. Cursor and length count Unicode scalars in `event_text(payload)`.
+    TextEditing { cursor: u32, length: u32, payload: u32 = 0 }
     /// Multi-touch finger events (`nx`, `ny` normalized `0..1`).
     TouchDown { finger_id: u32, nx: f32, ny: f32, pressure: f32 }
     TouchMove { finger_id: u32, nx: f32, ny: f32, pressure: f32 }
     TouchUp { finger_id: u32, nx: f32, ny: f32, pressure: f32 }
+    TouchCancel { finger_id: u32 }
+    /// Scale change since the preceding update.
+    Pinch { scale: f32, phase: PinchPhase }
+    /// Refresh the insets via Window.metrics().
+    SafeAreaChanged
 }
 
 /// Errors returned by window/surface creation.
 @derive(Copy, Eq, Show)
 pub enum PlatformError {
     WindowCreationFailed
+    HitTestUnavailable
     SurfaceUnavailable
 }
 
@@ -220,6 +233,15 @@ pub struct WindowConfig {
     /// Both dimensions must be positive to request a minimum logical size at open.
     pub min_width: i32 = 0
     pub min_height: i32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct DragRect {
+    x: f32
+    y: f32
+    width: f32
+    height: f32
 }
 
 pub extern service PlatformSys {
@@ -240,8 +262,11 @@ pub extern service PlatformSys {
         cursor: i32,
     ) = "mosaic_window_set_text_input_area"
     fn window_set_cursor(win: u64, cursor_kind: u32) = "mosaic_window_set_cursor"
-    fn window_set_csd_resize_border(win: u64, border_px: i32) = "mosaic_window_set_csd_resize_border"
-    fn window_set_cursor_draggable(win: u64, draggable: u32) = "mosaic_window_set_cursor_draggable"
+    fn window_set_csd_resize_border(win: u64, border_px: i32) -> i32 = "mosaic_window_set_csd_resize_border"
+    fn window_set_cursor_draggable(win: u64, draggable: u32) -> i32 = "mosaic_window_set_cursor_draggable"
+    fn window_set_drag_regions(
+        win: u64, @ptr drag: [DragRect], n: u64, @ptr exclude: [DragRect], m: u64,
+    ) -> i32 = "mosaic_window_set_drag_regions"
     fn window_set_min_size(win: u64, min_w: i32, min_h: i32) = "mosaic_window_set_min_size"
     fn window_minimize(win: u64) = "mosaic_window_minimize"
     fn window_toggle_maximize(win: u64) = "mosaic_window_toggle_maximize"
@@ -251,6 +276,13 @@ pub extern service PlatformSys {
     fn clipboard_get(@ptr mut buf: [u8], cap: u32) -> u32 = "mosaic_clipboard_get"
     fn last_preedit(@ptr mut buf: [u8], cap: u32) -> u32 = "mosaic_platform_last_preedit"
     fn last_text_input(@ptr mut buf: [u8], cap: u64) -> u64 = "mosaic_platform_last_text_input"
+    fn event_text(serial: u32, @ptr mut buf: [u8], cap: u64) -> u64 = "mosaic_platform_event_text"
+    fn poll_event_for(
+        @ptr ids: [u32], n: u64, mut quit_seen: u64, mut out: RawEvent,
+    ) -> i32 = "mosaic_platform_poll_event_for"
+    fn wait_event_for(
+        @ptr ids: [u32], n: u64, mut quit_seen: u64, timeout_ms: i32, mut out: RawEvent,
+    ) -> i32 = "mosaic_platform_wait_event_for"
     fn poll_event(mut out: RawEvent) -> i32 = "mosaic_platform_poll_event"
     fn wait_event(timeout_ms: i32, mut out: RawEvent) -> i32 = "mosaic_platform_wait_event"
     fn now_ns() -> u64 = "mosaic_platform_now_ns"
@@ -276,8 +308,9 @@ pub fn Window.open(
     if cfg.min_width > 0 && cfg.min_height > 0 {
         PlatformSys.window_set_min_size(raw, cfg.min_width, cfg.min_height)
     }
-    if cfg.borderless && cfg.resizable {
-        PlatformSys.window_set_csd_resize_border(raw, 6)
+    if cfg.borderless && cfg.resizable && PlatformSys.window_set_csd_resize_border(raw, 6) == 0 {
+        PlatformSys.window_destroy(raw)
+        fail .HitTestUnavailable
     }
     Window { raw }
 }
@@ -334,13 +367,31 @@ pub fn Window.set_cursor(w: Window, cursor: CursorKind) needs { PlatformSys } {
 }
 
 /// Resize border in logical pixels. Zero disables native edge and corner resizing.
-pub fn Window.set_csd_resize_border(w: Window, border_px: i32) needs { PlatformSys } {
-    PlatformSys.window_set_csd_resize_border(w.raw, border_px)
+pub fn Window.set_csd_resize_border(w: Window, border_px: i32) -> bool needs { PlatformSys } {
+    PlatformSys.window_set_csd_resize_border(w.raw, border_px) != 0
 }
 
-/// Update on pointer movement. Pass false over titlebar buttons and other controls.
-pub fn Window.set_cursor_draggable(w: Window, draggable: bool) needs { PlatformSys } {
-    PlatformSys.window_set_cursor_draggable(w.raw, if draggable { 1 } else { 0 })
+/// Replace drag regions with a uniform setting. Returns false on registration failure.
+pub fn Window.set_cursor_draggable(w: Window, draggable: bool) -> bool needs { PlatformSys } {
+    PlatformSys.window_set_cursor_draggable(w.raw, if draggable { 1 } else { 0 }) != 0
+}
+
+priv fn drag_rects(rects: [mosaic_core.Rect]) -> Vec<DragRect> {
+    let out: Vec<DragRect> = Vec.with_capacity(rects.len())
+    for r in rects {
+        out.push(DragRect { x: r.x, y: r.y, width: r.width, height: r.height })
+    }
+    out
+}
+
+/// Replace the draggable areas in logical window coordinates. Resize edges take
+/// priority, then exclusions, then drag regions. Failure keeps the old regions.
+pub fn Window.set_drag_regions(
+    w: Window, drag: [mosaic_core.Rect], exclude: [mosaic_core.Rect],
+) -> bool needs { PlatformSys } {
+    let areas = drag_rects(drag)
+    let controls = drag_rects(exclude)
+    PlatformSys.window_set_drag_regions(w.raw, areas, areas.len(), controls, controls.len()) != 0
 }
 
 /// Set minimum logical client dimensions. Zero clears the limit for that axis.
@@ -393,6 +444,18 @@ pub fn get_clipboard() -> Option<str> needs { PlatformSys } {
     let got = PlatformSys.clipboard_get(mut buf.items.slice_mut(0, buf.len()), cap)
     let n = std.num.min(got.to_u64(), buf.len())
     (try std.text.from_utf8_slice(buf.view_of()[0..n])).ok()
+}
+
+/// Copy a commit or preedit. A handle expires when its window closes or after
+/// 256 more text deliveries. A cleared composition is Some("").
+pub fn event_text(payload: u32) -> Option<str> needs { PlatformSys } {
+    let empty: Vec<u8> = []
+    let len = PlatformSys.event_text(payload, mut empty.items.slice_mut(0, 0), 0)
+    if len == std.u64.MAX { return .None }
+    let buf: Vec<u8> = Vec.filled(len, 0)
+    let got = PlatformSys.event_text(payload, mut buf.items.slice_mut(0, len), len)
+    if got != len { return .None }
+    (try std.text.from_utf8_slice(buf.view_of())).ok()
 }
 
 /// Full UTF-8 commit for the latest `Event.TextChar` across all windows.
@@ -457,12 +520,23 @@ priv fn decode_event(raw: RawEvent) -> Option<Event> {
         }),
         10 => .Some(.FocusChanged { focused: raw.u0 != 0 }),
         11 => .Some(.RedrawRequested),
-        12 => .Some(.TextChar { codepoint: raw.u0 }),
-        13 => .Some(.TextEditing { cursor: raw.u0, length: raw.u1 }),
+        12 => .Some(.TextChar { codepoint: raw.u0, payload: raw.u2 }),
+        13 => .Some(.TextEditing { cursor: raw.u0, length: raw.u1, payload: raw.u2 }),
         14 => .Some(.TouchDown { finger_id: raw.u0, nx: raw.a, ny: raw.b, pressure: raw.c }),
         15 => .Some(.TouchMove { finger_id: raw.u0, nx: raw.a, ny: raw.b, pressure: raw.c }),
         16 => .Some(.TouchUp { finger_id: raw.u0, nx: raw.a, ny: raw.b, pressure: raw.c }),
         17 => .Some(.PointerLeave),
+        18 => .Some(.TouchCancel { finger_id: raw.u0 }),
+        19 => .Some(.Pinch {
+            scale: raw.a,
+            phase: match raw.u0 {
+                0 => .Begin,
+                1 => .Update,
+                2 => .End,
+                _ => return .None,
+            },
+        }),
+        20 => .Some(.SafeAreaChanged),
         _ => .None,
     }
 }
@@ -470,6 +544,23 @@ priv fn decode_event(raw: RawEvent) -> Option<Event> {
 priv fn decode_window_event(raw: RawEvent) -> Option<WindowEvent> {
     let .Some(event) = decode_event(raw) else { return .None }
     .Some(WindowEvent { window_id: raw.window_id, event })
+}
+
+/// Poll the listed windows and global events. Keep one zero-initialized quit
+/// counter per consumer across both polling and waiting calls.
+pub fn poll_window_event_for(ids: [u32], mut quit_seen: u64) -> Option<WindowEvent> needs { PlatformSys } {
+    let raw = RawEvent {}
+    if PlatformSys.poll_event_for(ids, ids.len(), mut quit_seen, mut raw) == 0 { return .None }
+    decode_window_event(raw)
+}
+
+/// Wait for a matching event. A negative timeout waits indefinitely.
+pub fn wait_window_event_for(
+    ids: [u32], mut quit_seen: u64, timeout_ms: i32,
+) -> Option<WindowEvent> needs { PlatformSys } {
+    let raw = RawEvent {}
+    if PlatformSys.wait_event_for(ids, ids.len(), mut quit_seen, timeout_ms, mut raw) == 0 { return .None }
+    decode_window_event(raw)
 }
 
 pub fn poll_window_event() -> Option<WindowEvent> needs { PlatformSys } {

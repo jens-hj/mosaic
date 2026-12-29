@@ -69,7 +69,10 @@ typedef enum MosaicEventKind {
     MOSAIC_EVENT_TOUCH_MOVE = 15,
     MOSAIC_EVENT_TOUCH_UP = 16,
     MOSAIC_EV_POINTER_LEAVE = 17,
-    MOSAIC_EVENT_POINTER_LEAVE = MOSAIC_EV_POINTER_LEAVE
+    MOSAIC_EVENT_POINTER_LEAVE = MOSAIC_EV_POINTER_LEAVE,
+    MOSAIC_EVENT_TOUCH_CANCEL = 18,
+    MOSAIC_EVENT_PINCH = 19,
+    MOSAIC_EVENT_SAFE_AREA_CHANGED = 20
 } MosaicEventKind;
 
 typedef struct MosaicSurfaceHandle {
@@ -97,6 +100,12 @@ typedef struct MosaicWindowPosition {
     int32_t y;
 } MosaicWindowPosition;
 
+typedef struct MosaicDragRect {
+    float x, y, width, height;
+} MosaicDragRect;
+
+/* Text events carry a payload serial in u2. Pinch carries scale in a and
+ * phase in u0 (0 begin, 1 update, 2 end). */
 typedef struct MosaicEvent {
     uint32_t kind;
     uint32_t window_id;
@@ -127,8 +136,10 @@ void mosaic_window_set_title(uint64_t win, const char *title);
 void mosaic_window_set_text_input(uint64_t win, int32_t enabled);
 void mosaic_window_set_text_input_area(uint64_t win, int32_t x, int32_t y, int32_t w, int32_t h, int32_t cursor);
 void mosaic_window_set_cursor(uint64_t win, uint32_t cursor_kind);
-void mosaic_window_set_csd_resize_border(uint64_t win, int32_t border_px);
-void mosaic_window_set_cursor_draggable(uint64_t win, uint32_t draggable);
+int32_t mosaic_window_set_csd_resize_border(uint64_t win, int32_t border_px);
+int32_t mosaic_window_set_cursor_draggable(uint64_t win, uint32_t draggable);
+int32_t mosaic_window_set_drag_regions(uint64_t win, const MosaicDragRect *drag, uint64_t n,
+                                       const MosaicDragRect *exclude, uint64_t m);
 void mosaic_window_set_min_size(uint64_t win, int32_t min_w, int32_t min_h);
 void mosaic_window_minimize(uint64_t win);
 void mosaic_window_toggle_maximize(uint64_t win);
@@ -145,6 +156,14 @@ size_t mosaic_text_input_copy(uint8_t *buf, size_t cap);
 /* Blood FFI adapter: zero capacity queries the length. */
 uint64_t mosaic_platform_last_text_input(uint8_t *buf, uint64_t cap);
 
+/* Text from the last 256 delivered text events. Returns UINT64_MAX for an
+ * invalid or expired serial, otherwise byte length (zero is a valid preedit). */
+uint64_t mosaic_platform_event_text(uint32_t payload, uint8_t *buf, uint64_t cap);
+
+/* UI thread only. Initialize *quit_seen to zero and keep it per consumer. */
+int32_t mosaic_platform_poll_event_for(const uint32_t *ids, uint64_t n, uint64_t *quit_seen, MosaicEvent *out);
+int32_t mosaic_platform_wait_event_for(const uint32_t *ids, uint64_t n, uint64_t *quit_seen,
+                                       int32_t timeout_ms, MosaicEvent *out);
 int32_t mosaic_platform_poll_event(MosaicEvent *out);
 int32_t mosaic_platform_wait_event(int32_t timeout_ms, MosaicEvent *out);
 uint64_t mosaic_platform_now_ns(void);
