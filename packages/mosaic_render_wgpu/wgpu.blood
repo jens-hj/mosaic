@@ -33,6 +33,12 @@ pub struct FrameTimings {
 }
 
 pub extern service WgpuSys {
+    fn begin_frame(
+        handle: u64, @ptr mut glyphs: [u64], mut glyph_count: u32,
+        @ptr mut images: [u64], mut image_count: u32,
+    ) = "mosaic_wgpu_begin_frame"
+    fn set_image_budget(handle: u64, bytes: u64) = "mosaic_wgpu_set_image_budget"
+    fn test_fail_alloc(nth: i32) = "mosaic_wgpu_test_fail_alloc"
     fn create_for_surface(
         surface: mosaic_platform.SurfaceHandle,
         phys_w: u32,
@@ -74,6 +80,7 @@ pub extern service WgpuSys {
         blit_wgsl: std.ffi.CStr,
     ) -> u64 = "mosaic_wgpu_create_headless"
 
+    fn headless_texture(handle: u64) -> u64 = "mosaic_wgpu_headless_texture"
     fn headless_view(handle: u64) -> u64 = "mosaic_wgpu_headless_view"
     fn headless_read(handle: u64, @ptr mut out: [u8], len: u64) -> i32 = "mosaic_wgpu_headless_read"
 
@@ -188,6 +195,63 @@ pub extern service WgpuSys {
         @ptr batches: Option<[DrawBatchGpu]>,
         batch_count: u32,
     ) -> i32 = "mosaic_wgpu_encode_into"
+
+    fn encode_into_with_source(
+        handle: u64,
+        target_view_ptr: u64,
+        source_texture_ptr: u64,
+        phys_w: u32,
+        phys_h: u32,
+        logical_w: f32,
+        logical_h: f32,
+        scale: f32,
+        load_clear: u32,
+        clear_r: f32,
+        clear_g: f32,
+        clear_b: f32,
+        clear_a: f32,
+        @ptr shapes: Option<[ShapeInstanceGpu]>,
+        shape_count: u32,
+        @ptr path_points: Option<[PathPointGpu]>,
+        path_point_count: u32,
+        @ptr glyphs: Option<[GlyphDrawGpu]>,
+        glyph_count: u32,
+        @ptr glyph_uploads: Option<[TextureUploadHeaderGpu]>,
+        glyph_upload_count: u32,
+        @ptr glyph_upload_pixels: Option<[u8]>,
+        glyph_upload_pixel_len: u32,
+        @ptr images: Option<[ImageDrawGpu]>,
+        image_count: u32,
+        @ptr image_uploads: Option<[TextureUploadHeaderGpu]>,
+        image_upload_count: u32,
+        @ptr image_upload_pixels: Option<[u8]>,
+        image_upload_pixel_len: u32,
+        @ptr layers: Option<[LayerCompositeGpu]>,
+        layer_count: u32,
+        @ptr mask_ops: Option<[MaskOpGpu]>,
+        mask_op_count: u32,
+        @ptr paint_layers: Option<[PaintLayerGpu]>,
+        paint_layer_count: u32,
+        @ptr paint_stops: Option<[PaintStopGpu]>,
+        paint_stop_count: u32,
+        @ptr backdrops: Option<[BackdropParamsGpu]>,
+        backdrop_count: u32,
+        @ptr batches: Option<[DrawBatchGpu]>,
+        batch_count: u32,
+    ) -> i32 = "mosaic_wgpu_encode_into_with_source"
+}
+
+/// Distinct visible keys with neither resident texels nor a queued upload.
+pub struct FrameNeeds {
+    pub glyphs: Vec<u64>
+    pub images: Vec<u64>
+}
+
+@derive(Copy)
+priv struct PreparedFrame {
+    logical: mosaic_core.Size
+    scale: f32
+    load: mosaic_render.TargetLoad
 }
 
 /// Linear GPU renderer handle: must be released via `WgpuRenderer.close(move r)`.
@@ -195,7 +259,10 @@ pub linear struct WgpuRenderer {
     priv raw: u64
     priv headless_size: (u32, u32)
     priv scratch: FlattenedScene
-    priv dynamic_cache: Map<u64, u32>
+    priv prepared: Option<PreparedFrame>
+    priv draw_keys: FrameNeeds
+    priv pending_glyphs: Map<u64, mosaic_render.GlyphUpload>
+    priv pending_images: Map<u64, mosaic_render.ImageUpload>
 }
 
 @derive(Copy)
@@ -339,7 +406,10 @@ priv fn open_renderer(
         fail .InitFailed
     }
     let headless_size = if target is .Headless { (phys_w, phys_h) } else { (0u32, 0u32) }
-    WgpuRenderer { raw, headless_size, scratch: FlattenedScene.new(), dynamic_cache: Map.new() }
+    WgpuRenderer {
+        raw, headless_size, scratch: FlattenedScene.new(), prepared: .None,
+        draw_keys: FrameNeeds { glyphs: [], images: [] }, pending_glyphs: Map.new(), pending_images: Map.new(),
+    }
 }
 
 pub fn WgpuRenderer.resize(r: WgpuRenderer, phys_w: u32, phys_h: u32) needs { WgpuSys } {
@@ -358,98 +428,143 @@ pub fn WgpuRenderer.last_flatten_us(r: WgpuRenderer) -> u64 needs { WgpuSys } {
     WgpuSys.last_flatten_us(r.raw)
 }
 
-/// Flattens `scene` into the scratch buffers, recording the time taken and the draws culled.
-priv fn WgpuRenderer.flatten_scene(
-    mut r: WgpuRenderer,
-    scene: mosaic_render.Scene,
-    scale: f32,
-    viewport: mosaic_core.Size,
-) needs { WgpuSys } {
-    let start_us = WgpuSys.now_us()
-    r.scratch.flatten_in_viewport(scene, scale, viewport)
-    WgpuSys.note_flatten(r.raw, start_us, r.scratch.culled_count())
+/// A soft budget in bytes. Images used in the current or previous two frames are protected.
+pub fn WgpuRenderer.set_image_budget(r: WgpuRenderer, bytes: u64) needs { WgpuSys } {
+    WgpuSys.set_image_budget(r.raw, bytes)
 }
 
-priv fn WgpuRenderer.resolve_dynamic_backdrops(mut r: WgpuRenderer) needs { WgpuSys } {
+priv fn WgpuRenderer.resolve_dynamic_backdrops(mut r: WgpuRenderer) -> bool needs { WgpuSys } {
     for req in r.scratch.dynamic_backdrops {
-        let slot = match r.dynamic_cache.lookup(req.key_hash) {
-            .Some(s) => s,
-            .None => {
-                let compiled = provide { std.mem.Arena } {
-                    match try std.ffi.CStr.from_str(req.wgsl) {
-                        .Ok(cstr) => WgpuSys.compile_backdrop(r.raw, req.key_hash, cstr),
-                        .Err(_) => 0u32,
-                    }
-                }
-                if compiled >= 10 {
-                    r.dynamic_cache.insert(req.key_hash, compiled)
-                }
-                compiled
+        let slot = provide { std.mem.Arena } {
+            match try std.ffi.CStr.from_str(req.wgsl) {
+                .Ok(cstr) => WgpuSys.compile_backdrop(r.raw, req.key_hash, cstr),
+                .Err(_) => 0u32,
             }
         }
-        if slot >= 10 && req.backdrop_idx < r.scratch.backdrops.len() {
-            r.scratch.backdrops[req.backdrop_idx].displacement[2] = slot.to_f32()
+        if slot < 10 {
+            return false
+        }
+        r.scratch.backdrops[req.backdrop_idx].displacement[2] = slot.to_f32()
+    }
+    true
+}
+
+/// Flatten once, retaining uploads across failed submissions and identifying missing texels.
+/// A later prepare replaces the draw list but keeps all unsubmitted uploads.
+pub fn WgpuRenderer.prepare(
+    mut r: WgpuRenderer, scene: mosaic_render.Scene, logical: mosaic_core.Size, scale: f32,
+) -> FrameNeeds needs { WgpuSys } {
+    r.prepare_viewport(scene, logical, scale, logical)
+}
+
+priv fn WgpuRenderer.prepare_viewport(
+    mut r: WgpuRenderer, scene: mosaic_render.Scene, logical: mosaic_core.Size,
+    scale: f32, viewport: mosaic_core.Size,
+) -> FrameNeeds needs { WgpuSys } {
+    let start_us = WgpuSys.now_us()
+    flatten_frame(mut r.scratch, scene, scale, viewport, false)
+    WgpuSys.note_flatten(r.raw, start_us, r.scratch.culled_count())
+    r.prepared = .Some(PreparedFrame { logical, scale, load: scene.load })
+    for up in scene.glyph_uploads {
+        r.pending_glyphs.insert(up.key, up.clone())
+    }
+    for up in scene.image_uploads {
+        r.pending_images.insert(up.key, up.clone())
+    }
+
+    // The native pass marks every resident draw (including masks) and compacts misses in place.
+    r.draw_keys.glyphs.clear()
+    r.draw_keys.images.clear()
+    for draw in r.scratch.glyphs {
+        r.draw_keys.glyphs.push(draw.key)
+    }
+    for draw in r.scratch.images {
+        r.draw_keys.images.push(draw.key)
+    }
+    for op in r.scratch.mask_ops {
+        if op.image_key != 0 {
+            r.draw_keys.images.push(op.image_key)
         }
     }
+    let ng = r.draw_keys.glyphs.len().to_u32()
+    let ni = r.draw_keys.images.len().to_u32()
+    WgpuSys.begin_frame(
+        r.raw, mut r.draw_keys.glyphs.items.slice_mut(0, ng.to_u64()), mut ng,
+        mut r.draw_keys.images.items.slice_mut(0, ni.to_u64()), mut ni,
+    )
+    let missing = FrameNeeds { glyphs: [], images: [] }
+    let seen = Set.new<u64>()
+    for i in 0..ng.to_u64() {
+        let key = r.draw_keys.glyphs[i]
+        if !r.pending_glyphs.contains(key) && seen.insert(key) {
+            missing.glyphs.push(key)
+        }
+    }
+    seen.clear()
+    for i in 0..ni.to_u64() {
+        let key = r.draw_keys.images[i]
+        if !r.pending_images.contains(key) && seen.insert(key) {
+            missing.images.push(key)
+        }
+    }
+    missing
+}
+
+/// Complete a prepared frame with rasterized glyphs. Later uploads replace earlier ones by key.
+pub fn WgpuRenderer.supply_glyphs(mut r: WgpuRenderer, move uploads: Vec<mosaic_render.GlyphUpload>) {
+    for up in mut uploads {
+        r.pending_glyphs.insert(up.key, mosaic_render.GlyphUpload {
+            key: up.key, width: up.width, height: up.height, pixels: std.mem.take(mut up.pixels),
+        })
+    }
+}
+
+/// Supply images requested by prepare without flattening the scene again.
+pub fn WgpuRenderer.supply_images(mut r: WgpuRenderer, move uploads: Vec<mosaic_render.ImageUpload>) {
+    for up in mut uploads {
+        r.pending_images.insert(up.key, mosaic_render.ImageUpload {
+            key: up.key, width: up.width, height: up.height, rgba: std.mem.take(mut up.rgba),
+        })
+    }
+}
+
+/// Submit the prepared frame to the surface or the renderer's fixed headless target.
+pub fn WgpuRenderer.present(mut r: WgpuRenderer) -> bool needs { WgpuSys } {
+    let (w, h) = r.headless_size
+    if w > 0 {
+        let view = r.headless_view()
+        return r.submit(false, view, 0, w, h)
+    }
+    r.submit(true, 0, 0, 0, 0)
 }
 
 pub fn WgpuRenderer.render_surface(
-    mut r: WgpuRenderer,
-    scene: mosaic_render.Scene,
-    logical: mosaic_core.Size,
-    scale: f32,
+    mut r: WgpuRenderer, scene: mosaic_render.Scene, logical: mosaic_core.Size, scale: f32,
 ) -> bool needs { WgpuSys } {
-    r.flatten_scene(scene, scale, logical)
-    r.resolve_dynamic_backdrops()
-    let (load_clear, clear) = match scene.load {
-        .Clear(c) => (1u32, c),
-        .Load => (0u32, mosaic_core.COLOR_TRANSPARENT),
-    }
-    let ok = WgpuSys.render_surface(
-        r.raw,
-        logical.width,
-        logical.height,
-        scale,
-        load_clear,
-        clear.r,
-        clear.g,
-        clear.b,
-        clear.a,
-        if r.scratch.shapes.is_empty() { .None } else { .Some(r.scratch.shapes.view_of()) },
-        r.scratch.shapes.len().to_u32(),
-        if r.scratch.path_points.is_empty() { .None } else { .Some(r.scratch.path_points.view_of()) },
-        r.scratch.path_points.len().to_u32(),
-        if r.scratch.glyphs.is_empty() { .None } else { .Some(r.scratch.glyphs.view_of()) },
-        r.scratch.glyphs.len().to_u32(),
-        if r.scratch.glyph_uploads.is_empty() { .None } else { .Some(r.scratch.glyph_uploads.view_of()) },
-        r.scratch.glyph_uploads.len().to_u32(),
-        if r.scratch.glyph_upload_pixels.is_empty() { .None } else { .Some(r.scratch.glyph_upload_pixels.view_of()) },
-        r.scratch.glyph_upload_pixels.len().to_u32(),
-        if r.scratch.images.is_empty() { .None } else { .Some(r.scratch.images.view_of()) },
-        r.scratch.images.len().to_u32(),
-        if r.scratch.image_uploads.is_empty() { .None } else { .Some(r.scratch.image_uploads.view_of()) },
-        r.scratch.image_uploads.len().to_u32(),
-        if r.scratch.image_upload_pixels.is_empty() { .None } else { .Some(r.scratch.image_upload_pixels.view_of()) },
-        r.scratch.image_upload_pixels.len().to_u32(),
-        if r.scratch.layers.is_empty() { .None } else { .Some(r.scratch.layers.view_of()) },
-        r.scratch.layers.len().to_u32(),
-        if r.scratch.mask_ops.is_empty() { .None } else { .Some(r.scratch.mask_ops.view_of()) },
-        r.scratch.mask_ops.len().to_u32(),
-        if r.scratch.paint_layers.is_empty() { .None } else { .Some(r.scratch.paint_layers.view_of()) },
-        r.scratch.paint_layers.len().to_u32(),
-        if r.scratch.paint_stops.is_empty() { .None } else { .Some(r.scratch.paint_stops.view_of()) },
-        r.scratch.paint_stops.len().to_u32(),
-        if r.scratch.backdrops.is_empty() { .None } else { .Some(r.scratch.backdrops.view_of()) },
-        r.scratch.backdrops.len().to_u32(),
-        if r.scratch.batches.is_empty() { .None } else { .Some(r.scratch.batches.view_of()) },
-        r.scratch.batches.len().to_u32(),
-    )
-    ok != 0
+    let _ = r.prepare(scene, logical, scale)
+    r.present()
 }
 
 pub fn WgpuRenderer.encode_into(
     mut r: WgpuRenderer,
     target_view_ptr: u64,
+    phys_w: u32,
+    phys_h: u32,
+    scene: mosaic_render.Scene,
+    logical: mosaic_core.Size,
+    scale: f32,
+) -> bool needs { WgpuSys } {
+    r.encode_into_with_source(target_view_ptr, 0, phys_w, phys_h, scene, logical, scale)
+}
+
+/// Like encode_into, with the host's pixels available to backdrop sampling on .Load.
+/// The borrowed source must be a single-sample 2D CopySrc texture on the same device
+/// with the same physical size and format as the target. It may back target_view_ptr.
+/// A .Load scene with backdrops fails without this source. .Clear ignores it.
+pub fn WgpuRenderer.encode_into_with_source(
+    mut r: WgpuRenderer,
+    target_view_ptr: u64,
+    source_texture_ptr: u64,
     phys_w: u32,
     phys_h: u32,
     scene: mosaic_render.Scene,
@@ -463,58 +578,131 @@ pub fn WgpuRenderer.encode_into(
     } else {
         logical
     }
-    r.flatten_scene(scene, scale, viewport)
-    r.resolve_dynamic_backdrops()
-    let (load_clear, clear) = match scene.load {
-        .Clear(c) => (1u32, c),
-        .Load => (0u32, mosaic_core.COLOR_TRANSPARENT),
+    let _ = r.prepare_viewport(scene, logical, scale, viewport)
+    r.submit(false, target_view_ptr, source_texture_ptr, phys_w, phys_h)
+}
+
+priv fn WgpuRenderer.submit(
+    mut r: WgpuRenderer, surface: bool, target_view_ptr: u64, source_texture_ptr: u64, phys_w: u32, phys_h: u32,
+) -> bool needs { WgpuSys } {
+    let .Some(frame) = r.prepared else { return false }
+    if !r.scratch.groups.is_empty() || !r.resolve_dynamic_backdrops() {
+        return false
     }
-    let ok = WgpuSys.encode_into(
-        r.raw,
-        target_view_ptr,
-        phys_w,
-        phys_h,
-        logical.width,
-        logical.height,
-        scale,
-        load_clear,
-        clear.r,
-        clear.g,
-        clear.b,
-        clear.a,
-        if r.scratch.shapes.is_empty() { .None } else { .Some(r.scratch.shapes.view_of()) },
-        r.scratch.shapes.len().to_u32(),
-        if r.scratch.path_points.is_empty() { .None } else { .Some(r.scratch.path_points.view_of()) },
-        r.scratch.path_points.len().to_u32(),
-        if r.scratch.glyphs.is_empty() { .None } else { .Some(r.scratch.glyphs.view_of()) },
-        r.scratch.glyphs.len().to_u32(),
-        if r.scratch.glyph_uploads.is_empty() { .None } else { .Some(r.scratch.glyph_uploads.view_of()) },
-        r.scratch.glyph_uploads.len().to_u32(),
-        if r.scratch.glyph_upload_pixels.is_empty() { .None } else { .Some(r.scratch.glyph_upload_pixels.view_of()) },
-        r.scratch.glyph_upload_pixels.len().to_u32(),
-        if r.scratch.images.is_empty() { .None } else { .Some(r.scratch.images.view_of()) },
-        r.scratch.images.len().to_u32(),
-        if r.scratch.image_uploads.is_empty() { .None } else { .Some(r.scratch.image_uploads.view_of()) },
-        r.scratch.image_uploads.len().to_u32(),
-        if r.scratch.image_upload_pixels.is_empty() { .None } else { .Some(r.scratch.image_upload_pixels.view_of()) },
-        r.scratch.image_upload_pixels.len().to_u32(),
-        if r.scratch.layers.is_empty() { .None } else { .Some(r.scratch.layers.view_of()) },
-        r.scratch.layers.len().to_u32(),
-        if r.scratch.mask_ops.is_empty() { .None } else { .Some(r.scratch.mask_ops.view_of()) },
-        r.scratch.mask_ops.len().to_u32(),
-        if r.scratch.paint_layers.is_empty() { .None } else { .Some(r.scratch.paint_layers.view_of()) },
-        r.scratch.paint_layers.len().to_u32(),
-        if r.scratch.paint_stops.is_empty() { .None } else { .Some(r.scratch.paint_stops.view_of()) },
-        r.scratch.paint_stops.len().to_u32(),
-        if r.scratch.backdrops.is_empty() { .None } else { .Some(r.scratch.backdrops.view_of()) },
-        r.scratch.backdrops.len().to_u32(),
-        if r.scratch.batches.is_empty() { .None } else { .Some(r.scratch.batches.view_of()) },
-        r.scratch.batches.len().to_u32(),
-    )
+    r.scratch.glyph_uploads.clear()
+    r.scratch.glyph_upload_pixels.clear()
+    r.scratch.image_uploads.clear()
+    r.scratch.image_upload_pixels.clear()
+    for key in r.pending_glyphs.keys_view() {
+        if r.pending_glyphs.get_view(key) is .Some(up) {
+            pack_upload(mut r.scratch.glyph_uploads, mut r.scratch.glyph_upload_pixels, key, up.width, up.height, up.pixels)
+        }
+    }
+    for key in r.pending_images.keys_view() {
+        if r.pending_images.get_view(key) is .Some(up) {
+            pack_upload(mut r.scratch.image_uploads, mut r.scratch.image_upload_pixels, key, up.width, up.height, up.rgba)
+        }
+    }
+    let (load_clear, clear) = match frame.load {
+        .Clear(c) => (1u32, c.premultiplied()),
+        .Load => (0u32, mosaic_core.COLOR_TRANSPARENT.premultiplied()),
+    }
+    let ok = if surface {
+        WgpuSys.render_surface(
+            r.raw,
+            frame.logical.width,
+            frame.logical.height,
+            frame.scale,
+            load_clear,
+            clear[0],
+            clear[1],
+            clear[2],
+            clear[3],
+            if r.scratch.shapes.is_empty() { .None } else { .Some(r.scratch.shapes.view_of()) },
+            r.scratch.shapes.len().to_u32(),
+            if r.scratch.path_points.is_empty() { .None } else { .Some(r.scratch.path_points.view_of()) },
+            r.scratch.path_points.len().to_u32(),
+            if r.scratch.glyphs.is_empty() { .None } else { .Some(r.scratch.glyphs.view_of()) },
+            r.scratch.glyphs.len().to_u32(),
+            if r.scratch.glyph_uploads.is_empty() { .None } else { .Some(r.scratch.glyph_uploads.view_of()) },
+            r.scratch.glyph_uploads.len().to_u32(),
+            if r.scratch.glyph_upload_pixels.is_empty() { .None } else { .Some(r.scratch.glyph_upload_pixels.view_of()) },
+            r.scratch.glyph_upload_pixels.len().to_u32(),
+            if r.scratch.images.is_empty() { .None } else { .Some(r.scratch.images.view_of()) },
+            r.scratch.images.len().to_u32(),
+            if r.scratch.image_uploads.is_empty() { .None } else { .Some(r.scratch.image_uploads.view_of()) },
+            r.scratch.image_uploads.len().to_u32(),
+            if r.scratch.image_upload_pixels.is_empty() { .None } else { .Some(r.scratch.image_upload_pixels.view_of()) },
+            r.scratch.image_upload_pixels.len().to_u32(),
+            if r.scratch.layers.is_empty() { .None } else { .Some(r.scratch.layers.view_of()) },
+            r.scratch.layers.len().to_u32(),
+            if r.scratch.mask_ops.is_empty() { .None } else { .Some(r.scratch.mask_ops.view_of()) },
+            r.scratch.mask_ops.len().to_u32(),
+            if r.scratch.paint_layers.is_empty() { .None } else { .Some(r.scratch.paint_layers.view_of()) },
+            r.scratch.paint_layers.len().to_u32(),
+            if r.scratch.paint_stops.is_empty() { .None } else { .Some(r.scratch.paint_stops.view_of()) },
+            r.scratch.paint_stops.len().to_u32(),
+            if r.scratch.backdrops.is_empty() { .None } else { .Some(r.scratch.backdrops.view_of()) },
+            r.scratch.backdrops.len().to_u32(),
+            if r.scratch.batches.is_empty() { .None } else { .Some(r.scratch.batches.view_of()) },
+            r.scratch.batches.len().to_u32(),
+        )
+    } else {
+        WgpuSys.encode_into_with_source(
+            r.raw,
+            target_view_ptr,
+            source_texture_ptr,
+            phys_w,
+            phys_h,
+            frame.logical.width,
+            frame.logical.height,
+            frame.scale,
+            load_clear,
+            clear[0],
+            clear[1],
+            clear[2],
+            clear[3],
+            if r.scratch.shapes.is_empty() { .None } else { .Some(r.scratch.shapes.view_of()) },
+            r.scratch.shapes.len().to_u32(),
+            if r.scratch.path_points.is_empty() { .None } else { .Some(r.scratch.path_points.view_of()) },
+            r.scratch.path_points.len().to_u32(),
+            if r.scratch.glyphs.is_empty() { .None } else { .Some(r.scratch.glyphs.view_of()) },
+            r.scratch.glyphs.len().to_u32(),
+            if r.scratch.glyph_uploads.is_empty() { .None } else { .Some(r.scratch.glyph_uploads.view_of()) },
+            r.scratch.glyph_uploads.len().to_u32(),
+            if r.scratch.glyph_upload_pixels.is_empty() { .None } else { .Some(r.scratch.glyph_upload_pixels.view_of()) },
+            r.scratch.glyph_upload_pixels.len().to_u32(),
+            if r.scratch.images.is_empty() { .None } else { .Some(r.scratch.images.view_of()) },
+            r.scratch.images.len().to_u32(),
+            if r.scratch.image_uploads.is_empty() { .None } else { .Some(r.scratch.image_uploads.view_of()) },
+            r.scratch.image_uploads.len().to_u32(),
+            if r.scratch.image_upload_pixels.is_empty() { .None } else { .Some(r.scratch.image_upload_pixels.view_of()) },
+            r.scratch.image_upload_pixels.len().to_u32(),
+            if r.scratch.layers.is_empty() { .None } else { .Some(r.scratch.layers.view_of()) },
+            r.scratch.layers.len().to_u32(),
+            if r.scratch.mask_ops.is_empty() { .None } else { .Some(r.scratch.mask_ops.view_of()) },
+            r.scratch.mask_ops.len().to_u32(),
+            if r.scratch.paint_layers.is_empty() { .None } else { .Some(r.scratch.paint_layers.view_of()) },
+            r.scratch.paint_layers.len().to_u32(),
+            if r.scratch.paint_stops.is_empty() { .None } else { .Some(r.scratch.paint_stops.view_of()) },
+            r.scratch.paint_stops.len().to_u32(),
+            if r.scratch.backdrops.is_empty() { .None } else { .Some(r.scratch.backdrops.view_of()) },
+            r.scratch.backdrops.len().to_u32(),
+            if r.scratch.batches.is_empty() { .None } else { .Some(r.scratch.batches.view_of()) },
+            r.scratch.batches.len().to_u32(),
+        )
+    }
+    if ok != 0 {
+        r.prepared = .None
+        r.pending_glyphs.clear()
+        r.pending_images.clear()
+    }
     ok != 0
 }
 
 pub fn WgpuRenderer.close(move r: WgpuRenderer) needs { WgpuSys } {
-    let WgpuRenderer { raw, headless_size: _, scratch: _, dynamic_cache: _ } = r
+    let WgpuRenderer {
+        raw, headless_size: _, scratch: _, prepared: _, draw_keys: _, pending_glyphs: _, pending_images: _,
+    } = r
     WgpuSys.destroy(raw)
 }

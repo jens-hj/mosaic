@@ -168,6 +168,7 @@ typedef struct MosaicDrawBatchGpu {
     uint32_t start;
     uint32_t count;
     uint32_t pad; /* shapes: pipeline variant; backdrop: MOSAIC_BACKDROP_* bits */
+    uint64_t key_hash; /* CPU only: expected dynamic backdrop identity */
 } MosaicDrawBatchGpu;
 
 typedef struct MosaicFrameDesc {
@@ -260,6 +261,8 @@ uint64_t mosaic_wgpu_create_headless(
 );
 
 // Borrowed view, valid until the headless renderer is destroyed.
+uint64_t mosaic_wgpu_headless_texture(uint64_t handle);
+void mosaic_wgpu_test_fail_alloc(int32_t nth);
 uint64_t mosaic_wgpu_headless_view(uint64_t handle);
 // Write tightly packed, top-to-bottom RGBA8 pixels. Returns 0 on failure.
 int32_t mosaic_wgpu_headless_read(uint64_t handle, uint8_t *out, uint64_t len);
@@ -285,6 +288,9 @@ uint64_t mosaic_wgpu_create_from_device(
     const char *blit_wgsl
 );
 
+void mosaic_wgpu_begin_frame(uint64_t handle, uint64_t *glyphs, uint32_t *glyph_count,
+                             uint64_t *images, uint32_t *image_count);
+void mosaic_wgpu_set_image_budget(uint64_t handle, uint64_t bytes);
 void mosaic_wgpu_destroy(uint64_t handle);
 void mosaic_wgpu_resize(uint64_t handle, uint32_t phys_width, uint32_t phys_height);
 /* Compiles (or returns cached LRU slot for) a custom WGSL backdrop shader; returns 10+slot or 0 on error. */
@@ -297,6 +303,51 @@ uint64_t mosaic_wgpu_last_flatten_us(uint64_t handle);
 
 int32_t mosaic_wgpu_render_surface(
     uint64_t handle,
+    float logical_width,
+    float logical_height,
+    float scale,
+    uint32_t load_clear,
+    float clear_r,
+    float clear_g,
+    float clear_b,
+    float clear_a,
+    const MosaicShapeInstanceGpu *shapes,
+    uint32_t shape_count,
+    const MosaicPathPointGpu *path_points,
+    uint32_t path_point_count,
+    const MosaicGlyphDrawGpu *glyphs,
+    uint32_t glyph_count,
+    const MosaicTextureUploadHeaderGpu *glyph_uploads,
+    uint32_t glyph_upload_count,
+    const uint8_t *glyph_upload_pixels,
+    uint32_t glyph_upload_pixel_len,
+    const MosaicImageDrawGpu *images,
+    uint32_t image_count,
+    const MosaicTextureUploadHeaderGpu *image_uploads,
+    uint32_t image_upload_count,
+    const uint8_t *image_upload_pixels,
+    uint32_t image_upload_pixel_len,
+    const MosaicLayerCompositeGpu *layers,
+    uint32_t layer_count,
+    const MosaicMaskOpGpu *mask_ops,
+    uint32_t mask_op_count,
+    const MosaicPaintLayerGpu *paint_layers,
+    uint32_t paint_layer_count,
+    const MosaicPaintStopGpu *paint_stops,
+    uint32_t paint_stop_count,
+    const MosaicBackdropParamsGpu *backdrops,
+    uint32_t backdrop_count,
+    const MosaicDrawBatchGpu *batches,
+    uint32_t batch_count
+);
+
+/* Load with backdrops needs a borrowed single-sample CopySrc texture matching the target. */
+int32_t mosaic_wgpu_encode_into_with_source(
+    uint64_t handle,
+    uint64_t target_view_ptr,
+    uint64_t source_texture_ptr,
+    uint32_t phys_width,
+    uint32_t phys_height,
     float logical_width,
     float logical_height,
     float scale,
