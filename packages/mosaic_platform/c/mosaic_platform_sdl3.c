@@ -23,6 +23,11 @@ static char g_last_preedit[512] = {0};
 static uint32_t g_last_preedit_len = 0;
 
 static uint32_t translate_theme(SDL_SystemTheme t) {
+    const char *override = getenv("MOSAIC_THEME");
+    if (override) {
+        if (strcmp(override, "light") == 0) return MOSAIC_THEME_LIGHT;
+        if (strcmp(override, "dark") == 0) return MOSAIC_THEME_DARK;
+    }
     switch (t) {
         case SDL_SYSTEM_THEME_LIGHT: return MOSAIC_THEME_LIGHT;
         case SDL_SYSTEM_THEME_DARK: return MOSAIC_THEME_DARK;

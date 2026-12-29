@@ -23,6 +23,7 @@ priv struct RelayApp {
 }
 
 priv struct RelayDom {
+    dots_el: Option<mosaic_widgets.ElementId>
     card_els: Vec<Option<mosaic_widgets.ElementId>>
     body_slots: Vec<Option<mosaic_widgets.ElementId>>
     catalog_el: Option<mosaic_widgets.ElementId>
@@ -45,6 +46,7 @@ priv struct RelayDom {
 
 priv fn RelayDom.empty() -> RelayDom {
     RelayDom {
+        dots_el: .None,
         card_els: Vec.filled(12u64, .None),
         body_slots: Vec.filled(12u64, .None),
         catalog_el: .None,
@@ -135,7 +137,7 @@ priv fn card_visual(state: ViewState, dragging: bool, focused: bool) -> mosaic_w
     if dragging {
         mosaic_widgets.Visual {
             radii,
-            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            exps: mosaic_render.CORNER_EXPS_CHAMFER,
             clip_children: true,
             shadows: [mosaic_render.Shadow {
                 color: mosaic_core.COLOR_BLACK.with_alpha(0.34),
@@ -145,7 +147,7 @@ priv fn card_visual(state: ViewState, dragging: bool, focused: bool) -> mosaic_w
             backdrop: .Some(mosaic_render.BackdropFilter {
                 rect: mosaic_core.RECT_ZERO,
                 radii,
-                exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+                exps: mosaic_render.CORNER_EXPS_CHAMFER,
                 blur_sigma: 8.0,
                 refraction: .Some(mosaic_render.Refraction {
                     profile: .SmoothDome,
@@ -171,7 +173,7 @@ priv fn card_visual(state: ViewState, dragging: bool, focused: bool) -> mosaic_w
         mosaic_widgets.Visual {
             fill: .Some(.Solid(state.bg_surface)),
             radii,
-            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            exps: mosaic_render.CORNER_EXPS_CHAMFER,
             strokes: [mosaic_render.Stroke.inset(stroke_col, stroke_w)],
             clip_children: true,
         }
@@ -196,8 +198,7 @@ priv fn mount_metric_block(
         value_str,
         mosaic_layout.Style { width: .Auto, height: .Auto },
         mosaic_widgets.InheritedTextStyle {
-            font_family: .Some("monospace"),
-            font_size: .Some(24.0),
+            font_size: .Some(25.0),
             font_weight: .Some(750),
             font_color: .Some(val_color),
         },
@@ -366,13 +367,6 @@ priv fn populate_latency(
     summary: Summary,
 ) {
     ui.clear_children(slot)
-    let root = ui.container(mosaic_layout.Style {
-        direction: .Col,
-        width: .Fill,
-        height: .Fill,
-        justify: .SpaceBetween,
-        gap: 8.0,
-    })
     let rows_col = ui.container(mosaic_layout.Style {
         direction: .Col,
         width: .Fill,
@@ -394,9 +388,9 @@ priv fn populate_latency(
         })
         let lbl = ui.mount_label(
             labels[i].clone(),
-            mosaic_layout.Style { width: .Px(28.0), height: .Auto, shrink: 0.0 },
+            mosaic_layout.Style { width: .Px(26.0), height: .Auto, shrink: 0.0 },
             mosaic_widgets.InheritedTextStyle {
-                font_size: .Some(9.5),
+                font_size: .Some(9.0),
                 font_weight: .Some(700),
                 font_color: .Some(state.fg_faint),
             },
@@ -405,7 +399,7 @@ priv fn populate_latency(
             mosaic_layout.Style { direction: .Row, width: .Fill, height: .Px(7.0) },
             mosaic_widgets.Visual {
                 fill: .Some(.Solid(state.col_control)),
-                radii: mosaic_render.CornerRadii.all(3.5),
+                radii: mosaic_render.CornerRadii.all(4.0),
                 clip_children: true,
             },
             mosaic_widgets.INTERACTION_NONE,
@@ -415,16 +409,15 @@ priv fn populate_latency(
             mosaic_layout.Style { width: .Pct(pct), height: .Fill },
             mosaic_widgets.Visual {
                 fill: .Some(.Solid(fill_col)),
-                radii: mosaic_render.CornerRadii.all(3.5),
+                radii: mosaic_render.CornerRadii.all(4.0),
             },
             mosaic_widgets.INTERACTION_NONE,
         )
         ui.set_children(track, [bar])
         let val_lbl = ui.mount_label(
             "${fmt_int_f32(val)} ms",
-            mosaic_layout.Style { width: .Px(50.0), height: .Auto, shrink: 0.0 },
+            mosaic_layout.Style { width: .Px(48.0), height: .Auto, shrink: 0.0 },
             mosaic_widgets.InheritedTextStyle {
-                font_family: .Some("monospace"),
                 font_size: .Some(11.0),
                 font_weight: .Some(650),
                 font_color: .Some(state.fg_ink),
@@ -435,35 +428,7 @@ priv fn populate_latency(
         ui.append_child(rows_col, row)
     }
 
-    let footer = ui.container(mosaic_layout.Style {
-        direction: .Row,
-        width: .Fill,
-        height: .Auto,
-        align: .Center,
-        justify: .SpaceBetween,
-    })
-    let fl = ui.mount_label(
-        "TAIL RATIO · P99 / P50",
-        mosaic_layout.Style { width: .Auto, height: .Auto },
-        mosaic_widgets.InheritedTextStyle {
-            font_size: .Some(9.0),
-            font_weight: .Some(700),
-            font_color: .Some(state.fg_faint),
-        },
-    )
-    let fr = ui.mount_label(
-        "2.65× · 220ms SLO",
-        mosaic_layout.Style { width: .Auto, height: .Auto },
-        mosaic_widgets.InheritedTextStyle {
-            font_family: .Some("monospace"),
-            font_size: .Some(9.5),
-            font_weight: .Some(700),
-            font_color: .Some(state.fg_dim),
-        },
-    )
-    ui.set_children(footer, [fl, fr])
-    ui.set_children(root, [rows_col, footer])
-    ui.append_child(slot, root)
+    ui.append_child(slot, rows_col)
 }
 
 priv fn populate_budget(
@@ -482,7 +447,7 @@ priv fn populate_budget(
         direction: .Col,
         width: .Fill,
         height: .Fill,
-        gap: 12.0,
+        gap: 14.0,
     })
 
     // Top row: Budget remaining + Burn rate
@@ -511,8 +476,7 @@ priv fn populate_budget(
         "${fmt_fixed2(burn_rate)}×",
         mosaic_layout.Style { width: .Auto, height: .Auto },
         mosaic_widgets.InheritedTextStyle {
-            font_family: .Some("monospace"),
-            font_size: .Some(16.0),
+            font_size: .Some(15.0),
             font_weight: .Some(750),
             font_color: .Some(state.fg_ink),
         },
@@ -555,7 +519,6 @@ priv fn populate_budget(
         "${fmt_fixed1(consumed)}% USED",
         mosaic_layout.Style { width: .Auto, height: .Auto },
         mosaic_widgets.InheritedTextStyle {
-            font_family: .Some("monospace"),
             font_size: .Some(9.0),
             font_color: .Some(state.fg_dim),
         },
@@ -568,7 +531,7 @@ priv fn populate_budget(
         height: .Px(16.0),
         gap: 3.0,
     })
-    let lit_count = 12.0 * (remaining / 100.0)
+    let lit_count = 12.0 - summary.error_rate
     for ci in 0u64..12u64 {
         let lit = ci.to_f32() < lit_count
         let cell = ui.add_element(
@@ -662,7 +625,6 @@ priv fn populate_budget(
         "22d 14h",
         mosaic_layout.Style { width: .Auto, height: .Auto },
         mosaic_widgets.InheritedTextStyle {
-            font_family: .Some("monospace"),
             font_size: .Some(13.0),
             font_weight: .Some(700),
             font_color: .Some(state.fg_ink),
@@ -694,10 +656,9 @@ priv fn populate_budget(
         mosaic_widgets.INTERACTION_NONE,
     )
     let t2_v = ui.mount_label(
-        "${fmt_fixed2(summary.availability)}%",
+        "99.94%",
         mosaic_layout.Style { width: .Auto, height: .Auto },
         mosaic_widgets.InheritedTextStyle {
-            font_family: .Some("monospace"),
             font_size: .Some(13.0),
             font_weight: .Some(700),
             font_color: .Some(state.fg_ink),
@@ -800,7 +761,7 @@ priv fn populate_services(
         )
         let nm = ui.mount_label(
             svcs[si].clone(),
-            mosaic_layout.Style { width: .Px(68.0), height: .Auto, shrink: 0.0 },
+            mosaic_layout.Style { width: .Px(70.0), height: .Auto, shrink: 0.0 },
             mosaic_widgets.InheritedTextStyle {
                 font_size: .Some(11.0),
                 font_weight: .Some(650),
@@ -811,7 +772,7 @@ priv fn populate_services(
             mosaic_layout.Style { direction: .Row, width: .Fill, height: .Px(5.0) },
             mosaic_widgets.Visual {
                 fill: .Some(.Solid(state.col_control)),
-                radii: mosaic_render.CornerRadii.all(2.5),
+                radii: mosaic_render.CornerRadii.all(3.0),
                 clip_children: true,
             },
             mosaic_widgets.INTERACTION_NONE,
@@ -820,7 +781,7 @@ priv fn populate_services(
             mosaic_layout.Style { width: .Pct(sat_pct), height: .Fill },
             mosaic_widgets.Visual {
                 fill: .Some(.Solid(state.col_lime)),
-                radii: mosaic_render.CornerRadii.all(2.5),
+                radii: mosaic_render.CornerRadii.all(3.0),
             },
             mosaic_widgets.INTERACTION_NONE,
         )
@@ -829,7 +790,6 @@ priv fn populate_services(
             "${fmt_fixed2(s.availability)}%",
             mosaic_layout.Style { width: .Px(54.0), height: .Auto, shrink: 0.0 },
             mosaic_widgets.InheritedTextStyle {
-                font_family: .Some("monospace"),
                 font_size: .Some(10.0),
                 font_color: .Some(state.fg_dim),
             },
@@ -855,7 +815,7 @@ priv fn populate_regions(
         direction: .Col,
         width: .Fill,
         height: .Fill,
-        gap: 6.0,
+        gap: 7.0,
     })
 
     let hdr = ui.container(mosaic_layout.Style {
@@ -865,19 +825,18 @@ priv fn populate_regions(
         gap: 5.0,
         align: .Center,
     })
-    ui.append_child(hdr, ui.container(mosaic_layout.Style { width: .Px(68.0), height: .Px(12.0), shrink: 0.0 }))
+    ui.append_child(hdr, ui.container(mosaic_layout.Style { width: .Px(70.0), height: .Px(12.0), shrink: 0.0 }))
     for si in 0u64..scodes.len() {
         if app.svc_filter > 0 && si + 1 != app.svc_filter { continue }
         let cl = ui.mount_label(
             scodes[si].clone(),
             mosaic_layout.Style { width: .Fill, height: .Auto },
             mosaic_widgets.InheritedTextStyle {
-                font_size: .Some(8.5),
+                font_size: .Some(8.0),
                 font_weight: .Some(700),
                 font_color: .Some(state.fg_faint),
             },
         )
-        ui.set_text_options(cl, mosaic_widgets.TextOptions { align: 1 })
         ui.append_child(hdr, cl)
     }
     ui.append_child(root, hdr)
@@ -893,9 +852,9 @@ priv fn populate_regions(
         })
         let rlbl = ui.mount_label(
             regs_upper[ri].clone(),
-            mosaic_layout.Style { width: .Px(68.0), height: .Auto, shrink: 0.0 },
+            mosaic_layout.Style { width: .Px(70.0), height: .Auto, shrink: 0.0 },
             mosaic_widgets.InheritedTextStyle {
-                font_size: .Some(9.5),
+                font_size: .Some(9.0),
                 font_weight: .Some(650),
                 font_color: .Some(state.fg_dim),
             },
@@ -980,12 +939,11 @@ priv fn populate_incidents(
         return
     }
     let sv = ui.mount_scroll_view(
-        state.fg_faint,
+        state.fg_faint.with_alpha(0.30),
         mosaic_layout.Style {
             direction: .Col,
             width: .Fill,
             height: .Fill,
-            padding: mosaic_core.Edges.new(0.0, 14.0, 0.0, 0.0),
             gap: 7.0,
         },
     )
@@ -997,7 +955,7 @@ priv fn populate_incidents(
             mosaic_layout.Style {
                 direction: .Row,
                 width: .Fill,
-                height: .Px(52.0),
+                height: .Px(50.0),
                 shrink: 0.0,
                 padding: mosaic_core.Edges.all(9.0),
                 gap: 9.0,
@@ -1012,7 +970,7 @@ priv fn populate_incidents(
         let sev_bar = ui.add_element(
             mosaic_layout.Style { width: .Px(6.0), height: .Px(32.0), shrink: 0.0 },
             mosaic_widgets.Visual {
-                fill: .Some(.Solid(if is_open { state.col_coral } else { state.col_amber })),
+                fill: .Some(.Solid(state.col_coral)),
                 radii: mosaic_render.CornerRadii.all(3.0),
             },
             mosaic_widgets.INTERACTION_NONE,
@@ -1037,7 +995,7 @@ priv fn populate_incidents(
             "${svcs[app.incidents[idx].service]} · ${regs[app.incidents[idx].reg]} · ${app.incidents[idx].age}",
             mosaic_layout.Style { width: .Fill, height: .Auto },
             mosaic_widgets.InheritedTextStyle {
-                font_size: .Some(9.5),
+                font_size: .Some(9.0),
                 font_color: .Some(state.fg_dim),
             },
         )
@@ -1045,16 +1003,17 @@ priv fn populate_incidents(
         ui.set_children(meta, [t1, t2])
         let abtn = ui.mount_button(
             if is_open { "ACK" } else { "RESOLVE" },
-            mosaic_layout.Style { width: .Auto, height: .Px(28.0), shrink: 0.0 },
+            mosaic_layout.Style { width: .Auto, height: .Px(30.0), shrink: 0.0 },
             mosaic_widgets.Visual {
                 fill: .Some(.Solid(if is_open { state.col_control } else { state.col_coral })),
                 hover_fill: .Some(.Solid(if is_open { state.col_control_hover } else { state.col_coral.with_alpha(0.84) })),
                 radii: mosaic_render.CornerRadii.all(8.0),
-                text_padding: mosaic_core.Edges.xy(9.0, 6.0),
+                exps: mosaic_render.CORNER_EXPS_CHAMFER,
+                text_padding: mosaic_core.Edges.xy(8.0, 7.0),
             },
             mosaic_widgets.InheritedTextStyle {
-                font_size: .Some(9.5),
-                font_weight: .Some(750),
+                font_size: .Some(9.0),
+                font_weight: .Some(700),
                 font_color: .Some(if is_open { state.fg_ink } else { state.fg_inverse }),
             },
         )
@@ -1083,80 +1042,48 @@ priv fn populate_deployments(
     })
     for dep in app.deployments {
         if app.svc_filter > 0 && dep.service + 1 != app.svc_filter { continue }
-        let is_canary = dep.status == "CANARY"
-        let tone = if is_canary { state.col_amber } else { state.col_lime }
-        let pill_bg = if is_canary { state.col_amber.with_alpha(0.20) } else { state.col_lime_soft }
         let row = ui.container(mosaic_layout.Style {
             direction: .Row,
             width: .Fill,
             height: .Auto,
             align: .Center,
-            gap: 8.0,
+            gap: 9.0,
         })
         let dot = ui.add_element(
             mosaic_layout.Style { width: .Px(7.0), height: .Px(7.0), shrink: 0.0 },
             mosaic_widgets.Visual {
-                fill: .Some(.Solid(tone)),
-                radii: mosaic_render.CornerRadii.all(3.5),
+                fill: .Some(.Solid(state.col_lime)),
+                radii: mosaic_render.CornerRadii.all(4.0),
             },
             mosaic_widgets.INTERACTION_NONE,
         )
         let sn = ui.mount_label(
             svcs[dep.service].clone(),
-            mosaic_layout.Style { width: .Px(62.0), height: .Auto, shrink: 0.0 },
+            mosaic_layout.Style { width: .Px(70.0), height: .Auto, shrink: 0.0 },
             mosaic_widgets.InheritedTextStyle {
                 font_size: .Some(11.0),
                 font_weight: .Some(650),
                 font_color: .Some(state.fg_ink),
             },
         )
-        let vh = ui.mount_label(
-            "${dep.version} · ${dep.hash}",
+        let ver = ui.mount_label(
+            dep.version.clone(),
             mosaic_layout.Style { width: .Fill, height: .Auto },
             mosaic_widgets.InheritedTextStyle {
-                font_family: .Some("monospace"),
                 font_size: .Some(10.0),
                 font_color: .Some(state.fg_dim),
             },
         )
-        ui.set_text_options(vh, mosaic_widgets.TextOptions { ellipsis: true })
-        let pill = ui.add_element(
-            mosaic_layout.Style {
-                direction: .Row,
-                width: .Auto,
-                height: .Auto,
-                shrink: 0.0,
-                padding: mosaic_core.Edges.xy(6.0, 2.0),
-                align: .Center,
-                justify: .Center,
-            },
-            mosaic_widgets.Visual {
-                fill: .Some(.Solid(pill_bg)),
-                radii: mosaic_render.CornerRadii.all(5.0),
-            },
-            mosaic_widgets.INTERACTION_NONE,
-        )
-        let pill_lbl = ui.mount_label(
-            dep.status.clone(),
-            mosaic_layout.Style { width: .Auto, height: .Auto },
-            mosaic_widgets.InheritedTextStyle {
-                font_size: .Some(8.5),
-                font_weight: .Some(750),
-                font_color: .Some(tone),
-            },
-        )
-        ui.set_children(pill, [pill_lbl])
         let age = ui.mount_label(
             dep.age.clone(),
             mosaic_layout.Style { width: .Px(28.0), height: .Auto, shrink: 0.0 },
             mosaic_widgets.InheritedTextStyle {
-                font_family: .Some("monospace"),
-                font_size: .Some(9.5),
+                font_size: .Some(9.0),
                 font_color: .Some(state.fg_faint),
             },
         )
         ui.set_text_options(age, mosaic_widgets.TextOptions { align: 2 })
-        ui.set_children(row, [dot, sn, vh, pill, age])
+        ui.set_children(row, [dot, sn, ver, age])
         ui.append_child(root, row)
     }
     ui.append_child(slot, root)
@@ -1331,10 +1258,9 @@ priv fn build_collapsible_picker(
             mosaic_layout.Style {
                 direction: .Row,
                 width: .Auto,
-                height: .Px(34.0),
+                height: .Px(36.0),
                 shrink: 0.0,
-                padding: mosaic_core.Edges.xy(10.0, 0.0),
-                gap: 5.0,
+                padding: mosaic_core.Edges.xy(9.0, 0.0),
                 align: .Center,
                 justify: .Center,
             },
@@ -1342,6 +1268,7 @@ priv fn build_collapsible_picker(
                 fill: .Some(.Solid(state.col_control)),
                 hover_fill: .Some(.Solid(state.col_control_hover)),
                 radii: mosaic_render.CornerRadii.all(9.0),
+                exps: mosaic_render.CORNER_EXPS_CHAMFER,
             },
         )
         let cur_txt = if selected < options.len() { options[selected].clone() } else { options[0].clone() }
@@ -1354,8 +1281,7 @@ priv fn build_collapsible_picker(
                 font_color: .Some(state.fg_ink),
             },
         )
-        let chev = ui.icon(12.0, app.icons.chevron.clone(), state.fg_dim)
-        ui.set_children(btn, [lbl, chev])
+        ui.set_children(btn, [lbl])
         dom.picker_toggle_btns.insert(btn.index, picker_id)
         register_btn(mut dom, btn)
         return btn
@@ -1365,7 +1291,7 @@ priv fn build_collapsible_picker(
         mosaic_layout.Style {
             direction: .Row,
             width: .Auto,
-            height: .Px(34.0),
+            height: .Px(36.0),
             shrink: 0.0,
             padding: mosaic_core.Edges.all(2.0),
             gap: 2.0,
@@ -1374,6 +1300,7 @@ priv fn build_collapsible_picker(
         mosaic_widgets.Visual {
             fill: .Some(.Solid(state.col_control)),
             radii: mosaic_render.CornerRadii.all(9.0),
+            exps: mosaic_render.CORNER_EXPS_CHAMFER,
             strokes: [mosaic_render.Stroke.inset(state.col_edge, 1.0)],
         },
         mosaic_widgets.INTERACTION_NONE,
@@ -1382,11 +1309,12 @@ priv fn build_collapsible_picker(
         let on = i == selected
         let b = ui.mount_button(
             options[i].clone(),
-            mosaic_layout.Style { width: .Auto, height: .Px(28.0), shrink: 0.0 },
+            mosaic_layout.Style { width: .Auto, height: .Px(30.0), shrink: 0.0 },
             mosaic_widgets.Visual {
                 fill: .Some(.Solid(if on { state.col_lime } else { mosaic_core.COLOR_TRANSPARENT })),
                 hover_fill: .Some(.Solid(if on { state.col_lime } else { state.col_control_hover })),
                 radii: mosaic_render.CornerRadii.all(7.0),
+                exps: mosaic_render.CORNER_EXPS_CHAMFER,
                 text_padding: mosaic_core.Edges.xy(8.0, 6.0),
             },
             mosaic_widgets.InheritedTextStyle {
@@ -1435,6 +1363,7 @@ priv fn build_command_bar(
         mosaic_widgets.Visual {
             fill: .Some(.Solid(state.col_lime)),
             radii: mosaic_render.CornerRadii.all(10.0),
+            exps: mosaic_render.CORNER_EXPS_CHAMFER,
         },
         mosaic_widgets.INTERACTION_NONE,
     )
@@ -1452,7 +1381,7 @@ priv fn build_command_bar(
         "RELAY",
         mosaic_layout.Style { width: .Auto, height: .Auto },
         mosaic_widgets.InheritedTextStyle {
-            font_size: .Some(15.0),
+            font_size: .Some(16.0),
             font_weight: .Some(800),
             font_color: .Some(state.fg_ink),
         },
@@ -1461,8 +1390,8 @@ priv fn build_command_bar(
         "CLOUD OPERATIONS",
         mosaic_layout.Style { width: .Auto, height: .Auto },
         mosaic_widgets.InheritedTextStyle {
-            font_size: .Some(8.5),
-            font_weight: .Some(650),
+            font_size: .Some(9.0),
+            font_weight: .Some(600),
             font_color: .Some(state.fg_faint),
         },
     )
@@ -1479,12 +1408,13 @@ priv fn build_command_bar(
 
     let live_btn = ui.mount_button(
         if state.live { "Live" } else { "Paused" },
-        mosaic_layout.Style { width: .Auto, height: .Px(34.0), shrink: 0.0 },
+        mosaic_layout.Style { width: .Auto, height: .Px(36.0), shrink: 0.0 },
         mosaic_widgets.Visual {
             fill: .Some(.Solid(if state.live { state.col_lime } else { state.col_control })),
             hover_fill: .Some(.Solid(if state.live { state.col_lime.with_alpha(0.84) } else { state.col_control_hover })),
             radii: mosaic_render.CornerRadii.all(9.0),
-            text_padding: mosaic_core.Edges.xy(11.0, 8.0),
+            exps: mosaic_render.CORNER_EXPS_CHAMFER,
+            text_padding: mosaic_core.Edges.xy(11.0, 9.0),
         },
         mosaic_widgets.InheritedTextStyle {
             font_size: .Some(12.0),
@@ -1498,8 +1428,8 @@ priv fn build_command_bar(
     let cat_btn = ui.button(
         mosaic_layout.Style {
             direction: .Row,
-            width: .Px(34.0),
-            height: .Px(34.0),
+            width: .Px(36.0),
+            height: .Px(36.0),
             shrink: 0.0,
             align: .Center,
             justify: .Center,
@@ -1508,6 +1438,7 @@ priv fn build_command_bar(
             fill: .Some(.Solid(if state.show_catalog { state.col_control_hover } else { state.col_control })),
             hover_fill: .Some(.Solid(state.col_control_hover)),
             radii: mosaic_render.CornerRadii.all(9.0),
+            exps: mosaic_render.CORNER_EXPS_CHAMFER,
             strokes: if state.show_catalog { [mosaic_render.Stroke.inset(state.col_lime, 1.0)] } else { [] },
         },
     )
@@ -1563,7 +1494,7 @@ priv fn build_command_bar(
         width: .Fill,
         height: .Fill,
         padding: mosaic_core.Edges.xy(14.0, 9.0),
-        gap: 12.0,
+        gap: 14.0,
         align: .Center,
         justify: .SpaceBetween,
     })
@@ -1593,7 +1524,7 @@ priv fn build_command_bar(
     let controls = ui.container(mosaic_layout.Style {
         direction: .Row,
         width: .Auto,
-        height: .Px(40.0),
+        height: .Px(42.0),
         shrink: 0.0,
         gap: 7.0,
         align: .Center,
@@ -1624,6 +1555,7 @@ priv fn build_window_chrome(
             fill: .Some(.Solid(state.col_coral.with_alpha(0.18))),
             hover_fill: .Some(.Solid(state.col_coral.with_alpha(0.32))),
             radii: mosaic_render.CornerRadii.all(7.0),
+            exps: mosaic_render.CORNER_EXPS_CHAMFER,
             strokes: [mosaic_render.Stroke.inset(state.col_coral.with_alpha(0.52), 1.0)],
             text_padding: mosaic_core.Edges.xy(10.0, 7.0),
         },
@@ -1640,6 +1572,7 @@ priv fn build_window_chrome(
             fill: .Some(.Solid(state.col_amber.with_alpha(0.18))),
             hover_fill: .Some(.Solid(state.col_amber.with_alpha(0.32))),
             radii: mosaic_render.CornerRadii.all(7.0),
+            exps: mosaic_render.CORNER_EXPS_CHAMFER,
             strokes: [mosaic_render.Stroke.inset(state.col_amber.with_alpha(0.52), 1.0)],
             text_padding: mosaic_core.Edges.xy(9.0, 7.0),
         },
@@ -1656,6 +1589,7 @@ priv fn build_window_chrome(
             fill: .Some(.Solid(state.col_lime.with_alpha(0.18))),
             hover_fill: .Some(.Solid(state.col_lime.with_alpha(0.32))),
             radii: mosaic_render.CornerRadii.all(7.0),
+            exps: mosaic_render.CORNER_EXPS_CHAMFER,
             strokes: [mosaic_render.Stroke.inset(state.col_lime.with_alpha(0.52), 1.0)],
             text_padding: mosaic_core.Edges.xy(10.0, 7.0),
         },
@@ -1690,7 +1624,7 @@ priv fn build_catalog_panel(
         mosaic_widgets.Visual {
             fill: .Some(.Solid(state.bg_raised)),
             radii: mosaic_render.CornerRadii.all(16.0),
-            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            exps: mosaic_render.CORNER_EXPS_CHAMFER,
             strokes: [mosaic_render.Stroke.inset(state.col_edge, 1.0)],
             shadows: [mosaic_render.Shadow {
                 color: mosaic_core.COLOR_BLACK.with_alpha(0.24),
@@ -1840,11 +1774,10 @@ priv fn build_card_contents(
             let hdr = ui.container(mosaic_layout.Style {
                 direction: .Row,
                 width: .Fill,
-                height: .Px(36.0),
+                height: .Px(38.0),
                 shrink: 0.0,
-                padding: mosaic_core.Edges.new(9.0, 14.0, 4.0, 14.0),
+                padding: mosaic_core.Edges.xy(14.0, 9.0),
                 align: .Center,
-                justify: .SpaceBetween,
             })
             let h_lbl = ui.mount_label(
                 kind.heading(),
@@ -1855,8 +1788,7 @@ priv fn build_card_contents(
                     font_color: .Some(app.state.fg_faint),
                 },
             )
-            let grip = ui.icon(11.0, app.icons.resize.clone(), app.state.col_edge)
-            ui.set_children(hdr, [h_lbl, grip])
+            ui.set_children(hdr, [h_lbl])
 
             let body = ui.container(mosaic_layout.Style {
                 direction: .Col,
@@ -1897,22 +1829,68 @@ priv fn build_relay_tree(
     let dom = RelayDom.empty()
     let summary = aggregate_summary(app.tick, app.svc_filter, app.reg_filter, app.range_idx, app.incidents)
 
+    // Outer 1px `col_edge` rounded window frame (18px radius) matching Rust `ui/shell.rs`.
+    ui.set_style(
+        view.root,
+        mosaic_layout.Style {
+            direction: .Stack,
+            width: .Fill,
+            height: .Fill,
+            padding: mosaic_core.Edges.all(1.0),
+        },
+    )
+    ui.set_visual(
+        view.root,
+        mosaic_widgets.Visual {
+            fill: .Some(.Solid(app.state.col_edge)),
+            radii: mosaic_render.CornerRadii.all(18.0),
+            exps: mosaic_render.CORNER_EXPS_CHAMFER,
+            clip_children: true,
+        },
+    )
+
+    let canvas_el = ui.add_element(
+        mosaic_layout.Style {
+            direction: .Stack,
+            width: .Fill,
+            height: .Fill,
+        },
+        mosaic_widgets.Visual {
+            fill: .Some(.Solid(app.state.bg_base)),
+            radii: mosaic_render.CornerRadii.all(17.0),
+            exps: mosaic_render.CORNER_EXPS_CHAMFER,
+            clip_children: true,
+        },
+        mosaic_widgets.INTERACTION_NONE,
+    )
+    ui.append_child(view.root, canvas_el)
+
     if app.wide_mode {
+        let inner_w = std.f32.max(vp.width - 2.0, 0.0)
+        let inner_h = std.f32.max(vp.height - 2.0, 0.0)
         let dots = build_grid_dots(
-            vp.width,
-            vp.height,
+            inner_w,
+            inner_h,
             app.board.canvas_origin,
             app.board.display_pan,
             app.state.col_grid_edit,
         )
-        ui.set_visual(
-            view.root,
+        let dots_el = ui.add_element(
+            mosaic_layout.Style {
+                width: .Fill,
+                height: .Fill,
+                inset_x: .Some(0.0),
+                inset_y: .Some(0.0),
+                z_index: -1,
+            },
             mosaic_widgets.Visual {
-                fill: .Some(.Solid(app.state.bg_base)),
-                clip_children: true,
                 custom_shapes: move dots,
             },
+            mosaic_widgets.INTERACTION_NONE,
         )
+        ui.append_child(canvas_el, dots_el)
+        dom.dots_el = .Some(dots_el)
+
         let deferred_drag: Option<WidgetKind> = .None
         for k in all_widgets() {
             if !app.board.is_visible(k) { continue }
@@ -1937,7 +1915,7 @@ priv fn build_relay_tree(
             )
             let content = build_card_contents(mut ui, app, k, summary, mut dom)
             ui.set_children(card, [content])
-            ui.append_child(view.root, card)
+            ui.append_child(canvas_el, card)
             dom.card_els[k.idx()] = .Some(card)
         }
 
@@ -1956,7 +1934,7 @@ priv fn build_relay_tree(
                     z_index: 80,
                 }
                 let cat = build_catalog_panel(mut ui, app, app.state, move cat_style, mut dom)
-                ui.append_child(view.root, cat)
+                ui.append_child(canvas_el, cat)
             }
         }
 
@@ -1977,7 +1955,7 @@ priv fn build_relay_tree(
                 )
                 let content = build_card_contents(mut ui, app, dk, summary, mut dom)
                 ui.set_children(card, [content])
-                ui.append_child(view.root, card)
+                ui.append_child(canvas_el, card)
                 dom.card_els[dk.idx()] = .Some(card)
             }
         }
@@ -2060,7 +2038,7 @@ priv fn build_relay_tree(
             dom.card_els[k.idx()] = .Some(card)
         }
         ui.append_child(shell, scroll)
-        ui.append_child(view.root, shell)
+        ui.append_child(canvas_el, shell)
     }
     (move view, move dom)
 }
@@ -2068,27 +2046,28 @@ priv fn build_relay_tree(
 /// Fast in-place geometry sync during pan, resize, and drag preview (zero tree rebuild!).
 priv fn sync_board_geometry_in_place(
     mut ui: mosaic_widgets.UiTree,
-    root: mosaic_widgets.ElementId,
     app: RelayApp,
     dom: RelayDom,
     vp: mosaic_core.Size,
 ) {
     if !app.wide_mode { return }
-    let dots = build_grid_dots(
-        vp.width,
-        vp.height,
-        app.board.canvas_origin,
-        app.board.display_pan,
-        app.state.col_grid_edit,
-    )
-    ui.set_visual(
-        root,
-        mosaic_widgets.Visual {
-            fill: .Some(.Solid(app.state.bg_base)),
-            clip_children: true,
-            custom_shapes: move dots,
-        },
-    )
+    if dom.dots_el is .Some(dots_id) {
+        let inner_w = std.f32.max(vp.width - 2.0, 0.0)
+        let inner_h = std.f32.max(vp.height - 2.0, 0.0)
+        let dots = build_grid_dots(
+            inner_w,
+            inner_h,
+            app.board.canvas_origin,
+            app.board.display_pan,
+            app.state.col_grid_edit,
+        )
+        ui.set_visual(
+            dots_id,
+            mosaic_widgets.Visual {
+                custom_shapes: move dots,
+            },
+        )
+    }
     for k in all_widgets() {
         let idx = k.idx()
         if dom.card_els[idx] is .Some(cid) {
@@ -2192,16 +2171,21 @@ priv fn run_relay() -> u8 needs {
     mosaic_text.TextSys,
 } {
     let max_frames = parse_max_frames()
-    let rt = match try mosaic_runtime.AppConfig.new("Relay — Cloud Operations").size(INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT).open() {
+    let rt = match try mosaic_runtime.AppConfig.new("Relay — cloud operations")
+        .size(INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT)
+        .transparent(true)
+        .borderless(true)
+        .open()
+    {
         .Ok(r) => move r,
         .Err(_) => return 1,
     }
 
     let vp0 = rt.metrics.logical_size()
     let state = ViewState.new()
-    apply_relay_mode(mut state, true)
+    apply_relay_mode(mut state, rt.dark_mode)
     let board = BoardState.new()
-    board.fit_canvas(vp0.width, vp0.height)
+    board.fit_canvas(std.f32.max(vp0.width - 2.0, 0.0), std.f32.max(vp0.height - 2.0, 0.0))
 
     let app = RelayApp {
         board: move board,
@@ -2251,9 +2235,17 @@ priv fn run_relay() -> u8 needs {
             let pass_to_ui = true
 
             match ev {
+                .ThemeChanged { theme: _ } => {
+                    if app.state.dark != rt.dark_mode {
+                        apply_relay_mode(mut app.state, rt.dark_mode)
+                        structural_dirty = true
+                    }
+                }
                 .Resized { logical, physical_width: _, physical_height: _, scale: _ } => {
-                    let next_wide = logical.width >= WIDE_BREAKPOINT
-                    app.board.fit_canvas(logical.width, logical.height)
+                    let inner_w = std.f32.max(logical.width - 2.0, 0.0)
+                    let inner_h = std.f32.max(logical.height - 2.0, 0.0)
+                    let next_wide = inner_w >= WIDE_BREAKPOINT
+                    app.board.fit_canvas(inner_w, inner_h)
                     if next_wide != app.wide_mode {
                         app.wide_mode = next_wide
                         structural_dirty = true
@@ -2264,34 +2256,35 @@ priv fn run_relay() -> u8 needs {
                 .PointerDown { pos, button } => {
                     if button == 1 && app.wide_mode {
                         if !hit_is_control(rt.ui, view.root, dom, pos) {
+                            let local_pos = mosaic_core.Point.new(pos.x - 1.0, pos.y - 1.0)
                             if app.open_picker != 0 {
                                 app.open_picker = 0
                                 structural_dirty = true
                             }
-                            if hit_spatial_card(app.board, pos) is .Some(kind) {
+                            if hit_spatial_card(app.board, local_pos) is .Some(kind) {
                                 let prev_focus = app.board.focused_card
                                 app.board.focused_card = .Some(kind)
                                 if prev_focus != app.board.focused_card {
                                     structural_dirty = true
                                 }
                                 let edges = match app.board.card_pixel_rect(kind) {
-                                    .Some(r) => detect_resize_edges(r, pos),
+                                    .Some(r) => detect_resize_edges(r, local_pos),
                                     .None => RESIZE_NONE,
                                 }
                                 if edges != RESIZE_NONE {
-                                    app.board.begin_resize(kind, edges, pos)
+                                    app.board.begin_resize(kind, edges, local_pos)
                                     rt.set_cursor(cursor_for_resize_edges(edges))
                                     pass_to_ui = false
                                 } else {
                                     app.pending_drag = .Some(kind)
-                                    app.pending_drag_pos = pos
+                                    app.pending_drag_pos = local_pos
                                 }
                             } else {
                                 if app.board.focused_card.is_some() {
                                     app.board.focused_card = .None
                                     structural_dirty = true
                                 }
-                                app.board.begin_pan(pos)
+                                app.board.begin_pan(local_pos)
                                 rt.set_cursor(.Grabbing)
                                 pass_to_ui = false
                             }
@@ -2300,27 +2293,28 @@ priv fn run_relay() -> u8 needs {
                 }
                 .PointerMove { pos } => {
                     if app.wide_mode {
+                        let local_pos = mosaic_core.Point.new(pos.x - 1.0, pos.y - 1.0)
                         if app.board.resizing.is_some() {
-                            app.board.update_resize(pos)
+                            app.board.update_resize(local_pos)
                             geometry_dirty = true
                             rt.set_cursor(cursor_for_resize_edges(app.board.resize_edges))
                             pass_to_ui = false
                         } else if app.board.dragging.is_some() {
-                            app.board.preview_drag(pos)
+                            app.board.preview_drag(local_pos)
                             geometry_dirty = true
                             rt.set_cursor(.Grabbing)
                             pass_to_ui = false
                         } else if app.pending_drag is .Some(pk) {
-                            if pos.distance_to(app.pending_drag_pos) >= 3.0 {
+                            if local_pos.distance_to(app.pending_drag_pos) >= 3.0 {
                                 app.pending_drag = .None
                                 app.board.begin_card_drag(pk, app.pending_drag_pos)
-                                app.board.preview_drag(pos)
+                                app.board.preview_drag(local_pos)
                                 structural_dirty = true
                                 rt.set_cursor(.Grabbing)
                                 pass_to_ui = false
                             }
                         } else if app.board.panning {
-                            app.board.update_pan(pos)
+                            app.board.update_pan(local_pos)
                             geometry_dirty = true
                             rt.set_cursor(.Grabbing)
                             pass_to_ui = false
@@ -2329,13 +2323,14 @@ priv fn run_relay() -> u8 needs {
                 }
                 .PointerUp { pos, button } => {
                     if button == 1 {
+                        let local_pos = mosaic_core.Point.new(pos.x - 1.0, pos.y - 1.0)
                         app.pending_drag = .None
                         if app.board.resizing.is_some() {
                             let _ = app.board.finish_resize()
                             structural_dirty = true
                             pass_to_ui = false
                         } else if app.board.dragging.is_some() {
-                            let _ = app.board.finish_drag(pos)
+                            let _ = app.board.finish_drag(local_pos)
                             structural_dirty = true
                             pass_to_ui = false
                         } else if app.board.panning {
@@ -2470,9 +2465,10 @@ priv fn run_relay() -> u8 needs {
                 if app.wide_mode && !app.board.is_interacting() {
                     if ev is .PointerMove { pos } {
                         if !hit_is_control(rt.ui, view.root, dom, pos) {
-                            if hit_spatial_card(app.board, pos) is .Some(k) {
+                            let local_pos = mosaic_core.Point.new(pos.x - 1.0, pos.y - 1.0)
+                            if hit_spatial_card(app.board, local_pos) is .Some(k) {
                                 let edges = match app.board.card_pixel_rect(k) {
-                                    .Some(r) => detect_resize_edges(r, pos),
+                                    .Some(r) => detect_resize_edges(r, local_pos),
                                     .None => RESIZE_NONE,
                                 }
                                 if edges != RESIZE_NONE {
@@ -2522,10 +2518,10 @@ priv fn run_relay() -> u8 needs {
             rt.ui.restore_state(view.root, snap)
         } else if geometry_dirty {
             geometry_dirty = false
-            sync_board_geometry_in_place(mut rt.ui, view.root, app, dom, cur_vp)
+            sync_board_geometry_in_place(mut rt.ui, app, dom, cur_vp)
         }
 
-        let scene = mosaic_render.Scene.new(app.state.bg_base)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_TRANSPARENT)
         rt.layout_and_paint(view.root, mut scene)
         rt.present(mut scene)
         continue()

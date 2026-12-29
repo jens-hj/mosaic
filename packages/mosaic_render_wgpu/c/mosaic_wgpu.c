@@ -1557,9 +1557,16 @@ uint64_t mosaic_wgpu_create_for_surface(
             }
         }
     }
-    ctx->alpha_mode = (caps.alphaModeCount > 0 && caps.alphaModes)
-        ? caps.alphaModes[0]
-        : WGPUCompositeAlphaMode_Opaque;
+    ctx->alpha_mode = WGPUCompositeAlphaMode_Opaque;
+    if (caps.alphaModeCount > 0 && caps.alphaModes) {
+        ctx->alpha_mode = caps.alphaModes[0];
+        for (size_t i = 0; i < caps.alphaModeCount; i++) {
+            if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Premultiplied) {
+                ctx->alpha_mode = WGPUCompositeAlphaMode_Premultiplied;
+                break;
+            }
+        }
+    }
     wgpuSurfaceCapabilitiesFreeMembers(caps);
 
     configure_surface(ctx);

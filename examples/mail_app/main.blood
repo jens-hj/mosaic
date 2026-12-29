@@ -3,7 +3,7 @@
 /// responsive 3 -> 2 -> 1 panes, Move popover, scrolling Reader, and working Compose modal.
 namespace mail_app
 
-priv const ROW_HEIGHT: f32 = 78.0
+priv const ROW_HEIGHT: f32 = 96.0
 priv const VIRT_OVERSCAN: u64 = 3
 
 priv fn compute_virt_window(viewport_h: f32) -> u64 {
@@ -77,8 +77,8 @@ priv fn sync_pane_flags(mut st: ViewState, panes: i64) {
 priv fn sync_view_state(mut st: ViewState, store: MailStore, panes: i64) {
     let total_all = store.total + store.custom_messages.len()
     st.active_folder_name = folder_name(store, store.active_folder)
-    st.total_messages_text = "${format_commas(total_all)} messages"
-    st.showing_count = "${format_commas(store.cached_vis.len())} showing"
+    st.total_messages_text = "${total_all} messages"
+    st.showing_count = "${store.cached_vis.len()} showing"
     st.move_popover_open = store.move_popover_open
     let nc = count_utf8_chars(st.draft_body)
     st.draft_chars = if nc == 1 { "1 character" } else { "$nc characters" }
@@ -209,7 +209,7 @@ priv fn render_message_window(
                 width: .Fill,
                 height: .Px(ROW_HEIGHT),
                 shrink: 0.0,
-                padding: mosaic_core.Edges.xy(12.0, 8.0),
+                padding: mosaic_core.Edges.xy(12.0, 10.0),
                 gap: 10.0,
                 align: .Start,
             },
@@ -219,7 +219,7 @@ priv fn render_message_window(
                 press_fill: .Some(.Solid(st.bg_press)),
                 clip_children: true,
                 strokes: [mosaic_render.Stroke {
-                    paint: .Solid(st.col_edge.with_alpha(0.65)),
+                    paint: .Solid(st.col_edge.with_alpha(0.35)),
                     width: 1.0,
                     offset: -0.5,
                     edge_mask: 8,
@@ -239,10 +239,10 @@ priv fn render_message_window(
         })
         if unread {
             let dot = ui.add_element(
-                mosaic_layout.Style { width: .Px(7.0), height: .Px(7.0), shrink: 0.0 },
+                mosaic_layout.Style { width: .Px(8.0), height: .Px(8.0), shrink: 0.0 },
                 mosaic_widgets.Visual {
                     fill: .Some(.Solid(st.col_accent)),
-                    radii: mosaic_render.CornerRadii.all(3.5),
+                    radii: mosaic_render.CornerRadii.all(4.0),
                 },
                 mosaic_widgets.INTERACTION_NONE,
             )
@@ -269,19 +269,19 @@ priv fn render_message_window(
             mv.initials,
             mosaic_layout.Style { width: .Auto, height: .Auto },
             mosaic_widgets.InheritedTextStyle {
-                font_size: .Some(12.0),
-                font_weight: .Some(700),
+                font_size: .Some(13.0),
+                font_weight: .Some(600),
                 font_color: .Some(st.fg_on_accent),
             },
         )
         ui.set_children(av, [av_lbl])
 
-        // 3-line message summary column
+        // Message summary column (sender + subject + 2-line wrapped preview snippet)
         let body = ui.container(mosaic_layout.Style {
             direction: .Col,
             width: .Fill,
             height: .Auto,
-            gap: 2.0,
+            gap: 3.0,
         })
 
         // Row 1: sender + optional attachment SVG + timestamp + star SVG toggle
@@ -290,7 +290,7 @@ priv fn render_message_window(
             width: .Fill,
             height: .Px(18.0),
             shrink: 0.0,
-            gap: 6.0,
+            gap: 8.0,
             align: .Center,
         })
         let s_lbl = ui.mount_label(
@@ -306,7 +306,7 @@ priv fn render_message_window(
         ui.append_child(top, s_lbl)
 
         if mv.has_attach {
-            let att_ic = mount_svg_icon(mut ui, 12.0, ICON_ATTACHMENT, st.fg_faint)
+            let att_ic = mount_svg_icon(mut ui, 13.0, ICON_ATTACHMENT, st.fg_faint)
             ui.append_child(top, att_ic)
         }
 
@@ -338,7 +338,7 @@ priv fn render_message_window(
         )
         let star_ic = mount_svg_icon(
             mut ui,
-            13.0,
+            14.0,
             ICON_STARRED,
             if starred { st.col_star } else { st.fg_faint },
         )
@@ -350,23 +350,23 @@ priv fn render_message_window(
             mv.subject,
             mosaic_layout.Style { width: .Fill, height: .Auto },
             mosaic_widgets.InheritedTextStyle {
-                font_size: .Some(12.5),
+                font_size: .Some(13.0),
                 font_weight: .Some(if unread { 600 } else { 400 }),
                 font_color: .Some(st.fg_ink),
             },
         )
         ui.set_text_options(sub_lbl, mosaic_widgets.TextOptions { ellipsis: true, max_lines: 1 })
 
-        // Row 3: snippet preview (ellipsized, clearly visible)
+        // Row 3: wrapped 2-line preview snippet
         let snp_lbl = ui.mount_label(
             mv.snippet,
             mosaic_layout.Style { width: .Fill, height: .Auto },
             mosaic_widgets.InheritedTextStyle {
-                font_size: .Some(11.5),
+                font_size: .Some(12.0),
                 font_color: .Some(st.fg_dim),
             },
         )
-        ui.set_text_options(snp_lbl, mosaic_widgets.TextOptions { ellipsis: true, max_lines: 1 })
+        ui.set_text_options(snp_lbl, mosaic_widgets.TextOptions { wrap: true, ellipsis: true, max_lines: 2 })
 
         ui.set_children(body, [top, sub_lbl, snp_lbl])
         ui.set_children(row, [dot_col, av, body])
@@ -467,33 +467,21 @@ priv fn populate_mail(
 
             let cnt = if fid < store.cached_unread.len() { store.cached_unread[fid] } else { 0 }
             if cnt > 0 {
-                let badge = ui.add_element(
+                let blbl = ui.mount_label(
+                    format_badge(cnt),
                     mosaic_layout.Style {
-                        direction: .Row,
                         width: .Auto,
                         height: .Auto,
                         shrink: 0.0,
-                        padding: mosaic_core.Edges.xy(6.0, 2.0),
-                        align: .Center,
-                        justify: .Center,
+                        padding: mosaic_core.Edges.xy(4.0, 0.0),
                     },
-                    mosaic_widgets.Visual {
-                        fill: .Some(.Solid(badge_bg)),
-                        radii: mosaic_render.CornerRadii.all(3.0),
-                    },
-                    mosaic_widgets.INTERACTION_NONE,
-                )
-                let blbl = ui.mount_label(
-                    format_badge(cnt),
-                    mosaic_layout.Style { width: .Auto, height: .Auto },
                     mosaic_widgets.InheritedTextStyle {
                         font_size: .Some(11.0),
                         font_weight: .Some(600),
                         font_color: .Some(st.fg_ink),
                     },
                 )
-                ui.set_children(badge, [blbl])
-                ui.append_child(row, badge)
+                ui.append_child(row, blbl)
             }
 
             ui.append_child(rail, row)
@@ -804,7 +792,8 @@ priv fn run_postbox() -> u8 needs {
 
     let store = MailStore.new()
     let state = ViewState.new()
-    apply_mail_mode(mut state, true)
+    let last_system_dark = rt.dark_mode
+    apply_mail_mode(mut state, rt.dark_mode)
     sync_mail_caches(mut store, state.query, state.unread_only)
     sync_view_state(mut state, store, panes_for_width(rt.metrics.logical_width))
 
@@ -829,19 +818,24 @@ priv fn run_postbox() -> u8 needs {
         }
         loop () {
             let .Some(ev) = ev_opt else { break }
-            if ev is .KeyDown { keycode: 27, scancode: _, mods: _, repeat: _ } {
-                if state.show_composer {
-                    state.show_composer = false
+            if ev is .KeyDown { keycode, scancode: _, mods: _, repeat: _ } {
+                if keycode == 27 {
+                    if state.show_composer {
+                        state.show_composer = false
+                        dirty = true
+                    } else if store.move_popover_open {
+                        store.move_popover_open = false
+                        dirty = true
+                    } else if store.creating_folder {
+                        store.creating_folder = false
+                        store.new_folder_name = ""
+                        dirty = true
+                    } else {
+                        rt.running = false
+                    }
+                } else if (keycode == 116 || keycode == 84) && !rt.ui.focused_is_text_input() {
+                    apply_mail_mode(mut state, !state.lamp)
                     dirty = true
-                } else if store.move_popover_open {
-                    store.move_popover_open = false
-                    dirty = true
-                } else if store.creating_folder {
-                    store.creating_folder = false
-                    store.new_folder_name = ""
-                    dirty = true
-                } else {
-                    rt.running = false
                 }
             }
             if ev is .PointerDown { pos, button } && button == 1 && store.move_popover_open {
@@ -908,10 +902,7 @@ priv fn run_postbox() -> u8 needs {
                             reset_list_scroll = true
                             dirty = true
                         } else if view.handlers.lookup(cid.index) is .Some(act) {
-                            if act == "toggle_mode" {
-                                apply_mail_mode(mut state, !state.lamp)
-                                dirty = true
-                            } else if act == "toggle_unread" {
+                            if act == "toggle_unread" {
                                 state.unread_only = !state.unread_only
                                 reset_list_scroll = true
                                 dirty = true
@@ -990,7 +981,7 @@ priv fn run_postbox() -> u8 needs {
                                 // Update ONLY the message list & count header in-place so search never loses focus!
                                 state.query = text.clone()
                                 sync_mail_caches(mut store, state.query, state.unread_only)
-                                state.showing_count = "${format_commas(store.cached_vis.len())} showing"
+                                state.showing_count = "${store.cached_vis.len()} showing"
                                 if view.slots.lookup("showing_count_lbl") is .Some(cnt_id) {
                                     rt.ui.set_text(cnt_id, state.showing_count)
                                 }
@@ -1042,6 +1033,12 @@ priv fn run_postbox() -> u8 needs {
             continue()
         }
         if !rt.running { break }
+
+        if rt.dark_mode != last_system_dark {
+            last_system_dark = rt.dark_mode
+            apply_mail_mode(mut state, rt.dark_mode)
+            dirty = true
+        }
 
         let (_, rt_anim) = rt.tick_frame()
 

@@ -79,7 +79,7 @@ priv fn sync_track_state(mut st: ViewState, tracks: Vec<Track>, current: u64) {
     st.current_num = format_track_num(current)
     st.current_title = tr.title.clone()
     st.current_artist = tr.artist.clone()
-    let elapsed_s = std.f32.round(tr.duration.to_f32() * st.progress).to_u32()
+    let elapsed_s = std.f32.floor(tr.duration.to_f32() * st.progress).to_u32()
     st.elapsed_text = format_time(elapsed_s)
     st.duration_text = format_time(tr.duration)
 }
@@ -121,7 +121,6 @@ priv fn populate_library_slots(
     st: ViewState,
     tracks: Vec<Track>,
     liked: Vec<u64>,
-    current: u64,
     mut dyn: DynamicBindings,
 ) {
     // Rebuild play/like maps cleanly while keeping queue row play entries intact.
@@ -144,12 +143,6 @@ priv fn populate_library_slots(
         ui.clear_children(shelf)
         for tid in visible {
             let tr = tracks[tid]
-            let active = tid == current
-            let card_strokes: Vec<mosaic_render.Stroke> = if active {
-                [mosaic_render.Stroke.inset(st.col_accent.with_alpha(0.45), 1.0)]
-            } else {
-                []
-            }
             let card = ui.add_element(
                 mosaic_layout.Style {
                     direction: .Col,
@@ -160,11 +153,10 @@ priv fn populate_library_slots(
                     gap: 8.0,
                 },
                 mosaic_widgets.Visual {
-                    fill: .Some(.Solid(if active { st.col_accent_soft } else { mosaic_core.COLOR_TRANSPARENT })),
-                    hover_fill: .Some(.Solid(if active { st.col_accent_soft } else { st.col_entry_hover })),
+                    fill: .Some(.Solid(mosaic_core.COLOR_TRANSPARENT)),
+                    hover_fill: .Some(.Solid(st.col_entry_hover)),
                     press_fill: .Some(.Solid(st.col_entry_press)),
                     radii: mosaic_render.CornerRadii.all(38.0),
-                    strokes: move card_strokes,
                 },
                 mosaic_widgets.INTERACTION_BUTTON,
             )
@@ -175,7 +167,7 @@ priv fn populate_library_slots(
                 mosaic_widgets.InheritedTextStyle {
                     font_size: .Some(13.0),
                     font_weight: .Some(650),
-                    font_color: .Some(if active { st.col_accent } else { st.fg_ink }),
+                    font_color: .Some(st.fg_ink),
                 },
             )
             ui.set_text_options(alb_lbl, mosaic_widgets.TextOptions { ellipsis: true })
@@ -184,7 +176,7 @@ priv fn populate_library_slots(
                 mosaic_layout.Style { width: .Px(150.0), height: .Auto },
                 mosaic_widgets.InheritedTextStyle {
                     font_size: .Some(11.0),
-                    font_weight: .Some(500),
+                    font_weight: .Some(400),
                     font_color: .Some(st.fg_dim),
                 },
             )
@@ -208,13 +200,6 @@ priv fn populate_library_slots(
         } else {
             for tid in visible {
                 let tr = tracks[tid]
-                let active = tid == current
-                let row_active_fill = st.col_accent.with_alpha(0.14)
-                let row_strokes: Vec<mosaic_render.Stroke> = if active {
-                    [mosaic_render.Stroke.inset(st.col_accent.with_alpha(0.45), 1.0)]
-                } else {
-                    []
-                }
                 let row = ui.add_element(
                     mosaic_layout.Style {
                         direction: .Row,
@@ -226,15 +211,14 @@ priv fn populate_library_slots(
                         align: .Center,
                     },
                     mosaic_widgets.Visual {
-                        fill: .Some(.Solid(if active { row_active_fill } else { mosaic_core.COLOR_TRANSPARENT })),
-                        hover_fill: .Some(.Solid(if active { row_active_fill } else { st.col_entry_hover })),
+                        fill: .Some(.Solid(mosaic_core.COLOR_TRANSPARENT)),
+                        hover_fill: .Some(.Solid(st.col_entry_hover)),
                         press_fill: .Some(.Solid(st.col_entry_press)),
                         radii: mosaic_render.CornerRadii.all(27.0),
-                        strokes: move row_strokes,
                     },
                     mosaic_widgets.INTERACTION_BUTTON,
                 )
-                let dot = build_cover(mut ui, tr, tid, 38.0, 19.0, false)
+                let dot = build_cover(mut ui, tr, tid, 38.0, 19.0, true)
                 let meta = ui.add_element(
                     mosaic_layout.Style { direction: .Col, width: .Fill, height: .MinContent, gap: 2.0 },
                     mosaic_widgets.Visual { clip_children: true },
@@ -246,7 +230,7 @@ priv fn populate_library_slots(
                     mosaic_widgets.InheritedTextStyle {
                         font_size: .Some(13.0),
                         font_weight: .Some(600),
-                        font_color: .Some(if active { st.col_accent } else { st.fg_ink }),
+                        font_color: .Some(st.fg_ink),
                     },
                 )
                 ui.set_text_options(t_lbl, mosaic_widgets.TextOptions { ellipsis: true })
@@ -255,7 +239,7 @@ priv fn populate_library_slots(
                     mosaic_layout.Style { width: .Fill, height: .Auto },
                     mosaic_widgets.InheritedTextStyle {
                         font_size: .Some(11.0),
-                        font_weight: .Some(500),
+                        font_weight: .Some(400),
                         font_color: .Some(st.fg_dim),
                     },
                 )
@@ -266,9 +250,9 @@ priv fn populate_library_slots(
                     format_time(tr.duration),
                     mosaic_layout.Style { width: .Auto, height: .Auto, shrink: 0.0 },
                     mosaic_widgets.InheritedTextStyle {
-                        font_family: .Some("monospace"),
                         font_size: .Some(11.0),
-                        font_color: .Some(if active { st.fg_dim } else { st.fg_faint }),
+                        font_weight: .Some(400),
+                        font_color: .Some(st.fg_faint),
                     },
                 )
 
@@ -319,20 +303,13 @@ priv fn populate_queue_slot(
         for tid in queue {
             let tr = tracks[tid]
             let active = tid == current
-            let q_active_fill = st.col_accent.with_alpha(0.14)
-            let q_strokes: Vec<mosaic_render.Stroke> = if active {
-                [mosaic_render.Stroke.inset(st.col_accent.with_alpha(0.45), 1.0)]
-            } else {
-                []
-            }
             let row = ui.add_element(
                 queue_row_style(0.0, 0),
                 mosaic_widgets.Visual {
-                    fill: .Some(.Solid(if active { q_active_fill } else { mosaic_core.COLOR_TRANSPARENT })),
-                    hover_fill: .Some(.Solid(if active { q_active_fill } else { st.col_entry_hover })),
+                    fill: .Some(.Solid(if active { st.col_accent_soft } else { mosaic_core.COLOR_TRANSPARENT })),
+                    hover_fill: .Some(.Solid(if active { st.col_accent_soft } else { st.col_entry_hover })),
                     press_fill: .Some(.Solid(st.col_entry_press)),
                     radii: mosaic_render.CornerRadii.all(32.0),
-                    strokes: move q_strokes,
                 },
                 mosaic_widgets.INTERACTION_BUTTON,
             )
@@ -341,7 +318,7 @@ priv fn populate_queue_slot(
                 translate: .Some(mosaic_core.Transition.spring(mosaic_core.Spring.snappy())),
             })
 
-            let cover = build_cover(mut ui, tr, tid, 36.0, 18.0, false)
+            let cover = build_cover(mut ui, tr, tid, 36.0, 18.0, true)
             let meta = ui.add_element(
                 mosaic_layout.Style { direction: .Col, width: .Fill, height: .MinContent, gap: 2.0 },
                 mosaic_widgets.Visual { clip_children: true },
@@ -490,8 +467,18 @@ priv fn populate_all_slots(
         dyn.wc_zoom_ico = .Some(zi)
     }
 
-    // 2. Header Search SVG icon button
+    // 2. Header Search SVG icon button (true geometric circle matching Rust)
     if view.slots.lookup("search_btn") is .Some(sb) {
+        ui.set_visual(
+            sb,
+            mosaic_widgets.Visual {
+                fill: .Some(.Solid(st.col_search_rest)),
+                hover_fill: .Some(.Solid(st.col_search_hover)),
+                press_fill: .Some(.Solid(st.col_entry_press)),
+                radii: mosaic_render.CornerRadii.all(20.0),
+                exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            },
+        )
         let sico = ui.icon(16.0, mosaic_render.SvgIcon.parse(SVG_SEARCH), st.col_accent)
         ui.set_children(sb, [sico])
     }
@@ -512,6 +499,16 @@ priv fn populate_all_slots(
         ui.set_children(pb, [pico])
     }
     if view.slots.lookup("play_btn") is .Some(plb) {
+        ui.set_visual(
+            plb,
+            mosaic_widgets.Visual {
+                fill: .Some(.Solid(st.col_accent)),
+                hover_fill: .Some(.Solid(st.col_accent.with_alpha(0.88))),
+                press_fill: .Some(.Solid(st.col_accent.with_alpha(0.76))),
+                radii: mosaic_render.CornerRadii.all(20.0),
+                exps: mosaic_render.CORNER_EXPS_CIRCULAR,
+            },
+        )
         let svg = if st.playing { SVG_PAUSE } else { SVG_PLAY }
         let pico = ui.icon(18.0, mosaic_render.SvgIcon.parse(svg), st.fg_inverse)
         ui.set_children(plb, [pico])
@@ -561,7 +558,7 @@ priv fn populate_all_slots(
 
     // 4. Queue sidebar rows + Library AlbumShelf & All Tracks
     populate_queue_slot(mut ui, view, st, tracks, queue, current, mut dyn)
-    populate_library_slots(mut ui, view, st, tracks, liked, current, mut dyn)
+    populate_library_slots(mut ui, view, st, tracks, liked, mut dyn)
     dyn
 }
 
@@ -580,7 +577,7 @@ priv fn update_queue_sibling_offsets(
     from_slot: u64,
     target_slot: u64,
 ) {
-    let stride = 66.0
+    let stride = 64.0
     for j in 0..rows.len() {
         if j == from_slot { continue }
         let offset_y = if from_slot < target_slot && j > from_slot && j <= target_slot {
@@ -601,7 +598,7 @@ priv fn run_vesper() -> u8 needs {
     mosaic_text.TextSys,
 } {
     let max_frames = parse_max_frames()
-    let rt = match try mosaic_runtime.AppConfig.new("Vesper").size(1180, 760).open() {
+    let rt = match try mosaic_runtime.AppConfig.new("Vesper").size(1180, 760).transparent(true).borderless(true).open() {
         .Ok(r) => move r,
         .Err(_) => return 1,
     }
@@ -614,9 +611,10 @@ priv fn run_vesper() -> u8 needs {
     let last_nonzero_vol: f32 = 0.72
     let wc_hovered = false
     let qdrag = QueueDrag {}
+    let last_system_dark = rt.dark_mode
 
     let state = ViewState.new()
-    apply_mode_colors(mut state, true)
+    apply_mode_colors(mut state, rt.dark_mode)
     state.wide = rt.metrics.logical_width >= 820.0
     state.full_transport = rt.metrics.logical_width >= 700.0
     sync_track_state(mut state, tracks, current)
@@ -637,6 +635,10 @@ priv fn run_vesper() -> u8 needs {
 
             if ev is .KeyDown { keycode, scancode: _, mods: _, repeat: _ } {
                 if keycode == 27 { rt.running = false }
+                else if (keycode == 116 || keycode == 84) && !rt.ui.focused_is_text_input() {
+                    apply_mode_colors(mut state, !state.dark)
+                    structural_dirty = true
+                }
                 else if keycode == 32 && !rt.ui.focused_is_text_input() {
                     state.playing = !state.playing
                     if dyn.play_icon is .Some(pico) {
@@ -671,7 +673,7 @@ priv fn run_vesper() -> u8 needs {
                         rt.ui.set_cursor(qdrag.row_id, .Grabbing)
                         rt.ui.set_visual(qdrag.row_id, mosaic_widgets.Visual {
                             radii: mosaic_render.CornerRadii.all(32.0),
-                            exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+                            exps: mosaic_render.CORNER_EXPS_CIRCULAR,
                             strokes: [mosaic_render.Stroke.inset(state.col_accent, 1.5)],
                             shadows: [mosaic_render.Shadow {
                                 color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.34),
@@ -681,7 +683,7 @@ priv fn run_vesper() -> u8 needs {
                             backdrop: .Some(mosaic_render.BackdropFilter {
                                 rect: mosaic_core.RECT_ZERO,
                                 radii: mosaic_render.CornerRadii.all(32.0),
-                                exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
+                                exps: mosaic_render.CORNER_EXPS_CIRCULAR,
                                 blur_sigma: 3.0,
                                 refraction: .Some(mosaic_render.Refraction {
                                     profile: .Dome,
@@ -704,7 +706,7 @@ priv fn run_vesper() -> u8 needs {
                     }
                     if qdrag.dragging {
                         rt.ui.set_style(qdrag.row_id, queue_row_style(dy, 10))
-                        let delta_slots = std.f32.round(dy / 66.0).to_i64()
+                        let delta_slots = std.f32.round(dy / 64.0).to_i64()
                         let raw_t = qdrag.from_slot.to_i64() + delta_slots
                         let max_s = if queue.len() > 0 { (queue.len() - 1).to_i64() } else { 0i64 }
                         let target = if raw_t < 0 { 0u64 } else if raw_t > max_s { max_s.to_u64() } else { raw_t.to_u64() }
@@ -793,9 +795,6 @@ priv fn run_vesper() -> u8 needs {
                                 state.progress = 0.0
                                 state.playing = true
                                 structural_dirty = true
-                            } else if act == "toggle_theme" {
-                                apply_mode_colors(mut state, !state.dark)
-                                structural_dirty = true
                             } else if act == "focus_search" {
                                 if view.slots.lookup("library_search") is .Some(sinp) {
                                     rt.ui.set_focused(.Some(sinp))
@@ -819,7 +818,7 @@ priv fn run_vesper() -> u8 needs {
                     .ChangedF32 { id, value } => {
                         if dyn.progress_slider == .Some(id) {
                             state.progress = std.f32.clamp(value, 0.0, 1.0)
-                            let elapsed_s = std.f32.round(tracks[current].duration.to_f32() * state.progress).to_u32()
+                            let elapsed_s = std.f32.floor(tracks[current].duration.to_f32() * state.progress).to_u32()
                             state.elapsed_text = format_time(elapsed_s)
                             if view.slots.lookup("elapsed_lbl") is .Some(el) {
                                 rt.ui.set_text(el, state.elapsed_text.clone())
@@ -838,7 +837,7 @@ priv fn run_vesper() -> u8 needs {
                         if view.handlers.lookup(id.index) is .Some(act) && act == "set_query" {
                             state.query = text.clone()
                             // In-place library slot refresh so the search TextInput NEVER loses focus!
-                            populate_library_slots(mut rt.ui, view, state, tracks, liked, current, mut dyn)
+                            populate_library_slots(mut rt.ui, view, state, tracks, liked, mut dyn)
                         }
                     }
                     _ => {}
@@ -848,6 +847,12 @@ priv fn run_vesper() -> u8 needs {
             continue()
         }
         if !rt.running { break }
+
+        if rt.dark_mode != last_system_dark {
+            last_system_dark = rt.dark_mode
+            apply_mode_colors(mut state, rt.dark_mode)
+            structural_dirty = true
+        }
 
         let (dt, rt_anim) = rt.tick_frame()
         let next_wide = rt.metrics.logical_width >= 820.0
@@ -870,7 +875,7 @@ priv fn run_vesper() -> u8 needs {
                 if dyn.progress_slider is .Some(ps) {
                     rt.ui.set_slider_value(ps, state.progress)
                 }
-                let elapsed_s = std.f32.round(dur * state.progress).to_u32()
+                let elapsed_s = std.f32.floor(dur * state.progress).to_u32()
                 let next_elapsed = format_time(elapsed_s)
                 if next_elapsed != state.elapsed_text {
                     state.elapsed_text = move next_elapsed
@@ -894,7 +899,7 @@ priv fn run_vesper() -> u8 needs {
             rt.ui.restore_state(view.root, snap)
         }
 
-        let scene = mosaic_render.Scene.new(state.bg_base)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_TRANSPARENT)
         rt.layout_and_paint(view.root, mut scene)
         rt.present(mut scene)
         continue()
