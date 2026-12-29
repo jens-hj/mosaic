@@ -184,7 +184,8 @@ priv enum Step {
     Overlay(Expr)
     Draggable(Expr)
     Resizable(Expr)
-    /// For an element that ignores the pointer otherwise and has handlers.
+    /// For an element that would let the pointer through, but whose handlers, `hover` or `pressed`
+    /// block, tooltip, or cursor need it.
     HitTestable
 }
 
@@ -301,12 +302,12 @@ priv fn auto_key_prefix(kind: TagKind) -> str {
     }
 }
 
-/// Whether a `mount_*` function already makes `kind` react to the pointer.
-priv fn mounts_interactive(kind: TagKind) -> bool {
+/// Whether the pointer passes through `kind` unless something asks for it.
+priv fn ignores_pointer(kind: TagKind) -> bool {
     match kind {
-        .Progress | .Icon | .Image => false,
-        .El | .Row | .Col | .Stack | .Grid | .Card | .Text | .Button | .Input | .Slider | .Toggle | .Checkbox
-        | .Radio | .Stepper | .CodeEditor | .Select | .Tabs | .Scroll | .Split | .Modal => true,
+        .El | .Row | .Col | .Stack | .Grid | .Card | .Text | .Progress | .Icon | .Image => true,
+        .Button | .Input | .Slider | .Toggle | .Checkbox | .Radio | .Stepper | .CodeEditor | .Select | .Tabs
+        | .Scroll | .Split | .Modal => false,
     }
 }
 
@@ -848,7 +849,8 @@ priv fn plan_element(
     if !is_box && kind != .Icon && has_paint(kind, p.visual, p.paint, state_blocks) { steps.push(.Visual) }
     push_text_steps(p.text, mut steps)
     for step in call_steps(kind, p, widget, handlers, interactive, id) { steps.push(step.clone()) }
-    if clicks && !mounts_interactive(kind) { steps.push(.HitTestable) }
+    let shows_pointer = visual.hover is .Some(_) || visual.press is .Some(_) || p.calls.tooltip is .Some(_) || p.calls.cursor is .Some(_)
+    if !interactive && ignores_pointer(kind) && (clicks || shows_pointer) { steps.push(.HitTestable) }
     ElementPlan {
         kind,
         style: move style,
