@@ -256,3 +256,85 @@ test "R-A2-03 numbers display their sign and full precision" {
         assert JsonVal.Num(c.0).to_display_str() == c.1
     }
 }
+
+// ---------------------------------------------------------------------------
+// Refreshing mounted bindings
+// ---------------------------------------------------------------------------
+
+test "R-A2-04 fields sharing a path stay in step and the edited one keeps its cursor" {
+    let host = A2uiHost.new()
+    assert host.ingest_jsonl("""
+{"surfaceUpdate":{"surfaceId":"s","components":[{"id":"root","component":{"Column":{"children":["one","two","free"]}}},{"id":"one","component":{"TextField":{"value":{"path":"/name"}}}},{"id":"two","component":{"TextField":{"value":{"path":"/name"}}}},{"id":"free","component":{"TextField":{"text":"draft"}}}]}}
+{"dataModelUpdate":{"surfaceId":"s","path":"/name","value":"abcd"}}
+{"beginRendering":{"surfaceId":"s","root":"root"}}
+""") == 3
+    let ui = mosaic_widgets.UiTree.new()
+    let .Some(mounted) = host.mount_surface_tracked("s", mut ui, mosaic_core.Palette.mocha()) else { assert false; return }
+    let .Some(one) = mounted.element_id("one") else { assert false; return }
+    let .Some(two) = mounted.element_id("two") else { assert false; return }
+    let .Some(free) = mounted.element_id("free") else { assert false; return }
+    let viewport = mosaic_core.Size.new(400.0, 300.0)
+
+    ui.set_focused(.Some(one))
+    ui.set_text_input_cursor_from_click(one, 2)
+    for typed in ["X", "Y"] {
+        let (_, events) = ui.dispatch_input(mounted.root, .TextInput(typed.clone()), viewport)
+        for ev in events { let _ = host.apply_ui_event(mounted, ev, mut ui) }
+    }
+    // The second character lands after the first one only when the cursor survived the refresh.
+    assert ui.text_input_str(one) == "abXYcd"
+    assert ui.text_input_str(two) == "abXYcd"
+
+    // Server updates reach every bound field, and local text of an unbound one is not reset.
+    ui.set_text_input_str(free, "typed")
+    assert host.ingest_line(r#"{"dataModelUpdate":{"surfaceId":"s","path":"/name","value":"server"}}"#)
+    host.sync_mounted(mounted, mut ui)
+    assert ui.text_input_str(one) == "server" && ui.text_input_str(two) == "server"
+    assert ui.text_input_str(free) == "typed"
+
+    // An update that changes nothing here keeps the cursor of a focused field.
+    ui.set_text_input_cursor_from_click(one, 3)
+    host.sync_mounted(mounted, mut ui)
+    let _ = ui.dispatch_input(mounted.root, .TextInput("-"), viewport)
+    assert ui.text_input_str(one) == "ser-ver"
+}
+
+test "bound icons, images and visibility refresh like text" {
+    let host = A2uiHost.new()
+    assert host.ingest_jsonl("""
+{"surfaceUpdate":{"surfaceId":"s","components":[{"id":"root","component":{"Column":{"children":["ico","img","note"]}}},{"id":"ico","component":{"Icon":{"name":{"path":"/icon"}}}},{"id":"img","component":{"Image":{"text":{"path":"/alt"}}}},{"id":"note","component":{"Text":{"text":"Note","visible":{"path":"/show"}}}}]}}
+{"dataModelUpdate":{"surfaceId":"s","value":{"icon":"check","alt":"Cat","show":false}}}
+{"beginRendering":{"surfaceId":"s","root":"root"}}
+""") == 3
+    let ui = mosaic_widgets.UiTree.new()
+    let .Some(mounted) = host.mount_surface_tracked("s", mut ui, mosaic_core.Palette.mocha()) else { assert false; return }
+    let .Some(ico) = mounted.element_id("ico") else { assert false; return }
+    let .Some(img) = mounted.element_id("img") else { assert false; return }
+    let shown = ui.build_accessibility_tree(mounted.root).nodes.len()
+    assert ui.text_of(img) == .Some("Cat")
+    assert ui.text_of(ico) == .Some("")
+
+    assert host.ingest_line(r#"{"dataModelUpdate":{"surfaceId":"s","value":{"icon":"no_such_icon","alt":"Dog","show":true}}}"#)
+    host.sync_mounted(mounted, mut ui)
+    assert ui.text_of(img) == .Some("Dog")
+    assert ui.text_of(ico) == .Some("no_such_icon")
+    assert ui.build_accessibility_tree(mounted.root).nodes.len() == shown + 1
+
+    assert host.ingest_line(r#"{"dataModelUpdate":{"surfaceId":"s","path":"/icon","value":"heart"}}"#)
+    host.sync_mounted(mounted, mut ui)
+    assert ui.text_of(ico) == .Some("")
+}
+
+test "a slider edit stores the number as it was shown" {
+    let host = A2uiHost.new()
+    assert host.ingest_jsonl("""
+{"surfaceUpdate":{"surfaceId":"s","components":[{"id":"root","component":{"Column":{"children":["vol","out"]}}},{"id":"vol","component":{"Slider":{"max":1,"value":{"path":"/vol"}}}},{"id":"out","component":{"Text":{"text":{"path":"/vol"}}}}]}}
+{"beginRendering":{"surfaceId":"s","root":"root"}}
+""") == 2
+    let ui = mosaic_widgets.UiTree.new()
+    let .Some(mounted) = host.mount_surface_tracked("s", mut ui, mosaic_core.Palette.mocha()) else { assert false; return }
+    let .Some(vol) = mounted.element_id("vol") else { assert false; return }
+    let .Some(out) = mounted.element_id("out") else { assert false; return }
+    assert host.apply_ui_event(mounted, .ChangedF32 { id: vol, value: 0.1 }, mut ui)
+    assert ui.text_of(out) == .Some("0.1")
+}
