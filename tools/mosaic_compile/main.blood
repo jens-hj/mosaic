@@ -2,85 +2,115 @@
 ///
 /// Usage:
 ///   mosaic_compile [--fmt] [--namespace NAME] <input.mosaic> [-o out.blood]
+///
+/// Exit codes: 0 when the output was written, 1 when the file cannot be read or has errors (nothing
+/// is written then), and 2 when the arguments are unusable.
 namespace mosaic_compile
 
+const USAGE: str = "usage: mosaic_compile [--fmt] [--namespace NAME] <input.mosaic> [-o out.blood]"
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
-    let args = std.os.args()
-    let fmt_only = false
-    let ns = "generated_view"
-    let input_path = ""
-    let out_path = ""
+    run()
+}
+
+priv struct Options {
+    fmt_only: bool
+    ns: str
+    input: str
+    /// Empty for standard output.
+    out: str
+}
+
+priv struct UsageError {
+    message: str
+}
+
+/// The argument after `args[i]`, which `args[i]` needs as its value.
+priv fn value_after(args: Vec<str>, i: u64) -> str fails { UsageError } {
+    if i + 1 >= args.len() || args[i + 1].starts_with("-") {
+        fail UsageError { message: "${args[i]} needs a value" }
+    }
+    args[i + 1].clone()
+}
+
+priv fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
+    let o = Options { fmt_only: false, ns: "generated_view", input: "", out: "" }
     let i: u64 = 0
-    loop () {
-        if i >= args.len() { break }
+    while i < args.len() {
         let a = args[i]
         if a == "--fmt" {
-            fmt_only = true
+            o.fmt_only = true
+        } else if a == "--namespace" {
+            o.ns = value_after(args, i)?
             i = i + 1
-        } else if a == "--namespace" && i + 1 < args.len() {
-            ns = args[i + 1].clone()
-            i = i + 2
-        } else if a == "-o" && i + 1 < args.len() {
-            out_path = args[i + 1].clone()
-            i = i + 2
+        } else if a == "-o" {
+            o.out = value_after(args, i)?
+            i = i + 1
+        } else if a.starts_with("-") {
+            fail UsageError { message: "unknown option $a" }
+        } else if !o.input.is_empty() {
+            fail UsageError { message: "more than one input file: ${o.input} and $a" }
         } else {
-            input_path = a.clone()
-            i = i + 1
+            o.input = a.clone()
         }
-        continue()
+        i = i + 1
     }
+    if o.input.is_empty() { fail UsageError { message: "no input file" } }
+    o
+}
 
-    if input_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: mosaic_compile [--fmt] [--namespace NAME] <input.mosaic> [-o out.blood]")
-        return 2
+/// Runs the compiler on the process arguments and returns its exit code.
+priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let o = try { parse_options(std.os.args())? } catch {
+        UsageError { message } => {
+            std.sys.Stdio.eprintln("mosaic_compile: $message")
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
     }
+    let path = o.input
 
-    let src = try { std.sys.Fs.read_text(input_path)? } catch {
+    let src = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("mosaic_compile: I/O error reading $input_path")
+            std.sys.Stdio.eprintln("mosaic_compile: I/O error reading $path")
             return 1
         }
         std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("mosaic_compile: invalid UTF-8 in $input_path")
+            std.sys.Stdio.eprintln("mosaic_compile: invalid UTF-8 in $path")
             return 1
         }
     }
 
     let doc = try { mosaic_syntax.parse(src)? } catch {
-        e => {
-            std.sys.Stdio.eprintln("mosaic_compile: parse error in $input_path: $e")
+        mosaic_syntax.ParseError { message, line, col } => {
+            std.sys.Stdio.eprintln("$path:$line:$col: $message")
             return 1
         }
     }
+    let problems = mosaic_syntax.validate_document(doc)
+    for d in problems { std.sys.Stdio.eprintln("$path:${d.line}:${d.col}: ${d.message}") }
+    if !problems.is_empty() { return 1 }
 
-    let output = if fmt_only {
-        mosaic_syntax.format_document(doc)
-    } else {
-        mosaic_syntax.codegen_blood(doc, ns)
-    }
-
-    if out_path.is_empty() {
-        let ok = try {
+    let output = if o.fmt_only { mosaic_syntax.format_document(doc) } else { mosaic_syntax.codegen_blood(doc, o.ns) }
+    if o.out.is_empty() {
+        try {
             std.sys.Stdio.write_out(std.bytes.of_str(output).view_of())?
-            true
+            0
         } catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("mosaic_compile: failed to write stdout")
-                false
+                1
             }
         }
-        if !ok { return 1 }
     } else {
-        let ok = try {
-            std.sys.write_text(out_path, output)?
-            true
+        try {
+            std.sys.write_text(o.out, output)?
+            0
         } catch {
             e => {
-                std.sys.Stdio.eprintln("mosaic_compile: failed to write $out_path: $e")
-                false
+                std.sys.Stdio.eprintln("mosaic_compile: failed to write ${o.out}: $e")
+                1
             }
         }
-        if !ok { return 1 }
     }
-    0
 }
