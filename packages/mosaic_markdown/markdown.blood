@@ -1,15 +1,15 @@
 /// CommonMark + GFM Markdown parser, inline spans, code syntax highlighter, and UiTree builder.
 namespace mosaic_markdown
 
-/// Inline formatted span inside a heading, paragraph, list item, or table cell.
+/// Inline content of a heading, paragraph, list item, or table cell. Emphasis and links nest.
 @derive(Eq)
 pub enum Inline {
     Text(str)
-    Strong(str)
-    Emphasis(str)
-    Strike(str)
+    Strong(Vec<Inline>)
+    Emphasis(Vec<Inline>)
+    Strike(Vec<Inline>)
     Code(str)
-    Link { label: str, url: str }
+    Link { label: Vec<Inline>, url: str }
 }
 
 /// One list entry (bullet, numbered, or GFM task checkbox).
@@ -547,9 +547,128 @@ pub fn highlight_code(code: str) -> Vec<CodeToken> {
     tokens
 }
 
-/// Parses inline Markdown spans (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, `[label](url)`).
-pub fn parse_inlines(s: str) -> Vec<Inline> {
+/// Emphasis nested deeper than this stays literal, which bounds recursion over the result.
+const MAX_INLINE_DEPTH: u64 = 32
+
+/// A finished inline, or a run of `*` or `~~` that can still open or close emphasis.
+priv struct InlinePiece {
+    node: Inline
+    /// Levels of emphasis inside `node`.
+    depth: u64 = 0
+    /// Delimiter byte, or 0 for a finished inline.
+    marker: u8 = 0
+    /// Delimiters in the source run, and how many of them are unused.
+    run: u64 = 0
+    left: u64 = 0
+    opens: bool = false
+    closes: bool = false
+}
+
+priv fn InlinePiece.literal(piece: InlinePiece) -> str {
+    let out = ""
+    for _ in 0..piece.left { out.push(if piece.marker == '*' { "*" } else { "~" }) }
+    out
+}
+
+/// Position of the nearest delimiter that `closer` can pair with.
+priv fn find_opener(stack: Vec<InlinePiece>, closer: InlinePiece) -> Option<u64> {
+    let i = stack.len()
+    loop () {
+        if i == 0 { return .None }
+        i -= 1
+        if stack[i].marker == closer.marker && stack[i].opens {
+            // CommonMark's rule of three keeps `*a**b**c*` nested.
+            let ambiguous = stack[i].closes || closer.opens
+            let sum = stack[i].run + closer.run
+            if !ambiguous || sum % 3 != 0 || closer.run % 3 == 0 { return .Some(i) }
+        }
+        continue()
+    }
+}
+
+/// Pairs the delimiter run `piece` with open runs on `stack`, wrapping what lies between them.
+priv fn push_delimiter(mut stack: Vec<InlinePiece>, move piece: InlinePiece) {
+    while piece.closes && piece.left > 0 {
+        let .Some(at) = find_opener(stack, piece) else { break }
+        let depth: u64 = 1
+        for i in (at + 1)..stack.len() { depth = std.num.max(depth, stack[i].depth + 1) }
+        if depth > MAX_INLINE_DEPTH { break }
+
+        let reversed: Vec<InlinePiece> = []
+        while stack.len() > at + 1 {
+            if (try stack.pop()).ok() is .Some(inner) { reversed.push(inner) }
+        }
+        reversed.reverse()
+        let children = finish_inlines(reversed)
+        let strong = stack[at].left >= 2 && piece.left >= 2
+        let used: u64 = if strong { 2 } else { 1 }
+        let node: Inline = if piece.marker == '~' {
+            .Strike(move children)
+        } else if strong {
+            .Strong(move children)
+        } else {
+            .Emphasis(move children)
+        }
+        stack[at].left -= used
+        piece.left -= used
+        if stack[at].left == 0 { let _ = (try stack.pop()).ok() }
+        stack.push(InlinePiece { node: move node, depth })
+    }
+    if piece.left == 0 { return }
+    if piece.opens {
+        stack.push(move piece)
+    } else {
+        stack.push(InlinePiece { node: .Text(piece.literal()) })
+    }
+}
+
+/// Turns unpaired delimiters back into text and joins neighbouring text.
+priv fn finish_inlines(pieces: Vec<InlinePiece>) -> Vec<Inline> {
     let out: Vec<Inline> = []
+    let text = ""
+    for piece in pieces {
+        if piece.marker != 0 {
+            text.push(piece.literal())
+        } else if piece.node is .Text(t) {
+            text.push(t)
+        } else {
+            if !text.is_empty() { out.push(.Text(std.mem.take(mut text))) }
+            out.push(piece.node.clone())
+        }
+    }
+    if !text.is_empty() { out.push(.Text(move text)) }
+    out
+}
+
+/// Index of the `]` matching the `[` at `open`. Brackets in inline code do not count.
+priv fn find_label_end(s: str, open: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let i = open
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '`' && (try s.find_from("`", i + 1)).ok() is .Some(close) {
+            i = close
+        } else if b == '[' {
+            depth += 1
+        } else if b == ']' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' }
+
+/// Parses inline Markdown (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, `[label](url)`).
+/// Emphasis nests in any combination and in link labels. Links do not nest.
+pub fn parse_inlines(s: str) -> Vec<Inline> {
+    parse_inline_run(s, true)
+}
+
+priv fn parse_inline_run(s: str, links: bool) -> Vec<Inline> {
+    let stack: Vec<InlinePiece> = []
     let n = s.len()
     let i: u64 = 0
     let buf = ""
@@ -559,59 +678,44 @@ pub fn parse_inlines(s: str) -> Vec<Inline> {
         let b = s.byte(i)
 
         // Inline code: `...`
-        if b == 96 {
-            let close = (try s.find_from("`", i + 1)).ok()
-            if close is .Some(end_i) {
-                if !buf.is_empty() { out.push(.Text(buf.clone())); buf = "" }
-                out.push(.Code(s[(i + 1)..end_i].clone()))
-                i = end_i + 1
-                continue()
-            }
+        if b == '`' && (try s.find_from("`", i + 1)).ok() is .Some(end) {
+            if !buf.is_empty() { stack.push(InlinePiece { node: .Text(std.mem.take(mut buf)) }) }
+            stack.push(InlinePiece { node: .Code(s[(i + 1)..end].clone()) })
+            i = end + 1
+            continue()
         }
-        // Strong: **...**
-        if b == 42 && i + 1 < n && s.byte(i + 1) == 42 {
-            let close = (try s.find_from("**", i + 2)).ok()
-            if close is .Some(end_i) {
-                if !buf.is_empty() { out.push(.Text(buf.clone())); buf = "" }
-                out.push(.Strong(s[(i + 2)..end_i].clone()))
-                i = end_i + 2
-                continue()
+        // Emphasis and strikethrough: `*`, `**`, `***`, `~~`
+        if b == '*' || b == '~' {
+            let end = i + 1
+            while end < n && s.byte(end) == b { end += 1 }
+            if b == '*' || end - i == 2 {
+                if !buf.is_empty() { stack.push(InlinePiece { node: .Text(std.mem.take(mut buf)) }) }
+                push_delimiter(mut stack, InlinePiece {
+                    node: .Text(""),
+                    marker: b,
+                    run: end - i,
+                    left: end - i,
+                    opens: end < n && !is_space(s.byte(end)),
+                    closes: i > 0 && !is_space(s.byte(i - 1)),
+                })
+            } else {
+                buf.push(s[i..end])
             }
-        }
-        // Strikethrough: ~~...~~
-        if b == 126 && i + 1 < n && s.byte(i + 1) == 126 {
-            let close = (try s.find_from("~~", i + 2)).ok()
-            if close is .Some(end_i) {
-                if !buf.is_empty() { out.push(.Text(buf.clone())); buf = "" }
-                out.push(.Strike(s[(i + 2)..end_i].clone()))
-                i = end_i + 2
-                continue()
-            }
-        }
-        // Emphasis: *...*
-        if b == 42 {
-            let close = (try s.find_from("*", i + 1)).ok()
-            if close is .Some(end_i) {
-                if !buf.is_empty() { out.push(.Text(buf.clone())); buf = "" }
-                out.push(.Emphasis(s[(i + 1)..end_i].clone()))
-                i = end_i + 1
-                continue()
-            }
+            i = end
+            continue()
         }
         // Link: [label](url)
-        if b == 91 {
-            let close_b = (try s.find_from("](", i + 1)).ok()
-            if close_b is .Some(mid) {
-                let close_p = (try s.find_from(")", mid + 2)).ok()
-                if close_p is .Some(end_p) {
-                    if !buf.is_empty() { out.push(.Text(buf.clone())); buf = "" }
-                    out.push(.Link {
-                        label: s[(i + 1)..mid].clone(),
-                        url: s[(mid + 2)..end_p].clone(),
-                    })
-                    i = end_p + 1
-                    continue()
-                }
+        if links && b == '[' && find_label_end(s, i) is .Some(mid) && mid + 1 < n && s.byte(mid + 1) == '(' {
+            if (try s.find_from(")", mid + 2)).ok() is .Some(end) {
+                if !buf.is_empty() { stack.push(InlinePiece { node: .Text(std.mem.take(mut buf)) }) }
+                stack.push(InlinePiece {
+                    node: .Link {
+                        label: parse_inline_run(s[(i + 1)..mid], false),
+                        url: s[(mid + 2)..end].clone(),
+                    },
+                })
+                i = end + 1
+                continue()
             }
         }
 
@@ -622,10 +726,8 @@ pub fn parse_inlines(s: str) -> Vec<Inline> {
         continue()
     }
 
-    if !buf.is_empty() {
-        out.push(.Text(move buf))
-    }
-    out
+    if !buf.is_empty() { stack.push(InlinePiece { node: .Text(move buf) }) }
+    finish_inlines(stack)
 }
 
 priv fn split_table_row(line: str) -> Vec<str> {
@@ -846,16 +948,96 @@ pub fn parse_markdown(src: str) -> MarkdownDoc {
     MarkdownDoc { blocks: move blocks }
 }
 
-/// Flattens a slice of `Inline` spans into plain UTF-8 text.
+/// Flattens inlines into the plain text a reader sees, without markers or link destinations.
 pub fn inlines_plain_text(inlines: Vec<Inline>) -> str {
     let out = ""
-    for span in inlines {
-        match span {
-            .Text(t) | .Strong(t) | .Emphasis(t) | .Strike(t) | .Code(t) => out.push(t),
-            .Link { label, url: _ } => out.push(label),
+    for node in inlines {
+        match node {
+            .Text(t) | .Code(t) => out.push(t),
+            .Strong(inner) | .Emphasis(inner) | .Strike(inner) => out.push(inlines_plain_text(inner)),
+            .Link { label, url: _ } => out.push(inlines_plain_text(label)),
         }
     }
     out
+}
+
+/// Styles inlines for `UiTree.set_rich_text`. Unformatted text looks like `base`, whose own text
+/// is ignored, and nested formats add up. Links are only styled: they do not navigate.
+pub fn inlines_to_spans(
+    inlines: Vec<Inline>,
+    base: mosaic_text.InlineSpan,
+    theme: MarkdownTheme,
+) -> Vec<mosaic_text.InlineSpan> {
+    let out: Vec<mosaic_text.InlineSpan> = []
+    append_spans(inlines, base, theme, mut out)
+    out
+}
+
+priv fn append_spans(
+    inlines: Vec<Inline>,
+    base: mosaic_text.InlineSpan,
+    theme: MarkdownTheme,
+    mut out: Vec<mosaic_text.InlineSpan>,
+) {
+    for node in inlines {
+        let span = base.clone()
+        match node {
+            .Text(t) => {
+                span.text = t.clone()
+                if !t.is_empty() { out.push(move span) }
+            }
+            .Code(t) => {
+                span.text = t.clone()
+                span.spec.family = "monospace"
+                span.background = .Some(mosaic_text.SpanBackground { color: theme.code_bg })
+                if !t.is_empty() { out.push(move span) }
+            }
+            .Strong(inner) => {
+                span.spec.weight = std.num.max(span.spec.weight, 700)
+                append_spans(inner, span, theme, mut out)
+            }
+            .Emphasis(inner) => {
+                span.spec.italic = true
+                append_spans(inner, span, theme, mut out)
+            }
+            .Strike(inner) => {
+                span.strikethrough = true
+                append_spans(inner, span, theme, mut out)
+            }
+            .Link { label, url: _ } => {
+                span.color = theme.accent
+                span.underline = true
+                append_spans(label, span, theme, mut out)
+            }
+        }
+    }
+}
+
+/// Mounts inlines as one text element. Its plain text is the accessible name, and hosts that do
+/// not shape rich text can still show it.
+priv fn mount_inlines(
+    mut ui: mosaic_widgets.UiTree,
+    inlines: Vec<Inline>,
+    size: f32,
+    weight: u16,
+    theme: MarkdownTheme,
+) -> mosaic_widgets.ElementId {
+    let el = ui.mount_label(
+        inlines_plain_text(inlines),
+        mosaic_layout.Style { width: .Fill, height: .Auto },
+        mosaic_widgets.InheritedTextStyle {
+            font_size: .Some(size),
+            font_weight: .Some(weight),
+            font_color: .Some(theme.text),
+        },
+    )
+    let base = mosaic_text.InlineSpan {
+        text: "",
+        spec: mosaic_text.FontSpec.sans(size, weight),
+        color: theme.text,
+    }
+    ui.set_rich_text(el, inlines_to_spans(inlines, base, theme))
+    el
 }
 
 /// Mounts a parsed `MarkdownDoc` as a real, auto-shaped retained `mosaic_widgets.UiTree` subtree
@@ -874,36 +1056,18 @@ pub fn build_markdown_tree(
     for b in doc.blocks {
         let child = match b {
             .Heading { level, inlines } => {
-                let sz = match level {
+                let sz: f32 = match level {
                     1 => 28.0,
                     2 => 22.0,
                     3 => 18.0,
                     _ => 15.5,
                 }
-                let txt = inlines_plain_text(inlines)
-                let el = ui.mount_label(
-                    txt,
-                    mosaic_layout.Style { width: .Fill, height: .Auto },
-                    mosaic_widgets.InheritedTextStyle {
-                        font_size: .Some(sz),
-                        font_weight: .Some(800),
-                        font_color: .Some(theme.text),
-                    },
-                )
+                let el = mount_inlines(mut ui, inlines, sz, 800, theme)
                 ui.set_text_options(el, mosaic_widgets.TextOptions { wrap: true })
                 el
             }
             .Paragraph(inlines) => {
-                let txt = inlines_plain_text(inlines)
-                let el = ui.mount_label(
-                    txt,
-                    mosaic_layout.Style { width: .Fill, height: .Auto },
-                    mosaic_widgets.InheritedTextStyle {
-                        font_size: .Some(15.0),
-                        font_weight: .Some(400),
-                        font_color: .Some(theme.text),
-                    },
-                )
+                let el = mount_inlines(mut ui, inlines, 15.0, 400, theme)
                 ui.set_text_options(el, mosaic_widgets.TextOptions { wrap: true })
                 el
             }
@@ -1026,18 +1190,9 @@ pub fn build_markdown_tree(
                             font_color: .Some(theme.accent),
                         },
                     )
-                    let body_txt = inlines_plain_text(items[li].inlines.clone())
-                    let body_el = ui.mount_label(
-                        body_txt,
-                        mosaic_layout.Style { width: .Fill, height: .Auto },
-                        mosaic_widgets.InheritedTextStyle {
-                            font_size: .Some(14.5),
-                            font_weight: .Some(400),
-                            font_color: .Some(theme.text),
-                        },
-                    )
+                    let body_el = mount_inlines(mut ui, items[li].inlines, 14.5, 400, theme)
                     ui.set_text_options(body_el, mosaic_widgets.TextOptions { wrap: true })
-                    ui.set_accessibility(row, .ListItem, body_txt)
+                    ui.set_accessibility(row, .ListItem, inlines_plain_text(items[li].inlines))
                     ui.set_children(row, [pre_el, body_el])
                     ui.append_child(list_el, row)
                 }
@@ -1072,15 +1227,7 @@ pub fn build_markdown_tree(
                     mosaic_widgets.INTERACTION_NONE,
                 )
                 for h in headers {
-                    let cell = ui.mount_label(
-                        h,
-                        mosaic_layout.Style { width: .Fill, height: .Auto },
-                        mosaic_widgets.InheritedTextStyle {
-                            font_size: .Some(13.0),
-                            font_weight: .Some(800),
-                            font_color: .Some(theme.text),
-                        },
-                    )
+                    let cell = mount_inlines(mut ui, parse_inlines(h), 13.0, 800, theme)
                     ui.append_child(hdr_row, cell)
                 }
                 ui.append_child(tbl, hdr_row)
@@ -1093,15 +1240,7 @@ pub fn build_markdown_tree(
                         gap: 8.0,
                     })
                     for cell_txt in r {
-                        let cell = ui.mount_label(
-                            cell_txt,
-                            mosaic_layout.Style { width: .Fill, height: .Auto },
-                            mosaic_widgets.InheritedTextStyle {
-                                font_size: .Some(13.0),
-                                font_weight: .Some(400),
-                                font_color: .Some(theme.text),
-                            },
-                        )
+                        let cell = mount_inlines(mut ui, parse_inlines(cell_txt), 13.0, 400, theme)
                         ui.append_child(data_row, cell)
                     }
                     ui.append_child(tbl, data_row)
