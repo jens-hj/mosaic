@@ -1,0 +1,30 @@
+/// Regressions for the counter's keys (R-WIN-02) and in-place updates (R-DSL-07).
+namespace counter_mosaic
+
+test "R-WIN-02 the counter leaves key combinations to the window" {
+    assert key_action(61, 0) == "inc"
+    // Shift is needed to type `+` on many layouts.
+    assert key_action(43, 0x0001) == "inc"
+    assert key_action(45, 0) == "dec"
+    assert key_action(114, 0x1000) == "reset"
+    for held in [0x0040u32, 0x0080, 0x0100, 0x0200, 0x0400, 0x0800] {
+        assert !is_plain_key(held)
+        assert key_action(61, held) == ""
+        assert key_action(114, held | 0x0001) == ""
+    }
+}
+
+test "R-DSL-07 a counter change patches its texts and keeps every element" {
+    let ui = mosaic_widgets.UiTree.new()
+    let before = ViewState.new()
+    let view = build_view_with_state(mut ui, before)
+    let card = ui.children_of(view.root)[2]
+    let texts = ui.children_of(card)
+    let after = ViewState { count: 21 }
+    refresh(mut ui, mut view, before, after)
+
+    assert ui.children_of(view.root)[2] == card
+    assert ui.children_of(card) == texts
+    assert ui.text_of(texts[0]) == .Some("21")
+    assert ui.text_of(texts[1]) == .Some("Doubled: 42")
+}

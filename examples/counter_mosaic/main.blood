@@ -12,6 +12,41 @@ priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
     0
 }
 
+/// Whether a key arrives without Ctrl, Alt, or Super, whose combinations belong to the window.
+/// `mods` holds `SDL_Keymod` bits.
+pub fn is_plain_key(mods: u32) -> bool {
+    (mods & (0x00c0 | 0x0300 | 0x0c00)) == 0
+}
+
+/// Action that a key press stands for, or an empty string.
+priv fn key_action(keycode: u32, mods: u32) -> str {
+    if !is_plain_key(mods) { return "" }
+    match keycode {
+        61 | 43 => "inc",
+        45 => "dec",
+        114 => "reset",
+        _ => "",
+    }
+}
+
+priv fn count_after(count: i64, action: str) -> i64 {
+    match action {
+        "inc" => count + 1,
+        "dec" => count - 1,
+        "reset" => 0,
+        _ => count,
+    }
+}
+
+/// Brings `view` from `prev` to `next`, in place unless the change needs other elements.
+priv fn refresh(mut ui: mosaic_widgets.UiTree, mut view: ViewBindings, prev: ViewState, next: ViewState) {
+    if patch_view(mut ui, view, prev, next) { return }
+    let snap = ui.capture_state(view.root)
+    ui.remove_element(view.root)
+    view = build_view_with_state(mut ui, next)
+    ui.restore_state(view.root, snap)
+}
+
 pub fn main() -> u8 needs { std.sys.Env } {
     provide {
         mosaic_platform.PlatformSys,
@@ -36,7 +71,7 @@ priv fn run_counter() -> u8 needs {
 
     let state = ViewState.new()
     let view = build_view_with_state(mut rt.ui, state)
-    let dirty = false
+    let shown = state
     let active = true
 
     loop () {
@@ -46,33 +81,23 @@ priv fn run_counter() -> u8 needs {
         let ev_opt = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(active) }
         loop () {
             let .Some(ev) = ev_opt else { break }
-            match ev {
-                .KeyDown { keycode, scancode: _, mods: _, repeat: _ } => {
-                    if keycode == 27 { rt.running = false }
-                    else if keycode == 61 || keycode == 43 { state.count = state.count + 1; dirty = true }
-                    else if keycode == 45 { state.count = state.count - 1; dirty = true }
-                    else if keycode == 114 { state.count = 0; dirty = true }
-                }
-                _ => {}
-            }
             for uev in rt.dispatch_ui_event(view.root, ev) {
-                if uev is .Click(cid) {
-                    if view.handler(cid, "click") is .Some(action) {
-                        if action == "inc" { state.count = state.count + 1; dirty = true }
-                        else if action == "dec" { state.count = state.count - 1; dirty = true }
-                        else if action == "reset" { state.count = 0; dirty = true }
-                    }
+                if uev is .Click(cid) && view.handler(cid, "click") is .Some(action) {
+                    state.count = count_after(state.count, action)
                 }
+            }
+            if ev is .KeyDown { keycode, mods, .. } {
+                if keycode == 27 { rt.running = false }
+                state.count = count_after(state.count, key_action(keycode, mods))
             }
             ev_opt = rt.poll_event()
             continue()
         }
         if !rt.running { break }
 
-        if dirty {
-            dirty = false
-            rt.ui.remove_element(view.root)
-            view = build_view_with_state(mut rt.ui, state)
+        if state != shown {
+            refresh(mut rt.ui, mut view, shown, state)
+            shown = state
         }
 
         let (_, rt_anim) = rt.tick_frame()
