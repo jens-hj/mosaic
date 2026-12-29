@@ -377,3 +377,77 @@ test "F-18 opening Find cancels the previous field composition" {
         assert r.ui.find.open && r.ui.text_of(id) == .Some("doc")
     }
 }
+
+test "R-A11Y-02 only a successful presentation publishes the semantic tree" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let button = r.ui.button(mosaic_layout.Style.fixed(80.0, 30.0), mosaic_widgets.Visual.none())
+        r.ui.set_text(button, "Save")
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        r.layout_and_paint(button, mut scene)
+        mosaic_render_wgpu.WgpuSys.test_fail_alloc(1)
+        let accepted = r.present(mut scene)
+        mosaic_render_wgpu.WgpuSys.test_fail_alloc(0)
+        assert !accepted && r.prev_a11y.nodes.is_empty()
+        assert r.present(mut scene)
+        assert r.prev_a11y.nodes.len() == 1
+        assert r.prev_a11y.nodes[0].id == button && r.prev_a11y.nodes[0].label == "Save"
+    }
+}
+
+test "R-A11Y-02 dispatch delivers actions to the app and rejects disabled or recycled targets" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let root = r.ui.container(mosaic_layout.Style.col())
+        let button = r.ui.button(mosaic_layout.Style.fixed(80.0, 30.0), mosaic_widgets.Visual.none())
+        r.ui.append_child(root, button)
+        let click = mosaic_platform.Event.AccessibilityAction { index: button.index, gen: button.gen, action: 1 }
+        assert r.dispatch_ui_event(root, click) == [.Click(button)]
+        r.ui.set_disabled(root, true)
+        assert r.dispatch_ui_event(root, click).is_empty()
+        r.ui.set_disabled(root, false)
+        r.ui.remove_element(button)
+        let other = r.ui.button(mosaic_layout.Style.fixed(80.0, 30.0), mosaic_widgets.Visual.none())
+        r.ui.append_child(root, other)
+        assert button.index == other.index && button.gen != other.gen
+        assert r.dispatch_ui_event(root, click).is_empty()
+        let field = r.ui.mount_slider(0.0, 10.0, 1.0, 3.0, mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(90.0, 30.0))
+        r.ui.append_child(root, field)
+        let nudge = mosaic_platform.Event.AccessibilityAction { index: field.index, gen: field.gen, action: 4 }
+        assert r.dispatch_ui_event(root, nudge) == [.ChangedF32 { id: field, value: 4.0 }]
+        let lower = mosaic_platform.Event.AccessibilityAction { index: field.index, gen: field.gen, action: 5 }
+        assert r.dispatch_ui_event(root, lower) == [.ChangedF32 { id: field, value: 3.0 }]
+        let focus = mosaic_platform.Event.AccessibilityAction { index: other.index, gen: other.gen, action: 2 }
+        assert r.dispatch_ui_event(root, focus).is_empty() && r.ui.focused_element() == .Some(other)
+        // The text payload serial must be resolved at dispatch, including for numeric SetValue.
+        assert WindowFixture.commit(r.window_id, c"8") == 1
+        let payload = match r.poll_event() {
+            .Some(.TextChar { payload, .. }) => payload,
+            _ => 0,
+        }
+        let set = mosaic_platform.Event.AccessibilityAction { index: field.index, gen: field.gen, action: 3, payload }
+        assert r.dispatch_ui_event(root, set) == [.ChangedF32 { id: field, value: 8.0 }]
+    }
+}
+
+test "R-A11Y-02 diff encodes physical bounds, generation, range, and masked input" {
+    let ui = mosaic_widgets.UiTree.new()
+    let ink = mosaic_core.COLOR_WHITE
+    let size = mosaic_layout.Style.fixed(80.0, 20.0)
+    let root = ui.container(mosaic_layout.Style.col())
+    let slider = ui.mount_slider(1.0, 10.0, 1.0, 3.0, ink, size.clone())
+    let field = ui.mount_text_input("secret", "Password", false, ink, ink, ink, ink, ink, move size)
+    ui.set_text_input_password(field, true)
+    ui.set_children(root, [slider, field])
+    ui.compute_layout(root, mosaic_core.Size.new(400.0, 100.0))
+    let tree = ui.build_accessibility_tree(root)
+    let batch = accessibility_batch(ui, tree.nodes, [], 2.0)
+    assert batch.nodes.len() == 3 && batch.children == [access_id(slider), access_id(field)]
+    assert batch.nodes[1].id == ((slider.gen.to_u64() << 32) | slider.index.to_u64())
+    assert batch.nodes[1].width == 160.0 && batch.nodes[1].height == 40.0
+    assert batch.nodes[1].number == 3.0 && batch.nodes[1].min == 1.0 && batch.nodes[1].max == 10.0
+    assert batch.text.contains("Password") && batch.text.contains("••••••") && !batch.text.contains("secret")
+    assert (batch.nodes[2].flags & mosaic_platform.A11Y_PASSWORD) != 0
+}

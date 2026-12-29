@@ -1,6 +1,10 @@
 namespace mosaic_platform
 
 priv extern service SdlTest {
+    fn a11y_snapshot(handle: u64, id: u64, label: std.ffi.CStr) -> i32 = "mosaic_platform_test_a11y_snapshot"
+    fn a11y_actions(handle: u64) -> i32 = "mosaic_platform_test_a11y_actions"
+    fn a11y_reader(handle: u64) -> u64 = "mosaic_platform_test_a11y_reader"
+    fn a11y_join(reader: u64) -> i32 = "mosaic_platform_test_a11y_join"
     fn take_error() -> i32 = "mosaic_platform_test_take_error"
     fn dummy() = "mosaic_platform_test_dummy"
     fn flush() = "mosaic_platform_test_flush"
@@ -286,5 +290,86 @@ test "cancel without a target still goes to the contact owner" {
         let first = down_id(poll_event())
         assert first != 0
         assert poll_window_event() == .Some(WindowEvent { window_id: w.id(), event: .TouchCancel { finger_id: first } })
+    }
+}
+
+test "R-A11Y-02 activation retains complete trees across diffs and recycled slots" {
+    provide { PlatformSys, SdlTest } {
+        let w = dummy_window()?
+        defer Window.close(move w)
+        w.attach_accessibility()
+        assert SdlTest.a11y_snapshot(w.a11y, 0, c"Window") == 1
+        let first = A11yBatch {
+            nodes: [
+                A11yNode { id: 4294967296, role: 2, child_count: 1 },
+                A11yNode { id: 4294967297, role: 3, label_len: 4, flags: A11Y_CLICK },
+            ],
+            children: [4294967297], text: "Save",
+        }
+        assert w.update_accessibility(first, [], 4294967296, 4294967297, true)
+        first.text = "Gone"
+        first.children[0] = 0
+        assert SdlTest.a11y_snapshot(w.a11y, 4294967297, c"Save") == 1
+        // A truncated diff cannot partially remove the last good tree.
+        first.text = "x"
+        assert !w.update_accessibility(first, [1], 0, 0, false)
+        assert SdlTest.a11y_snapshot(w.a11y, 4294967297, c"Save") == 1
+        let second = A11yBatch {
+            nodes: [
+                A11yNode { id: 4294967296, role: 2, child_count: 1 },
+                A11yNode { id: 8589934593, role: 8, label_len: 5, flags: A11Y_NUMBER, number: 7.0 },
+            ],
+            children: [8589934593], text: "Level",
+        }
+        assert w.update_accessibility(second, [1], 4294967296, 8589934593, false)
+        assert SdlTest.a11y_snapshot(w.a11y, 8589934593, c"Level") == 1
+        assert SdlTest.a11y_snapshot(w.a11y, 4294967297, c"Save") == 0
+        assert w.update_accessibility(A11yBatch {}, [0, 1], 0, 0, false)
+        assert SdlTest.a11y_snapshot(w.a11y, 8589934593, c"Level") == 0
+    }
+}
+
+test "R-A11Y-02 activation racing publication stops at detach" {
+    provide { PlatformSys, SdlTest } {
+        let other = dummy_window()?
+        defer Window.close(move other)
+        let w = dummy_window()?
+        w.attach_accessibility()
+        let reader = SdlTest.a11y_reader(w.a11y)
+        assert reader != 0
+        for i in 1..129 {
+            let id = (i << 32) | 42
+            let batch = A11yBatch {
+                nodes: [A11yNode { id, role: 3, label_len: 4, flags: A11Y_CLICK }], text: "Save",
+            }
+            assert w.update_accessibility(batch, [42], id, id, false)
+        }
+        Window.close(move w)
+        assert SdlTest.a11y_join(reader) == 1
+    }
+}
+
+test "R-A11Y-02 callback thread queues owned values and targets the correct SDL window" {
+    provide { PlatformSys, SdlTest } {
+        let a = dummy_window()?
+        defer Window.close(move a)
+        let b = dummy_window()?
+        defer Window.close(move b)
+        a.attach_accessibility()
+        b.attach_accessibility()
+        assert SdlTest.a11y_actions(b.a11y) == 1
+        let qa: u64 = 0
+        let qb: u64 = 0
+        assert poll_window_event_for([a.id()], mut qa).is_none()
+        let click = wait_window_event_for([b.id()], mut qb, 100)
+        assert click is .Some(WindowEvent { event: .AccessibilityAction { index: 42, gen: 7, action: 1, .. }, .. })
+        let edit = poll_window_event_for([b.id()], mut qb)
+        let payload = match edit {
+            .Some(WindowEvent { event: .AccessibilityAction { action: 3, payload, .. }, .. }) => payload,
+            _ => 0,
+        }
+        assert event_text(payload) == .Some("新しい値")
+        assert last_preedit().is_none()
+        assert poll_window_event_for([b.id()], mut qb).is_none()
     }
 }

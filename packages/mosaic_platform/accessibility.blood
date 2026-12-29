@@ -1,0 +1,67 @@
+/// Layout shared with MosaicA11yNode. The platform has no dependency on widgets.
+namespace mosaic_platform
+
+pub const A11Y_DISABLED: u32 = 1
+pub const A11Y_SELECTED: u32 = 2
+pub const A11Y_TOGGLED: u32 = 4
+pub const A11Y_ON: u32 = 8
+pub const A11Y_EXPANDABLE: u32 = 16
+pub const A11Y_EXPANDED: u32 = 32
+pub const A11Y_NUMBER: u32 = 64
+pub const A11Y_MIN: u32 = 128
+pub const A11Y_MAX: u32 = 256
+pub const A11Y_PASSWORD: u32 = 512
+pub const A11Y_CLICK: u32 = 1024
+pub const A11Y_FOCUS: u32 = 2048
+pub const A11Y_SET_VALUE: u32 = 4096
+pub const A11Y_ADJUST: u32 = 8192
+
+@repr(C)
+pub struct A11yNode {
+    pub id: u64
+    pub label_len: u64 = 0
+    pub value_len: u64 = 0
+    pub child_count: u64 = 0
+    pub role: u32
+    pub flags: u32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub number: f32 = 0.0
+    pub min: f32 = 0.0
+    pub max: f32 = 0.0
+}
+
+/// Label followed by value for each node, and the child IDs in the same order.
+pub struct A11yBatch {
+    pub nodes: Vec<A11yNode> = []
+    pub text: str = ""
+    pub children: Vec<u64> = []
+}
+
+pub fn Window.attach_accessibility(mut w: Window) needs { PlatformSys } {
+    if w.a11y == 0 { w.a11y = PlatformSys.a11y_attach(w.raw) }
+}
+
+pub fn Window.has_accessibility(w: Window) -> bool {
+    w.a11y != 0
+}
+
+pub fn Window.update_accessibility(
+    w: Window, batch: A11yBatch, removed: [u32], root: u64, focus: u64, full: bool,
+) -> bool needs { PlatformSys } {
+    PlatformSys.a11y_update(
+        w.a11y, batch.nodes, batch.nodes.len(), removed, removed.len(), focus, root, if full { 1 } else { 0 },
+        batch.text, batch.text.len(), batch.children, batch.children.len(),
+    ) != 0
+}
+
+pub fn Window.sync_accessibility_event(w: Window, event: Event) needs { PlatformSys } {
+    if w.a11y == 0 { return }
+    match event {
+        .FocusChanged { focused } => PlatformSys.a11y_set_window_focus(w.a11y, if focused { 1 } else { 0 }),
+        .Resized { .. } | .RedrawRequested | .SafeAreaChanged => PlatformSys.a11y_set_bounds(w.a11y),
+        _ => {}
+    }
+}
