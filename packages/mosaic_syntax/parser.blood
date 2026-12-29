@@ -203,31 +203,63 @@ priv fn Parser.expect_rbrace(mut p: Parser) fails { ParseError } {
 }
 
 priv fn Parser.parse_expr(mut p: Parser) -> Expr fails { ParseError } {
-    let left = p.parse_unary()?
+    let left = p.parse_cmp()?
+    loop () {
+        let t = p.peek()
+        match t.kind {
+            .AmpAmp => {
+                let _ = p.bump()
+                let right = p.parse_cmp()?
+                left = .Binary { op: "&&", left: move left, right: move right }
+                continue()
+            }
+            .PipePipe => {
+                let _ = p.bump()
+                let right = p.parse_cmp()?
+                left = .Binary { op: "||", left: move left, right: move right }
+                continue()
+            }
+            _ => break,
+        }
+    }
+    left
+}
+
+priv fn Parser.parse_cmp(mut p: Parser) -> Expr fails { ParseError } {
+    let left = p.parse_add()?
     let t = p.peek()
     match t.kind {
-        .EqEq => {
-            let _ = p.bump()
-            let right = p.parse_unary()?
-            .Binary { op: "==", left: move left, right: move right }
-        }
-        .BangEq => {
-            let _ = p.bump()
-            let right = p.parse_unary()?
-            .Binary { op: "!=", left: move left, right: move right }
-        }
-        .Plus => {
-            let _ = p.bump()
-            let right = p.parse_unary()?
-            .Binary { op: "+", left: move left, right: move right }
-        }
-        .Minus => {
-            let _ = p.bump()
-            let right = p.parse_unary()?
-            .Binary { op: "-", left: move left, right: move right }
-        }
+        .EqEq => { let _ = p.bump(); .Binary { op: "==", left: move left, right: p.parse_add()? } }
+        .BangEq => { let _ = p.bump(); .Binary { op: "!=", left: move left, right: p.parse_add()? } }
+        .Lt => { let _ = p.bump(); .Binary { op: "<", left: move left, right: p.parse_add()? } }
+        .Le => { let _ = p.bump(); .Binary { op: "<=", left: move left, right: p.parse_add()? } }
+        .Gt => { let _ = p.bump(); .Binary { op: ">", left: move left, right: p.parse_add()? } }
+        .Ge => { let _ = p.bump(); .Binary { op: ">=", left: move left, right: p.parse_add()? } }
         _ => left,
     }
+}
+
+priv fn Parser.parse_add(mut p: Parser) -> Expr fails { ParseError } {
+    let left = p.parse_unary()?
+    loop () {
+        let t = p.peek()
+        match t.kind {
+            .Plus => {
+                let _ = p.bump()
+                let right = p.parse_unary()?
+                left = .Binary { op: "+", left: move left, right: move right }
+                continue()
+            }
+            .Minus => {
+                let _ = p.bump()
+                let right = p.parse_unary()?
+                left = .Binary { op: "-", left: move left, right: move right }
+                continue()
+            }
+            _ => break,
+        }
+    }
+    left
 }
 
 priv fn Parser.parse_unary(mut p: Parser) -> Expr fails { ParseError } {
@@ -619,7 +651,9 @@ priv fn known_attrs() -> Vec<str> {
         "blur", "refract", "displace", "gloss", "sample", "light", "shadow", "stroke",
         "transition", "tooltip", "cursor", "role", "label", "text", "scale",
         "font_size", "font_weight", "font_family", "color", "italic", "svg", "src",
-        "min", "max", "value", "checked", "placeholder", "accent",
+        "min", "max", "step", "value", "checked", "placeholder", "accent", "multiline",
+        "slot", "grad_from", "grad_to", "border_left", "border_right", "border_top", "border_bottom",
+        "ellipsis",
     ]
 }
 

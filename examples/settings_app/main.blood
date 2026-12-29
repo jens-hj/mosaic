@@ -1,0 +1,367 @@
+/// Mosaic Settings runner connecting `app.mosaic` (`view_gen.blood`) with all 19 searchable
+/// preferences, Catppuccin flavor switching, live density metrics, and Reset modal.
+namespace settings_app
+
+priv struct SettingsBindings {
+    cat_btns: Map<u32, u64>
+    field_controls: Map<u32, u64>
+    seg_btns: Map<u32, (u64, u64)> // (field_id, option_val)
+}
+
+priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
+    let args = std.os.args()
+    let n = args.len()
+    for i in 0..n {
+        if args[i] == "--frames" && i + 1 < n {
+            return std.num.parse_u64(args[i + 1]) ?? 0
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide {
+        mosaic_platform.PlatformSys,
+        mosaic_render_wgpu.WgpuSys,
+        mosaic_text.TextSys,
+    } {
+        run_settings()
+    }
+}
+
+priv fn mount_segmented(
+    mut ui: mosaic_widgets.UiTree,
+    field_id: u64,
+    options: Vec<str>,
+    selected: u64,
+    st: ViewState,
+    mut seg_btns: Map<u32, (u64, u64)>,
+) -> mosaic_widgets.ElementId {
+    let row = ui.add_element(
+        mosaic_layout.Style { direction: .Row, width: .Auto, height: .Auto, padding: mosaic_core.Edges.all(3.0), gap: 4.0 },
+        mosaic_widgets.Visual {
+            fill: .Some(.Solid(st.bg_sidebar)),
+            radii: mosaic_render.CornerRadii.all(10.0),
+            strokes: [mosaic_render.Stroke.inset(st.col_edge, 1.0)],
+        },
+        mosaic_widgets.INTERACTION_NONE,
+    )
+    for i in 0..options.len() {
+        let on = i == selected
+        let b = ui.mount_button(
+            options[i].clone(),
+            mosaic_layout.Style { width: .Auto, height: .Px(28.0) },
+            mosaic_widgets.Visual {
+                fill: .Some(.Solid(if on { st.col_accent } else { mosaic_core.COLOR_TRANSPARENT })),
+                hover_fill: .Some(.Solid(if on { st.col_accent } else { st.bg_alt })),
+                radii: mosaic_render.CornerRadii.all(7.0),
+                text_padding: mosaic_core.Edges.xy(11.0, 5.0),
+            },
+            mosaic_widgets.InheritedTextStyle {
+                font_size: .Some(12.0),
+                font_weight: .Some(if on { 800 } else { 600 }),
+                font_color: .Some(if on { st.fg_on_accent } else { st.fg_dim }),
+            },
+        )
+        ui.append_child(row, b)
+        seg_btns.insert(b.index, (field_id, i))
+    }
+    row
+}
+
+priv fn populate_settings(
+    mut ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    st: ViewState,
+    prefs: Prefs,
+    fields: Vec<FieldMeta>,
+) -> SettingsBindings {
+    let cat_btns: Map<u32, u64> = Map.new()
+    let field_controls: Map<u32, u64> = Map.new()
+    let seg_btns: Map<u32, (u64, u64)> = Map.new()
+
+    let row_pad: f32 = if prefs.density == 0 { 8.0 } else if prefs.density == 2 { 18.0 } else { 13.0 }
+    let label_sz: f32 = if prefs.density == 0 { 13.0 } else if prefs.density == 2 { 15.0 } else { 14.0 }
+    let hint_sz: f32 = if prefs.density == 0 { 11.0 } else if prefs.density == 2 { 13.0 } else { 12.0 }
+
+    // 1. Category Rail
+    if view.slots.lookup("category_rail") is .Some(rail) {
+        let cats = category_names()
+        for ci in 0..cats.len() {
+            let active = ci.to_i64() == st.active_cat && st.query.trim().is_empty()
+            let btn = ui.mount_button(
+                cats[ci].clone(),
+                mosaic_layout.Style { width: .Fill, height: .Px(38.0) },
+                mosaic_widgets.Visual {
+                    fill: .Some(.Solid(if active { st.col_accent.with_alpha(0.18) } else { mosaic_core.COLOR_TRANSPARENT })),
+                    hover_fill: .Some(.Solid(st.bg_panel)),
+                    radii: mosaic_render.CornerRadii.all(10.0),
+                    strokes: if active { [mosaic_render.Stroke.inset(st.col_accent.with_alpha(0.45), 1.0)] } else { [] },
+                    text_padding: mosaic_core.Edges.xy(14.0, 9.0),
+                },
+                mosaic_widgets.InheritedTextStyle {
+                    font_size: .Some(13.5),
+                    font_weight: .Some(if active { 800 } else { 600 }),
+                    font_color: .Some(if active { st.col_accent } else { st.fg_ink }),
+                },
+            )
+            ui.append_child(rail, btn)
+            cat_btns.insert(btn.index, ci)
+        }
+    }
+
+    // 2. Searchable Preference Sections (`settings_panel` slot)
+    if view.slots.lookup("settings_panel") is .Some(panel) {
+        let sv = ui.mount_scroll_view(
+            st.fg_dim,
+            mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill, gap: 14.0 },
+        )
+        let searching = !st.query.trim().is_empty()
+        let shown: Vec<FieldMeta> = []
+        for f in fields {
+            if searching {
+                if field_matches(f, st.query) { shown.push(f.clone()) }
+            } else if f.category.to_i64() == st.active_cat {
+                shown.push(f.clone())
+            }
+        }
+
+        if shown.is_empty() {
+            let empty = ui.mount_label(
+                "No settings match \"${st.query}\".",
+                mosaic_layout.Style { width: .Fill, height: .Auto },
+                mosaic_widgets.InheritedTextStyle { font_size: .Some(14.0), font_color: .Some(st.fg_dim) },
+            )
+            ui.append_child(sv, empty)
+        } else {
+            let last_section = ""
+            let cur_card: Option<mosaic_widgets.ElementId> = .None
+            for f in shown {
+                if f.section != last_section {
+                    last_section = f.section.clone()
+                    let sec_lbl = ui.mount_label(
+                        f.section.upper(),
+                        mosaic_layout.Style { width: .Fill, height: .Auto },
+                        mosaic_widgets.InheritedTextStyle { font_size: .Some(11.0), font_weight: .Some(800), font_color: .Some(st.fg_dim) },
+                    )
+                    ui.append_child(sv, sec_lbl)
+                    let card = ui.add_element(
+                        mosaic_layout.Style { direction: .Col, width: .Fill, height: .Auto, padding: mosaic_core.Edges.xy(16.0, 4.0) },
+                        mosaic_widgets.Visual {
+                            fill: .Some(.Solid(st.bg_panel)),
+                            radii: mosaic_render.CornerRadii.all(14.0),
+                            strokes: [mosaic_render.Stroke.inset(st.col_edge, 1.0)],
+                        },
+                        mosaic_widgets.INTERACTION_NONE,
+                    )
+                    ui.append_child(sv, card)
+                    cur_card = .Some(card)
+                }
+
+                let row = ui.add_element(
+                    mosaic_layout.Style { direction: .Row, width: .Fill, height: .Auto, padding: mosaic_core.Edges.xy(0.0, row_pad), gap: 16.0, justify: .SpaceBetween, align: .Center },
+                    mosaic_widgets.Visual {
+                        strokes: [mosaic_render.Stroke { paint: .Solid(st.col_edge.with_alpha(0.5)), width: 1.0, offset: -0.5, edge_mask: 8 }],
+                    },
+                    mosaic_widgets.INTERACTION_NONE,
+                )
+                let meta = ui.container(mosaic_layout.Style { direction: .Col, width: .Fill, height: .Auto, gap: 3.0 })
+                let l1 = ui.mount_label(
+                    f.label.clone(),
+                    mosaic_layout.Style { width: .Fill, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle { font_size: .Some(label_sz), font_weight: .Some(700), font_color: .Some(st.fg_ink) },
+                )
+                let l2 = ui.mount_label(
+                    f.hint.clone(),
+                    mosaic_layout.Style { width: .Fill, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle { font_size: .Some(hint_sz), font_weight: .Some(500), font_color: .Some(st.fg_dim) },
+                )
+                ui.set_children(meta, [l1, l2])
+
+                let ctrl = match f.id {
+                    0 => { let e = ui.mount_toggle(prefs.startup, st.col_accent, mosaic_layout.Style.fixed(48.0, 26.0)); field_controls.insert(e.index, 0); e }
+                    1 => { let e = ui.mount_checkbox(prefs.restore_tabs, st.col_accent, st.col_edge, mosaic_layout.Style.fixed(22.0, 22.0)); field_controls.insert(e.index, 1); e }
+                    2 => {
+                        let box = ui.container(mosaic_layout.Style { direction: .Row, width: .Px(220.0), height: .Auto, gap: 10.0, align: .Center })
+                        let s = ui.mount_slider(75.0, 150.0, 5.0, prefs.zoom, st.col_accent, mosaic_layout.Style { width: .Fill, height: .Px(24.0) })
+                        let v = ui.mount_label("${std.f32.round(prefs.zoom).to_i64()}%", mosaic_layout.Style { width: .Px(42.0), height: .Auto }, mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(12.0), font_color: .Some(st.col_accent) })
+                        ui.set_children(box, [s, v])
+                        field_controls.insert(s.index, 2)
+                        box
+                    }
+                    3 => mount_segmented(mut ui, 3, ["English", "Deutsch", "Norsk"], prefs.language, st, mut seg_btns),
+                    4 => mount_segmented(mut ui, 4, ["System", "Light", "Dark"], prefs.theme_mode, st, mut seg_btns),
+                    5 => mount_segmented(mut ui, 5, ["Latte", "Frappe", "Macchiato", "Mocha"], prefs.light_flavor, st, mut seg_btns),
+                    6 => mount_segmented(mut ui, 6, ["Latte", "Frappe", "Macchiato", "Mocha"], prefs.dark_flavor, st, mut seg_btns),
+                    7 => mount_segmented(mut ui, 7, ["Compact", "Cozy", "Comfortable"], prefs.density, st, mut seg_btns),
+                    8 => { let e = ui.mount_toggle(prefs.animate, st.col_accent, mosaic_layout.Style.fixed(48.0, 26.0)); field_controls.insert(e.index, 8); e }
+                    9 => { let e = ui.mount_toggle(prefs.notify_enabled, st.col_accent, mosaic_layout.Style.fixed(48.0, 26.0)); field_controls.insert(e.index, 9); e }
+                    10 => mount_segmented(mut ui, 10, ["Chime", "Pulse", "Silent"], prefs.notify_sound, st, mut seg_btns),
+                    11 => {
+                        let box = ui.container(mosaic_layout.Style { direction: .Row, width: .Px(210.0), height: .Auto, gap: 10.0, align: .Center })
+                        let s = ui.mount_slider(10.0, 200.0, 10.0, prefs.notify_badge, st.col_accent, mosaic_layout.Style { width: .Fill, height: .Px(24.0) })
+                        let v = ui.mount_label("${std.f32.round(prefs.notify_badge).to_i64()}", mosaic_layout.Style { width: .Px(34.0), height: .Auto }, mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(12.0), font_color: .Some(st.col_accent) })
+                        ui.set_children(box, [s, v])
+                        field_controls.insert(s.index, 11)
+                        box
+                    }
+                    12 => { let e = ui.mount_toggle(prefs.quiet_hours, st.col_accent, mosaic_layout.Style.fixed(48.0, 26.0)); field_controls.insert(e.index, 12); e }
+                    13 => mount_segmented(mut ui, 13, ["21:00", "22:00", "23:00"], if prefs.quiet_from <= 21 { 0 } else if prefs.quiet_from == 22 { 1 } else { 2 }, st, mut seg_btns),
+                    14 => { let e = ui.mount_toggle(prefs.telemetry, st.col_accent, mosaic_layout.Style.fixed(48.0, 26.0)); field_controls.insert(e.index, 14); e }
+                    15 => { let e = ui.mount_checkbox(prefs.crash_reports, st.col_accent, st.col_edge, mosaic_layout.Style.fixed(22.0, 22.0)); field_controls.insert(e.index, 15); e }
+                    16 => mount_segmented(mut ui, 16, ["7d", "30d", "90d", "Forever"], prefs.retention, st, mut seg_btns),
+                    17 => ui.mount_label("Mosaic Blood v0.0.25 · wgpu v29", mosaic_layout.Style { width: .Auto, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(12.0), font_color: .Some(st.col_accent) }),
+                    _ => {
+                        let box = ui.container(mosaic_layout.Style { direction: .Col, width: .Px(200.0), height: .Auto, gap: 6.0 })
+                        let p = ui.mount_progress(0.38, st.bg_sidebar, st.col_accent, mosaic_layout.Style { width: .Fill, height: .Px(8.0) })
+                        let t = ui.mount_label("142 MB of 384 MB cache", mosaic_layout.Style { width: .Auto, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(11.0), font_color: .Some(st.fg_dim) })
+                        ui.set_children(box, [p, t])
+                        box
+                    }
+                }
+
+                ui.set_children(row, [meta, ctrl])
+                if cur_card is .Some(cid) {
+                    ui.append_child(cid, row)
+                }
+            }
+        }
+        ui.append_child(panel, sv)
+    }
+
+    SettingsBindings { cat_btns: move cat_btns, field_controls: move field_controls, seg_btns: move seg_btns }
+}
+
+priv fn active_flavor(prefs: Prefs, system_dark: bool) -> u64 {
+    if prefs.theme_mode == 1 { prefs.light_flavor }
+    else if prefs.theme_mode == 2 { prefs.dark_flavor }
+    else if system_dark { prefs.dark_flavor }
+    else { prefs.light_flavor }
+}
+
+priv fn run_settings() -> u8 needs {
+    std.sys.Env,
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+    mosaic_text.TextSys,
+} {
+    let max_frames = parse_max_frames()
+    let rt = match try mosaic_runtime.AppConfig.new("Mosaic — Settings (.mosaic)").size(940, 720).open() {
+        .Ok(r) => move r,
+        .Err(_) => return 1,
+    }
+
+    let fields = all_fields()
+    let prefs = Prefs.defaults()
+    let state = ViewState.new()
+    apply_flavor(mut state, active_flavor(prefs, rt.dark_mode), prefs.density)
+    state.changed_count = prefs.changed_count()
+    let view = build_view_with_state(mut rt.ui, state)
+    let dyn = populate_settings(mut rt.ui, view, state, prefs, fields)
+    let dirty = false
+    let active = true
+
+    loop () {
+        if !rt.running { break }
+        if max_frames > 0 && rt.clock.frame_count >= max_frames { break }
+
+        let ev_opt = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(active) }
+        loop () {
+            let .Some(ev) = ev_opt else { break }
+            if ev is .KeyDown { keycode: 27, scancode: _, mods: _, repeat: _ } {
+                if state.show_reset_modal { state.show_reset_modal = false; dirty = true }
+                else { rt.running = false }
+            }
+            for uev in rt.dispatch_ui_event(view.root, ev) {
+                match uev {
+                    .Click(cid) => {
+                        if dyn.cat_btns.lookup(cid.index) is .Some(cat) {
+                            state.active_cat = cat.to_i64()
+                            state.query = ""
+                            state.cat_title = category_names()[cat].clone()
+                            state.cat_subtitle = category_subtitle(cat)
+                            dirty = true
+                        } else if dyn.seg_btns.lookup(cid.index) is .Some((fid, opt)) {
+                            if fid == 3 { prefs.language = opt }
+                            else if fid == 4 { prefs.theme_mode = opt }
+                            else if fid == 5 { prefs.light_flavor = opt }
+                            else if fid == 6 { prefs.dark_flavor = opt }
+                            else if fid == 7 { prefs.density = opt }
+                            else if fid == 10 { prefs.notify_sound = opt }
+                            else if fid == 13 { prefs.quiet_from = 21 + opt }
+                            else if fid == 16 { prefs.retention = opt }
+                            dirty = true
+                        } else if view.handlers.lookup(cid.index) is .Some(act) {
+                            if act == "pick_latte" { prefs.theme_mode = 1; prefs.light_flavor = 0; dirty = true }
+                            else if act == "pick_frappe" { prefs.theme_mode = 2; prefs.dark_flavor = 1; dirty = true }
+                            else if act == "pick_macchiato" { prefs.theme_mode = 2; prefs.dark_flavor = 2; dirty = true }
+                            else if act == "pick_mocha" { prefs.theme_mode = 2; prefs.dark_flavor = 3; dirty = true }
+                            else if act == "open_reset" { state.show_reset_modal = true; dirty = true }
+                            else if act == "cancel_reset" { state.show_reset_modal = false; dirty = true }
+                            else if act == "confirm_reset" {
+                                prefs = Prefs.defaults()
+                                state.show_reset_modal = false
+                                dirty = true
+                            }
+                        }
+                    }
+                    .ChangedBool { id, value } => {
+                        if dyn.field_controls.lookup(id.index) is .Some(fid) {
+                            if fid == 0 { prefs.startup = value }
+                            else if fid == 1 { prefs.restore_tabs = value }
+                            else if fid == 8 { prefs.animate = value }
+                            else if fid == 9 { prefs.notify_enabled = value }
+                            else if fid == 12 { prefs.quiet_hours = value }
+                            else if fid == 14 { prefs.telemetry = value }
+                            else if fid == 15 { prefs.crash_reports = value }
+                            dirty = true
+                        }
+                    }
+                    .ChangedF32 { id, value } => {
+                        if dyn.field_controls.lookup(id.index) is .Some(fid) {
+                            if fid == 2 { prefs.zoom = value; dirty = true }
+                            else if fid == 11 { prefs.notify_badge = value; dirty = true }
+                        }
+                    }
+                    .ChangedText { id, text } => {
+                        if view.handlers.lookup(id.index) is .Some(act) && act == "set_query" {
+                            state.query = text.clone()
+                            if state.query.trim().is_empty() {
+                                let c = state.active_cat.to_u64()
+                                state.cat_title = category_names()[c].clone()
+                                state.cat_subtitle = category_subtitle(c)
+                            } else {
+                                state.cat_title = "Search results"
+                                state.cat_subtitle = "Matching preferences across all categories"
+                            }
+                            dirty = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ev_opt = rt.poll_event()
+            continue()
+        }
+        if !rt.running { break }
+
+        let (_, rt_anim) = rt.tick_frame()
+        active = rt_anim
+
+        if dirty {
+            dirty = false
+            apply_flavor(mut state, active_flavor(prefs, rt.dark_mode), prefs.density)
+            state.changed_count = prefs.changed_count()
+            rt.ui.remove_element(view.root)
+            view = build_view_with_state(mut rt.ui, state)
+            dyn = populate_settings(mut rt.ui, view, state, prefs, fields)
+        }
+
+        let scene = mosaic_render.Scene.new(state.bg_base)
+        rt.layout_and_paint(view.root, mut scene)
+        rt.present(mut scene)
+        continue()
+    }
+    mosaic_runtime.Runtime.close(move rt)
+    0
+}

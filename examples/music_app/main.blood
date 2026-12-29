@@ -1,0 +1,377 @@
+/// Vesper Music Player runner connecting `app.mosaic` (`view_gen.blood`) with live playback,
+/// 16-track artwork shelf, like toggles, and drag-to-reorder Up Next queue.
+namespace music_app
+
+priv struct DynamicBindings {
+    play_btns: Map<u32, u64>
+    like_btns: Map<u32, u64>
+    queue_reorder: Option<mosaic_widgets.ElementId>
+}
+
+priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
+    let args = std.os.args()
+    let n = args.len()
+    for i in 0..n {
+        if args[i] == "--frames" && i + 1 < n {
+            return std.num.parse_u64(args[i + 1]) ?? 0
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide {
+        mosaic_platform.PlatformSys,
+        mosaic_render_wgpu.WgpuSys,
+        mosaic_text.TextSys,
+    } {
+        run_vesper()
+    }
+}
+
+priv fn is_liked(liked: Vec<u64>, idx: u64) -> bool {
+    for id in liked {
+        if id == idx { return true }
+    }
+    false
+}
+
+priv fn toggle_like(mut liked: Vec<u64>, idx: u64) {
+    let next: Vec<u64> = []
+    let removed = false
+    for id in liked {
+        if id == idx {
+            removed = true
+        } else {
+            next.push(id)
+        }
+    }
+    if !removed {
+        next.push(idx)
+    }
+    liked = move next
+}
+
+priv fn sync_track_state(mut st: ViewState, tracks: Vec<Track>, current: u64) {
+    let tr = tracks[current]
+    st.current_num = format_track_num(current)
+    st.current_title = tr.title.clone()
+    st.current_artist = tr.artist.clone()
+    let elapsed_s = std.f32.round(tr.duration.to_f32() * st.progress).to_u32()
+    st.elapsed_text = format_time(elapsed_s)
+    st.duration_text = format_time(tr.duration)
+    st.art_a = tr.art_a
+    st.art_b = tr.art_b
+}
+
+priv fn populate_slots(
+    mut ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    st: ViewState,
+    tracks: Vec<Track>,
+    queue: Vec<u64>,
+    liked: Vec<u64>,
+    current: u64,
+) -> DynamicBindings {
+    let play_btns: Map<u32, u64> = Map.new()
+    let like_btns: Map<u32, u64> = Map.new()
+    let queue_reorder: Option<mosaic_widgets.ElementId> = .None
+
+    let visible: Vec<u64> = []
+    for i in 0..tracks.len() {
+        let tr = tracks[i]
+        if contains_ci(tr.title, st.query) || contains_ci(tr.artist, st.query) || contains_ci(tr.album, st.query) {
+            visible.push(i)
+        }
+    }
+
+    // 1. Horizontal Album Shelf (`album_shelf` slot)
+    if view.slots.lookup("album_shelf") is .Some(shelf) {
+        let max_cards = std.num.min(visible.len(), 5u64)
+        for vi in 0..max_cards {
+            let tid = visible[vi]
+            let tr = tracks[tid]
+            let active = tid == current
+            let card = ui.add_element(
+                mosaic_layout.Style { direction: .Col, width: .Fill, height: .Auto, padding: mosaic_core.Edges.all(10.0), gap: 6.0 },
+                mosaic_widgets.Visual {
+                    fill: .Some(.Solid(if active { st.col_accent.with_alpha(0.18) } else { st.bg_sidebar.with_alpha(0.55) })),
+                    hover_fill: .Some(.Solid(st.col_accent.with_alpha(0.14))),
+                    radii: mosaic_render.CornerRadii.all(20.0),
+                    strokes: [mosaic_render.Stroke.inset(if active { st.col_accent } else { st.bg_edge }, 1.0)],
+                },
+                mosaic_widgets.INTERACTION_BUTTON,
+            )
+            let cover = ui.add_element(
+                mosaic_layout.Style { direction: .Col, width: .Fill, height: .Px(124.0), padding: mosaic_core.Edges.all(10.0), justify: .End, align: .End },
+                mosaic_widgets.Visual {
+                    fill: .Some(.LinearGradient {
+                        from: mosaic_core.Point.new(0.0, 0.0),
+                        to: mosaic_core.Point.new(144.0, 124.0),
+                        stops: [mosaic_render.ColorStop.new(0.0, tr.art_a), mosaic_render.ColorStop.new(1.0, tr.art_b)],
+                    }),
+                    radii: mosaic_render.CornerRadii.all(16.0),
+                },
+                mosaic_widgets.INTERACTION_NONE,
+            )
+            let num_lbl = ui.mount_label(
+                format_track_num(tid),
+                mosaic_layout.Style { width: .Auto, height: .Auto },
+                mosaic_widgets.InheritedTextStyle { font_size: .Some(10.0), font_weight: .Some(800), font_color: .Some(mosaic_core.COLOR_WHITE.with_alpha(0.8)) },
+            )
+            ui.set_children(cover, [num_lbl])
+            let alb_lbl = ui.mount_label(
+                tr.album.clone(),
+                mosaic_layout.Style { width: .Fill, height: .Auto },
+                mosaic_widgets.InheritedTextStyle { font_size: .Some(12.5), font_weight: .Some(700), font_color: .Some(st.fg_ink) },
+            )
+            ui.set_text_options(alb_lbl, mosaic_widgets.TextOptions { ellipsis: true })
+            let art_lbl = ui.mount_label(
+                tr.artist.clone(),
+                mosaic_layout.Style { width: .Fill, height: .Auto },
+                mosaic_widgets.InheritedTextStyle { font_size: .Some(11.0), font_weight: .Some(500), font_color: .Some(st.fg_dim) },
+            )
+            ui.set_text_options(art_lbl, mosaic_widgets.TextOptions { ellipsis: true })
+            ui.set_children(card, [cover, alb_lbl, art_lbl])
+            ui.append_child(shelf, card)
+            play_btns.insert(card.index, tid)
+        }
+    }
+
+    // 2. All Tracks scrollable list (`track_list` slot)
+    if view.slots.lookup("track_list") is .Some(tlist) {
+        let sv = ui.mount_scroll_view(
+            st.fg_faint,
+            mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill, gap: 4.0 },
+        )
+        for tid in visible {
+            let tr = tracks[tid]
+            let active = tid == current
+            let row = ui.add_element(
+                mosaic_layout.Style { direction: .Row, width: .Fill, height: .Px(48.0), padding: mosaic_core.Edges.xy(10.0, 6.0), gap: 12.0, align: .Center },
+                mosaic_widgets.Visual {
+                    fill: .Some(.Solid(if active { st.col_accent.with_alpha(0.16) } else { mosaic_core.COLOR_TRANSPARENT })),
+                    hover_fill: .Some(.Solid(st.col_accent.with_alpha(0.10))),
+                    radii: mosaic_render.CornerRadii.all(22.0),
+                },
+                mosaic_widgets.INTERACTION_BUTTON,
+            )
+            let dot = ui.add_element(
+                mosaic_layout.Style.fixed(34.0, 34.0),
+                mosaic_widgets.Visual {
+                    fill: .Some(.LinearGradient {
+                        from: mosaic_core.Point.new(0.0, 0.0),
+                        to: mosaic_core.Point.new(34.0, 34.0),
+                        stops: [mosaic_render.ColorStop.new(0.0, tr.art_a), mosaic_render.ColorStop.new(1.0, tr.art_b)],
+                    }),
+                    radii: mosaic_render.CornerRadii.all(17.0),
+                },
+                mosaic_widgets.INTERACTION_NONE,
+            )
+            let meta = ui.container(mosaic_layout.Style { direction: .Col, width: .Fill, height: .Auto, gap: 2.0 })
+            let t_lbl = ui.mount_label(
+                tr.title.clone(),
+                mosaic_layout.Style { width: .Fill, height: .Auto },
+                mosaic_widgets.InheritedTextStyle { font_size: .Some(13.0), font_weight: .Some(700), font_color: .Some(if active { st.col_accent } else { st.fg_ink }) },
+            )
+            let s_lbl = ui.mount_label(
+                "${tr.artist} · ${tr.album}",
+                mosaic_layout.Style { width: .Fill, height: .Auto },
+                mosaic_widgets.InheritedTextStyle { font_size: .Some(11.0), font_weight: .Some(500), font_color: .Some(st.fg_dim) },
+            )
+            ui.set_children(meta, [t_lbl, s_lbl])
+            let dur_lbl = ui.mount_label(
+                format_time(tr.duration),
+                mosaic_layout.Style { width: .Auto, height: .Auto },
+                mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(11.0), font_color: .Some(st.fg_faint) },
+            )
+            let lk = is_liked(liked, tid)
+            let like_btn = ui.mount_button(
+                if lk { "♥" } else { "♡" },
+                mosaic_layout.Style.fixed(30.0, 30.0),
+                mosaic_widgets.Visual {
+                    hover_fill: .Some(.Solid(st.col_accent.with_alpha(0.14))),
+                    radii: mosaic_render.CornerRadii.all(15.0),
+                    text_padding: mosaic_core.Edges.xy(8.0, 4.0),
+                },
+                mosaic_widgets.InheritedTextStyle { font_size: .Some(14.0), font_color: .Some(if lk { st.col_hot } else { st.fg_dim }) },
+            )
+            ui.set_children(row, [dot, meta, dur_lbl, like_btn])
+            ui.append_child(sv, row)
+            play_btns.insert(row.index, tid)
+            like_btns.insert(like_btn.index, tid)
+        }
+        ui.append_child(tlist, sv)
+    }
+
+    // 3. Drag-to-Reorder `Up next` Queue Sidebar (`queue_list` slot)
+    if view.slots.lookup("queue_list") is .Some(qslot) {
+        let ids: Vec<u64> = []
+        let labels: Vec<str> = []
+        let qn = std.num.min(queue.len(), 12u64)
+        for qi in 0..qn {
+            let tid = queue[qi]
+            let tr = tracks[tid]
+            ids.push(tid)
+            let prefix = if tid == current { "▶ " } else { "" }
+            labels.push("${prefix}${tr.title} — ${tr.artist}")
+        }
+        let rl = ui.mount_reorder_list(
+            move ids,
+            move labels,
+            46.0,
+            6.0,
+            st.col_accent,
+            st.bg_surface,
+            st.bg_edge,
+            st.fg_ink,
+            mosaic_layout.Style { width: .Fill, height: .Fill },
+        )
+        ui.append_child(qslot, rl)
+        queue_reorder = .Some(rl)
+    }
+
+    DynamicBindings { play_btns: move play_btns, like_btns: move like_btns, queue_reorder }
+}
+
+priv fn run_vesper() -> u8 needs {
+    std.sys.Env,
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+    mosaic_text.TextSys,
+} {
+    let max_frames = parse_max_frames()
+    let rt = match try mosaic_runtime.AppConfig.new("Vesper — Music (.mosaic)").size(1180, 760).open() {
+        .Ok(r) => move r,
+        .Err(_) => return 1,
+    }
+
+    let tracks = all_tracks()
+    let queue: Vec<u64> = []
+    for i in 0..tracks.len() { queue.push(i) }
+    let liked: Vec<u64> = [1, 4]
+    let current: u64 = 0
+
+    let state = ViewState.new()
+    apply_mode_colors(mut state, true)
+    state.wide = rt.metrics.logical_width >= 820.0
+    sync_track_state(mut state, tracks, current)
+
+    let view = build_view_with_state(mut rt.ui, state)
+    let dyn = populate_slots(mut rt.ui, view, state, tracks, queue, liked, current)
+    let dirty = false
+    let active = true
+
+    loop () {
+        if !rt.running { break }
+        if max_frames > 0 && rt.clock.frame_count >= max_frames { break }
+
+        let ev_opt = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(active || state.playing) }
+        loop () {
+            let .Some(ev) = ev_opt else { break }
+            if ev is .KeyDown { keycode, scancode: _, mods: _, repeat: _ } {
+                if keycode == 27 { rt.running = false }
+                else if keycode == 32 && !rt.ui.focused_is_text_input() {
+                    state.playing = !state.playing
+                    dirty = true
+                }
+            }
+            for uev in rt.dispatch_ui_event(view.root, ev) {
+                match uev {
+                    .Click(cid) => {
+                        if dyn.like_btns.lookup(cid.index) is .Some(tid) {
+                            toggle_like(mut liked, tid)
+                            dirty = true
+                        } else if dyn.play_btns.lookup(cid.index) is .Some(tid) {
+                            current = tid
+                            state.progress = 0.0
+                            state.playing = true
+                            dirty = true
+                        } else if view.handlers.lookup(cid.index) is .Some(act) {
+                            if act == "toggle_play" { state.playing = !state.playing; dirty = true }
+                            else if act == "next_track" {
+                                current = (current + 1) % tracks.len()
+                                state.progress = 0.0
+                                state.playing = true
+                                dirty = true
+                            } else if act == "prev_track" {
+                                current = if current == 0 { tracks.len() - 1 } else { current - 1 }
+                                state.progress = 0.0
+                                state.playing = true
+                                dirty = true
+                            } else if act == "toggle_theme" {
+                                apply_mode_colors(mut state, !state.dark)
+                                dirty = true
+                            }
+                        }
+                    }
+                    .ChangedF32 { id, value } => {
+                        if view.handlers.lookup(id.index) is .Some(act) {
+                            if act == "seek_progress" {
+                                state.progress = std.f32.clamp(value, 0.0, 1.0)
+                                dirty = true
+                            } else if act == "set_volume" {
+                                state.volume = std.f32.clamp(value, 0.0, 1.0)
+                            }
+                        }
+                    }
+                    .ChangedText { id, text } => {
+                        if view.handlers.lookup(id.index) is .Some(act) && act == "set_query" {
+                            state.query = text.clone()
+                            dirty = true
+                        }
+                    }
+                    .Reordered { id, order } => {
+                        if dyn.queue_reorder is .Some(rid) && rid == id {
+                            let next_q: Vec<u64> = []
+                            for tid in order { next_q.push(tid) }
+                            for qi in 0..queue.len() {
+                                let tid = queue[qi]
+                                let seen = for x in next_q { if x == tid { break true } } else { false }
+                                if !seen { next_q.push(tid) }
+                            }
+                            queue = move next_q
+                            dirty = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ev_opt = rt.poll_event()
+            continue()
+        }
+        if !rt.running { break }
+
+        let (dt, rt_anim) = rt.tick_frame()
+        let next_wide = rt.metrics.logical_width >= 820.0
+        if next_wide != state.wide {
+            state.wide = next_wide
+            dirty = true
+        }
+        if state.playing {
+            let dur = tracks[current].duration.to_f32()
+            state.progress = state.progress + dt / std.f32.max(dur, 1.0)
+            if state.progress >= 1.0 {
+                current = (current + 1) % tracks.len()
+                state.progress = 0.0
+            }
+            dirty = true
+        }
+        active = rt_anim || state.playing
+
+        if dirty {
+            dirty = false
+            sync_track_state(mut state, tracks, current)
+            rt.ui.remove_element(view.root)
+            view = build_view_with_state(mut rt.ui, state)
+            dyn = populate_slots(mut rt.ui, view, state, tracks, queue, liked, current)
+        }
+
+        let scene = mosaic_render.Scene.new(state.bg_base)
+        rt.layout_and_paint(view.root, mut scene)
+        rt.present(mut scene)
+        continue()
+    }
+    mosaic_runtime.Runtime.close(move rt)
+    0
+}

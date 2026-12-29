@@ -275,10 +275,11 @@ priv fn emit_color(e: Expr) -> str {
             if a == 255 {
                 "mosaic_core.Color.from_hex($hex)"
             } else {
-                let af = format_f32_blood(a.to_f32() / 255.0)
-                "mosaic_core.Color.from_hex($hex).with_alpha($af)"
+                push_hex_byte(mut hex, a)
+                "mosaic_core.Color.from_hex_alpha($hex)"
             }
         }
+        .StateRef(name) => "state.$name",
         _ => "mosaic_core.COLOR_WHITE",
     }
 }
@@ -455,7 +456,7 @@ priv fn emit_node_into(
                 let var_name = "el_$next_id"
                 next_id = next_id + 1
                 push_indent(mut out, depth)
-                out.push("let $var_name = build_comp_${tag}(mut ui, state, mut handlers)\n")
+                out.push("let $var_name = build_comp_${tag}(mut ui, state, mut handlers, mut slots)\n")
                 if parent_var is .Some(pv) {
                     push_indent(mut out, depth)
                     out.push("ui.append_child($pv, $var_name)\n")
@@ -477,6 +478,10 @@ priv fn emit_node_into(
             let has_explicit_w = false
             let h_expr = if is_leaf_text || tag == "row" || tag == "card" { ".Auto" } else { ".Fill" }
             let max_w_expr: Option<str> = .None
+            let min_w_expr: Option<str> = .None
+            let min_h_expr: Option<str> = .None
+            let max_h_expr: Option<str> = .None
+            let margin_expr = "mosaic_core.EDGES_ZERO"
             let gap_expr = "0.0"
             let pad_expr = "mosaic_core.EDGES_ZERO"
             let pad_x: Option<f32> = .None
@@ -491,40 +496,52 @@ priv fn emit_node_into(
             let inset_b_expr = ".None"
             let fill_color: Option<str> = .None
             let fill_expr = ".None"
+            let grad_from: Option<str> = .None
+            let grad_to: Option<str> = .None
             let hover_fill_expr = ".None"
             let press_fill_expr = ".None"
             let focus_stroke_expr = ".None"
             let radius_expr = "mosaic_render.CORNER_RADII_ZERO"
             let opacity_expr = "1.0"
-            let clip_expr = "false"
+            let clip_expr = if tag == "scroll" { "true" } else { "false" }
             let blur_val: Option<str> = .None
             let refract_val: Option<str> = .None
             let gloss_val = "0.28"
-            let stroke_expr: Option<str> = .None
+            let stroke_exprs: Vec<str> = []
+            let first_stroke_expr: Option<str> = .None
             let shadow_expr: Option<str> = .None
             let font_size: Option<str> = .None
             let font_weight: Option<str> = .None
             let font_color: Option<str> = .None
             let font_family: Option<str> = .None
             let wrap_text = false
+            let ellipsis_text = false
             let label_expr: Option<str> = match text_arg {
                 .Some(ta) => .Some(emit_text_arg_blood(ta, doc)),
                 .None => .None,
             }
             let tooltip_expr: Option<str> = .None
             let transition_ms: Option<str> = .None
+            let slot_name: Option<str> = .None
             let min_expr = "0.0"
             let max_expr = "100.0"
+            let step_expr = "1.0"
             let val_f32_expr = "50.0"
             let checked_expr = "false"
+            let multiline_expr = "false"
             let placeholder_expr = "\"Type here...\""
             let accent_expr = "mosaic_core.Color.from_hex(0x89b4fa)"
 
             for a in attrs {
                 if a.name == "w" || a.name == "width" { w_expr = emit_dim(a.value); has_explicit_w = true }
                 else if a.name == "h" || a.name == "height" { h_expr = emit_dim(a.value) }
+                else if a.name == "min_w" && a.value is .Num { value, unit: _ } { min_w_expr = .Some(format_f32_blood(value)) }
+                else if a.name == "min_h" && a.value is .Num { value, unit: _ } { min_h_expr = .Some(format_f32_blood(value)) }
                 else if (a.name == "max_w" || a.name == "max_width") && a.value is .Num { value, unit: _ } {
                     max_w_expr = .Some(format_f32_blood(value))
+                } else if a.name == "max_h" && a.value is .Num { value, unit: _ } { max_h_expr = .Some(format_f32_blood(value)) }
+                else if a.name == "margin" && a.value is .Num { value, unit: _ } {
+                    margin_expr = "mosaic_core.Edges.all(${format_f32_blood(value)})"
                 } else if a.name == "gap" && a.value is .Num { value, unit: _ } { gap_expr = format_f32_blood(value) }
                 else if (a.name == "pad" || a.name == "padding") && a.value is .Num { value, unit: _ } {
                     pad_expr = "mosaic_core.Edges.all(${format_f32_blood(value)})"
@@ -546,6 +563,10 @@ priv fn emit_node_into(
                     let cs = emit_color(a.value)
                     fill_color = .Some(cs.clone())
                     fill_expr = ".Some(.Solid($cs))"
+                } else if a.name == "grad_from" {
+                    grad_from = .Some(emit_color(a.value))
+                } else if a.name == "grad_to" {
+                    grad_to = .Some(emit_color(a.value))
                 } else if a.name == "accent" {
                     accent_expr = emit_color(a.value)
                 } else if a.name == "radius" && a.value is .Num { value, unit: _ } {
@@ -561,7 +582,17 @@ priv fn emit_node_into(
                 } else if a.name == "gloss" {
                     gloss_val = emit_f32_expr_blood(a.value, doc)
                 } else if a.name == "stroke" {
-                    stroke_expr = .Some("mosaic_render.Stroke.inset(${emit_color(a.value)}, 1.0)")
+                    let s_str = "mosaic_render.Stroke.inset(${emit_color(a.value)}, 1.0)"
+                    if first_stroke_expr is .None { first_stroke_expr = .Some(s_str.clone()) }
+                    stroke_exprs.push(move s_str)
+                } else if a.name == "border_left" {
+                    stroke_exprs.push("mosaic_render.Stroke { paint: .Solid(${emit_color(a.value)}), width: 1.0, offset: -0.5, edge_mask: 1 }")
+                } else if a.name == "border_right" {
+                    stroke_exprs.push("mosaic_render.Stroke { paint: .Solid(${emit_color(a.value)}), width: 1.0, offset: -0.5, edge_mask: 2 }")
+                } else if a.name == "border_top" {
+                    stroke_exprs.push("mosaic_render.Stroke { paint: .Solid(${emit_color(a.value)}), width: 1.0, offset: -0.5, edge_mask: 4 }")
+                } else if a.name == "border_bottom" {
+                    stroke_exprs.push("mosaic_render.Stroke { paint: .Solid(${emit_color(a.value)}), width: 1.0, offset: -0.5, edge_mask: 8 }")
                 } else if a.name == "shadow" {
                     shadow_expr = .Some("mosaic_render.Shadow { color: mosaic_core.Color.rgba(0.0, 0.0, 0.0, 0.35), offset: mosaic_core.Vec2.new(0.0, 10.0), blur: 22.0 }")
                 } else if a.name == "label" || a.name == "text" {
@@ -579,17 +610,27 @@ priv fn emit_node_into(
                     if b && !has_explicit_w {
                         w_expr = ".Fill"
                     }
+                } else if a.name == "ellipsis" && a.value is .Bool(b) {
+                    ellipsis_text = b
                 } else if a.name == "tooltip" && a.value is .Str(ts) {
                     tooltip_expr = .Some("\"${escape_blood_str(ts)}\"")
                 } else if a.name == "transition" && a.value is .Num { value, unit: _ } {
                     transition_ms = .Some(format_f32_blood(value / 1000.0))
+                } else if a.name == "slot" && a.value is .Str(sn) {
+                    slot_name = .Some("\"${escape_blood_str(sn)}\"")
                 } else if a.name == "min" { min_expr = emit_f32_expr_blood(a.value, doc) }
                 else if a.name == "max" { max_expr = emit_f32_expr_blood(a.value, doc) }
+                else if a.name == "step" { step_expr = emit_f32_expr_blood(a.value, doc) }
                 else if a.name == "value" { val_f32_expr = emit_f32_expr_blood(a.value, doc) }
                 else if a.name == "checked" { checked_expr = emit_bool_expr_blood(a.value) }
+                else if a.name == "multiline" && a.value is .Bool(b) { multiline_expr = if b { "true" } else { "false" } }
                 else if a.name == "placeholder" && a.value is .Str(ps) {
                     placeholder_expr = "\"${escape_blood_str(ps)}\""
                 }
+            }
+
+            if grad_from is .Some(gf) && grad_to is .Some(gt) {
+                fill_expr = ".Some(.LinearGradient { from: mosaic_core.Point.new(0.0, 0.0), to: mosaic_core.Point.new(180.0, 140.0), stops: [mosaic_render.ColorStop.new(0.0, $gf), mosaic_render.ColorStop.new(1.0, $gt)] })"
             }
 
             let text_pad_expr = if pad_x is .Some(_) || pad_y is .Some(_) {
@@ -618,10 +659,12 @@ priv fn emit_node_into(
                 }
             }
 
-            let strokes_vec = match stroke_expr {
-                .Some(se) => "[$se]",
-                .None => "[]",
+            let strokes_vec = "["
+            for si in 0..stroke_exprs.len() {
+                if si > 0 { strokes_vec.push(", ") }
+                strokes_vec.push(stroke_exprs[si])
             }
+            strokes_vec.push("]")
             let shadows_vec = match shadow_expr {
                 .Some(sh) => "[$sh]",
                 .None => "[]",
@@ -630,29 +673,32 @@ priv fn emit_node_into(
             // Native mounted widget tags (`slider`, `toggle`, `checkbox`, `progress`, `input`).
             if tag == "slider" {
                 push_indent(mut out, depth)
-                out.push("let $var_name = ui.mount_slider($min_expr, $max_expr, 1.0, $val_f32_expr, $accent_expr, mosaic_layout.Style { width: $w_expr, height: .Px(28.0) })\n")
+                out.push("let $var_name = ui.mount_slider($min_expr, $max_expr, $step_expr, $val_f32_expr, $accent_expr, mosaic_layout.Style { width: $w_expr, height: .Px(24.0) })\n")
             } else if tag == "toggle" {
                 push_indent(mut out, depth)
-                out.push("let $var_name = ui.mount_toggle($checked_expr, $accent_expr, mosaic_layout.Style.fixed(52.0, 28.0))\n")
+                out.push("let $var_name = ui.mount_toggle($checked_expr, $accent_expr, mosaic_layout.Style.fixed(48.0, 26.0))\n")
             } else if tag == "checkbox" {
                 push_indent(mut out, depth)
-                out.push("let $var_name = ui.mount_checkbox($checked_expr, $accent_expr, mosaic_core.Color.from_hex(0x585b70), mosaic_layout.Style.fixed(24.0, 24.0))\n")
+                out.push("let $var_name = ui.mount_checkbox($checked_expr, $accent_expr, mosaic_core.Color.from_hex(0x585b70), mosaic_layout.Style.fixed(22.0, 22.0))\n")
             } else if tag == "progress" {
                 push_indent(mut out, depth)
-                out.push("let $var_name = ui.mount_progress($val_f32_expr, mosaic_core.Color.from_hex(0x313244), $accent_expr, mosaic_layout.Style { width: $w_expr, height: .Px(10.0) })\n")
+                out.push("let $var_name = ui.mount_progress($val_f32_expr, mosaic_core.Color.from_hex(0x313244), $accent_expr, mosaic_layout.Style { width: $w_expr, height: .Px(8.0) })\n")
             } else if tag == "input" {
                 let init_s = label_expr ?? "\"\""
+                let input_bg = fill_color ?? "mosaic_core.Color.from_hex(0x262119)"
+                let input_fg = font_color ?? "mosaic_core.Color.from_hex(0xcdd6f4)"
+                let input_h = if h_expr == ".Fill" { ".Px(36.0)" } else { h_expr.clone() }
                 push_indent(mut out, depth)
-                out.push("let $var_name = ui.mount_text_input($init_s, $placeholder_expr, false, mosaic_core.Color.from_hex(0x313244), mosaic_core.Color.from_hex(0x585b70), $accent_expr, mosaic_core.Color.from_hex(0xcdd6f4), mosaic_core.Color.from_hex(0x9399b2), mosaic_layout.Style { width: $w_expr, height: .Px(40.0) })\n")
+                out.push("let $var_name = ui.mount_text_input($init_s, $placeholder_expr, $multiline_expr, $input_bg, mosaic_core.Color.from_hex(0x585b70), $accent_expr, $input_fg, mosaic_core.Color.from_hex(0x9399b2), mosaic_layout.Style { width: $w_expr, height: $input_h })\n")
             } else {
-                let max_w_field = match max_w_expr {
-                    .Some(mw) => "max_width: $mw, ",
-                    .None => "",
-                }
+                let min_w_field = match min_w_expr { .Some(v) => "min_width: $v, ", .None => "" }
+                let min_h_field = match min_h_expr { .Some(v) => "min_height: $v, ", .None => "" }
+                let max_w_field = match max_w_expr { .Some(v) => "max_width: $v, ", .None => "" }
+                let max_h_field = match max_h_expr { .Some(v) => "max_height: $v, ", .None => "" }
                 push_indent(mut out, depth)
                 out.push("let $var_name = ui.add_element(\n")
                 push_indent(mut out, depth + 1)
-                out.push("mosaic_layout.Style { direction: $dir, width: $w_expr, height: $h_expr, ${max_w_field}padding: $pad_expr, gap: $gap_expr, align: $align_expr, justify: $justify_expr, grid_cols: $cols_expr, grid_rows: $rows_expr, inset_x: $inset_x_expr, inset_y: $inset_y_expr, inset_right: $inset_r_expr, inset_bottom: $inset_b_expr },\n")
+                out.push("mosaic_layout.Style { direction: $dir, width: $w_expr, height: $h_expr, ${min_w_field}${min_h_field}${max_w_field}${max_h_field}margin: $margin_expr, padding: $pad_expr, gap: $gap_expr, align: $align_expr, justify: $justify_expr, grid_cols: $cols_expr, grid_rows: $rows_expr, inset_x: $inset_x_expr, inset_y: $inset_y_expr, inset_right: $inset_r_expr, inset_bottom: $inset_b_expr },\n")
                 push_indent(mut out, depth + 1)
                 if blur_val is .Some(_) || refract_val is .Some(_) {
                     let bv = blur_val ?? "4.0"
@@ -664,7 +710,7 @@ priv fn emit_node_into(
                         .Some(fc) => ".Some($fc)",
                         .None => ".None",
                     }
-                    let border_opt = match stroke_expr {
+                    let border_opt = match first_stroke_expr {
                         .Some(se) => ".Some($se)",
                         .None => ".None",
                     }
@@ -685,14 +731,21 @@ priv fn emit_node_into(
                     push_indent(mut out, depth)
                     out.push("ui.set_text_style($var_name, mosaic_widgets.InheritedTextStyle { font_family: $ff_opt, font_size: $fs_opt, font_weight: $fw_opt, font_color: $fc_opt })\n")
                 }
-                if wrap_text {
+                if wrap_text || ellipsis_text {
+                    let w_b = if wrap_text { "true" } else { "false" }
+                    let e_b = if ellipsis_text { "true" } else { "false" }
                     push_indent(mut out, depth)
-                    out.push("ui.set_text_options($var_name, mosaic_widgets.TextOptions { wrap: true })\n")
+                    out.push("ui.set_text_options($var_name, mosaic_widgets.TextOptions { wrap: $w_b, ellipsis: $e_b })\n")
                 }
                 if label_expr is .Some(le) {
                     push_indent(mut out, depth)
                     out.push("ui.set_text($var_name, $le)\n")
                 }
+            }
+
+            if slot_name is .Some(sn) {
+                push_indent(mut out, depth)
+                out.push("slots.insert($sn, $var_name)\n")
             }
 
             if tooltip_expr is .Some(te) {
@@ -807,12 +860,23 @@ pub fn codegen_blood(doc: Document, target_ns: str) -> str {
     }
 
     // 2. Emit $state + $derived ViewState struct.
-    let state_all_copy = for st in doc.states {
-        if infer_blood_type(st.initial) == "str" { break false }
-    } else {
-        true
+    let state_all_copy = true
+    let est_bytes: u64 = 0
+    for st in doc.states {
+        let ty = infer_blood_type(st.initial)
+        if ty == "str" {
+            state_all_copy = false
+        } else if ty == "mosaic_core.Color" {
+            est_bytes = est_bytes + 16
+        } else if ty == "i64" {
+            est_bytes = est_bytes + 8
+        } else if ty == "f32" {
+            est_bytes = est_bytes + 4
+        } else {
+            est_bytes = est_bytes + 1
+        }
     }
-    if state_all_copy {
+    if state_all_copy && est_bytes <= 56 {
         out.push("@derive(Copy)\n")
     }
     out.push("pub struct ViewState {\n")
@@ -834,10 +898,11 @@ pub fn codegen_blood(doc: Document, target_ns: str) -> str {
         out.push("    $expr_s\n}\n\n")
     }
 
-    // 3. Emit ViewBindings holding root + @click handler table.
+    // 3. Emit ViewBindings holding root + @event handler table + named slot hooks.
     out.push("pub struct ViewBindings {\n")
     out.push("    pub root: mosaic_widgets.ElementId\n")
     out.push("    pub handlers: Map<u32, str>\n")
+    out.push("    pub slots: Map<str, mosaic_widgets.ElementId>\n")
     out.push("}\n\n")
 
     // 4. Emit @component builder functions.
@@ -846,9 +911,11 @@ pub fn codegen_blood(doc: Document, target_ns: str) -> str {
         out.push("    mut ui: mosaic_widgets.UiTree,\n")
         out.push("    state: ViewState,\n")
         out.push("    mut handlers: Map<u32, str>,\n")
+        out.push("    mut slots: Map<str, mosaic_widgets.ElementId>,\n")
         out.push(") -> mosaic_widgets.ElementId {\n")
         out.push("    let _ = state\n")
         out.push("    let _ = handlers.len()\n")
+        out.push("    let _ = slots.len()\n")
         let cid: u64 = 0
         if comp.body.is_empty() {
             out.push("    ui.container(mosaic_layout.Style.col())\n")
@@ -869,6 +936,7 @@ pub fn codegen_blood(doc: Document, target_ns: str) -> str {
     out.push("pub fn build_view_with_state(mut ui: mosaic_widgets.UiTree, state: ViewState) -> ViewBindings {\n")
     out.push("    let _ = state\n")
     out.push("    let handlers: Map<u32, str> = Map.new()\n")
+    out.push("    let slots: Map<str, mosaic_widgets.ElementId> = Map.new()\n")
     let next_id: u64 = 0
     if doc.roots.is_empty() {
         out.push("    let root = ui.container(mosaic_layout.Style.col())\n")
@@ -881,7 +949,7 @@ pub fn codegen_blood(doc: Document, target_ns: str) -> str {
             let _ = emit_node_into(doc, r, .Some("root"), mut next_id, 1, mut out)
         }
     }
-    out.push("    ViewBindings { root, handlers: move handlers }\n")
+    out.push("    ViewBindings { root, handlers: move handlers, slots: move slots }\n")
     out.push("}\n\n")
 
     out.push("pub fn build_view(mut ui: mosaic_widgets.UiTree) -> mosaic_widgets.ElementId {\n")

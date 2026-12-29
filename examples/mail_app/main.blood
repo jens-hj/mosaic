@@ -1,0 +1,443 @@
+/// Postbox Mail Client runner connecting `app.mosaic` (`view_gen.blood`) with the 20,000-message
+/// procedural corpus, folder overrides, live search/unread filtering, and Compose modal.
+namespace mail_app
+
+priv struct MailStore {
+    total: u64
+    active_folder: u64
+    selected: Option<u64>
+    custom_folders: Vec<str>
+    folder_override: Map<u64, u64>
+    read_override: Map<u64, bool>
+    star_override: Map<u64, bool>
+    arrival_acc: f32
+}
+
+priv struct MailBindings {
+    folder_btns: Map<u32, u64>
+    msg_rows: Map<u32, u64>
+    star_btns: Map<u32, u64>
+}
+
+priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
+    let args = std.os.args()
+    let n = args.len()
+    for i in 0..n {
+        if args[i] == "--frames" && i + 1 < n {
+            return std.num.parse_u64(args[i + 1]) ?? 0
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide {
+        mosaic_platform.PlatformSys,
+        mosaic_render_wgpu.WgpuSys,
+        mosaic_text.TextSys,
+    } {
+        run_postbox()
+    }
+}
+
+priv fn folder_of(s: MailStore, id: u64) -> u64 {
+    s.folder_override.lookup(id) ?? default_folder_of(id)
+}
+
+priv fn is_unread(s: MailStore, id: u64) -> bool {
+    match s.read_override.lookup(id) {
+        .Some(v) => v,
+        .None => default_unread(id),
+    }
+}
+
+priv fn is_starred(s: MailStore, id: u64) -> bool {
+    match s.star_override.lookup(id) {
+        .Some(v) => v,
+        .None => default_starred(id),
+    }
+}
+
+priv fn matches_query(id: u64, query: str) -> bool {
+    let q = query.trim().lower()
+    if q.is_empty() { return true }
+    let h = mix64(id)
+    let (sname, saddr, _) = sender_info(h)
+    let subj = subject_text(h >> 8)
+    let snip = snippet_text(h >> 16)
+    sname.lower().contains(q)
+        || saddr.lower().contains(q)
+        || subj.lower().contains(q)
+        || snip.lower().contains(q)
+}
+
+priv fn folder_name(s: MailStore, fid: u64) -> str {
+    match fid {
+        0 => "Inbox",
+        1 => "Starred",
+        2 => "Sent",
+        3 => "Archive",
+        4 => "Trash",
+        _ => {
+            let ci = fid - 5
+            if ci < s.custom_folders.len() { s.custom_folders[ci].clone() } else { "Folder" }
+        }
+    }
+}
+
+priv fn collect_visible_ids(s: MailStore, query: str, unread_only: bool, limit: u64) -> (Vec<u64>, u64) {
+    let out: Vec<u64> = []
+    let matched: u64 = 0
+    let scan_cap = std.num.min(s.total, 600u64)
+    for off in 0..scan_cap {
+        let id = s.total - 1 - off
+        let in_f = if s.active_folder == 1 {
+            is_starred(s, id) && folder_of(s, id) != 4
+        } else {
+            folder_of(s, id) == s.active_folder
+        }
+        if !in_f { continue }
+        if unread_only && !is_unread(s, id) { continue }
+        if !matches_query(id, query) { continue }
+        matched = matched + 1
+        if out.len() < limit {
+            out.push(id)
+        }
+    }
+    let approx = if query.trim().is_empty() && !unread_only && s.active_folder == 0 {
+        (s.total * 70) / 100
+    } else {
+        matched
+    }
+    (move out, approx)
+}
+
+priv fn sync_reader_state(mut st: ViewState, s: MailStore) {
+    st.active_folder_name = folder_name(s, s.active_folder)
+    st.total_messages_text = "${s.total} messages"
+    st.draft_chars = "${st.draft_body.len()} characters"
+    match s.selected {
+        .Some(id) => {
+            let h = mix64(id)
+            let (sname, saddr, initials) = sender_info(h)
+            st.has_selected = true
+            st.sel_subject = subject_text(h >> 8)
+            st.sel_sender = sname.clone()
+            st.sel_address = saddr.clone()
+            st.sel_initials = initials.clone()
+            st.sel_age = "${age_label(id, s.total)} ago"
+            st.sel_starred = is_starred(s, id)
+            st.sel_has_attach = has_attachment(id)
+            let bh = mix64(id ^ 0xb0d1)
+            st.sel_body_p1 = body_paragraph(bh)
+            st.sel_body_p2 = body_paragraph(bh + 1)
+            st.sel_body_p3 = body_paragraph(bh + 2)
+            st.sel_avatar = avatar_color(h, st.lamp)
+        }
+        .None => {
+            st.has_selected = false
+        }
+    }
+}
+
+priv fn populate_mail(
+    mut ui: mosaic_widgets.UiTree,
+    view: ViewBindings,
+    st: ViewState,
+    s: MailStore,
+    vis_ids: Vec<u64>,
+) -> MailBindings {
+    let folder_btns: Map<u32, u64> = Map.new()
+    let msg_rows: Map<u32, u64> = Map.new()
+    let star_btns: Map<u32, u64> = Map.new()
+
+    // 1. Folder Rail
+    if view.slots.lookup("folder_rail") is .Some(rail) {
+        let total_folders = 5 + s.custom_folders.len()
+        for fid in 0..total_folders {
+            let active = fid == s.active_folder
+            let row = ui.add_element(
+                mosaic_layout.Style { direction: .Row, width: .Fill, height: .Px(34.0), padding: mosaic_core.Edges.xy(10.0, 6.0), justify: .SpaceBetween, align: .Center },
+                mosaic_widgets.Visual {
+                    fill: .Some(.Solid(if active { st.col_accent.with_alpha(0.18) } else { mosaic_core.COLOR_TRANSPARENT })),
+                    hover_fill: .Some(.Solid(st.fg_ink.with_alpha(0.06))),
+                    radii: mosaic_render.CornerRadii.all(6.0),
+                },
+                mosaic_widgets.INTERACTION_BUTTON,
+            )
+            let nm = ui.mount_label(
+                folder_name(s, fid),
+                mosaic_layout.Style { width: .Fill, height: .Auto },
+                mosaic_widgets.InheritedTextStyle {
+                    font_size: .Some(13.0),
+                    font_weight: .Some(if active { 700 } else { 500 }),
+                    font_color: .Some(if active { st.col_accent } else { st.fg_ink }),
+                },
+            )
+            ui.append_child(row, nm)
+            if fid == 0 {
+                let badge = ui.mount_label(
+                    "999+",
+                    mosaic_layout.Style { width: .Auto, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle { font_size: .Some(10.5), font_weight: .Some(700), font_color: .Some(st.col_accent) },
+                )
+                ui.append_child(row, badge)
+            }
+            ui.append_child(rail, row)
+            folder_btns.insert(row.index, fid)
+        }
+    }
+
+    // 2. Scrollable Message List
+    if view.slots.lookup("message_list") is .Some(mlist) {
+        let sv = ui.mount_scroll_view(
+            st.fg_faint,
+            mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill },
+        )
+        if vis_ids.is_empty() {
+            let em = ui.mount_label(
+                "No message in this mailbox matches the search.",
+                mosaic_layout.Style { width: .Fill, height: .Auto, padding: mosaic_core.Edges.all(20.0) },
+                mosaic_widgets.InheritedTextStyle { font_size: .Some(12.5), font_color: .Some(st.fg_dim) },
+            )
+            ui.set_text_options(em, mosaic_widgets.TextOptions { wrap: true })
+            ui.append_child(sv, em)
+        } else {
+            for id in vis_ids {
+                let h = mix64(id)
+                let (sname, _, initials) = sender_info(h)
+                let subj = subject_text(h >> 8)
+                let snip = snippet_text(h >> 16)
+                let unread = is_unread(s, id)
+                let starred = is_starred(s, id)
+                let is_sel = match s.selected { .Some(sid) => sid == id, .None => false }
+
+                let row = ui.add_element(
+                    mosaic_layout.Style { direction: .Row, width: .Fill, height: .Px(78.0), padding: mosaic_core.Edges.xy(12.0, 10.0), gap: 10.0, align: .Start },
+                    mosaic_widgets.Visual {
+                        fill: .Some(.Solid(if is_sel { st.col_accent.with_alpha(0.18) } else { mosaic_core.COLOR_TRANSPARENT })),
+                        hover_fill: .Some(.Solid(st.fg_ink.with_alpha(0.05))),
+                        clip_children: true,
+                        strokes: [mosaic_render.Stroke { paint: .Solid(st.col_edge.with_alpha(0.65)), width: 1.0, offset: -0.5, edge_mask: 8 }],
+                    },
+                    mosaic_widgets.INTERACTION_BUTTON,
+                )
+
+                let dot_col = ui.container(mosaic_layout.Style { direction: .Col, width: .Px(8.0), height: .Px(34.0), justify: .Center, align: .Center })
+                if unread {
+                    let dot = ui.add_element(
+                        mosaic_layout.Style.fixed(7.0, 7.0),
+                        mosaic_widgets.Visual { fill: .Some(.Solid(st.col_accent)), radii: mosaic_render.CornerRadii.all(3.5) },
+                        mosaic_widgets.INTERACTION_NONE,
+                    )
+                    ui.append_child(dot_col, dot)
+                }
+
+                let av = ui.add_element(
+                    mosaic_layout.Style { direction: .Col, width: .Px(34.0), height: .Px(34.0), justify: .Center, align: .Center },
+                    mosaic_widgets.Visual { fill: .Some(.Solid(avatar_color(h, st.lamp))), radii: mosaic_render.CornerRadii.all(5.0) },
+                    mosaic_widgets.INTERACTION_NONE,
+                )
+                let av_lbl = ui.mount_label(
+                    initials,
+                    mosaic_layout.Style { width: .Auto, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle { font_size: .Some(12.0), font_weight: .Some(800), font_color: .Some(st.fg_on_accent) },
+                )
+                ui.set_children(av, [av_lbl])
+
+                let body = ui.container(mosaic_layout.Style { direction: .Col, width: .Fill, height: .Auto, gap: 3.0 })
+                let top = ui.container(mosaic_layout.Style { direction: .Row, width: .Fill, height: .Auto, gap: 6.0, align: .Center })
+                let s_lbl = ui.mount_label(
+                    sname,
+                    mosaic_layout.Style { width: .Fill, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle { font_size: .Some(13.0), font_weight: .Some(if unread { 700 } else { 500 }), font_color: .Some(st.fg_ink) },
+                )
+                ui.set_text_options(s_lbl, mosaic_widgets.TextOptions { ellipsis: true, max_lines: 1 })
+                let a_lbl = ui.mount_label(
+                    age_label(id, s.total),
+                    mosaic_layout.Style { width: .Auto, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle { font_size: .Some(11.0), font_color: .Some(st.fg_faint) },
+                )
+                let star_btn = ui.mount_button(
+                    if starred { "★" } else { "☆" },
+                    mosaic_layout.Style.fixed(22.0, 22.0),
+                    mosaic_widgets.Visual { radii: mosaic_render.CornerRadii.all(4.0), text_padding: mosaic_core.Edges.xy(4.0, 1.0) },
+                    mosaic_widgets.InheritedTextStyle { font_size: .Some(13.0), font_color: .Some(if starred { st.col_star } else { st.fg_faint }) },
+                )
+                ui.set_children(top, [s_lbl, a_lbl, star_btn])
+
+                let sub_lbl = ui.mount_label(
+                    subj,
+                    mosaic_layout.Style { width: .Fill, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle { font_size: .Some(12.5), font_weight: .Some(if unread { 600 } else { 400 }), font_color: .Some(st.fg_ink) },
+                )
+                ui.set_text_options(sub_lbl, mosaic_widgets.TextOptions { ellipsis: true, max_lines: 1 })
+
+                let snp_lbl = ui.mount_label(
+                    snip,
+                    mosaic_layout.Style { width: .Fill, height: .Auto },
+                    mosaic_widgets.InheritedTextStyle { font_size: .Some(11.5), font_color: .Some(st.fg_dim) },
+                )
+                ui.set_text_options(snp_lbl, mosaic_widgets.TextOptions { ellipsis: true, max_lines: 1 })
+
+                ui.set_children(body, [top, sub_lbl, snp_lbl])
+                ui.set_children(row, [dot_col, av, body])
+                ui.append_child(sv, row)
+                msg_rows.insert(row.index, id)
+                star_btns.insert(star_btn.index, id)
+            }
+        }
+        ui.append_child(mlist, sv)
+    }
+
+    MailBindings { folder_btns: move folder_btns, msg_rows: move msg_rows, star_btns: move star_btns }
+}
+
+priv fn run_postbox() -> u8 needs {
+    std.sys.Env,
+    mosaic_platform.PlatformSys,
+    mosaic_render_wgpu.WgpuSys,
+    mosaic_text.TextSys,
+} {
+    let max_frames = parse_max_frames()
+    let rt = match try mosaic_runtime.AppConfig.new("Mosaic — Postbox Mail (.mosaic)").size(1180, 780).open() {
+        .Ok(r) => move r,
+        .Err(_) => return 1,
+    }
+
+    let store = MailStore {
+        total: SEEDED_MESSAGES,
+        active_folder: 0,
+        selected: .Some(SEEDED_MESSAGES - 1),
+        custom_folders: ["Releases"],
+        folder_override: Map.new(),
+        read_override: Map.new(),
+        star_override: Map.new(),
+        arrival_acc: 0.0,
+    }
+    let state = ViewState.new()
+    apply_mail_mode(mut state, true)
+    state.show_rail = rt.metrics.logical_width >= 900.0
+    let (vis_ids, approx) = collect_visible_ids(store, state.query, state.unread_only, 28)
+    state.showing_count = "$approx showing"
+    sync_reader_state(mut state, store)
+
+    let view = build_view_with_state(mut rt.ui, state)
+    let dyn = populate_mail(mut rt.ui, view, state, store, vis_ids)
+    let dirty = false
+    let active = true
+
+    loop () {
+        if !rt.running { break }
+        if max_frames > 0 && rt.clock.frame_count >= max_frames { break }
+
+        let ev_opt = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(active) }
+        loop () {
+            let .Some(ev) = ev_opt else { break }
+            if ev is .KeyDown { keycode: 27, scancode: _, mods: _, repeat: _ } {
+                if state.show_composer { state.show_composer = false; dirty = true }
+                else { rt.running = false }
+            }
+            for uev in rt.dispatch_ui_event(view.root, ev) {
+                match uev {
+                    .Click(cid) => {
+                        if dyn.star_btns.lookup(cid.index) is .Some(mid) {
+                            store.star_override.insert(mid, !is_starred(store, mid))
+                            dirty = true
+                        } else if dyn.msg_rows.lookup(cid.index) is .Some(mid) {
+                            store.selected = .Some(mid)
+                            store.read_override.insert(mid, false)
+                            dirty = true
+                        } else if dyn.folder_btns.lookup(cid.index) is .Some(fid) {
+                            store.active_folder = fid
+                            dirty = true
+                        } else if view.handlers.lookup(cid.index) is .Some(act) {
+                            if act == "toggle_mode" { apply_mail_mode(mut state, !state.lamp); dirty = true }
+                            else if act == "toggle_unread" { state.unread_only = !state.unread_only; dirty = true }
+                            else if act == "open_compose" {
+                                state.draft_to = ""
+                                state.draft_subject = ""
+                                state.draft_body = ""
+                                state.show_composer = true
+                                dirty = true
+                            } else if act == "reply_sel" {
+                                state.draft_to = state.sel_address.clone()
+                                state.draft_subject = "Re: ${state.sel_subject}"
+                                state.draft_body = ""
+                                state.show_composer = true
+                                dirty = true
+                            } else if act == "close_compose" || act == "send_draft" {
+                                state.show_composer = false
+                                dirty = true
+                            } else if act == "toggle_star_sel" {
+                                if store.selected is .Some(mid) {
+                                    store.star_override.insert(mid, !is_starred(store, mid))
+                                    dirty = true
+                                }
+                            } else if act == "archive_sel" {
+                                if store.selected is .Some(mid) {
+                                    store.folder_override.insert(mid, 3)
+                                    store.selected = .None
+                                    dirty = true
+                                }
+                            } else if act == "trash_sel" {
+                                if store.selected is .Some(mid) {
+                                    store.folder_override.insert(mid, 4)
+                                    store.selected = .None
+                                    dirty = true
+                                }
+                            } else if act == "add_folder" {
+                                let n = store.custom_folders.len() + 1
+                                store.custom_folders.push("Label $n")
+                                dirty = true
+                            }
+                        }
+                    }
+                    .ChangedText { id, text } => {
+                        if view.handlers.lookup(id.index) is .Some(act) {
+                            if act == "set_query" { state.query = text.clone(); dirty = true }
+                            else if act == "set_draft_to" { state.draft_to = text.clone() }
+                            else if act == "set_draft_subject" { state.draft_subject = text.clone() }
+                            else if act == "set_draft_body" { state.draft_body = text.clone(); state.draft_chars = "${text.len()} characters" }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ev_opt = rt.poll_event()
+            continue()
+        }
+        if !rt.running { break }
+
+        let (dt, rt_anim) = rt.tick_frame()
+        store.arrival_acc = store.arrival_acc + dt
+        if store.arrival_acc >= 6.0 {
+            store.arrival_acc = 0.0
+            store.total = store.total + 1
+            dirty = true
+        }
+        let next_rail = rt.metrics.logical_width >= 900.0
+        if next_rail != state.show_rail {
+            state.show_rail = next_rail
+            dirty = true
+        }
+        active = rt_anim
+
+        if dirty {
+            dirty = false
+            let (nv, na) = collect_visible_ids(store, state.query, state.unread_only, 28)
+            state.showing_count = "$na showing"
+            sync_reader_state(mut state, store)
+            rt.ui.remove_element(view.root)
+            view = build_view_with_state(mut rt.ui, state)
+            dyn = populate_mail(mut rt.ui, view, state, store, nv)
+        }
+
+        let scene = mosaic_render.Scene.new(state.bg_base)
+        rt.layout_and_paint(view.root, mut scene)
+        rt.present(mut scene)
+        continue()
+    }
+    mosaic_runtime.Runtime.close(move rt)
+    0
+}

@@ -1,0 +1,188 @@
+/// Nocturne project tree (6 seeded files in `NOCTURNE`), symbol outline extractor
+/// (`fn`, `struct`, `enum`, `trait`, `mod`, `const`), and Dark/Light IDE palettes
+/// mirroring Rust Mosaic's `examples/text-editor-app/src/{data.rs,highlight.rs,theme.rs}`.
+namespace text_editor_app
+
+pub struct DocFile {
+    pub id: u64
+    pub path: str
+    pub name: str
+    pub in_src: bool
+    pub saved_text: str
+    pub text: str
+}
+
+pub struct SymbolItem {
+    pub name: str
+    pub kind: str
+    pub line: u64
+}
+
+pub fn seeded_files() -> Vec<DocFile> {
+    let f1 = """
+[package]
+name = "night-sky"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+mosaic = "0.20.7"
+"""
+    let f2 = """
+# Night Sky
+
+A tiny Mosaic app for keeping constellations close.
+
+- retained
+- reactive
+- portable
+"""
+    let f3 = """
+mod data;
+mod theme;
+mod ui;
+
+use mosaic::prelude::*;
+
+fn main() {
+    App::new("Night Sky").run(|_, _| view! { ui::Shell });
+}
+"""
+    let f4 = """
+use mosaic::prelude::*;
+
+#[component]
+pub fn Shell() -> Element {
+    let count = State::new(3);
+    view! {
+        col gap:12px pad:24px {
+            text "Night Sky Observatory"
+            button @click:{ count.update(|n| *n += 1) } "Add Star"
+        }
+    }
+}
+"""
+    let f5 = """
+use mosaic::prelude::*;
+
+pub const ACCENT: Color = Color::from_srgb8(111, 88, 255, 255);
+pub const PANEL: Color = Color::from_srgb8(19, 21, 34, 255);
+"""
+    let f6 = """
+#[derive(Clone, Debug)]
+pub struct Star {
+    pub name: &'static str,
+    pub magnitude: f32,
+}
+
+pub enum Constellation {
+    Orion,
+    Lyra,
+    Cygnus,
+}
+"""
+    [
+        DocFile { id: 1, path: "Cargo.toml", name: "Cargo.toml", in_src: false, saved_text: f1.clone(), text: f1 },
+        DocFile { id: 2, path: "README.md", name: "README.md", in_src: false, saved_text: f2.clone(), text: f2 },
+        DocFile { id: 3, path: "src/main.rs", name: "main.rs", in_src: true, saved_text: f3.clone(), text: f3 },
+        DocFile { id: 4, path: "src/ui.rs", name: "ui.rs", in_src: true, saved_text: f4.clone(), text: f4 },
+        DocFile { id: 5, path: "src/theme.rs", name: "theme.rs", in_src: true, saved_text: f5.clone(), text: f5 },
+        DocFile { id: 6, path: "src/data.rs", name: "data.rs", in_src: true, saved_text: f6.clone(), text: f6 },
+    ]
+}
+
+pub fn lang_of(path: str) -> str {
+    if path.ends_with(".rs") { "Rust" }
+    else if path.ends_with(".toml") { "TOML" }
+    else if path.ends_with(".md") { "Markdown" }
+    else if path.ends_with(".blood") { "Blood" }
+    else { "Plain Text" }
+}
+
+priv fn extract_ident(s: str) -> str {
+    let n = s.len()
+    let end: u64 = 0
+    loop () {
+        if end >= n { break }
+        let b = s.byte(end)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+        if !ok { break }
+        end = end + 1
+        continue()
+    }
+    s[0..end].clone()
+}
+
+/// Extracts top-level `fn`, `struct`, `enum`, `trait`, `mod`, `const` symbols for the Outline panel.
+pub fn extract_symbols(src: str) -> Vec<SymbolItem> {
+    let out: Vec<SymbolItem> = []
+    let line_no: u64 = 1
+    for raw_line in src.lines() {
+        let t = raw_line.trim()
+        let rest = if t.starts_with("pub ") { t[4..t.len()].trim() } else { t }
+        let (kind, after): (str, str) = if rest.starts_with("fn ") { ("fn", rest[3..rest.len()].trim()) }
+            else if rest.starts_with("struct ") { ("struct", rest[7..rest.len()].trim()) }
+            else if rest.starts_with("enum ") { ("enum", rest[5..rest.len()].trim()) }
+            else if rest.starts_with("trait ") { ("trait", rest[6..rest.len()].trim()) }
+            else if rest.starts_with("mod ") { ("mod", rest[4..rest.len()].trim()) }
+            else if rest.starts_with("const ") { ("const", rest[6..rest.len()].trim()) }
+            else { ("", "") }
+        if !kind.is_empty() {
+            let nm = extract_ident(after)
+            if !nm.is_empty() {
+                out.push(SymbolItem { name: move nm, kind: move kind, line: line_no })
+            }
+        }
+        line_no = line_no + 1
+    }
+    out
+}
+
+pub fn count_matches(haystack: str, needle: str, match_case: bool) -> u64 {
+    if needle.is_empty() { return 0 }
+    let h = if match_case { haystack.clone() } else { haystack.lower() }
+    let n = if match_case { needle.clone() } else { needle.lower() }
+    let cnt: u64 = 0
+    let i: u64 = 0
+    let nl = n.len()
+    loop () {
+        if i + nl > h.len() { break }
+        if h[i..(i + nl)] == n {
+            cnt = cnt + 1
+            i = i + nl
+        } else {
+            i = i + 1
+        }
+        continue()
+    }
+    cnt
+}
+
+pub fn apply_nocturne_mode(mut st: ViewState, dark: bool) {
+    st.dark = dark
+    if dark {
+        st.bg_base = mosaic_core.Color.from_hex(0x0a0b12)
+        st.bg_chrome = mosaic_core.Color.from_hex(0x10121c)
+        st.bg_panel = mosaic_core.Color.from_hex(0x131522)
+        st.bg_alt = mosaic_core.Color.from_hex(0x181b2a)
+        st.bg_hover = mosaic_core.Color.from_hex(0x20243a)
+        st.bg_selected = mosaic_core.Color.from_hex(0x28264a)
+        st.col_edge = mosaic_core.Color.from_hex(0x292d42)
+        st.fg_ink = mosaic_core.Color.from_hex(0xdce1f4)
+        st.fg_dim = mosaic_core.Color.from_hex(0x8790ad)
+        st.col_accent = mosaic_core.Color.from_hex(0x7667ff)
+        st.col_danger = mosaic_core.Color.from_hex(0xff6b81)
+    } else {
+        st.bg_base = mosaic_core.Color.from_hex(0xf3f5fa)
+        st.bg_chrome = mosaic_core.Color.from_hex(0xe8ebf3)
+        st.bg_panel = mosaic_core.Color.from_hex(0xfafbfd)
+        st.bg_alt = mosaic_core.Color.from_hex(0xeef1f7)
+        st.bg_hover = mosaic_core.Color.from_hex(0xe2e6f0)
+        st.bg_selected = mosaic_core.Color.from_hex(0xddd9ff)
+        st.col_edge = mosaic_core.Color.from_hex(0xd3d8e5)
+        st.fg_ink = mosaic_core.Color.from_hex(0x20243a)
+        st.fg_dim = mosaic_core.Color.from_hex(0x687089)
+        st.col_accent = mosaic_core.Color.from_hex(0x6655e8)
+        st.col_danger = mosaic_core.Color.from_hex(0xc63f58)
+    }
+}

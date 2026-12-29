@@ -1,34 +1,13 @@
-/// Flagship Mosaic Bento Dashboard (`examples/dashboard_app`):
-/// 100% retained `UiTree` 2D CSS Grid bento layout combining every Mosaic subsystem:
-/// - Ambient bokeh stage + frosted refractive Liquid Glass `Visual.backdrop` tiles
-/// - Vector SDF polyline sparkline + angular-gradient radial arc gauges via `Visual.custom_shapes`
-/// - Mounted spring drag-to-reorder priority board (`ui.mount_reorder_list`)
-/// - Embedded retained Markdown release notes (`mosaic_markdown.build_markdown_tree`)
-/// - Live embedded A2UI agent status surface (`mosaic_a2ui.A2uiHost.mount_surface_tracked`)
-/// - Demand-driven idle loop + Oklab Catppuccin Mocha/Latte theme switching
+/// Relay Cloud Operations Dashboard runner connecting `app.mosaic` (`view_gen.blood`) with
+/// live 1s telemetry ticks, Service/Region/Range pickers, bar charts, 4x5 region matrix,
+/// and interactive Incident ACK -> RESOLVE workflow.
 namespace dashboard_app
 
-const NOTES_MD: str = """
-### Release Notes — Mosaic Blood
-
-- [x] **15 WGSL shaders** + 64-slot dynamic LRU cache
-- [x] `SvgIcon` Bézier & arc tessellator
-- [x] 100% retained `UiTree` bento grid & mounted widgets
-"""
-
-const AGENT_FEED: str = """
-{"surfaceUpdate":{"surfaceId":"dash","components":[{"id":"s","component":{"Text":{"text":{"path":"/gpu/state"}}}}]}}
-{"dataModelUpdate":{"surfaceId":"dash","path":"/gpu/state","value":"GPU Pipeline Healthy · 0 validation errors"}}
-{"beginRendering":{"surfaceId":"dash","root":"s"}}
-"""
-
-@derive(Copy)
-priv struct DashHandles {
-    root: mosaic_widgets.ElementId
-    theme_btn: mosaic_widgets.ElementId
-    chart_canvas: mosaic_widgets.ElementId
-    gauge_canvas: mosaic_widgets.ElementId
-    timing_lbl: mosaic_widgets.ElementId
+priv struct RelayBindings {
+    svc_btns: Map<u32, u64>   // 0=All, 1..=service+1
+    reg_btns: Map<u32, u64>   // 0=All, 1..=region+1
+    range_btns: Map<u32, u64> // 0=15m, 1=1h, 2=24h
+    inc_btns: Map<u32, u64>   // incident index
 }
 
 priv fn parse_max_frames() -> u64 needs { std.sys.Env } {
@@ -48,312 +27,393 @@ pub fn main() -> u8 needs { std.sys.Env } {
         mosaic_render_wgpu.WgpuSys,
         mosaic_text.TextSys,
     } {
-        run_dashboard()
+        run_relay()
     }
 }
 
-priv fn glass_tile_visual(pal: mosaic_core.Palette) -> mosaic_widgets.Visual {
-    let radii = mosaic_render.CornerRadii.all(22.0)
-    mosaic_widgets.Visual {
-        radii,
-        exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
-        shadows: [
-            mosaic_render.Shadow {
-                color: pal.shadow,
-                offset: mosaic_core.Vec2.new(0.0, 10.0),
-                blur: 22.0,
-            },
-        ],
-        backdrop: .Some(mosaic_render.BackdropFilter {
-            rect: mosaic_core.RECT_ZERO,
-            radii,
-            exps: mosaic_render.CORNER_EXPS_SQUIRCLE,
-            blur_sigma: 8.0,
-            refraction: .Some(mosaic_render.Refraction {
-                profile: .Dome,
-                bezel: 14.0,
-                thickness: 6.0,
-                index: 1.42,
-                dispersion: 0.15,
-            }),
-            gloss: 0.28,
-            lights: [
-                mosaic_render.Light {
-                    kind: .Directional { angle: std.f32.PI * 0.5, elevation: 0.08 },
-                    color: mosaic_core.COLOR_WHITE,
-                    intensity: 0.34,
-                    wrap: 0.45,
-                },
-            ],
-            tint: .Some(pal.glass_tint),
-            border: .Some(mosaic_render.Stroke.inset(pal.glass_border, 1.0)),
-        }),
+priv fn fmt_tenth_f32(v: f32) -> str {
+    let t = std.f32.round(v * 10.0).to_i64()
+    "${t / 10}.${t % 10}"
+}
+
+priv fn fmt_hundredth_f32(v: f32) -> str {
+    let t = std.f32.round(v * 100.0).to_i64()
+    let rem = t % 100
+    if rem < 10 { "${t / 100}.0${rem}" } else { "${t / 100}.${rem}" }
+}
+
+priv fn sync_telemetry(mut st: ViewState, tick: u64, svc_filter: u64, reg_filter: u64, range_idx: u64, incidents: Vec<Incident>) {
+    let open_n: u64 = 0
+    for inc in incidents {
+        if inc.status < 2 {
+            if (svc_filter == 0 || inc.service + 1 == svc_filter) && (reg_filter == 0 || inc.reg + 1 == reg_filter) {
+                open_n = open_n + 1
+            }
+        }
     }
+    st.health_status = if open_n == 0 { "ALL SYSTEMS NOMINAL" } else { "$open_n ACTIVE INCIDENTS" }
+    st.range_label = match range_idx { 0 => "15M WINDOW", 1 => "1H WINDOW", _ => "24H WINDOW" }
+    let w = sample_wave(tick, svc_filter, reg_filter)
+    let req_k = 14.0 + w * 11.5
+    let err = 0.08 + open_n.to_f32() * 0.03 + (1.0 - w) * 0.05
+    let avail = 100.0 - err * 0.35
+    let p50 = (22.0 + w * 14.0).to_i64()
+    let p95 = (68.0 + w * 38.0).to_i64()
+    let p99 = (128.0 + w * 64.0).to_i64()
+    st.req_min_str = "${fmt_tenth_f32(req_k)}k"
+    st.error_rate_str = "${fmt_hundredth_f32(err)}%"
+    st.availability_str = "${fmt_hundredth_f32(avail)}%"
+    st.p50_str = "$p50 ms"
+    st.p95_str = "$p95 ms"
+    st.p99_str = "$p99 ms"
+    st.p50_frac = std.f32.clamp(p50.to_f32() / 220.0, 0.05, 1.0)
+    st.p95_frac = std.f32.clamp(p95.to_f32() / 220.0, 0.05, 1.0)
+    st.p99_frac = std.f32.clamp(p99.to_f32() / 220.0, 0.05, 1.0)
+    st.sat_pct_str = "${(52.0 + w * 26.0).to_i64()}%"
 }
 
-priv fn build_sparkline_shapes(w: f32, h: f32, pal: mosaic_core.Palette) -> Vec<mosaic_render.Shape> {
-    let samples: Vec<f32> = [0.28, 0.42, 0.36, 0.58, 0.64, 0.52, 0.76, 0.84, 0.72, 0.91, 0.88, 0.95]
-    let plot = mosaic_core.Rect.new(4.0, 4.0, std.f32.max(w - 8.0, 40.0), std.f32.max(h - 8.0, 40.0))
-    let pts: Vec<mosaic_core.Point> = []
-    let npts = samples.len()
-    for i in 0..npts {
-        let fx = i.to_f32() / (npts - 1).to_f32()
-        pts.push(mosaic_core.Point.new((fx - 0.5) * plot.width, (0.5 - samples[i]) * plot.height))
-    }
-    [
-        mosaic_render.Shape {
-            rect: plot,
-            geometry: .Path { points: move pts, closed: false, cap: .Round, join: .Round, miter_limit: 4.0 },
-            strokes: [mosaic_render.Stroke {
-                paint: .LinearGradient {
-                    from: mosaic_core.Point.new(0.0, 0.0),
-                    to: mosaic_core.Point.new(plot.width, 0.0),
-                    stops: [
-                        mosaic_render.ColorStop.new(0.0, pal.info),
-                        mosaic_render.ColorStop.new(0.5, pal.accent),
-                        mosaic_render.ColorStop.new(1.0, pal.accent_secondary),
-                    ],
-                },
-                width: 3.5,
-            }],
-        },
-    ]
-}
-
-priv fn build_gauge_shapes(w: f32, h: f32, pal: mosaic_core.Palette) -> Vec<mosaic_render.Shape> {
-    let radius = std.f32.clamp(std.f32.min(w * 0.16, h * 0.38), 28.0, 48.0)
-    let cy = h * 0.5
-    let c1 = mosaic_core.Point.new(w * 0.25, cy)
-    let c2 = mosaic_core.Point.new(w * 0.75, cy)
-    let b1 = mosaic_core.Rect.from_center_half(c1, radius, radius)
-    let b2 = mosaic_core.Rect.from_center_half(c2, radius, radius)
-    let track = pal.surface1.with_alpha(0.55)
-    [
-        mosaic_render.Shape.arc(b1, 0.0, 6.2831855, .Round, mosaic_render.Stroke.solid(track, 9.0)),
-        mosaic_render.Shape.arc(b1, -std.f32.PI * 0.5, 0.96 * 6.2831855, .Round, mosaic_render.Stroke.solid(pal.accent, 9.0)),
-        mosaic_render.Shape.arc(b2, 0.0, 6.2831855, .Round, mosaic_render.Stroke.solid(track, 9.0)),
-        mosaic_render.Shape.arc(b2, -std.f32.PI * 0.5, 1.0 * 6.2831855, .Round, mosaic_render.Stroke.solid(pal.success, 9.0)),
-    ]
-}
-
-priv fn build_dashboard(
-    md_doc: mosaic_markdown.MarkdownDoc,
-    a2ui: mosaic_a2ui.A2uiHost,
+priv fn populate_relay(
     mut ui: mosaic_widgets.UiTree,
-    pal: mosaic_core.Palette,
-    dark_mode: bool,
-) -> DashHandles {
-    let root = ui.container(mosaic_layout.Style {
-        direction: .Stack,
-        width: .Fill,
-        height: .Fill,
-    })
+    view: ViewBindings,
+    st: ViewState,
+    tick: u64,
+    svc_filter: u64,
+    reg_filter: u64,
+    range_idx: u64,
+    incidents: Vec<Incident>,
+    deployments: Vec<Deployment>,
+    events: Vec<str>,
+) -> RelayBindings {
+    let svc_btns: Map<u32, u64> = Map.new()
+    let reg_btns: Map<u32, u64> = Map.new()
+    let range_btns: Map<u32, u64> = Map.new()
+    let inc_btns: Map<u32, u64> = Map.new()
+    let svcs = service_names()
+    let scodes = service_codes()
+    let regs = region_names()
 
-    // Ambient gradient bokeh background orbs as retained Stack children.
-    let orb1 = ui.add_element(
-        mosaic_layout.Style { width: .Px(420.0), height: .Px(420.0), inset_x: .Some(-40.0), inset_y: .Some(-40.0) },
-        mosaic_widgets.Visual { fill: .Some(.Solid(pal.accent.with_alpha(0.32))), radii: mosaic_render.CornerRadii.all(210.0) },
-        mosaic_widgets.INTERACTION_NONE,
-    )
-    let orb2 = ui.add_element(
-        mosaic_layout.Style { width: .Px(440.0), height: .Px(440.0), inset_right: .Some(-40.0), inset_y: .Some(60.0) },
-        mosaic_widgets.Visual { fill: .Some(.Solid(pal.accent_secondary.with_alpha(0.28))), radii: mosaic_render.CornerRadii.all(220.0) },
-        mosaic_widgets.INTERACTION_NONE,
-    )
-    let orb3 = ui.add_element(
-        mosaic_layout.Style { width: .Px(420.0), height: .Px(360.0), inset_x: .Some(320.0), inset_bottom: .Some(-40.0) },
-        mosaic_widgets.Visual { fill: .Some(.Solid(pal.info.with_alpha(0.24))), radii: mosaic_render.CornerRadii.all(180.0) },
-        mosaic_widgets.INTERACTION_NONE,
-    )
+    // 1. Scope Pickers in CommandBar
+    if view.slots.lookup("scope_pickers") is .Some(sp) {
+        // Service filter
+        let s_opts = ["All", "Gateway", "Auth", "Billing", "Search", "Media"]
+        let s_group = ui.add_element(
+            mosaic_layout.Style { direction: .Row, width: .Auto, height: .Px(34.0), padding: mosaic_core.Edges.all(3.0), gap: 3.0, align: .Center },
+            mosaic_widgets.Visual { fill: .Some(.Solid(st.bg_toolbar)), radii: mosaic_render.CornerRadii.all(9.0), strokes: [mosaic_render.Stroke.inset(st.col_edge, 1.0)] },
+            mosaic_widgets.INTERACTION_NONE,
+        )
+        for i in 0..s_opts.len() {
+            let on = i == svc_filter
+            let b = ui.mount_button(
+                s_opts[i].clone(),
+                mosaic_layout.Style { width: .Auto, height: .Px(26.0) },
+                mosaic_widgets.Visual {
+                    fill: .Some(.Solid(if on { st.col_lime } else { mosaic_core.COLOR_TRANSPARENT })),
+                    hover_fill: .Some(.Solid(if on { st.col_lime } else { st.bg_raised })),
+                    radii: mosaic_render.CornerRadii.all(6.0),
+                    text_padding: mosaic_core.Edges.xy(8.0, 4.0),
+                },
+                mosaic_widgets.InheritedTextStyle { font_size: .Some(11.0), font_weight: .Some(if on { 900 } else { 600 }), font_color: .Some(if on { st.fg_inverse } else { st.fg_dim }) },
+            )
+            ui.append_child(s_group, b)
+            svc_btns.insert(b.index, i)
+        }
+        ui.append_child(sp, s_group)
 
-    // Main vertical layout foreground.
-    let content = ui.container(mosaic_layout.Style {
-        direction: .Col,
-        width: .Fill,
-        height: .Fill,
-        padding: mosaic_core.Edges.all(24.0),
-        gap: 16.0,
-    })
+        // Region filter
+        let r_opts = ["All Reg", "US-E", "US-W", "EU-W", "AP-S"]
+        let r_group = ui.add_element(
+            mosaic_layout.Style { direction: .Row, width: .Auto, height: .Px(34.0), padding: mosaic_core.Edges.all(3.0), gap: 3.0, align: .Center },
+            mosaic_widgets.Visual { fill: .Some(.Solid(st.bg_toolbar)), radii: mosaic_render.CornerRadii.all(9.0), strokes: [mosaic_render.Stroke.inset(st.col_edge, 1.0)] },
+            mosaic_widgets.INTERACTION_NONE,
+        )
+        for i in 0..r_opts.len() {
+            let on = i == reg_filter
+            let b = ui.mount_button(
+                r_opts[i].clone(),
+                mosaic_layout.Style { width: .Auto, height: .Px(26.0) },
+                mosaic_widgets.Visual {
+                    fill: .Some(.Solid(if on { st.col_lime } else { mosaic_core.COLOR_TRANSPARENT })),
+                    hover_fill: .Some(.Solid(if on { st.col_lime } else { st.bg_raised })),
+                    radii: mosaic_render.CornerRadii.all(6.0),
+                    text_padding: mosaic_core.Edges.xy(8.0, 4.0),
+                },
+                mosaic_widgets.InheritedTextStyle { font_size: .Some(11.0), font_weight: .Some(if on { 900 } else { 600 }), font_color: .Some(if on { st.fg_inverse } else { st.fg_dim }) },
+            )
+            ui.append_child(r_group, b)
+            reg_btns.insert(b.index, i)
+        }
+        ui.append_child(sp, r_group)
 
-    // Header row with embedded A2UI status label + live encode HUD + glass theme toggle.
-    let header = ui.container(mosaic_layout.Style {
-        direction: .Row,
-        width: .Fill,
-        height: .Auto,
-        justify: .SpaceBetween,
-        align: .Center,
-    })
-    let title_box = ui.container(mosaic_layout.Style { direction: .Col, width: .Auto, height: .Auto, gap: 4.0 })
-    let title = ui.mount_label(
-        "Mosaic Telemetry Dashboard",
-        mosaic_layout.Style { width: .Auto, height: .Auto },
-        mosaic_widgets.InheritedTextStyle { font_size: .Some(22.0), font_weight: .Some(900), font_color: .Some(pal.text) },
-    )
-    let sub_row = ui.container(mosaic_layout.Style { direction: .Row, width: .Auto, height: .Auto, gap: 12.0 })
-    if a2ui.mount_surface("dash", mut ui, pal) is .Some(a2ui_root) {
-        ui.set_style(a2ui_root, mosaic_layout.Style { width: .Auto, height: .Auto })
-        ui.set_text_style(a2ui_root, mosaic_widgets.InheritedTextStyle {
-            font_family: .Some("monospace"),
-            font_size: .Some(12.0),
-            font_weight: .Some(600),
-            font_color: .Some(pal.subtext0),
-        })
-        ui.append_child(sub_row, a2ui_root)
+        // Time range picker
+        let t_opts = ["15m", "1h", "24h"]
+        let t_group = ui.add_element(
+            mosaic_layout.Style { direction: .Row, width: .Auto, height: .Px(34.0), padding: mosaic_core.Edges.all(3.0), gap: 3.0, align: .Center },
+            mosaic_widgets.Visual { fill: .Some(.Solid(st.bg_toolbar)), radii: mosaic_render.CornerRadii.all(9.0), strokes: [mosaic_render.Stroke.inset(st.col_edge, 1.0)] },
+            mosaic_widgets.INTERACTION_NONE,
+        )
+        for i in 0..t_opts.len() {
+            let on = i == range_idx
+            let b = ui.mount_button(
+                t_opts[i].clone(),
+                mosaic_layout.Style { width: .Auto, height: .Px(26.0) },
+                mosaic_widgets.Visual {
+                    fill: .Some(.Solid(if on { st.col_lime } else { mosaic_core.COLOR_TRANSPARENT })),
+                    hover_fill: .Some(.Solid(if on { st.col_lime } else { st.bg_raised })),
+                    radii: mosaic_render.CornerRadii.all(6.0),
+                    text_padding: mosaic_core.Edges.xy(8.0, 4.0),
+                },
+                mosaic_widgets.InheritedTextStyle { font_size: .Some(11.0), font_weight: .Some(if on { 900 } else { 600 }), font_color: .Some(if on { st.fg_inverse } else { st.fg_dim }) },
+            )
+            ui.append_child(t_group, b)
+            range_btns.insert(b.index, i)
+        }
+        ui.append_child(sp, t_group)
     }
-    let timing_lbl = ui.mount_label(
-        "· encode 0us",
-        mosaic_layout.Style { width: .Auto, height: .Auto },
-        mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(12.0), font_weight: .Some(600), font_color: .Some(pal.accent) },
-    )
-    ui.append_child(sub_row, timing_lbl)
-    ui.set_children(title_box, [title, sub_row])
 
-    let theme_btn = ui.mount_button(
-        if dark_mode { "Light Mode" } else { "Dark Mode" },
-        mosaic_layout.Style { width: .Auto, height: .Px(36.0) },
-        mosaic_widgets.Visual {
-            fill: .Some(.Solid(pal.glass_tint)),
-            hover_fill: .Some(.Solid(pal.surface1)),
-            radii: mosaic_render.CornerRadii.all(14.0),
-            strokes: [mosaic_render.Stroke.inset(pal.glass_border, 1.0)],
-            text_padding: mosaic_core.Edges.xy(16.0, 9.0),
-        },
-        mosaic_widgets.InheritedTextStyle { font_size: .Some(13.0), font_weight: .Some(700), font_color: .Some(pal.text) },
-    )
-    ui.set_children(header, [title_box, theme_btn])
+    // 2. Traffic 18-bar chart
+    if view.slots.lookup("traffic_bars") is .Some(tb) {
+        for i in 0..18u64 {
+            let v = sample_wave(tick + i, svc_filter, reg_filter)
+            let h = 16.0 + v * 80.0
+            let bar = ui.add_element(
+                mosaic_layout.Style { width: .Fill, height: .Px(h) },
+                mosaic_widgets.Visual { fill: .Some(.Solid(st.col_lime.with_alpha(0.55 + v * 0.45))), radii: mosaic_render.CornerRadii.all(3.0) },
+                mosaic_widgets.INTERACTION_NONE,
+            )
+            ui.append_child(tb, bar)
+        }
+    }
 
-    // 2D Bento Grid (`0.56fr 0.44fr` columns, `250px 1fr` rows).
-    let bento = ui.container(mosaic_layout.Style {
-        direction: .Grid,
-        width: .Fill,
-        height: .Fill,
-        gap: 16.0,
-        grid_cols: [.Fr(0.56), .Fr(0.44)],
-        grid_rows: [.Px(250.0), .Fr(1.0)],
-    })
+    // 3. Budget 12-cell consumption bar + 24-bar amber burn chart
+    if view.slots.lookup("budget_cells") is .Some(bc) {
+        for i in 0..12u64 {
+            let used = i < 4
+            let cell = ui.add_element(
+                mosaic_layout.Style { width: .Fill, height: .Fill },
+                mosaic_widgets.Visual { fill: .Some(.Solid(if used { st.col_lime } else { st.bg_raised })), radii: mosaic_render.CornerRadii.all(4.0) },
+                mosaic_widgets.INTERACTION_NONE,
+            )
+            ui.append_child(bc, cell)
+        }
+    }
+    if view.slots.lookup("burn_bars") is .Some(bb) {
+        for i in 0..24u64 {
+            let v = sample_wave(tick + i * 2, svc_filter + 1, reg_filter)
+            let h = 10.0 + v * 58.0
+            let bar = ui.add_element(
+                mosaic_layout.Style { width: .Fill, height: .Px(h) },
+                mosaic_widgets.Visual { fill: .Some(.Solid(st.col_amber.with_alpha(0.55 + v * 0.45))), radii: mosaic_render.CornerRadii.all(2.0) },
+                mosaic_widgets.INTERACTION_NONE,
+            )
+            ui.append_child(bb, bar)
+        }
+    }
 
-    // Tile 1 (Top-Left): Vector Sparkline Throughput Chart.
-    let chart_tile = ui.add_element(
-        mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill, padding: mosaic_core.Edges.all(20.0), gap: 8.0 },
-        glass_tile_visual(pal),
-        mosaic_widgets.INTERACTION_NONE,
-    )
-    let c_kicker = ui.mount_label(
-        "FRAME THROUGHPUT (120 HZ TARGET)",
-        mosaic_layout.Style { width: .Fill, height: .Auto },
-        mosaic_widgets.InheritedTextStyle { font_size: .Some(11.5), font_weight: .Some(800), font_color: .Some(pal.accent) },
-    )
-    let c_title = ui.mount_label(
-        "99.4% On-Budget Frames",
-        mosaic_layout.Style { width: .Fill, height: .Auto },
-        mosaic_widgets.InheritedTextStyle { font_size: .Some(22.0), font_weight: .Some(900), font_color: .Some(pal.text) },
-    )
-    let chart_canvas = ui.add_element(
-        mosaic_layout.Style { width: .Fill, height: .Fill },
-        mosaic_widgets.Visual { custom_shapes: build_sparkline_shapes(560.0, 120.0, pal) },
-        mosaic_widgets.INTERACTION_NONE,
-    )
-    ui.set_children(chart_tile, [c_kicker, c_title, chart_canvas])
+    // 4. Service Health rows
+    if view.slots.lookup("service_rows") is .Some(sr) {
+        for si in 0..svcs.len() {
+            if svc_filter > 0 && si + 1 != svc_filter { continue }
+            let has_inc = for inc in incidents { if inc.status < 2 && inc.service == si { break true } } else { false }
+            let sat = std.f32.clamp(0.35 + sample_wave(tick, si, reg_filter) * 0.55, 0.1, 0.96)
+            let row = ui.container(mosaic_layout.Style { direction: .Row, width: .Fill, height: .Auto, gap: 10.0, align: .Center })
+            let dot = ui.add_element(
+                mosaic_layout.Style.fixed(7.0, 7.0),
+                mosaic_widgets.Visual { fill: .Some(.Solid(if has_inc { st.col_coral } else { st.col_lime })), radii: mosaic_render.CornerRadii.all(3.5) },
+                mosaic_widgets.INTERACTION_NONE,
+            )
+            let nm = ui.mount_label(svcs[si].clone(), mosaic_layout.Style { width: .Px(68.0), height: .Auto }, mosaic_widgets.InheritedTextStyle { font_size: .Some(12.0), font_weight: .Some(700), font_color: .Some(st.fg_ink) })
+            let bar = ui.mount_progress(sat, st.bg_raised, if has_inc { st.col_amber } else { st.col_lime }, mosaic_layout.Style { width: .Fill, height: .Px(6.0) })
+            let pct = ui.mount_label(if has_inc { "99.84%" } else { "99.98%" }, mosaic_layout.Style { width: .Px(52.0), height: .Auto }, mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(11.0), font_color: .Some(st.fg_dim) })
+            ui.set_children(row, [dot, nm, bar, pct])
+            ui.append_child(sr, row)
+        }
+    }
 
-    // Tile 2 (Top-Right): Radial Arc Gauges.
-    let gauge_tile = ui.add_element(
-        mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill, padding: mosaic_core.Edges.all(20.0), gap: 8.0 },
-        glass_tile_visual(pal),
-        mosaic_widgets.INTERACTION_NONE,
-    )
-    let g_kicker = ui.mount_label(
-        "SUBSYSTEM PARITY (96% CORE · 100% WGSL)",
-        mosaic_layout.Style { width: .Fill, height: .Auto },
-        mosaic_widgets.InheritedTextStyle { font_size: .Some(11.5), font_weight: .Some(800), font_color: .Some(pal.accent_secondary) },
-    )
-    let gauge_canvas = ui.add_element(
-        mosaic_layout.Style { width: .Fill, height: .Fill },
-        mosaic_widgets.Visual { custom_shapes: build_gauge_shapes(420.0, 140.0, pal) },
-        mosaic_widgets.INTERACTION_NONE,
-    )
-    ui.set_children(gauge_tile, [g_kicker, gauge_canvas])
+    // 5. Regional Health 4x5 matrix
+    if view.slots.lookup("region_matrix") is .Some(rm) {
+        let hdr = ui.container(mosaic_layout.Style { direction: .Row, width: .Fill, height: .Auto, gap: 6.0 })
+        ui.append_child(hdr, ui.container(mosaic_layout.Style { width: .Px(66.0), height: .Px(14.0) }))
+        for c in scodes {
+            let cl = ui.mount_label(c, mosaic_layout.Style { width: .Fill, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_size: .Some(9.5), font_weight: .Some(800), font_color: .Some(st.fg_faint) })
+            ui.append_child(hdr, cl)
+        }
+        ui.append_child(rm, hdr)
+        for ri in 0..regs.len() {
+            let rrow = ui.container(mosaic_layout.Style { direction: .Row, width: .Fill, height: .Px(26.0), gap: 6.0, align: .Center })
+            let rlbl = ui.mount_label(regs[ri].clone(), mosaic_layout.Style { width: .Px(66.0), height: .Auto }, mosaic_widgets.InheritedTextStyle { font_size: .Some(10.5), font_weight: .Some(700), font_color: .Some(st.fg_dim) })
+            ui.append_child(rrow, rlbl)
+            for si in 0..svcs.len() {
+                let warn = sample_wave(tick, si, ri) > 0.78
+                let cell = ui.add_element(
+                    mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill, align: .Center, justify: .Center },
+                    mosaic_widgets.Visual { fill: .Some(.Solid(if warn { st.col_amber.with_alpha(0.22) } else { st.col_lime.with_alpha(0.18) })), radii: mosaic_render.CornerRadii.all(6.0) },
+                    mosaic_widgets.INTERACTION_NONE,
+                )
+                let dot = ui.add_element(
+                    mosaic_layout.Style.fixed(7.0, 7.0),
+                    mosaic_widgets.Visual { fill: .Some(.Solid(if warn { st.col_amber } else { st.col_lime })), radii: mosaic_render.CornerRadii.all(3.5) },
+                    mosaic_widgets.INTERACTION_NONE,
+                )
+                ui.set_children(cell, [dot])
+                ui.append_child(rrow, cell)
+            }
+            ui.append_child(rm, rrow)
+        }
+    }
 
-    // Tile 3 (Bottom-Left): Real mounted Markdown Release Notes.
-    let md_tile = ui.add_element(
-        mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill, padding: mosaic_core.Edges.all(20.0) },
-        glass_tile_visual(pal),
-        mosaic_widgets.INTERACTION_NONE,
-    )
-    let md_tree = mosaic_markdown.build_markdown_tree(md_doc, mut ui, mosaic_markdown.MarkdownTheme.from_palette(pal))
-    ui.set_children(md_tile, [md_tree])
+    // 6. Active Incidents with ACK -> RESOLVE buttons
+    if view.slots.lookup("incident_rows") is .Some(ir) {
+        let sv = ui.mount_scroll_view(st.fg_faint, mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill, gap: 6.0 })
+        let shown_inc: u64 = 0
+        for idx in 0..incidents.len() {
+            let inc = incidents[idx]
+            if inc.status >= 2 { continue }
+            if svc_filter > 0 && inc.service + 1 != svc_filter { continue }
+            if reg_filter > 0 && inc.reg + 1 != reg_filter { continue }
+            shown_inc = shown_inc + 1
+            let row = ui.add_element(
+                mosaic_layout.Style { direction: .Row, width: .Fill, height: .Auto, padding: mosaic_core.Edges.xy(10.0, 8.0), gap: 10.0, align: .Center },
+                mosaic_widgets.Visual { fill: .Some(.Solid(st.col_coral_soft)), radii: mosaic_render.CornerRadii.all(10.0) },
+                mosaic_widgets.INTERACTION_NONE,
+            )
+            let accent_bar = ui.add_element(
+                mosaic_layout.Style.fixed(5.0, 30.0),
+                mosaic_widgets.Visual { fill: .Some(.Solid(st.col_coral)), radii: mosaic_render.CornerRadii.all(2.5) },
+                mosaic_widgets.INTERACTION_NONE,
+            )
+            let meta = ui.container(mosaic_layout.Style { direction: .Col, width: .Fill, height: .Auto, gap: 2.0 })
+            let t1 = ui.mount_label("#${inc.id} ${inc.title}", mosaic_layout.Style { width: .Fill, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_size: .Some(12.0), font_weight: .Some(700), font_color: .Some(st.fg_ink) })
+            ui.set_text_options(t1, mosaic_widgets.TextOptions { ellipsis: true })
+            let t2 = ui.mount_label("${svcs[inc.service]} · ${regs[inc.reg]} · ${inc.age}", mosaic_layout.Style { width: .Fill, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_size: .Some(10.5), font_color: .Some(st.fg_dim) })
+            ui.set_children(meta, [t1, t2])
+            let is_open = inc.status == 0
+            let abtn = ui.mount_button(
+                if is_open { "ACK" } else { "RESOLVE" },
+                mosaic_layout.Style { width: .Auto, height: .Px(26.0) },
+                mosaic_widgets.Visual {
+                    fill: .Some(.Solid(if is_open { st.bg_raised } else { st.col_coral })),
+                    radii: mosaic_render.CornerRadii.all(7.0),
+                    text_padding: mosaic_core.Edges.xy(10.0, 4.0),
+                },
+                mosaic_widgets.InheritedTextStyle { font_size: .Some(10.5), font_weight: .Some(800), font_color: .Some(if is_open { st.fg_ink } else { st.fg_inverse }) },
+            )
+            ui.set_children(row, [accent_bar, meta, abtn])
+            ui.append_child(sv, row)
+            inc_btns.insert(abtn.index, idx)
+        }
+        if shown_inc == 0 {
+            let nom = ui.add_element(
+                mosaic_layout.Style { direction: .Row, width: .Fill, height: .Auto, padding: mosaic_core.Edges.all(14.0), justify: .Center },
+                mosaic_widgets.Visual { fill: .Some(.Solid(st.col_lime_soft)), radii: mosaic_render.CornerRadii.all(10.0) },
+                mosaic_widgets.INTERACTION_NONE,
+            )
+            ui.append_child(nom, ui.mount_label("No active incidents", mosaic_layout.Style { width: .Auto, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_size: .Some(12.5), font_weight: .Some(700), font_color: .Some(st.col_lime) }))
+            ui.append_child(sv, nom)
+        }
+        ui.append_child(ir, sv)
+    }
 
-    // Tile 4 (Bottom-Right): Mounted Spring Drag-to-Reorder Priority Board.
-    let board_tile = ui.add_element(
-        mosaic_layout.Style { direction: .Col, width: .Fill, height: .Fill, padding: mosaic_core.Edges.all(20.0), gap: 12.0 },
-        glass_tile_visual(pal),
-        mosaic_widgets.INTERACTION_NONE,
-    )
-    let b_kicker = ui.mount_label(
-        "DRAG-TO-REORDER PRIORITY BOARD",
-        mosaic_layout.Style { width: .Fill, height: .Auto },
-        mosaic_widgets.InheritedTextStyle { font_size: .Some(11.5), font_weight: .Some(800), font_color: .Some(pal.accent) },
-    )
-    let board_list = ui.mount_reorder_list(
-        [0, 1, 2, 3],
-        [
-            "Verify Vulkan RADV liquid glass optics",
-            "Compile mosaic_web.wasm (WebGPU host)",
-            "Benchmark 100k Fenwick VirtualList",
-            "Publish full Blood Mosaic parity release",
-        ],
-        42.0,
-        8.0,
-        pal.accent,
-        pal.surface0.with_alpha(0.75),
-        pal.border_strong,
-        pal.text,
-        mosaic_layout.Style { width: .Fill, height: .Fill },
-    )
-    ui.set_children(board_tile, [b_kicker, board_list])
+    // 7. Recent Deployments / Saturation / Events
+    if view.slots.lookup("deploy_rows") is .Some(dr) {
+        for dep in deployments {
+            if svc_filter > 0 && dep.service + 1 != svc_filter { continue }
+            let row = ui.container(mosaic_layout.Style { direction: .Row, width: .Fill, height: .Auto, gap: 10.0, align: .Center })
+            let dot = ui.add_element(mosaic_layout.Style.fixed(7.0, 7.0), mosaic_widgets.Visual { fill: .Some(.Solid(st.col_lime)), radii: mosaic_render.CornerRadii.all(3.5) }, mosaic_widgets.INTERACTION_NONE)
+            let sn = ui.mount_label(svcs[dep.service].clone(), mosaic_layout.Style { width: .Fill, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_size: .Some(12.0), font_weight: .Some(700), font_color: .Some(st.fg_ink) })
+            let ver = ui.mount_label(dep.version.clone(), mosaic_layout.Style { width: .Auto, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(11.5), font_color: .Some(st.col_lime) })
+            let age = ui.mount_label(dep.age.clone(), mosaic_layout.Style { width: .Px(36.0), height: .Auto }, mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(11.0), font_color: .Some(st.fg_faint) })
+            ui.set_children(row, [dot, sn, ver, age])
+            ui.append_child(dr, row)
+        }
+    }
+    if view.slots.lookup("saturation_bars") is .Some(sb) {
+        for i in 0..18u64 {
+            let v = sample_wave(tick + i * 3, svc_filter, reg_filter)
+            let bar = ui.add_element(
+                mosaic_layout.Style { width: .Fill, height: .Px(18.0 + v * 90.0) },
+                mosaic_widgets.Visual { fill: .Some(.Solid(st.col_amber.with_alpha(0.55 + v * 0.45))), radii: mosaic_render.CornerRadii.all(3.0) },
+                mosaic_widgets.INTERACTION_NONE,
+            )
+            ui.append_child(sb, bar)
+        }
+    }
+    if view.slots.lookup("event_rows") is .Some(er) {
+        for ev_line in events {
+            let lbl = ui.mount_label(ev_line, mosaic_layout.Style { width: .Fill, height: .Auto }, mosaic_widgets.InheritedTextStyle { font_family: .Some("monospace"), font_size: .Some(11.5), font_color: .Some(st.fg_dim) })
+            ui.set_text_options(lbl, mosaic_widgets.TextOptions { wrap: true })
+            ui.append_child(er, lbl)
+        }
+    }
 
-    ui.set_children(bento, [chart_tile, gauge_tile, md_tile, board_tile])
-    ui.set_children(content, [header, bento])
-    ui.set_children(root, [orb1, orb2, orb3, content])
-
-    DashHandles { root, theme_btn, chart_canvas, gauge_canvas, timing_lbl }
+    RelayBindings { svc_btns: move svc_btns, reg_btns: move reg_btns, range_btns: move range_btns, inc_btns: move inc_btns }
 }
 
-priv fn run_dashboard() -> u8 needs {
+priv fn run_relay() -> u8 needs {
     std.sys.Env,
     mosaic_platform.PlatformSys,
     mosaic_render_wgpu.WgpuSys,
     mosaic_text.TextSys,
 } {
     let max_frames = parse_max_frames()
-    let rt = match try mosaic_runtime.AppConfig.new("Mosaic — Telemetry Dashboard").size(1260, 800).open() {
+    let rt = match try mosaic_runtime.AppConfig.new("Relay — Cloud Operations (.mosaic)").size(1266, 866).open() {
         .Ok(r) => move r,
         .Err(_) => return 1,
     }
 
-    let md_doc = mosaic_markdown.parse_markdown(NOTES_MD)
-    let a2ui = mosaic_a2ui.A2uiHost.new()
-    let _ = a2ui.ingest_jsonl(AGENT_FEED)
-    let h = build_dashboard(md_doc, a2ui, mut rt.ui, rt.theme().palette, rt.dark_mode)
-    let last_dark = rt.dark_mode
+    let incidents = seeded_incidents()
+    let deployments = seeded_deployments()
+    let events = seeded_events()
+    let svc_filter: u64 = 0
+    let reg_filter: u64 = 0
+    let range_idx: u64 = 1
+    let tick: u64 = 0
+    let tick_acc: f32 = 0.0
+
+    let state = ViewState.new()
+    apply_relay_mode(mut state, true)
+    sync_telemetry(mut state, tick, svc_filter, reg_filter, range_idx, incidents)
+    let view = build_view_with_state(mut rt.ui, state)
+    let dyn = populate_relay(mut rt.ui, view, state, tick, svc_filter, reg_filter, range_idx, incidents, deployments, events)
+    let dirty = false
     let active = true
 
     loop () {
         if !rt.running { break }
         if max_frames > 0 && rt.clock.frame_count >= max_frames { break }
 
-        let ev_opt = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(active) }
+        let ev_opt = if max_frames > 0 { rt.poll_event() } else { rt.wait_event_if_idle(active || state.live) }
         loop () {
             let .Some(ev) = ev_opt else { break }
-            match ev {
-                .KeyDown { keycode, scancode: _, mods: _, repeat: _ } => {
-                    if keycode == 27 { rt.running = false }
-                    else if keycode == 116 { rt.toggle_theme() }
-                }
-                _ => {}
-            }
-            for uev in rt.dispatch_ui_event(h.root, ev) {
-                if uev is .Click(cid) && cid == h.theme_btn {
-                    rt.toggle_theme()
+            if ev is .KeyDown { keycode: 27, scancode: _, mods: _, repeat: _ } { rt.running = false }
+            for uev in rt.dispatch_ui_event(view.root, ev) {
+                if uev is .Click(cid) {
+                    if dyn.svc_btns.lookup(cid.index) is .Some(s) { svc_filter = s; dirty = true }
+                    else if dyn.reg_btns.lookup(cid.index) is .Some(r) { reg_filter = r; dirty = true }
+                    else if dyn.range_btns.lookup(cid.index) is .Some(t) { range_idx = t; dirty = true }
+                    else if dyn.inc_btns.lookup(cid.index) is .Some(idx) && idx < incidents.len() {
+                        let cur = incidents[idx].status
+                        incidents[idx].status = cur + 1
+                        let verb = if cur == 0 { "acknowledged" } else { "resolved" }
+                        let next_ev: Vec<str> = ["0${events.len() + 1} · Incident #${incidents[idx].id} $verb"]
+                        for old_ev in events { next_ev.push(old_ev.clone()) }
+                        events = move next_ev
+                        dirty = true
+                    } else if view.handlers.lookup(cid.index) is .Some(act) {
+                        if act == "toggle_live" { state.live = !state.live; dirty = true }
+                        else if act == "toggle_catalog" { state.show_catalog = !state.show_catalog; dirty = true }
+                        else if act == "toggle_saturation" { state.show_saturation = !state.show_saturation; state.show_events = false; dirty = true }
+                        else if act == "toggle_events" { state.show_events = !state.show_events; state.show_saturation = false; dirty = true }
+                        else if act == "toggle_mode" { apply_relay_mode(mut state, !state.dark); dirty = true }
+                        else if act == "reset_board" {
+                            svc_filter = 0
+                            reg_filter = 0
+                            range_idx = 1
+                            state.show_saturation = false
+                            state.show_events = false
+                            incidents = seeded_incidents()
+                            dirty = true
+                        }
+                    }
                 }
             }
             ev_opt = rt.poll_event()
@@ -361,34 +421,27 @@ priv fn run_dashboard() -> u8 needs {
         }
         if !rt.running { break }
 
-        let (_, rt_anim) = rt.tick_frame()
-        active = rt_anim
-
-        if rt.dark_mode != last_dark {
-            last_dark = rt.dark_mode
-            rt.ui.remove_element(h.root)
-            h = build_dashboard(md_doc, a2ui, mut rt.ui, rt.theme().palette, rt.dark_mode)
-        }
-
-        // Keep vector chart & gauge shapes crisp on window resize using real UiTree layout rects.
-        let pal = rt.theme().palette
-        for (rid, rrect) in rt.ui.take_resized_elements() {
-            if rid == h.chart_canvas {
-                rt.ui.set_visual(h.chart_canvas, mosaic_widgets.Visual {
-                    custom_shapes: build_sparkline_shapes(rrect.width, rrect.height, pal),
-                })
-            } else if rid == h.gauge_canvas {
-                rt.ui.set_visual(h.gauge_canvas, mosaic_widgets.Visual {
-                    custom_shapes: build_gauge_shapes(rrect.width, rrect.height, pal),
-                })
+        let (dt, rt_anim) = rt.tick_frame()
+        if state.live {
+            tick_acc = tick_acc + dt
+            if tick_acc >= 1.0 {
+                tick_acc = 0.0
+                tick = tick + 1
+                dirty = true
             }
         }
+        active = rt_anim
 
-        let tm = rt.last_timings()
-        rt.ui.set_text(h.timing_lbl, "· encode ${tm.encode_us}us · ${tm.shape_count} shapes")
+        if dirty {
+            dirty = false
+            sync_telemetry(mut state, tick, svc_filter, reg_filter, range_idx, incidents)
+            rt.ui.remove_element(view.root)
+            view = build_view_with_state(mut rt.ui, state)
+            dyn = populate_relay(mut rt.ui, view, state, tick, svc_filter, reg_filter, range_idx, incidents, deployments, events)
+        }
 
-        let scene = mosaic_render.Scene.new(pal.crust)
-        rt.layout_and_paint(h.root, mut scene)
+        let scene = mosaic_render.Scene.new(state.bg_base)
+        rt.layout_and_paint(view.root, mut scene)
         rt.present(mut scene)
         continue()
     }

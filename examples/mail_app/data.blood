@@ -1,0 +1,163 @@
+/// Procedural 20,000-message Postbox corpus using SplitMix64, 16 senders, 20 subjects,
+/// 6 editorial body paragraphs, and warm Day/Lamp palettes mirroring Rust Mosaic's `mail-app`.
+namespace mail_app
+
+pub const SEEDED_MESSAGES: u64 = 20000
+
+@overflow(wrap)
+pub fn mix64(seed: u64) -> u64 {
+    let z = seed + 0x9e3779b97f4a7c15
+    let a = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    let b = (a ^ (a >> 27)) * 0x94d049bb133111eb
+    b ^ (b >> 31)
+}
+
+pub fn sender_info(idx: u64) -> (str, str, str) {
+    match idx % 16 {
+        0 => ("Ada Lovelace", "ada@analytical.eng", "AL"),
+        1 => ("Grace Hopper", "grace@navy.mil", "GH"),
+        2 => ("Alan Turing", "alan@bletchley.uk", "AT"),
+        3 => ("Katherine Johnson", "katherine@nasa.gov", "KJ"),
+        4 => ("Barbara Liskov", "liskov@mit.edu", "BL"),
+        5 => ("Radia Perlman", "radia@spanning.net", "RP"),
+        6 => ("Donald Knuth", "knuth@stanford.edu", "DK"),
+        7 => ("Margaret Hamilton", "margaret@apollo.io", "MH"),
+        8 => ("Build robot", "ci@pipelines.dev", "BR"),
+        9 => ("Design weekly", "digest@design.weekly", "DW"),
+        10 => ("Jean Bartik", "jean@eniac.org", "JB"),
+        11 => ("Frances Allen", "frances@ibm.com", "FA"),
+        12 => ("Karen Sparck Jones", "karen@cam.ac.uk", "KJ"),
+        13 => ("Vint Cerf", "vint@internet.org", "VC"),
+        14 => ("Sophie Wilson", "sophie@acorn.co.uk", "SW"),
+        _ => ("Statuspage", "noreply@status.page", "SP"),
+    }
+}
+
+pub fn subject_text(idx: u64) -> str {
+    match idx % 20 {
+        0 => "Re: layout pass on the reader pane",
+        1 => "Weekly build is green again",
+        2 => "Notes from the sync",
+        3 => "Draft: virtualization write-up",
+        4 => "Can you look at this trace?",
+        5 => "Shipping Thursday",
+        6 => "Fonts: the subsetting question",
+        7 => "Re: Re: scrollbar overscan",
+        8 => "Design review — three panes",
+        9 => "A tiny regression in the parser",
+        10 => "Question about theme tokens",
+        11 => "Retro notes",
+        12 => "Your invite to the beta",
+        13 => "Benchmarks after the cache change",
+        14 => "Re: what should happen on resize",
+        15 => "Docs for the animation drivers",
+        16 => "Postmortem: the 4am page",
+        17 => "Two ideas about the composer",
+        18 => "Contract renewal",
+        _ => "Lunch?",
+    }
+}
+
+pub fn snippet_text(idx: u64) -> str {
+    match idx % 12 {
+        0 => "The three-pane layout settles cleanly once the rail and list share a single 1px edge rule.",
+        1 => "All 52 workspace tests and live Vulkan frame audits passed with zero validation warnings.",
+        2 => "Attached the flamegraph from the 20,000-message scroll pass — p99 encode stays below 0.5ms.",
+        3 => "Quick question on whether custom mailboxes should inherit the Day/Lamp accent wash.",
+        4 => "Subpixel 4-bin kerning resolved the letter spacing drift on fractional HiDPI displays.",
+        5 => "Moving the composer into an elevated bottom card keeps the reading context visible.",
+        6 => "Can we lock the theme tokens before cutting the next workspace milestone?",
+        7 => "Looked through the trace and found the extra relayout pass inside the list toolbar.",
+        8 => "The Fenwick tree keeps variable-height scrolling strictly O(log N) even at 100k rows.",
+        9 => "Let me know if Thursday afternoon works to walk through the reader typography.",
+        10 => "Confirmed the warm Lamp palette meets contrast targets across every muted caption.",
+        _ => "Sounds good — I will queue the follow-up right after the lunch sync.",
+    }
+}
+
+pub fn body_paragraph(idx: u64) -> str {
+    match idx % 6 {
+        0 => "The three-pane layout settles cleanly once the rail, list, and reader share a single 1px hairline border and balanced editorial margins.",
+        1 => "With deterministic SplitMix64 seeding across 20,000 messages, unread filtering, multi-word search, and folder switching stay instantaneous without allocating the full corpus upfront.",
+        2 => "Subpixel horizontal positioning and linear-space sRGB coverage gamma keep long-form body copy crisp across both Lamp dark mode and warm Day paper mode.",
+        3 => "We checked the composer elevation and keyboard shortcuts: Escape dismisses cleanly while Reply pre-fills the recipient and preserves the active thread context.",
+        4 => "New mail arrives automatically at the top of the Inbox without disturbing your current reading selection or resetting your active search query.",
+        _ => "Let me know if you want to refine any spacing token or folder badge cap before we ship the milestone build on Thursday.",
+    }
+}
+
+pub fn avatar_color(idx: u64, lamp: bool) -> mosaic_core.Color {
+    let hex: u32 = if lamp {
+        match idx % 8 {
+            0 => 0xd9762f, 1 => 0xa96c93, 2 => 0x8b9b4a, 3 => 0x51a096,
+            4 => 0xc98e5f, 5 => 0x7185b8, 6 => 0x74a877, _ => 0xc0616f,
+        }
+    } else {
+        match idx % 8 {
+            0 => 0xb4531f, 1 => 0x7d4a6b, 2 => 0x60702f, 3 => 0x2f6f6a,
+            4 => 0xa5673f, 5 => 0x46557f, 6 => 0x4f7a52, _ => 0x8c3b4a,
+        }
+    }
+    mosaic_core.Color.from_hex(hex)
+}
+
+/// 0=Inbox, 1=Starred (virtual), 2=Sent, 3=Archive, 4=Trash, 5+=Custom
+pub fn default_folder_of(id: u64) -> u64 {
+    if id + 40 >= SEEDED_MESSAGES { return 0 }
+    let r = mix64(id ^ 0x5eed) % 100
+    if r <= 69 { 0 } else if r <= 81 { 2 } else if r <= 93 { 3 } else { 4 }
+}
+
+pub fn default_unread(id: u64) -> bool {
+    id + 40 >= SEEDED_MESSAGES || (mix64(id ^ 0x11ead) % 100) < 6
+}
+
+pub fn default_starred(id: u64) -> bool {
+    (mix64(id ^ 0x57a5) % 100) < 8
+}
+
+pub fn has_attachment(id: u64) -> bool {
+    ((mix64(id) >> 24) % 5) == 0
+}
+
+pub fn age_label(id: u64, total: u64) -> str {
+    let delta = if total > id + 1 { total - 1 - id } else { 0 }
+    let mins = delta * 11 + (mix64(id ^ 0xa6e) % 11)
+    if mins <= 1 { "now" }
+    else if mins < 60 { "${mins}m" }
+    else if mins < 1440 { "${mins / 60}h" }
+    else { "${mins / 1440}d" }
+}
+
+pub fn apply_mail_mode(mut st: ViewState, lamp: bool) {
+    st.lamp = lamp
+    if lamp {
+        st.bg_base = mosaic_core.Color.from_hex(0x17140f)
+        st.bg_rail = mosaic_core.Color.from_hex(0x110f0b)
+        st.bg_list = mosaic_core.Color.from_hex(0x1d1913)
+        st.bg_reader = mosaic_core.Color.from_hex(0x171410)
+        st.bg_raised = mosaic_core.Color.from_hex(0x262119)
+        st.col_edge = mosaic_core.Color.from_hex(0x322b21)
+        st.fg_ink = mosaic_core.Color.from_hex(0xefe6d6)
+        st.fg_dim = mosaic_core.Color.from_hex(0xa99c86)
+        st.fg_faint = mosaic_core.Color.from_hex(0x796f5f)
+        st.fg_on_accent = mosaic_core.Color.from_hex(0x17130e)
+        st.col_accent = mosaic_core.Color.from_hex(0xe0813c)
+        st.col_accent_to = mosaic_core.Color.from_hex(0xf0a25e)
+        st.col_star = mosaic_core.Color.from_hex(0xe8c25b)
+    } else {
+        st.bg_base = mosaic_core.Color.from_hex(0xf7f2e8)
+        st.bg_rail = mosaic_core.Color.from_hex(0xede4d2)
+        st.bg_list = mosaic_core.Color.from_hex(0xf2ebdd)
+        st.bg_reader = mosaic_core.Color.from_hex(0xfcf8f1)
+        st.bg_raised = mosaic_core.Color.from_hex(0xe7ddc8)
+        st.col_edge = mosaic_core.Color.from_hex(0xdcd0b9)
+        st.fg_ink = mosaic_core.Color.from_hex(0x2b2620)
+        st.fg_dim = mosaic_core.Color.from_hex(0x6c6153)
+        st.fg_faint = mosaic_core.Color.from_hex(0x9a8f7e)
+        st.fg_on_accent = mosaic_core.Color.from_hex(0xfdf8f0)
+        st.col_accent = mosaic_core.Color.from_hex(0xb4531f)
+        st.col_accent_to = mosaic_core.Color.from_hex(0xd1732b)
+        st.col_star = mosaic_core.Color.from_hex(0xc1912b)
+    }
+}
