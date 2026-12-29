@@ -864,17 +864,12 @@ pub fn UiTree.code_editor_text(ui: UiTree, id: ElementId) -> str {
 }
 
 pub fn UiTree.code_editor_set_text(mut ui: UiTree, id: ElementId, text: str) {
-    if !ui.alive(id) { return }
-    let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .CodeEditor { state, theme } {
-        let next = state.clone()
-        let buf = EditBuffer.from_str(text)
-        buf.set_cursor(0, false)
-        next.buffer = move buf
-        next.set_active_match(.None)
-        ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-        ui.dirty = true
+    let replaced = edit_code_editor(mut ui, id) { state =>
+        state.buffer = EditBuffer.from_str(text)
+        state.buffer.set_cursor(0, false)
+        state.set_active_match(.None)
     }
+    if replaced is .Some(_) { ui.dirty = true }
 }
 
 /// Returns the 1-based `(line, col)` cursor position of a mounted `CodeEditor`.
@@ -890,96 +885,69 @@ pub fn UiTree.code_editor_line_col(ui: UiTree, id: ElementId) -> (u64, u64) {
 }
 
 pub fn UiTree.code_editor_select(mut ui: UiTree, id: ElementId, start_char: u64, end_char: u64) {
-    if !ui.alive(id) { return }
-    let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .CodeEditor { state, theme } {
-        let next = state.clone()
-        let max_c = next.buffer.len_chars()
-        next.buffer.anchor = std.num.min(start_char, max_c)
-        next.buffer.cursor = std.num.min(end_char, max_c)
-        let rect = ui.layout_rect(id)
-        next.ensure_cursor_visible(rect)
-        ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-        ui.dirty = true
+    let rect = ui.layout_rect(id)
+    let selected = edit_code_editor(mut ui, id) { state =>
+        let last = state.buffer.len_chars()
+        state.buffer.anchor = std.num.min(start_char, last)
+        state.buffer.cursor = std.num.min(end_char, last)
+        state.ensure_cursor_visible(rect)
     }
+    if selected is .Some(_) { ui.dirty = true }
 }
 
 /// Scrolls a mounted `CodeEditor` to 1-based `line1` and positions the caret at column 1 of that line.
 pub fn UiTree.code_editor_scroll_to_line(mut ui: UiTree, id: ElementId, line1: u64) {
-    if !ui.alive(id) { return }
-    let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .CodeEditor { state, theme } {
-        let next = state.clone()
+    let rect = ui.layout_rect(id)
+    let scrolled = edit_code_editor(mut ui, id) { state =>
         let line0 = if line1 > 0 { line1 - 1 } else { 0 }
-        let cidx = next.buffer.index_from_line_col(line0, 0)
-        next.buffer.set_cursor(cidx, false)
-        let rect = ui.layout_rect(id)
-        let total = next.buffer.line_count()
-        next.scroll.viewport_height = rect.height
-        next.scroll.content_height = total.to_f32() * next.line_height + next.pad_y * 2.0
-        let target = std.f32.max(next.pad_y + line0.to_f32() * next.line_height - rect.height * 0.25, 0.0)
+        let start = state.buffer.index_from_line_col(line0, 0)
+        state.buffer.set_cursor(start, false)
+        state.scroll.viewport_height = rect.height
+        state.scroll.content_height = state.buffer.line_count().to_f32() * state.line_height + state.pad_y * 2.0
+        let target = std.f32.max(state.pad_y + line0.to_f32() * state.line_height - rect.height * 0.25, 0.0)
         if rect.height > 1.0 {
-            next.scroll.jump_to(target)
+            state.scroll.jump_to(target)
         } else {
-            next.scroll.target_y = target
-            next.scroll.offset_y = target
-            next.scroll.motion = mosaic_core.SpringMotion.at(target)
+            state.scroll.target_y = target
+            state.scroll.offset_y = target
+            state.scroll.motion = mosaic_core.SpringMotion.at(target)
         }
-        ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-        ui.dirty = true
     }
+    if scrolled is .Some(_) { ui.dirty = true }
 }
 
 pub fn UiTree.code_editor_set_find(mut ui: UiTree, id: ElementId, query: str, match_case: bool) {
-    if !ui.alive(id) { return }
-    let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .CodeEditor { state, theme } {
-        let next = state.clone()
-        next.find_query = query.clone()
-        next.match_case = match_case
-        if query.is_empty() {
-            next.set_active_match(.None)
+    let searched = edit_code_editor(mut ui, id) { state =>
+        state.find_query = query.clone()
+        state.match_case = match_case
+        let found: Option<(u64, u64)> = if query.is_empty() {
+            .None
         } else {
-            let found = find_next(
-                next.buffer.to_str(),
-                query,
-                next.buffer.cursor,
-                FindOptions { backwards: false, match_case },
-            )
-            next.set_active_match(found)
+            let options = FindOptions { backwards: false, match_case }
+            find_next(state.buffer.to_str(), query, state.buffer.cursor, options)
         }
-        ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-        ui.dirty = true
+        state.set_active_match(found)
     }
+    if searched is .Some(_) { ui.dirty = true }
 }
 
 pub fn UiTree.code_editor_find_next(mut ui: UiTree, id: ElementId, backwards: bool) -> bool {
-    if !ui.alive(id) { return false }
-    let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .CodeEditor { state, theme } {
-        let next = state.clone()
-        if next.find_query.is_empty() { return false }
-        let (sel_lo, sel_hi) = next.buffer.selection_range()
-        let start_from = if backwards { sel_lo } else { sel_hi }
-        let hit = find_next(
-            next.buffer.to_str(),
-            next.find_query,
-            start_from,
-            FindOptions { backwards, match_case: next.match_case },
-        )
-        if hit is .Some((lo, hi)) {
-            next.set_active_match(.Some((lo, hi)))
-            next.buffer.anchor = lo
-            next.buffer.cursor = hi
-            next.ensure_cursor_visible(ui.layout_rect(id))
-            ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-            ui.dirty = true
-            return true
-        }
-        next.set_active_match(.None)
-        ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
+    let rect = ui.layout_rect(id)
+    let found = edit_code_editor(mut ui, id) { state =>
+        if state.find_query.is_empty() { return false }
+        let (sel_lo, sel_hi) = state.buffer.selection_range()
+        let from = if backwards { sel_lo } else { sel_hi }
+        let options = FindOptions { backwards, match_case: state.match_case }
+        let hit = find_next(state.buffer.to_str(), state.find_query, from, options)
+        state.set_active_match(hit)
+        let .Some((lo, hi)) = hit else { return false }
+        state.buffer.anchor = lo
+        state.buffer.cursor = hi
+        state.ensure_cursor_visible(rect)
+        true
     }
-    false
+    if found == .Some(true) { ui.dirty = true }
+    found ?? false
 }
 
 pub fn UiTree.code_editor_match_count(ui: UiTree, id: ElementId) -> u64 {
@@ -991,64 +959,43 @@ pub fn UiTree.code_editor_match_count(ui: UiTree, id: ElementId) -> u64 {
 }
 
 pub fn UiTree.code_editor_replace_current(mut ui: UiTree, id: ElementId, replacement: str) -> bool {
-    if !ui.alive(id) { return false }
-    let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .CodeEditor { state, theme } {
-        let next = state.clone()
-        let ok = next.replace_current(replacement)
-        // Without a selected match this selects the next one, so keep the state either way.
-        next.ensure_cursor_visible(ui.layout_rect(id))
-        ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-        ui.dirty = true
-        return ok
+    let rect = ui.layout_rect(id)
+    let replaced = edit_code_editor(mut ui, id) { state =>
+        // Without a selected match this only selects the next one.
+        let ok = state.replace_current(replacement)
+        state.ensure_cursor_visible(rect)
+        ok
     }
-    false
+    if replaced is .Some(_) { ui.dirty = true }
+    replaced ?? false
 }
 
 pub fn UiTree.code_editor_replace_all(mut ui: UiTree, id: ElementId, replacement: str) -> u64 {
-    if !ui.alive(id) { return 0 }
-    let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .CodeEditor { state, theme } {
-        let next = state.clone()
-        let count = next.replace_all(replacement)
-        if count > 0 {
-            ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-            ui.dirty = true
-        }
-        return count
-    }
-    0
+    let count = edit_code_editor(mut ui, id) { state => state.replace_all(replacement) } ?? 0
+    if count > 0 { ui.dirty = true }
+    count
 }
 
 pub fn UiTree.code_editor_set_char_width(mut ui: UiTree, id: ElementId, char_width: f32) {
-    if !ui.alive(id) || char_width <= 1.0 { return }
-    let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .CodeEditor { state, theme } {
-        if std.f32.abs(state.char_width - char_width) <= 0.01 { return }
-        let next = state.clone()
-        next.char_width = char_width
-        ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
+    if char_width <= 1.0 { return }
+    let _ = edit_code_editor(mut ui, id) { state =>
+        if std.f32.abs(state.char_width - char_width) > 0.01 { state.char_width = char_width }
     }
 }
 
 pub fn UiTree.code_editor_set_theme(mut ui: UiTree, id: ElementId, move theme: CodeEditorTheme) {
     if !ui.alive(id) { return }
     let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .CodeEditor { state, theme: _ } {
-        ui.elements[idx].widget = .CodeEditor { state: state.clone(), theme: move theme }
-        ui.dirty = true
+    if !(ui.elements[idx].widget is .CodeEditor { .. }) { return }
+    match move std.mem.replace(mut ui.elements[idx].widget, .None) {
+        .CodeEditor { state, theme: _ } => ui.elements[idx].widget = .CodeEditor { state, theme: move theme },
+        other => ui.elements[idx].widget = move other,
     }
+    ui.dirty = true
 }
 
 pub fn UiTree.code_editor_set_lang(mut ui: UiTree, id: ElementId, lang: u8) {
-    if !ui.alive(id) { return }
-    let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .CodeEditor { state, theme } {
-        let next = state.clone()
-        next.lang = lang
-        ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-        ui.dirty = true
-    }
+    if (edit_code_editor(mut ui, id) { state => state.lang = lang }) is .Some(_) { ui.dirty = true }
 }
 
 /// Recursively updates `char_width` on all mounted `CodeEditor` widgets under `root`.
@@ -1364,41 +1311,47 @@ pub fn UiTree.set_text_input_metrics(
 ) {
     if !ui.alive(id) { return }
     let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .TextInput {
-        buffer, placeholder, multiline, accent, border, bg, text_color, muted_color, ..
-    } {
-        ui.elements[idx].widget = .TextInput {
-            buffer: buffer.clone(),
-            placeholder: placeholder.clone(),
-            multiline,
-            accent,
-            border,
-            bg,
-            text_color,
-            muted_color,
-            caret_x,
-            sel_start_x,
-            sel_end_x,
-            scroll_x,
-            line_height,
+    if !(ui.elements[idx].widget is .TextInput { .. }) { return }
+    match move std.mem.replace(mut ui.elements[idx].widget, .None) {
+        .TextInput { buffer, placeholder, multiline, accent, border, bg, text_color, muted_color, .. } => {
+            ui.elements[idx].widget = .TextInput {
+                buffer, placeholder, multiline, accent, border, bg, text_color, muted_color,
+                caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
+            }
         }
-        // Multiline geometry measured for older text no longer applies.
-        ui.elements[idx].input.caret = .None
-        ui.elements[idx].input.selection.clear()
+        other => ui.elements[idx].widget = move other,
     }
+    // Multiline geometry measured for older text no longer applies.
+    ui.elements[idx].input.caret = .None
+    ui.elements[idx].input.selection.clear()
 }
 
 /// Repositions the caret of a mounted `TextInput` to `char_idx` (e.g. from pointer hit-testing).
 pub fn UiTree.set_text_input_cursor_from_click(mut ui: UiTree, id: ElementId, char_idx: u64) {
-    let .Some(buffer) = input_buffer(ui, id) else { return }
-    buffer.set_cursor(char_idx, false)
-    put_input_buffer(mut ui, id, move buffer)
+    if (edit_input(mut ui, id) { buffer => buffer.set_cursor(char_idx, false) }) is .Some(_) {
+        ui.sync_text_input_display(id)
+    }
 }
 
 /// Returns hit-test info if the currently focused element is a single-line `TextInput`.
 pub fn UiTree.focused_single_line_text_input_hit_info(ui: UiTree) -> Option<TextInputHitInfo> {
     let .Some(info) = ui.focused_text_input_hit_info() else { return .None }
     if info.multiline { .None } else { .Some(move info) }
+}
+
+/// `state` scrolled inside `rect`, without its undo history, selection, and search.
+priv fn editor_viewport(state: CodeEditorState, rect: mosaic_core.Rect) -> CodeEditorState {
+    let view = CodeEditorState {
+        buffer: EditBuffer.from_str(state.buffer.to_str()),
+        scroll: state.scroll,
+        line_height: state.line_height,
+        char_width: state.char_width,
+        gutter_width: state.gutter_width,
+        pad_x: state.pad_x,
+        pad_y: state.pad_y,
+    }
+    view.sync_scroll_extents(rect)
+    view
 }
 
 /// Returns `true` when `pos` hits an overlay scrollbar thumb belonging to widget `id`.
@@ -1420,9 +1373,7 @@ pub fn UiTree.hits_widget_scrollbar(
             s.hits_thumb(rect, pos)
         }
         .CodeEditor { state, .. } => {
-            let s = state.clone()
-            s.sync_scroll_extents(rect)
-            s.hits_scrollbar(rect, pos)
+            editor_viewport(state, rect).hits_scrollbar(rect, pos)
         }
         _ => false,
     }
@@ -1505,7 +1456,7 @@ pub fn UiTree.focused_text_input_area(ui: UiTree) -> Option<(mosaic_core.Rect, f
             .Some(input_caret_area(first, buffer, multiline, caret_x, scroll_x, ui.elements[idx].input))
         }
         .CodeEditor { state, .. } => {
-            let (line, col) = state.buffer.line_col(state.buffer.cursor)
+            let (line, col) = state.display_cursor()
             .Some(editor_caret_area(rect, state, line, col))
         }
         _ => .None,
@@ -1549,6 +1500,10 @@ pub fn UiTree.tick_widgets(mut ui: UiTree, dt: f32) -> bool {
     for i in 0..ui.elements.len() {
         if !ui.elements[i].alive { continue }
         let eid = ElementId { index: i.to_u32(), gen: ui.elements[i].gen }
+        if ui.elements[i].widget is .CodeEditor { .. } {
+            if tick_code_editor(mut ui, eid, dt) { active = true }
+            continue
+        }
         match ui.elements[i].widget {
             .Toggle { state, accent, track_off, knob, border } => {
                 let next = state
@@ -1613,18 +1568,6 @@ pub fn UiTree.tick_widgets(mut ui: UiTree, dt: f32) -> bool {
                     if moved || scrollbar_opacity(idle) != thumb_opacity {
                         active = true
                     }
-                }
-            }
-            .CodeEditor { state, theme } => {
-                let rect = ui.layout_rect(eid)
-                if rect.height > 0.0 {
-                    let next = state.clone()
-                    next.sync_scroll_extents(rect)
-                    let moved = next.scroll.step(dt)
-                    if moved {
-                        active = true
-                    }
-                    ui.elements[i].widget = .CodeEditor { state: move next, theme: theme.clone() }
                 }
             }
             .ReorderList { state, labels, accent, card_bg, border, text_color } => {
@@ -1848,6 +1791,7 @@ pub fn UiTree.dispatch_input(
             if ui.captured is .Some(cid) && ui.alive(cid) {
                 let idx = cid.index.to_u64()
                 let rect = ui.layout_rect(cid)
+                if drag_code_editor(mut ui, cid, pos, mut events) { return (true, move events) }
                 match ui.elements[idx].widget {
                     .Slider { state, accent, track, thumb, track_h, thumb_r } => {
                         let next = state
@@ -1879,29 +1823,6 @@ pub fn UiTree.dispatch_input(
                         }
                         put_active_scroll(mut ui, cid, next)
                         return (true, move events)
-                    }
-                    .CodeEditor { state, theme } => {
-                        let next = state.clone()
-                        if next.scroll.dragging_thumb || next.scroll.dragging_hthumb {
-                            let cr = next.code_rect(rect)
-                            if next.scroll.update_dual_thumb_drag(cr, pos) {
-                                events.push(.Scrolled { id: cid, offset_y: next.scroll.offset_y })
-                                ui.dirty = true
-                            }
-                            ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-                            return (true, move events)
-                        }
-                        if next.dragging_sel {
-                            let cidx = next.char_from_point(rect, pos)
-                            if cidx != next.buffer.cursor {
-                                next.buffer.set_cursor(cidx, true)
-                                let (l0, c0) = next.buffer.line_col(next.buffer.cursor)
-                                events.push(.CursorMoved { id: cid, line: l0 + 1, col: c0 + 1 })
-                                ui.dirty = true
-                            }
-                            ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-                            return (true, move events)
-                        }
                     }
                     .SplitPane { state, handle_color } => {
                         let next = state
@@ -2048,18 +1969,11 @@ pub fn UiTree.dispatch_input(
                             let grabbed = next.begin_thumb_drag(rect, pos)
                             put_scroll(mut ui, cid, next, if grabbed { 0.0 } else { idle_timer })
                         }
-                        .CodeEditor { state, theme } => {
-                            let next = state.clone()
-                            next.sync_scroll_extents(rect)
-                            let cr = next.code_rect(rect)
-                            if !next.scroll.begin_dual_thumb_drag(cr, pos) {
-                                let cidx = next.char_from_point(rect, pos)
-                                next.buffer.set_cursor(cidx, false)
-                                next.dragging_sel = true
-                                let (l0, c0) = next.buffer.line_col(next.buffer.cursor)
-                                events.push(.CursorMoved { id: cid, line: l0 + 1, col: c0 + 1 })
+                        .CodeEditor { .. } => {
+                            let placed = edit_code_editor(mut ui, cid) { state => press_editor(mut state, rect, pos) }
+                            if placed is .Some(.Some((line, col))) {
+                                events.push(.CursorMoved { id: cid, line, col })
                             }
-                            ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
                             ui.dirty = true
                         }
                         .SplitPane { state, handle_color } => {
@@ -2151,11 +2065,11 @@ pub fn UiTree.dispatch_input(
                             put_scroll(mut ui, cid, next, if state.dragging_thumb { 0.0 } else { idle_timer })
                             return (true, move events)
                         }
-                        .CodeEditor { state, theme } => {
-                            let next = state.clone()
-                            next.scroll.end_dual_thumb_drag()
-                            next.dragging_sel = false
-                            ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
+                        .CodeEditor { .. } => {
+                            let _ = edit_code_editor(mut ui, cid) { state =>
+                                state.scroll.end_dual_thumb_drag()
+                                state.dragging_sel = false
+                            }
                             return (true, move events)
                         }
                         .SplitPane { state, handle_color } => {
@@ -2245,27 +2159,8 @@ pub fn UiTree.dispatch_input(
                     if wheel_text_input(mut ui, anc, delta_y) {
                         return (true, move events)
                     }
-                    if ui.elements[aidx].widget is .CodeEditor { state, theme } {
-                        let next = state.clone()
-                        let rect = ui.layout_rect(anc)
-                        next.sync_scroll_extents(rect)
-                        let prev_ty = next.scroll.target_y
-                        let prev_tx = next.scroll.target_x
-                        if std.f32.abs(delta_y) > 0.001 {
-                            next.scroll.scroll_by(delta_y * 48.0)
-                        }
-                        if std.f32.abs(delta_x) > 0.001 {
-                            next.scroll.scroll_by_x(delta_x * 48.0)
-                        }
-                        let moved_y = std.f32.abs(next.scroll.target_y - prev_ty) > 0.01
-                        let moved_x = std.f32.abs(next.scroll.target_x - prev_tx) > 0.01
-                        if moved_y || moved_x {
-                            let ty = next.scroll.target_y
-                            ui.elements[aidx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-                            events.push(.Scrolled { id: anc, offset_y: ty })
-                            ui.dirty = true
-                            return (true, move events)
-                        }
+                    if wheel_code_editor(mut ui, anc, delta_x, delta_y, mut events) {
+                        return (true, move events)
                     }
                 }
                 if std.f32.abs(delta_y) > 0.001 {
@@ -2299,17 +2194,9 @@ pub fn UiTree.dispatch_input(
                 if !shift && !ctrl {
                     if ui.focused is .Some(fid) && ui.alive(fid) {
                         let fidx = fid.index.to_u64()
-                        if ui.elements[fidx].widget is .CodeEditor { state, theme } {
-                            let next = state.clone()
-                            next.buffer.insert_str("    ")
-                            next.ensure_cursor_visible(ui.layout_rect(fid))
-                            let txt = next.buffer.to_str()
-                            let (l0, c0) = next.buffer.line_col(next.buffer.cursor)
-                            ui.elements[fidx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-                            ui.dirty = true
-                            events.push(.ChangedText { id: fid, text: move txt })
-                            events.push(.CursorMoved { id: fid, line: l0 + 1, col: c0 + 1 })
-                            return (true, move events)
+                        if ui.elements[fidx].widget is .CodeEditor { .. } {
+                            let consumed = enter_text(mut ui, fid, "    ", mut events)
+                            return (consumed, move events)
                         }
                     }
                 }
@@ -2351,69 +2238,8 @@ pub fn UiTree.dispatch_input(
             if !ui.alive(fid) { return (false, move events) }
             let fidx = fid.index.to_u64()
             match ui.elements[fidx].widget {
-                .TextInput {
-                    buffer, placeholder, multiline, accent, border, bg, text_color, muted_color,
-                    caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
-                } => {
-                    let next_buf = buffer.clone()
-                    let changed = false
-                    let submitted = false
-                    let handled = true
-                    if keycode == 8 {
-                        changed = next_buf.backspace()
-                    } else if keycode == 127 {
-                        changed = next_buf.delete_forward()
-                    } else if keycode == 13 {
-                        if multiline {
-                            next_buf.insert_char(10)
-                            changed = true
-                        } else {
-                            submitted = true
-                        }
-                    } else if keycode == 1073741904 { // ArrowLeft
-                        if ctrl { next_buf.move_word_left() } else if shift { next_buf.select_left() } else { next_buf.move_left() }
-                    } else if keycode == 1073741903 { // ArrowRight
-                        if ctrl { next_buf.move_word_right() } else if shift { next_buf.select_right() } else { next_buf.move_right() }
-                    } else if keycode == 1073741906 && multiline { // ArrowUp
-                        next_buf.move_up(shift)
-                    } else if keycode == 1073741905 && multiline { // ArrowDown
-                        next_buf.move_down(shift)
-                    } else if keycode == 1073741898 { // Home
-                        next_buf.move_home()
-                    } else if keycode == 1073741901 { // End
-                        next_buf.move_end()
-                    } else if ctrl && (keycode == 97 || keycode == 65) { // Ctrl+A
-                        next_buf.select_all()
-                    } else if ctrl && shift && (keycode == 122 || keycode == 90) { // Ctrl+Shift+Z
-                        changed = next_buf.redo()
-                    } else if ctrl && (keycode == 122 || keycode == 90) { // Ctrl+Z
-                        changed = next_buf.undo()
-                    } else if ctrl && (keycode == 121 || keycode == 89) { // Ctrl+Y
-                        changed = next_buf.redo()
-                    } else {
-                        handled = false
-                    }
-                    let cur_str = next_buf.to_str()
-                    ui.elements[fidx].widget = .TextInput {
-                        buffer: move next_buf,
-                        placeholder: placeholder.clone(),
-                        multiline,
-                        accent,
-                        border,
-                        bg,
-                        text_color,
-                        muted_color,
-                        caret_x,
-                        sel_start_x,
-                        sel_end_x,
-                        scroll_x,
-                        line_height,
-                    }
-                    if handled {
-                        ui.sync_text_input_display(fid)
-                        if changed { events.push(.ChangedText { id: fid, text: cur_str.clone() }) }
-                        if submitted { events.push(.Submit { id: fid, text: cur_str }) }
-                    }
+                .TextInput { .. } => {
+                    let handled = press_input_key(mut ui, fid, keycode, mods, mut events)
                     return (handled, move events)
                 }
                 .Select { state, bg, border, accent, text_color } => {
@@ -2451,55 +2277,8 @@ pub fn UiTree.dispatch_input(
                     if handled { ui.dirty = true }
                     return (handled, move events)
                 }
-                .CodeEditor { state, theme } => {
-                    let next = state.clone()
-                    let prev_cur = next.buffer.cursor
-                    let changed = false
-                    let handled = true
-                    if keycode == 8 {
-                        changed = next.buffer.backspace()
-                    } else if keycode == 127 {
-                        changed = next.buffer.delete_forward()
-                    } else if keycode == 13 {
-                        next.insert_newline_with_indent()
-                        changed = true
-                    } else if keycode == 1073741904 { // ArrowLeft
-                        if ctrl { next.buffer.move_word_left() } else if shift { next.buffer.select_left() } else { next.buffer.move_left() }
-                    } else if keycode == 1073741903 { // ArrowRight
-                        if ctrl { next.buffer.move_word_right() } else if shift { next.buffer.select_right() } else { next.buffer.move_right() }
-                    } else if keycode == 1073741906 { // ArrowUp
-                        next.buffer.move_up(shift)
-                    } else if keycode == 1073741905 { // ArrowDown
-                        next.buffer.move_down(shift)
-                    } else if keycode == 1073741898 { // Home
-                        if ctrl { next.buffer.move_home() } else { next.move_line_home(shift) }
-                    } else if keycode == 1073741901 { // End
-                        if ctrl { next.buffer.move_end() } else { next.move_line_end(shift) }
-                    } else if keycode == 1073741899 { // PageUp
-                        for _ in 0..12 { next.buffer.move_up(shift) }
-                    } else if keycode == 1073741902 { // PageDown
-                        for _ in 0..12 { next.buffer.move_down(shift) }
-                    } else if ctrl && (keycode == 97 || keycode == 65) { // Ctrl+A
-                        next.buffer.select_all()
-                    } else if ctrl && shift && (keycode == 122 || keycode == 90) { // Ctrl+Shift+Z
-                        changed = next.buffer.redo()
-                    } else if ctrl && (keycode == 122 || keycode == 90) { // Ctrl+Z
-                        changed = next.buffer.undo()
-                    } else if ctrl && (keycode == 121 || keycode == 89) { // Ctrl+Y
-                        changed = next.buffer.redo()
-                    } else {
-                        handled = false
-                    }
-                    if handled {
-                        next.ensure_cursor_visible(ui.layout_rect(fid))
-                        let cur_moved = next.buffer.cursor != prev_cur
-                        let cur_str = if changed { next.buffer.to_str() } else { "" }
-                        let (l0, c0) = next.buffer.line_col(next.buffer.cursor)
-                        ui.elements[fidx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-                        ui.dirty = true
-                        if changed { events.push(.ChangedText { id: fid, text: move cur_str }) }
-                        if cur_moved || changed { events.push(.CursorMoved { id: fid, line: l0 + 1, col: c0 + 1 }) }
-                    }
+                .CodeEditor { .. } => {
+                    let handled = press_editor_key(mut ui, fid, keycode, mods, mut events)
                     return (handled, move events)
                 }
                 .Toggle { state, accent, track_off, knob, border } => {
@@ -2589,86 +2368,12 @@ pub fn UiTree.dispatch_input(
         }
         .TextInput(text) => {
             let .Some(fid) = ui.focused else { return (false, move events) }
-            if !ui.alive(fid) { return (false, move events) }
-            let fidx = fid.index.to_u64()
-            if ui.elements[fidx].widget is .TextInput {
-                buffer, placeholder, multiline, accent, border, bg, text_color, muted_color,
-                caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
-            } {
-                let next_buf = buffer.clone()
-                next_buf.clear_preedit()
-                next_buf.insert_str(text)
-                let cur_str = next_buf.to_str()
-                ui.elements[fidx].widget = .TextInput {
-                    buffer: move next_buf,
-                    placeholder: placeholder.clone(),
-                    multiline,
-                    accent,
-                    border,
-                    bg,
-                    text_color,
-                    muted_color,
-                    caret_x,
-                    sel_start_x,
-                    sel_end_x,
-                    scroll_x,
-                    line_height,
-                }
-                ui.sync_text_input_display(fid)
-                events.push(.ChangedText { id: fid, text: cur_str })
-                return (true, move events)
-            }
-            if ui.elements[fidx].widget is .CodeEditor { state, theme } {
-                let next = state.clone()
-                next.buffer.clear_preedit()
-                next.buffer.insert_str(text)
-                next.ensure_cursor_visible(ui.layout_rect(fid))
-                let cur_str = next.buffer.to_str()
-                let (l0, c0) = next.buffer.line_col(next.buffer.cursor)
-                ui.elements[fidx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-                ui.dirty = true
-                events.push(.ChangedText { id: fid, text: move cur_str })
-                events.push(.CursorMoved { id: fid, line: l0 + 1, col: c0 + 1 })
-                return (true, move events)
-            }
-            (false, move events)
+            let consumed = enter_text(mut ui, fid, text, mut events)
+            (consumed, move events)
         }
-        .ImePreedit(pre) => {
+        .ImePreedit(text) => {
             let .Some(fid) = ui.focused else { return (false, move events) }
-            if !ui.alive(fid) { return (false, move events) }
-            let fidx = fid.index.to_u64()
-            if ui.elements[fidx].widget is .TextInput {
-                buffer, placeholder, multiline, accent, border, bg, text_color, muted_color,
-                caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
-            } {
-                let next_buf = buffer.clone()
-                next_buf.set_preedit(pre)
-                ui.elements[fidx].widget = .TextInput {
-                    buffer: move next_buf,
-                    placeholder: placeholder.clone(),
-                    multiline,
-                    accent,
-                    border,
-                    bg,
-                    text_color,
-                    muted_color,
-                    caret_x,
-                    sel_start_x,
-                    sel_end_x,
-                    scroll_x,
-                    line_height,
-                }
-                ui.sync_text_input_display(fid)
-                return (true, move events)
-            }
-            if ui.elements[fidx].widget is .CodeEditor { state, theme } {
-                let next = state.clone()
-                next.buffer.set_preedit(pre)
-                ui.elements[fidx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-                ui.dirty = true
-                return (true, move events)
-            }
-            (false, move events)
+            (compose_text(mut ui, fid, text), move events)
         }
     }
 }
@@ -2784,7 +2489,10 @@ pub fn UiTree.paint_widget(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mu
             }
             let text_origin_x = rect.x + gw + state.pad_x - state.scroll.offset_x
             let text_origin_y = rect.y + state.pad_y - state.scroll.offset_y
-            let (cur_line, cur_col) = state.buffer.line_col(state.buffer.cursor)
+            let (cur_line, raw_col) = state.buffer.line_col(state.buffer.cursor)
+            // An IME composition is painted at the caret and pushes the rest of its line right.
+            let (_, cur_col) = state.display_cursor()
+            let composed = cur_col - raw_col
 
             // Current line highlight.
             if cur_line >= first_line && cur_line <= last_line {
@@ -2806,8 +2514,10 @@ pub fn UiTree.paint_widget(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mu
                     let is_act = state.active_match() == .Some(m)
                     let hcol = if is_act { theme.find_current_bg } else { theme.find_match_bg }
                     let end_col = if ml1 == ml0 { mc1 } else { mc0 + 1 }
-                    let mx = text_origin_x + mc0.to_f32() * cw
-                    let mw = std.f32.max((end_col - mc0).to_f32() * cw, 4.0)
+                    let start_col = if ml0 == cur_line && mc0 >= raw_col { mc0 + composed } else { mc0 }
+                    if ml0 == cur_line && end_col > raw_col { end_col += composed }
+                    let mx = text_origin_x + start_col.to_f32() * cw
+                    let mw = std.f32.max((end_col - start_col).to_f32() * cw, 4.0)
                     let my = text_origin_y + ml0.to_f32() * lh + 1.0
                     scene.push_shape(mosaic_render.Shape {
                         rect: mosaic_core.Rect.new(mx, my, mw, std.f32.max(lh - 2.0, 2.0)),
@@ -2831,6 +2541,8 @@ pub fn UiTree.paint_widget(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mu
                         let line_len = if ln < lines.len() { lines[ln].len() } else { 0 }
                         let c_start = if ln == sl0 { sc0 } else { 0 }
                         let c_end = if ln == sl1 { sc1 } else { line_len + 1 }
+                        if ln == cur_line && c_start >= raw_col { c_start += composed }
+                        if ln == cur_line && c_end > raw_col { c_end += composed }
                         if c_end > c_start {
                             let sx = text_origin_x + c_start.to_f32() * cw
                             let sw = (c_end - c_start).to_f32() * cw
@@ -2843,6 +2555,15 @@ pub fn UiTree.paint_widget(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mu
                         }
                     }
                 }
+            }
+
+            // Underline of the composition.
+            if composed > 0 && cur_line >= first_line && cur_line <= last_line {
+                let uy = text_origin_y + (cur_line + 1).to_f32() * lh - 3.0
+                scene.push_shape(mosaic_render.Shape {
+                    rect: mosaic_core.Rect.new(text_origin_x + raw_col.to_f32() * cw, uy, composed.to_f32() * cw, 1.5),
+                    fill: .Some(.Solid(theme.caret)),
+                })
             }
 
             // Focused 2px caret.
@@ -2955,9 +2676,8 @@ pub fn UiTree.paint_widget_after_children(ui: UiTree, id: ElementId, rect: mosai
         s.paint_scrollbar(rect, thumb_color.with_alpha(thumb_color.a * thumb_opacity), mut scene)
     } else if ui.elements[idx].widget is .CodeEditor { state, theme } {
         if rect.width > 1.0 && rect.height > 1.0 {
-            let s = state.clone()
-            s.sync_scroll_extents(rect)
-            s.scroll.paint_dual_scrollbars(s.code_rect(rect), theme.scrollbar, mut scene)
+            let view = editor_viewport(state, rect)
+            view.scroll.paint_dual_scrollbars(view.code_rect(rect), theme.scrollbar, mut scene)
         }
     }
 }
@@ -3084,16 +2804,15 @@ pub fn UiTree.collect_widget_text_draws(
         }
         .CodeEditor { state, theme } => {
             if rect.width <= 1.0 || rect.height <= 1.0 { return }
-            let full_txt = state.buffer.to_str()
-            let lines = split_editor_lines(full_txt)
-            let total_lines = lines.len()
-            if total_lines == 0 { return }
+            let total_lines = state.buffer.line_count()
             let lh = std.f32.max(state.line_height, 1.0)
             let cw = std.f32.max(state.char_width, 1.0)
             let gw = std.f32.min(state.gutter_width, rect.width)
             let first_line = std.f32.floor(std.f32.max(state.scroll.offset_y - state.pad_y, 0.0) / lh).to_u64()
             let vis_count = std.f32.ceil(rect.height / lh).to_u64() + 2
+            if first_line >= total_lines { return }
             let last_line = std.num.min(total_lines - 1, first_line + vis_count)
+            let lines = state.buffer.composed_lines(first_line, last_line - first_line + 1)
             let text_origin_x = rect.x + gw + state.pad_x - state.scroll.offset_x
             let text_origin_y = rect.y + state.pad_y - state.scroll.offset_y
             let (cur_line, _) = state.buffer.line_col(state.buffer.cursor)
@@ -3118,7 +2837,7 @@ pub fn UiTree.collect_widget_text_draws(
                     monospace: true,
                     clip_rect: .Some(gutter_clip),
                 })
-                let toks = tokenize_editor_line(lines[ln], state.lang)
+                let toks = tokenize_editor_line(lines[ln - first_line].text, state.lang)
                 for tk in toks {
                     let tcol = match tk.kind {
                         .Keyword => theme.keyword,

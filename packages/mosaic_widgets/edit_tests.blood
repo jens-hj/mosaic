@@ -446,3 +446,90 @@ test "hosts with their own clipboard never lose cut text" {
     assert ui.find.query() == "beta"
     assert !ui.dispatch_find_input(root, .KeyDown { keycode: 118, mods: 2, repeat: false }, find_viewport())
 }
+
+test "R-ED-04 pasting lines into a single-line input joins them" {
+    let ui = UiTree.new()
+    let id = input_fixture(mut ui, "", false)
+    let vp = mosaic_core.Size.new(200.0, 60.0)
+    let (_, events) = ui.dispatch_input(id, .TextInput("one\ntwo\tthree"), vp)
+    assert events == [.ChangedText { id, text: "one two three" }]
+    assert ui.text_input_str(id) == "one two three"
+
+    let area = input_fixture(mut ui, "", true)
+    let _ = ui.dispatch_input(area, .TextInput("one\ntwo\tthree"), vp)
+    assert ui.text_input_str(area) == "one\ntwo\tthree"
+}
+
+/// Heap allocations of one key press, one typed character, and one frame with the caret in `id`.
+priv fn edit_allocs(mut ui: UiTree, id: ElementId) -> u64 {
+    let vp = mosaic_core.Size.new(200.0, 60.0)
+    // Warm up buffers that grow once.
+    let _ = ui.dispatch_input(id, .TextInput("a"), vp)
+    let before = std.perf.heap_allocs()
+    let _ = ui.dispatch_input(id, .KeyDown { keycode: 1073741904, mods: 0, repeat: false }, vp)
+    let _ = ui.dispatch_input(id, .TextInput("b"), vp)
+    let _ = ui.dispatch_input(id, .ImePreedit("c"), vp)
+    let _ = ui.dispatch_input(id, .ImePreedit(""), vp)
+    ui.set_text_input_metrics(id, 1.0, 0.0, 0.0, 0.0, 18.0)
+    let _ = ui.dispatch_input(id, .PointerMove(mosaic_core.Point.new(20.0, 20.0)), vp)
+    let _ = ui.tick(0.016)
+    std.perf.heap_allocs() - before
+}
+
+test "R-ED-08 mounted editing never copies the undo history" {
+    let vp = mosaic_core.Size.new(200.0, 60.0)
+    for kind in 0..2 {
+        let costs: Vec<u64> = []
+        for edits in [1u64, 400] {
+            let ui = UiTree.new()
+            let id = if kind == 0 {
+                input_fixture(mut ui, "", true)
+            } else {
+                ui.mount_code_editor("", 0, CodeEditorTheme.dark(), mosaic_layout.Style.fixed(200.0, 60.0))
+            }
+            ui.compute_layout(id, vp)
+            ui.set_focused(.Some(id))
+            // Typing and deleting builds a history without a longer text.
+            for _ in 0..edits {
+                let _ = ui.dispatch_input(id, .TextInput("x"), vp)
+                let _ = ui.dispatch_input(id, key(8, 0), vp)
+            }
+            costs.push(edit_allocs(mut ui, id))
+        }
+        assert costs[1] <= costs[0] + 40
+    }
+}
+
+/// Everything the code editor `id` hands over for shaping, joined.
+priv fn editor_texts(ui: UiTree, id: ElementId) -> str {
+    let draws: Vec<WidgetTextDraw> = []
+    ui.collect_widget_text_draws(id, mosaic_core.Size.new(400.0, 200.0), mut draws)
+    let out = ""
+    for d in draws { out.push("${d.text}|") }
+    out
+}
+
+test "R-ED-09 the code editor paints the composition until it is cancelled" {
+    let ui = UiTree.new()
+    let vp = mosaic_core.Size.new(400.0, 200.0)
+    let ed = ui.mount_code_editor("ab\ncd", 0, CodeEditorTheme.dark(), mosaic_layout.Style.fixed(400.0, 200.0))
+    ui.compute_layout(ed, vp)
+    ui.set_focused(.Some(ed))
+    let _ = ui.dispatch_input(ed, key(1073741903, 0), vp)
+    let plain = editor_texts(ui, ed)
+    let .Some((_, caret)) = ui.focused_text_input_area() else { fail std.NotFound {} }
+    let empty = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    ui.paint(ed, mut empty)
+
+    let _ = ui.dispatch_input(ed, .ImePreedit("にほ"), vp)
+    assert editor_texts(ui, ed).contains("aにほb")
+    let .Some((_, moved)) = ui.focused_text_input_area() else { fail std.NotFound {} }
+    assert std.f32.abs(moved - caret - 2.0 * 7.8) < 0.01
+    // One more shape: the underline.
+    let composing = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    ui.paint(ed, mut composing)
+    assert composing.commands.len() == empty.commands.len() + 1
+
+    let _ = ui.dispatch_input(ed, .ImePreedit(""), vp)
+    assert editor_texts(ui, ed) == plain && ui.code_editor_text(ed) == "ab\ncd"
+}

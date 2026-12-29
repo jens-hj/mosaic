@@ -262,16 +262,38 @@ priv fn label_index(labels: Vec<str>, wanted: str) -> Option<u64> {
     .None
 }
 
+/// Replaces the whole text of a field as one undo step. Returns the new text if it changed.
+priv fn set_text_value(mut ui: UiTree, id: ElementId, value: str) -> Option<str> {
+    let policy = insert_policy(ui, id)
+    let rect = ui.layout_rect(id)
+    let replaced: Option<str> = edit_input(mut ui, id) { buffer => replace_text(mut buffer, value, policy) }
+        ?? edit_code_editor(mut ui, id) { state =>
+            let text = replace_text(mut state.buffer, value, policy)
+            if text is .Some(_) { state.ensure_cursor_visible(rect) }
+            text
+        }
+        ?? .None
+    if replaced is .Some(_) {
+        ui.sync_text_input_display(id)
+        ui.dirty = true
+    }
+    replaced
+}
+
+priv fn replace_text(mut buffer: EditBuffer, value: str, policy: InsertPolicy) -> Option<str> {
+    let before = buffer.to_str()
+    if before == value { return .None }
+    buffer.clear_preedit()
+    let end = buffer.len_chars()
+    let _ = buffer.replace_range(0, end, value, policy)
+    let after = buffer.to_str()
+    if after == before { .None } else { .Some(move after) }
+}
+
 priv fn a11y_set_value(mut ui: UiTree, id: ElementId, value: str, mut events: Vec<UiEvent>) {
     let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .TextInput { .. } {
-        if ui.text_input_str(id) == value { return }
-        ui.set_text_input_str(id, value)
-        events.push(.ChangedText { id, text: value.clone() })
-    } else if ui.elements[idx].widget is .CodeEditor { .. } {
-        if ui.code_editor_text(id) == value { return }
-        ui.code_editor_set_text(id, value)
-        events.push(.ChangedText { id, text: value.clone() })
+    if takes_text(ui, id) {
+        if set_text_value(mut ui, id, value) is .Some(text) { events.push(.ChangedText { id, text }) }
     } else if ui.elements[idx].widget is .Select { state, bg, border, accent, text_color } {
         let .Some(picked) = label_index(state.options, value) else { return }
         let changed = picked != state.selected

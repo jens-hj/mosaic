@@ -106,45 +106,281 @@ priv fn visible_input_text(ui: UiTree, idx: u64, buffer: EditBuffer) -> str {
 // Buffer access
 // ---------------------------------------------------------------------------
 
-priv fn input_buffer(ui: UiTree, id: ElementId) -> Option<EditBuffer> {
+/// Lets `edit` change the buffer of a `TextInput` in place and returns its result, or `.None` for
+/// other elements. The widget is taken out meanwhile and put back, so the undo history is never
+/// copied. The caller refreshes the display.
+priv fn edit_input<R>(mut ui: UiTree, id: ElementId, edit: (mut EditBuffer) -> R) -> Option<R> {
     if !ui.alive(id) { return .None }
-    match ui.elements[id.index.to_u64()].widget {
-        .TextInput { buffer, .. } => .Some(buffer.clone()),
-        _ => .None,
+    let idx = id.index.to_u64()
+    if !(ui.elements[idx].widget is .TextInput { .. }) { return .None }
+    match move std.mem.replace(mut ui.elements[idx].widget, .None) {
+        .TextInput {
+            buffer, placeholder, multiline, accent, border, bg, text_color, muted_color,
+            caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
+        } => {
+            let next = buffer
+            let result = edit(mut next)
+            ui.elements[idx].widget = .TextInput {
+                buffer: move next, placeholder, multiline, accent, border, bg, text_color, muted_color,
+                caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
+            }
+            .Some(move result)
+        }
+        other => {
+            ui.elements[idx].widget = move other
+            .None
+        }
     }
 }
 
-/// Replaces the buffer of a `TextInput` and refreshes its caret and displayed text.
-priv fn put_input_buffer(mut ui: UiTree, id: ElementId, move next: EditBuffer) {
+/// `edit_input` for a `CodeEditor`.
+priv fn edit_code_editor<R>(mut ui: UiTree, id: ElementId, edit: (mut CodeEditorState) -> R) -> Option<R> {
+    if !ui.alive(id) { return .None }
     let idx = id.index.to_u64()
-    if ui.elements[idx].widget is .TextInput {
-        buffer: _, placeholder, multiline, accent, border, bg, text_color, muted_color,
-        caret_x, sel_start_x, sel_end_x, scroll_x, line_height,
-    } {
-        ui.elements[idx].widget = .TextInput {
-            buffer: move next,
-            placeholder: placeholder.clone(),
-            multiline,
-            accent,
-            border,
-            bg,
-            text_color,
-            muted_color,
-            caret_x,
-            sel_start_x,
-            sel_end_x,
-            scroll_x,
-            line_height,
+    if !(ui.elements[idx].widget is .CodeEditor { .. }) { return .None }
+    match move std.mem.replace(mut ui.elements[idx].widget, .None) {
+        .CodeEditor { state, theme } => {
+            let next = state
+            let result = edit(mut next)
+            ui.elements[idx].widget = .CodeEditor { state: move next, theme }
+            .Some(move result)
         }
-        ui.sync_text_input_display(id)
-        ui.dirty = true
+        other => {
+            ui.elements[idx].widget = move other
+            .None
+        }
     }
+}
+
+priv fn is_multiline(ui: UiTree, id: ElementId) -> bool {
+    match ui.elements[id.index.to_u64()].widget {
+        .TextInput { multiline, .. } => multiline,
+        .CodeEditor { .. } => true,
+        _ => false,
+    }
+}
+
+/// What typing or pasting into `id` does with line breaks and tabs.
+priv fn insert_policy(ui: UiTree, id: ElementId) -> InsertPolicy {
+    if is_multiline(ui, id) { INSERT_KEEP } else { INSERT_SINGLE_LINE }
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard, text, and IME routes
+// ---------------------------------------------------------------------------
+
+/// 1-based line and column of the caret, as events report it.
+priv fn caret_line_col(state: CodeEditorState) -> (u64, u64) {
+    let (line, col) = state.buffer.line_col(state.buffer.cursor)
+    (line + 1, col + 1)
+}
+
+/// Replaces the composition and the selection with `text`. Returns the new text if it changed.
+priv fn commit_text(mut buffer: EditBuffer, text: str, policy: InsertPolicy) -> Option<str> {
+    buffer.clear_preedit()
+    if buffer.insert_with(text, policy) { .Some(buffer.to_str()) } else { .None }
+}
+
+/// Commits `text` to the text widget `id`, replacing its composition and selection.
+priv fn enter_text(mut ui: UiTree, id: ElementId, text: str, mut events: Vec<UiEvent>) -> bool {
+    if !takes_text(ui, id) { return false }
+    let policy = insert_policy(ui, id)
+    let typed = edit_input(mut ui, id) { buffer => commit_text(mut buffer, text, policy) }
+    if typed is .Some(changed) {
+        ui.sync_text_input_display(id)
+        if changed is .Some(now) { events.push(.ChangedText { id, text: now }) }
+        return true
+    }
+    let rect = ui.layout_rect(id)
+    let edited = edit_code_editor(mut ui, id) { state =>
+        let changed = commit_text(mut state.buffer, text, policy)
+        if changed is .Some(_) { state.ensure_cursor_visible(rect) }
+        (changed, caret_line_col(state))
+    }
+    ui.dirty = true
+    if edited is .Some((.Some(now), (line, col))) {
+        events.push(.ChangedText { id, text: now })
+        events.push(.CursorMoved { id, line, col })
+    }
+    true
+}
+
+/// Shows `text` as the IME composition of the text widget `id`. Empty text cancels it.
+priv fn compose_text(mut ui: UiTree, id: ElementId, text: str) -> bool {
+    if (edit_input(mut ui, id) { buffer => buffer.set_preedit(text) }) is .Some(_) {
+        ui.sync_text_input_display(id)
+        return true
+    }
+    let composed = edit_code_editor(mut ui, id) { state => state.buffer.set_preedit(text) } is .Some(_)
+    if composed { ui.dirty = true }
+    composed
+}
+
+/// `apply_edit_key` plus the vertical movement of multi-line text.
+priv fn apply_area_key(mut buffer: EditBuffer, keycode: u32, mods: u32) -> KeyEdit {
+    let extend = (mods & 1) != 0
+    match keycode {
+        1073741906 => buffer.move_up(extend),
+        1073741905 => buffer.move_down(extend),
+        _ => return apply_edit_key(mut buffer, keycode, mods),
+    }
+    .Moved
+}
+
+/// Handles a key press in the `TextInput` `id`. Returns whether it used the key.
+priv fn press_input_key(mut ui: UiTree, id: ElementId, keycode: u32, mods: u32, mut events: Vec<UiEvent>) -> bool {
+    let multiline = is_multiline(ui, id)
+    if keycode == 13 && !multiline {
+        ui.sync_text_input_display(id)
+        events.push(.Submit { id, text: ui.text_input_str(id) })
+        return true
+    }
+    let edited = edit_input(mut ui, id) { buffer =>
+        if !multiline {
+            apply_edit_key(mut buffer, keycode, mods)
+        } else if keycode == 13 {
+            buffer.insert_char(10)
+            KeyEdit.Changed
+        } else {
+            apply_area_key(mut buffer, keycode, mods)
+        }
+    } ?? .Ignored
+    if edited == .Ignored { return false }
+    ui.sync_text_input_display(id)
+    if edited == .Changed { events.push(.ChangedText { id, text: ui.text_input_str(id) }) }
+    true
+}
+
+/// Handles a key press in the `CodeEditor` `id`. Returns whether it used the key.
+priv fn press_editor_key(mut ui: UiTree, id: ElementId, keycode: u32, mods: u32, mut events: Vec<UiEvent>) -> bool {
+    let shift = (mods & 1) != 0
+    let ctrl = (mods & 2) != 0
+    let rect = ui.layout_rect(id)
+    let outcome = edit_code_editor(mut ui, id) { state =>
+        let before = state.buffer.cursor
+        let edited: KeyEdit = match keycode {
+            13 => {
+                state.insert_newline_with_indent()
+                .Changed
+            }
+            1073741898 if !ctrl => {
+                state.move_line_home(shift)
+                .Moved
+            }
+            1073741901 if !ctrl => {
+                state.move_line_end(shift)
+                .Moved
+            }
+            1073741899 => {
+                for _ in 0..12 { state.buffer.move_up(shift) }
+                .Moved
+            }
+            1073741902 => {
+                for _ in 0..12 { state.buffer.move_down(shift) }
+                .Moved
+            }
+            _ => apply_area_key(mut state.buffer, keycode, mods),
+        }
+        if edited != .Ignored { state.ensure_cursor_visible(rect) }
+        (edited, state.buffer.cursor != before, caret_line_col(state))
+    }
+    let .Some((edited, moved, (line, col))) = outcome else { return false }
+    if edited == .Ignored { return false }
+    ui.dirty = true
+    if edited == .Changed { events.push(.ChangedText { id, text: ui.code_editor_text(id) }) }
+    if edited == .Changed || moved { events.push(.CursorMoved { id, line, col }) }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Pointer input of the code editor
+// ---------------------------------------------------------------------------
+
+/// Grabs a scrollbar thumb, or places the caret and starts a selection. Returns the new 1-based
+/// caret position in the second case.
+priv fn press_editor(mut state: CodeEditorState, rect: mosaic_core.Rect, pos: mosaic_core.Point) -> Option<(u64, u64)> {
+    state.sync_scroll_extents(rect)
+    let code = state.code_rect(rect)
+    if state.scroll.begin_dual_thumb_drag(code, pos) { return .None }
+    state.buffer.set_cursor(state.char_from_point(rect, pos), false)
+    state.dragging_sel = true
+    .Some(caret_line_col(state))
+}
+
+/// Scrolls by wheel ticks. Returns the new vertical target, or `.None` at the edges.
+priv fn wheel_editor(mut state: CodeEditorState, rect: mosaic_core.Rect, delta_x: f32, delta_y: f32) -> Option<f32> {
+    state.sync_scroll_extents(rect)
+    let (from_x, from_y) = (state.scroll.target_x, state.scroll.target_y)
+    if std.f32.abs(delta_y) > 0.001 { state.scroll.scroll_by(delta_y * 48.0) }
+    if std.f32.abs(delta_x) > 0.001 { state.scroll.scroll_by_x(delta_x * 48.0) }
+    let moved = std.f32.abs(state.scroll.target_y - from_y) > 0.01
+        || std.f32.abs(state.scroll.target_x - from_x) > 0.01
+    if moved { .Some(state.scroll.target_y) } else { .None }
+}
+
+/// Wheel-scrolls a `CodeEditor`. Returns `false` at its edges so the wheel bubbles on.
+priv fn wheel_code_editor(mut ui: UiTree, id: ElementId, delta_x: f32, delta_y: f32, mut events: Vec<UiEvent>) -> bool {
+    let rect = ui.layout_rect(id)
+    let scrolled = edit_code_editor(mut ui, id) { state => wheel_editor(mut state, rect, delta_x, delta_y) } ?? .None
+    let .Some(offset_y) = scrolled else { return false }
+    events.push(.Scrolled { id, offset_y })
+    ui.dirty = true
+    true
+}
+
+/// Advances the scroll motion of a laid-out editor. Returns whether it moved.
+priv fn tick_code_editor(mut ui: UiTree, id: ElementId, dt: f32) -> bool {
+    let rect = ui.layout_rect(id)
+    if rect.height <= 0.0 { return false }
+    edit_code_editor(mut ui, id) { state =>
+        state.sync_scroll_extents(rect)
+        state.scroll.step(dt)
+    } ?? false
+}
+
+@derive(Copy, Eq)
+priv enum EditorDrag {
+    Unchanged
+    Scrolled(f32)
+    Caret { line: u64, col: u64 }
+}
+
+/// Continues a thumb or selection drag. Returns `.None` when none is in progress.
+priv fn drag_editor(mut state: CodeEditorState, rect: mosaic_core.Rect, pos: mosaic_core.Point) -> Option<EditorDrag> {
+    if state.scroll.dragging_thumb || state.scroll.dragging_hthumb {
+        let code = state.code_rect(rect)
+        let moved = state.scroll.update_dual_thumb_drag(code, pos)
+        return .Some(if moved { .Scrolled(state.scroll.offset_y) } else { .Unchanged })
+    }
+    if !state.dragging_sel { return .None }
+    let at = state.char_from_point(rect, pos)
+    if at == state.buffer.cursor { return .Some(.Unchanged) }
+    state.buffer.set_cursor(at, true)
+    let (line, col) = caret_line_col(state)
+    .Some(.Caret { line, col })
+}
+
+/// Continues the pointer drag of a `CodeEditor`. Returns whether one is in progress.
+priv fn drag_code_editor(mut ui: UiTree, id: ElementId, pos: mosaic_core.Point, mut events: Vec<UiEvent>) -> bool {
+    let rect = ui.layout_rect(id)
+    let dragged = edit_code_editor(mut ui, id) { state => drag_editor(mut state, rect, pos) } ?? .None
+    match dragged {
+        .None => return false,
+        .Some(.Unchanged) => return true,
+        .Some(.Scrolled(offset_y)) => events.push(.Scrolled { id, offset_y }),
+        .Some(.Caret { line, col }) => events.push(.CursorMoved { id, line, col }),
+    }
+    ui.dirty = true
+    true
 }
 
 /// Selected character range of a `TextInput`, or `.None` when nothing is selected.
 pub fn UiTree.text_input_selection(ui: UiTree, id: ElementId) -> Option<(u64, u64)> {
-    let .Some(buffer) = input_buffer(ui, id) else { return .None }
-    if buffer.has_selection() { .Some(buffer.selection_range()) } else { .None }
+    if !ui.alive(id) { return .None }
+    match ui.elements[id.index.to_u64()].widget {
+        .TextInput { buffer, .. } if buffer.has_selection() => .Some(buffer.selection_range()),
+        _ => .None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -162,40 +398,44 @@ pub struct TextPressPoint {
 /// Applies a press on a `TextInput`: one press places the caret and starts a drag selection, two
 /// select the word, three select the line (multiline) or everything.
 pub fn UiTree.press_text_input(mut ui: UiTree, id: ElementId, at: TextPressPoint, press_count: u32) {
-    let .Some(buffer) = input_buffer(ui, id) else { return }
+    if !ui.alive(id) { return }
     let idx = id.index.to_u64()
-    let multiline = match ui.elements[idx].widget {
-        .TextInput { multiline, .. } => multiline,
-        _ => false,
-    }
-    if press_count <= 1 {
-        buffer.set_cursor(at.caret, false)
-    } else if press_count == 2 && !ui.elements[idx].input.password {
-        buffer.select_word_at(at.cell)
-    } else if press_count >= 3 && multiline {
-        let (line, _) = buffer.line_col(at.cell)
-        let start = buffer.index_from_line_col(line, 0)
-        let end = if line + 1 < buffer.line_count() {
-            buffer.index_from_line_col(line + 1, 0)
+    let multiline = is_multiline(ui, id)
+    let password = ui.elements[idx].input.password
+    let pressed = edit_input(mut ui, id) { buffer =>
+        if press_count <= 1 {
+            buffer.set_cursor(at.caret, false)
+        } else if press_count == 2 && !password {
+            buffer.select_word_at(at.cell)
+        } else if press_count >= 3 && multiline {
+            let (line, _) = buffer.line_col(at.cell)
+            let start = buffer.index_from_line_col(line, 0)
+            let end = if line + 1 < buffer.line_count() {
+                buffer.index_from_line_col(line + 1, 0)
+            } else {
+                buffer.len_chars()
+            }
+            buffer.set_cursor(start, false)
+            buffer.set_cursor(end, true)
         } else {
-            buffer.len_chars()
+            // Word boundaries of a password are not revealed.
+            buffer.select_all()
         }
-        buffer.set_cursor(start, false)
-        buffer.set_cursor(end, true)
-    } else {
-        // Word boundaries of a password are not revealed.
-        buffer.select_all()
     }
+    if pressed is .None { return }
     ui.elements[idx].input.dragging = press_count <= 1
-    put_input_buffer(mut ui, id, move buffer)
+    ui.sync_text_input_display(id)
 }
 
 /// Extends the selection of the `TextInput` being dragged to character boundary `caret`.
 pub fn UiTree.drag_text_input(mut ui: UiTree, id: ElementId, caret: u64) {
-    let .Some(buffer) = input_buffer(ui, id) else { return }
-    if !ui.elements[id.index.to_u64()].input.dragging || buffer.cursor == caret { return }
-    buffer.set_cursor(caret, true)
-    put_input_buffer(mut ui, id, move buffer)
+    if !ui.alive(id) || !ui.elements[id.index.to_u64()].input.dragging { return }
+    let moved = edit_input(mut ui, id) { buffer =>
+        let before = buffer.cursor
+        if before != caret { buffer.set_cursor(caret, true) }
+        before != caret
+    }
+    if moved == .Some(true) { ui.sync_text_input_display(id) }
 }
 
 /// The `TextInput` whose selection the pointer is currently dragging.
@@ -287,26 +527,23 @@ priv fn wheel_text_input(mut ui: UiTree, id: ElementId, delta_y: f32) -> bool {
 /// the change event, or `.None` without a selection or in a password field.
 pub fn UiTree.cut_focused_selection(mut ui: UiTree) -> Option<(str, UiEvent)> {
     let .Some(id) = ui.focused else { return .None }
-    if !ui.alive(id) { return .None }
-    let idx = id.index.to_u64()
-    if input_buffer(ui, id) is .Some(current) {
-        let buffer = current.clone()
-        if !buffer.has_selection() || ui.elements[idx].input.password { return .None }
-        let cut = buffer.selected_str()
-        if !buffer.delete_selection() { return .None }
-        let text = buffer.to_str()
-        put_input_buffer(mut ui, id, move buffer)
-        return .Some((move cut, .ChangedText { id, text: move text }))
-    }
-    if ui.elements[idx].widget is .CodeEditor { state, theme } {
-        let next = state.clone()
-        let cut = next.buffer.selected_str()
-        if !next.buffer.delete_selection() { return .None }
-        next.ensure_cursor_visible(ui.layout_rect(id))
-        let text = next.buffer.to_str()
-        ui.elements[idx].widget = .CodeEditor { state: move next, theme: theme.clone() }
-        ui.dirty = true
-        return .Some((move cut, .ChangedText { id, text: move text }))
-    }
-    .None
+    if !ui.alive(id) || ui.elements[id.index.to_u64()].input.password { return .None }
+    let rect = ui.layout_rect(id)
+    let taken: Option<(str, str)> = edit_input(mut ui, id) { buffer => cut_selection(mut buffer) }
+        ?? edit_code_editor(mut ui, id) { state =>
+            let cut = cut_selection(mut state.buffer)
+            if cut is .Some(_) { state.ensure_cursor_visible(rect) }
+            cut
+        }
+        ?? .None
+    let .Some((cut, text)) = taken else { return .None }
+    ui.sync_text_input_display(id)
+    ui.dirty = true
+    .Some((move cut, .ChangedText { id, text: move text }))
+}
+
+/// Deletes the selection. Returns it and the text that is left.
+priv fn cut_selection(mut buffer: EditBuffer) -> Option<(str, str)> {
+    let cut = buffer.selected_str()
+    if buffer.delete_selection() { .Some((move cut, buffer.to_str())) } else { .None }
 }
