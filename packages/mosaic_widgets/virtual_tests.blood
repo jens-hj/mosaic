@@ -1,0 +1,115 @@
+/// `VirtualList` geometry and `TooltipState` content regressions.
+namespace mosaic_widgets
+
+test "a tall first row stays in the visible range while it covers the viewport" {
+    let vl = VirtualList.new(100, 10.0, 0.0)
+    vl.set_measured_height(0, 100.0)
+    assert vl.visible_range(50.0, 10.0, 0) == (0, 1)
+    // The row ends exactly at the scroll offset, so it is no longer visible.
+    assert vl.visible_range(100.0, 10.0, 0) == (1, 2)
+    assert vl.visible_range(105.0, 10.0, 1) == (0, 4)
+}
+
+test "shrinking a measured list drops the heights of removed rows" {
+    let shrunk = VirtualList.new(3, 10.0, 0.0)
+    shrunk.set_measured_height(2, 60.0)
+    assert shrunk.total_height() == 80.0
+    shrunk.set_count(1)
+    assert shrunk.total_height() == 10.0
+    // Rows that come back are unmeasured.
+    shrunk.set_count(3)
+    assert shrunk.total_height() == 30.0 && shrunk.row_height(2) == 10.0
+    assert shrunk.row_y(3) == 30.0
+}
+
+test "rows added to a measured list start below the measured ones" {
+    let grown = VirtualList.new(1, 10.0, 0.0)
+    grown.set_measured_height(0, 60.0)
+    grown.set_count(3)
+    assert grown.row_y(1) == 60.0
+    assert grown.row_y(2) == 70.0
+    assert grown.total_height() == 80.0
+}
+
+test "a measurement for a row that no longer exists is ignored" {
+    let vl = VirtualList.new(5, 10.0, 0.0)
+    vl.set_count(2)
+    vl.set_measured_height(4, 60.0)
+    assert vl.total_height() == 20.0
+    vl.set_count(5)
+    assert vl.total_height() == 50.0 && vl.row_height(4) == 10.0
+}
+
+test "visible range handles empty lists, overscroll, and offsets past the end" {
+    let empty = VirtualList.new(0, 10.0, 0.0)
+    assert empty.visible_range(0.0, 100.0, 4) == (0, 0)
+
+    let vl = VirtualList.new(10, 10.0, 5.0)
+    assert vl.visible_range(0.0, 0.0, 4) == (0, 0)
+    // Pulled down 20 px, 25 px of rows are still showing.
+    assert vl.visible_range(-20.0, 45.0, 0) == (0, 2)
+    assert vl.visible_range(-200.0, 45.0, 0) == (0, 0)
+    // Only the gap below row 0 is showing.
+    assert vl.visible_range(11.0, 3.0, 0) == (1, 1)
+    assert vl.visible_range(1e9, 45.0, 0) == (10, 10)
+    assert vl.visible_range(1e9, 45.0, 3) == (7, 10)
+    assert vl.visible_range(0.0, 45.0, std.u64.MAX) == (0, 10)
+}
+
+test "a 100k row list stores nothing for unmeasured rows" {
+    let vl = VirtualList.new(100_000, 50.0, 0.0)
+    assert vl.overrides.len() == 0 && vl.fenwick.len() == 0
+    vl.set_measured_height(0, 1_000_000.0)
+    vl.set_measured_height(99_999, 150.0)
+    assert vl.fenwick.len() <= 2 * 41
+    vl.set_count(200_000)
+    assert vl.fenwick.len() <= 2 * 41
+    assert vl.visible_range(500_000.0, 600.0, 0) == (0, 1)
+    assert vl.visible_range(2_000_000.0, 600.0, 2) == (19_999, 20_015)
+    assert vl.row_y(150_000) == 1_000_000.0 + 149_999.0 * 50.0 + 100.0
+}
+
+/// Straightforward reference model: one height per row, everything recomputed by summing.
+priv fn assert_matches_rows(vl: VirtualList, heights: Vec<f32>, scroll: f32, viewport: f32, overscan: u64) {
+    let y: f32 = 0.0
+    let first = heights.len()
+    let end = heights.len()
+    for i in 0..heights.len() {
+        assert vl.row_y(i) == y && vl.row_height(i) == heights[i]
+        if first == heights.len() && y + heights[i] > scroll { first = i }
+        if end == heights.len() && y >= scroll + viewport { end = i }
+        y += heights[i] + vl.gap
+    }
+    assert vl.row_y(heights.len()) == y
+    assert vl.total_height() == (if heights.is_empty() { 0.0 } else { y - vl.gap })
+
+    let last = std.num.max(end, first)
+    let start = if first > overscan { first - overscan } else { 0 }
+    let want: (u64, u64) = if heights.is_empty() { (0, 0) } else { (start, std.num.min(last + overscan, heights.len())) }
+    assert vl.visible_range(scroll, viewport, overscan) == want
+}
+
+test "virtual list agrees with summed rows under random edits" (seed: u64, mut tape: std.Tape) {
+    // Half-pixel sizes add up exactly, so the comparison needs no tolerance.
+    let default_h = tape.pick(40).to_f32() * 0.5 + 1.0
+    let vl = VirtualList.new(tape.pick(20), default_h, tape.pick(8).to_f32() * 0.5)
+    let heights: Vec<f32> = Vec.filled(vl.item_count, default_h)
+    for _ in 0..40 {
+        match tape.pick(6) {
+            0 => {
+                let count = tape.pick(40)
+                vl.set_count(count)
+                if heights.len() > count { heights.truncate(count) }
+                while heights.len() < count { heights.push(default_h) }
+            }
+            _ => {
+                let row = tape.pick(44)
+                let h = tape.pick(200).to_f32() * 0.5
+                vl.set_measured_height(row, h)
+                if row < heights.len() { heights[row] = std.f32.max(h, 1.0) }
+            }
+        }
+        let scroll = tape.pick(1200).to_f32() - 100.0
+        assert_matches_rows(vl, heights, scroll, tape.pick(300).to_f32() + 1.0, tape.pick(4))
+    }
+}
