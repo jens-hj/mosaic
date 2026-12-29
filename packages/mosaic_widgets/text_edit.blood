@@ -523,12 +523,52 @@ priv fn wheel_text_input(mut ui: UiTree, id: ElementId, delta_y: f32) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Cut
+// Text owner and cut
 // ---------------------------------------------------------------------------
 
+/// Who receives typed text, IME composition, and the editing and clipboard shortcuts.
+@derive(Copy, Eq)
+pub enum TextOwner {
+    None
+    /// The query of the find bar, even while a field keeps focus behind it.
+    Find
+    /// A focused `TextInput` or `CodeEditor`.
+    Element(ElementId)
+}
+
+/// The one receiver of text below `root` while `find` is the state of the find bar.
+pub fn UiTree.text_owner(ui: UiTree, root: ElementId, find: FindOverlayState) -> TextOwner {
+    if ui.text_searchable && find.open { return .Find }
+    if operable_focus(ui, root) is .Some(id) && takes_text(ui, id) { .Element(id) } else { .None }
+}
+
+/// Whether the find bar takes text away from the focused field.
+priv fn find_owns_text(ui: UiTree) -> bool {
+    ui.text_searchable && ui.find.open
+}
+
+/// Deletes the selection of whoever owns text below `root` and returns the removed text, with the
+/// change event when it came from an element. `.None` without a selection or in a password field.
+pub fn UiTree.focused_cut_text(mut ui: UiTree, root: ElementId) -> Option<(str, Option<UiEvent>)> {
+    match ui.text_owner(root, ui.find) {
+        .Find => {
+            let .Some((cut, _)) = cut_selection(mut ui.find.input) else { return .None }
+            search_edited_query(mut ui, root)
+            .Some((move cut, .None))
+        }
+        .Element(_) => {
+            let .Some((cut, changed)) = ui.cut_focused_selection() else { return .None }
+            .Some((move cut, .Some(move changed)))
+        }
+        .None => .None,
+    }
+}
+
 /// Deletes the selection of the focused `TextInput` or `CodeEditor`. Returns the removed text and
-/// the change event, or `.None` without a selection or in a password field.
+/// the change event, or `.None` without a selection, in a password field, or while the find bar
+/// owns text. `focused_cut_text` covers the find bar too.
 pub fn UiTree.cut_focused_selection(mut ui: UiTree) -> Option<(str, UiEvent)> {
+    if find_owns_text(ui) { return .None }
     let .Some(id) = live_focus(ui) else { return .None }
     if ui.elements[id.index.to_u64()].input.password { return .None }
     let rect = ui.layout_rect(id)

@@ -1585,9 +1585,13 @@ pub fn UiTree.focused_text_input_area(ui: UiTree) -> Option<(mosaic_core.Rect, f
 
 /// Returns the text to copy on `Ctrl+C`: the selection of the focused `TextInput` or `CodeEditor`,
 /// else the selected static text, else the full text of the focused input. Passwords are never
-/// returned.
+/// returned. While the find bar is open, its query takes the place of the input.
 pub fn UiTree.focused_copy_text(ui: UiTree) -> str {
     let static_text = ui.selected_static_text()
+    if find_owns_text(ui) {
+        let query = ui.find.input.selected_str()
+        return if query.is_empty() { static_text } else { query }
+    }
     let .Some(fid) = live_focus(ui) else { return static_text }
     let idx = fid.index.to_u64()
     let (selected, full): (str, str) = match ui.elements[idx].widget {
@@ -2415,7 +2419,7 @@ pub fn UiTree.dispatch_input(
             let ctrl = (mods & 2) != 0
             // Tab / Shift+Tab focus traversal (except plain Tab inside a focused CodeEditor inserts 4 spaces).
             if keycode == 9 {
-                if !shift && !ctrl && operable_focus(ui, root) is .Some(fid) {
+                if !shift && !ctrl && ui.text_owner(root, ui.find) is .Element(fid) {
                     if ui.elements[fid.index.to_u64()].widget is .CodeEditor { .. } {
                         let consumed = enter_text(mut ui, fid, "    ", mut events)
                         return (consumed, move events)
@@ -2441,15 +2445,16 @@ pub fn UiTree.dispatch_input(
 
             // Focused widget keyboard handling.
             let .Some(fid) = operable_focus(ui, root) else { return (false, move events) }
+            if find_owns_text(ui) && takes_text(ui, fid) { return (false, move events) }
             (press_widget_key(mut ui, root, fid, keycode, mods, mut events), move events)
         }
         .TextInput(text) => {
-            let .Some(fid) = operable_focus(ui, root) else { return (false, move events) }
+            let .Element(fid) = ui.text_owner(root, ui.find) else { return (false, move events) }
             let consumed = enter_text(mut ui, fid, text, mut events)
             (consumed, move events)
         }
         .ImePreedit(text) => {
-            let .Some(fid) = operable_focus(ui, root) else { return (false, move events) }
+            let .Element(fid) = ui.text_owner(root, ui.find) else { return (false, move events) }
             (compose_text(mut ui, fid, text), move events)
         }
         .PointerCancel => {

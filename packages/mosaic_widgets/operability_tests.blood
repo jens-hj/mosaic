@@ -752,3 +752,63 @@ test "a pinch goes to the innermost operable listener until it ends" {
     assert send(mut ui, root, .Pinch { center: over, scale: 1.0, phase: .Begin })
         == [.Pinch { id: outer, center: over, scale: 1.0, phase: .Begin }]
 }
+
+// ---------------------------------------------------------------------------
+// Text owner
+// ---------------------------------------------------------------------------
+
+test "R-ED-07 editing shortcuts go to the open find bar, not the document" {
+    for multiline in [false, true] {
+        let ui = UiTree.new()
+        let root = ui.container(mosaic_layout.Style.col())
+        let field = if multiline {
+            ui.mount_code_editor("document", 0, CodeEditorTheme.dark(), mosaic_layout.Style.fixed(200.0, 60.0))
+        } else {
+            mount_field(mut ui, "document", false)
+        }
+        ui.set_children(root, [field])
+        ui.compute_layout(root, OPS_VP)
+        ui.set_text_searchable(true)
+        ui.set_focused(.Some(field))
+        let select_all: UiInput = .KeyDown { keycode: 97, mods: 2, repeat: false }
+        let _ = send(mut ui, root, select_all)
+        assert ui.text_owner(root, ui.find) == .Element(field) && ui.focused_copy_text() == "document"
+
+        ui.open_find()
+        assert ui.find_dispatch(root, .TextInput("query"), OPS_VP) == .Consumed
+        assert ui.text_owner(root, ui.find) == .Find
+        // Without a selection in the query there is nothing to take, least of all from the document.
+        assert ui.focused_copy_text() == "" && ui.focused_cut_text(root) is .None
+        assert ui.cut_focused_selection() is .None
+        assert ui.find_dispatch(root, select_all, OPS_VP) == .Consumed
+        assert ui.focused_copy_text() == "query"
+        assert ui.focused_cut_text(root) == .Some(("query", .None))
+        assert ui.find.query() == "" && document_text(ui, field) == "document"
+
+        // Input that a host sends to the tree anyway does not edit the document either.
+        for input in stray_edits() { assert send(mut ui, root, input).is_empty() }
+        assert document_text(ui, field) == "document" && ui.focused_element() == .Some(field)
+
+        ui.close_find()
+        assert ui.text_owner(root, ui.find) == .Element(field)
+        let cut = ui.focused_cut_text(root)
+        assert cut == .Some(("document", .Some(.ChangedText { id: field, text: "" })))
+        ui.set_disabled(field, true)
+        assert ui.text_owner(root, ui.find) == .None && ui.focused_cut_text(root) is .None
+    }
+}
+
+priv fn document_text(ui: UiTree, id: ElementId) -> str {
+    "${ui.text_input_str(id)}${ui.code_editor_text(id)}"
+}
+
+priv fn stray_edits() -> Vec<UiInput> {
+    [
+        .TextInput("x"),
+        .ImePreedit("x"),
+        .KeyDown { keycode: 8, mods: 0, repeat: false },
+        .KeyDown { keycode: 127, mods: 0, repeat: false },
+        .KeyDown { keycode: 13, mods: 0, repeat: false },
+        .KeyDown { keycode: 122, mods: 2, repeat: false },
+    ]
+}
