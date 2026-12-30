@@ -320,7 +320,10 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
             app.measure(runs => measureRuns(ruler, runs, segmenter), raster);
             meta = app.tick(0);
         }
-        const { words, pool, pixels } = app.frame(meta);
+        let frame = app.frame(meta);
+        // Working out the distances to a contour can move the memory with the frame.
+        if (renderer.prepareContours(frame.words, frame.pool, dpr, (...upload) => app.contourAtlas(...upload))) frame = app.frame(meta);
+        const { words, pool, pixels } = frame;
         const text = renderer.draw(words, pool, pixels, dpr).filter(s => s.trim()).join("\n");
         canvas.style.cursor = decoder.decode(pool.subarray(meta.cursor, meta.route));
         route = decoder.decode(pool.subarray(meta.route));
