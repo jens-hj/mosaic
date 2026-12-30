@@ -72,6 +72,8 @@ pub fn Breaks.cards(b: Breaks) -> u64 {
 pub struct Lamp {
     pub at: mosaic_core.Point
     pub color: mosaic_core.Color
+    /// How high it hangs, where 1 is the height that the page is designed for.
+    pub lift: f32 = 1.0
 }
 
 /// The color a surface sends back, a little brighter and purer than the swatch it came from.
@@ -89,9 +91,31 @@ pub fn Lamp.over(l: Lamp, rect: mosaic_core.Rect, power: f32) -> mosaic_render.L
     let gap = l.at.distance_to(rect.center())
     let swing = 96.0 / (1.0 + (gap * gap) / 14000.0)
     mosaic_render.Light {
-        kind: .Point { pos: at(l.at.x - swing * 0.5, l.at.y - swing), height: 110.0 + 0.45 * gap }, color: l.color, intensity: power,
-        spread: 0.05,
+        kind: .Point { pos: at(l.at.x - swing * 0.5, l.at.y - swing), height: (110.0 + 0.45 * gap) * l.lift }, color: l.color,
+        intensity: power, spread: 0.05,
     }
+}
+
+/// The lamp over a wide pane. It hangs so high that its shine covers the pane and fades out toward
+/// the sides. From the height of `over` it would draw a small disc under the pointer.
+pub fn Lamp.wash(l: Lamp, rect: mosaic_core.Rect, power: f32) -> mosaic_render.Light {
+    let gap = l.at.distance_to(rect.center())
+    mosaic_render.Light {
+        kind: .Point { pos: l.at, height: (820.0 + 0.2 * gap) * l.lift }, color: l.color, intensity: power, spread: 0.1,
+    }
+}
+
+/// The lamp over a well. Right above the well it dims, where it would fill the floor with glare and
+/// hide what is written there.
+pub fn Lamp.into(l: Lamp, rect: mosaic_core.Rect, power: f32) -> mosaic_render.Light {
+    let light = l.over(rect, power)
+    if light.kind is .Point { pos, .. } {
+        let x = std.f32.max(std.f32.max(rect.x - pos.x, pos.x - rect.max_x()), 0.0)
+        let y = pos.y - rect.center().y
+        let far = (x * x + y * y) / 5200.0
+        light.intensity *= 0.1 + 0.9 * far / (1.0 + far)
+    }
+    light
 }
 
 /// The light that a ball of glass gathers from the lamp, on what the ball lies on: across from the
@@ -99,7 +123,7 @@ pub fn Lamp.over(l: Lamp, rect: mosaic_core.Rect, power: f32) -> mosaic_render.L
 pub fn Lamp.through(l: Lamp, center: mosaic_core.Point, radius: f32, power: f32) -> mosaic_render.Light {
     let away = center.sub(l.at)
     mosaic_render.Light {
-        kind: .Point { pos: center.add(away.scale(radius * 0.55 / (away.length() + 40.0))), height: radius * 0.55 },
+        kind: .Point { pos: center.add(away.scale(radius * 0.55 / (away.length() + 40.0 * l.lift))), height: radius * 0.55 },
         color: l.color, intensity: power, reach: radius * 1.7,
     }
 }
@@ -114,16 +138,18 @@ pub struct Facing {
     /// How much light arrives, from 0.42 to 1.
     pub amount: f32
     pub color: mosaic_core.Color
+    /// `Lamp.lift`.
+    pub lift: f32 = 1.0
 }
 
 pub fn Lamp.facing(l: Lamp, rect: mosaic_core.Rect) -> Facing {
     let local = at(l.at.x - rect.x, l.at.y - rect.y)
     let d = mosaic_core.Vec2.new(local.x - rect.width * 0.5, local.y - rect.height * 0.5)
-    let toward = d.scale(1.0 / (d.length() + 26.0))
+    let toward = d.scale(1.0 / (d.length() + 26.0 * l.lift))
     let gap_x = std.f32.max(std.f32.max(-local.x, local.x - rect.width), 0.0)
     let gap_y = std.f32.max(std.f32.max(-local.y, local.y - rect.height), 0.0)
     let amount = 0.42 + 0.58 / (1.0 + (gap_x * gap_x + gap_y * gap_y) / 78000.0)
-    Facing { toward, at: local, amount, color: l.color }
+    Facing { toward, at: local, amount, color: l.color, lift: l.lift }
 }
 
 pub fn Facing.key(f: Facing, alpha: f32) -> mosaic_core.Color { f.color.with_alpha(veil(alpha)) }
@@ -196,6 +222,8 @@ pub struct Pane {
     pub power: f32 = 0.4
     pub dispersion: f32 = 0.36
     pub gloss: f32 = 0.56
+    /// Large enough to show a disc under the lamp, so `Lamp.wash` lights it.
+    pub wide: bool = false
 }
 
 /// Its edge has no paint of its own: the lamp shines on the bezel.

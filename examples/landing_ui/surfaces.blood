@@ -63,7 +63,7 @@ pub fn mount_surfaces(view: ViewBindings) -> Vec<Surface> {
     }
     out.push(surface(slot(view, "word"), .Field, 18.0))
     out.push(surface(slot(view, "hint"), .Raised, 18.0))
-    let dock = Pane { radius: 34.0, bezel: 22.0, thickness: 24.0, blur: 8.0, tint: tone(0x1e050a, 0.62), power: 0.42, dispersion: 0.4, gloss: 0.5 }
+    let dock = Pane { radius: 34.0, bezel: 22.0, thickness: 24.0, blur: 8.0, tint: tone(0x1e050a, 0.62), power: 0.045, dispersion: 0.4, gloss: 0.24, wide: true }
     out.push(Surface { lab: true, ..surface(slot(view, "dock"), .Glass(dock), 34.0) })
     for name in ["well_bezel", "well_thickness", "well_dispersion", "well_gloss", "well_hue"] {
         out.push(Surface { lab: true, ..surface(slot(view, name), .Carved, 9.0) })
@@ -76,7 +76,7 @@ pub fn mount_surfaces(view: ViewBindings) -> Vec<Surface> {
     for name in ["piece_shapes", "piece_text", "piece_signal", "piece_access"] {
         out.push(surface(slot(view, name), .Sheet, 26.0))
     }
-    let terminal = Pane { radius: 30.0, bezel: 26.0, thickness: 30.0, blur: 13.0, tint: tone(0x1e050a, 0.74), power: 0.42, dispersion: 0.45, gloss: 0.5 }
+    let terminal = Pane { radius: 30.0, bezel: 26.0, thickness: 30.0, blur: 13.0, tint: tone(0x1e050a, 0.74), power: 0.09, dispersion: 0.45, gloss: 0.24, wide: true }
     out.push(surface(slot(view, "terminal"), .Glass(terminal), 30.0))
     out.push(surface(slot(view, "way_tabs"), .Carved, 19.0))
     for name in ["way_nix", "way_quick", "way_source"] { out.push(surface(slot(view, name), .Tab, 16.0)) }
@@ -106,7 +106,11 @@ pub fn Surface.relight(mut s: Surface, mut ui: mosaic_widgets.UiTree, lamp: Lamp
     if s.painted is .Some(old) && old == look { return }
     let fresh = s.painted is .None
     s.painted = .Some(look)
-    let light = lamp.over(rect, f.amount)
+    let light = match s.finish {
+        .Sheet | .Glass(Pane { wide: true, .. }) => lamp.wash(rect, f.amount),
+        .Carved | .Field => lamp.into(rect, f.amount),
+        _ => lamp.over(rect, f.amount),
+    }
     if s.finish is .Field || (s.finish is .Carved && !fresh) {
         light.intensity *= 1.0 + 0.4 * s.heat
         ui.update_visual_lights(s.id, [move light])
@@ -134,7 +138,7 @@ priv fn sheet(radius: f32, move light: mosaic_render.Light) -> mosaic_widgets.Vi
     mosaic_widgets.Visual {
         fill: .Some(.Solid(tone(0x6e3038, 0.42))),
         surface: .Some(mosaic_render.Surface {
-            profile: .Dome, bevel: 9.0, depth: 4.5, gloss: 0.5, ambient: 0.34, diffuse: 0.5, specular: 0.5, fresnel: 0.6,
+            profile: .Dome, bevel: 9.0, depth: 4.5, gloss: 0.24, ambient: 0.34, diffuse: 0.5, specular: 0.1, fresnel: 0.6,
         }),
         lights: [move light],
         radii: mosaic_render.CornerRadii.all(radius),

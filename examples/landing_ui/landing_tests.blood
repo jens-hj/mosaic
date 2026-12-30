@@ -123,6 +123,14 @@ priv fn Bench.surface_of(b: Bench, id: mosaic_widgets.ElementId) -> Option<mosai
     .None
 }
 
+/// The glass that floats over the page, as it is painted now.
+priv fn Bench.lens_draw(mut b: Bench) -> mosaic_render.SurfaceDraw {
+    b.paint()
+    b.ui.paint_overlays(b.app.root, b.app.size, mut b.scene)
+    let .Some(d) = b.surface_of(b.app.lens.id) else { assert false }
+    d
+}
+
 /// Strokes that can be seen.
 priv fn seen_strokes(d: mosaic_render.SurfaceDraw) -> Vec<mosaic_render.Stroke> {
     [s.clone() for s in d.strokes if !(s.paint is .Solid(c) && c.a == 0.0)]
@@ -582,7 +590,7 @@ test "the lens is glass above the page that lets the wheel through" {
     assert b.ui.is_overlay(b.app.lens.id)
     let lamp = Lamp { at: at(0.0, 0.0), color: hex(0xffe8e0) }
     let box = mosaic_core.Rect.new(300.0, 200.0, 236.0, 236.0)
-    let v = lens_visual(236.0, lamp.facing(box), lamp.over(box, 0.6))
+    let v = lens_visual(236.0, Optics {}.lens(236.0), lamp.facing(box), lamp.over(box, 0.6))
     assert v.clip_children && v.radii == mosaic_render.CornerRadii.all(118.0)
     let .Some(glass) = v.backdrop else { assert false }
     assert glass.scale == 1.24 && glass.blur_sigma == 0.0
@@ -692,9 +700,190 @@ test "the lens glides home instead of jumping" {
     assert frames > 20 && frames < 80 && l.at == l.home
 }
 
+/// The lamp, seen from the middle of the lens.
+priv fn Bench.lamp_off(b: Bench) -> mosaic_core.Vec2 {
+    let l = b.app.lens
+    b.app.lamp.at.sub(at(l.at.x + l.size * 0.5, l.at.y + l.size * 0.5))
+}
+
+test "the light swings out when a hand takes the lens, goes around it, and swings back" {
+    let b = bench(1440.0, 900.0)
+    let _ = b.settle()
+    let l = b.app.lens
+    // Below and to the right of the middle, so that the light has to cross to the upper left.
+    let p = at(l.at.x + l.size * 0.66, l.at.y + l.size * 0.7)
+    b.send(.PointerMove(p))
+    let _ = b.settle()
+    assert b.app.lamp.at.distance_to(p) < 1.0
+    // A press that does not move takes the light along as well.
+    b.send(.PointerDown { pos: p, button: 1 })
+    let far = l.size * ORBIT_RADIUS
+    let last = b.app.lamp.at
+    let half: f32 = 0.0
+    for i in 0..24 {
+        assert b.frame()
+        let step = b.app.lamp.at.distance_to(last)
+        assert step < far * 0.17
+        // It starts gently.
+        if i < 2 { assert step < far * 0.03 }
+        last = b.app.lamp.at
+        if i == 9 { half = b.lamp_off().length() }
+    }
+    assert half > far * 0.3 && half < far * 0.8
+    assert !b.app.lens.held() && close(b.lamp_off().length(), far, 0.5)
+
+    // From there it goes around at one speed, also around a lens that moves.
+    b.send(.PointerMove(at(p.x + 60.0, p.y + 20.0)))
+    b.send(.PointerMove(at(p.x + 90.0, p.y + 30.0)))
+    assert b.app.lens.held()
+    let from = b.lamp_off()
+    let turned: f32 = 0.0
+    for _ in 0..120 {
+        assert b.frame()
+        let to = b.lamp_off()
+        assert close(to.length(), far, 0.5)
+        let by = std.f32.atan2(from.x * to.y - from.y * to.x, from.x * to.x + from.y * to.y)
+        assert close(by, ORBIT_SPEED * 0.016, 0.002)
+        turned += by
+        from = to
+    }
+    assert turned > 1.3 && turned < 1.6
+
+    let up = at(p.x + 90.0, p.y + 30.0)
+    b.send(.PointerUp { pos: up, button: 1 })
+    let last = b.app.lamp.at
+    for i in 0..45 {
+        let _ = b.frame()
+        let step = b.app.lamp.at.distance_to(last)
+        assert step < far * 0.17
+        if i < 2 { assert step < far * 0.03 }
+        last = b.app.lamp.at
+    }
+    assert !b.app.lens.held() && b.app.lamp.at.distance_to(up) < 3.0
+    let _ = b.settle()
+}
+
+test "with less motion the light waits at the upper left of a held lens" {
+    let b = still_bench(1440.0, 900.0)
+    let l = b.app.lens
+    let p = at(l.at.x + 150.0, l.at.y + 160.0)
+    b.send(.PointerMove(p))
+    b.send(.PointerDown { pos: p, button: 1 })
+    b.send(.PointerMove(at(p.x + 40.0, p.y)))
+    let _ = b.settle()
+    let off = b.lamp_off()
+    assert b.app.lens.held() && close(off.x, -0.85 * l.size, 1.0) && close(off.y, -0.72 * l.size, 1.0)
+    b.send(.PointerUp { pos: at(p.x + 40.0, p.y), button: 1 })
+    let _ = b.settle()
+    assert b.app.lamp.at == at(p.x + 40.0, p.y)
+}
+
 // ---------------------------------------------------------------------------
 // Lab on the page
 // ---------------------------------------------------------------------------
+
+test "the lab sets the glass of the lens and the light that the pointer carries" {
+    let b = still_bench(1440.0, 900.0)
+    b.send(.PointerMove(at(420.0, 300.0)))
+    let _ = b.settle()
+    let size = b.app.lens.size
+    // The values that the lab opens with give the lens its own look.
+    let own = b.app.lab.optics.lens(size)
+    assert close(own.bezel, 0.285 * size, 0.01) && close(own.thickness, 0.4 * size, 0.01)
+    assert close(own.dispersion, 0.4, 0.001) && close(own.gloss, 0.62, 0.001) && close(b.app.lamp.lift, 1.0, 0.001)
+
+    let draw = b.lens_draw()
+    let high = b.app.wall.painted
+    for (k, value) in [(Knob.Bezel, 66.0f32), (.Thickness, 40.0), (.Dispersion, 0.9), (.Gloss, 0.2), (.LightColor, 3.0), (.LightElevation, 1.2)] {
+        b.app.lab.put(k, value)
+        let _ = b.settle()
+        let next = b.lens_draw()
+        assert next != draw
+        draw = next
+        let .Some(g) = draw.backdrop else { assert false }
+        let .Some(r) = g.refraction else { assert false }
+        let .Some(s) = draw.surface else { assert false }
+        match k {
+            .Bezel => { assert close(r.bezel, 0.285 * size * 66.0 / 46.0, 0.01) && s.bevel == r.bezel }
+            .Thickness => { assert close(r.thickness, 0.4 * size * 40.0 / 92.0, 0.01) && s.depth == r.thickness }
+            .Dispersion => { assert close(r.dispersion, 0.6, 0.001) }
+            .Gloss => { assert close(s.gloss, 0.27, 0.001) }
+            .LightColor => { assert b.app.lamp.color == hex(JEWELS[3].hex) && draw.lights[0].color == hex(JEWELS[3].hex) }
+            _ => {}
+        }
+    }
+    // The higher light also stands higher over the tiles of the wall.
+    assert b.app.lamp.lift > 1.5
+    assert high is .Some(before) && b.app.wall.painted is .Some(after)
+        && close(after.light_height, before.light_height * b.app.lamp.lift, 0.1) && after.light_color != before.light_color
+    // The angle belongs to the stage. On the page the pointer gives it.
+    b.app.lab.put(.LightAngle, 3.0)
+    let _ = b.settle()
+    assert b.lens_draw() == draw
+    // No value of the lab breaks the lens.
+    for k in [Knob.Bezel, .Thickness, .Dispersion, .Gloss, .LightElevation] {
+        for value in [k.limits().min, k.limits().max] {
+            let o = Optics {}
+            o.set(k, value)
+            let g = o.lens(size)
+            assert g.bezel > 0.0 && g.bezel <= size * 0.48 && g.thickness >= 0.0
+            assert g.dispersion > 0.0 && g.dispersion < 1.0 && g.gloss > 0.0 && g.gloss < 1.0
+            assert o.lift() > 0.3 && o.lift() < 2.0
+        }
+    }
+}
+
+test "the light has no edge below the wall, and no tile there loses its glow" {
+    let b = still_bench(1440.0, 900.0)
+    b.send(.PointerMove(at(440.0, 470.0)))
+    let _ = b.settle()
+    b.paint()
+    let hero = b.ui.layout_rect(slot(b.app.view, "hero"))
+    let wall = b.ui.layout_rect(slot(b.app.view, "wall"))
+    assert hero.height > wall.height + 100.0
+    let grounds: u64 = 0
+    for cmd in b.scene.commands {
+        let .Shape(s) = cmd else { continue }
+        // The wall itself paints tiles and nothing else.
+        assert s.rect != wall
+        if s.rect != hero { continue }
+        let .Some(.Stack { layers }) = s.fill else { assert false }
+        assert layers.len() == 2
+        let .LinearGradient { stops, .. } = layers[0].paint else { assert false }
+        let .RadialGradient { center, radius, .. } = layers[1].paint else { assert false }
+        assert stops[0].color == hex(0x1a0408) && stops[stops.len() - 1].color == hex(CRIMSON)
+        // The mortar turns into plaster across the end of the wall, and the light reaches far past it.
+        assert stops[stops.len() - 2].offset * hero.height < wall.height && stops[stops.len() - 1].offset * hero.height > wall.height
+        assert close(center.y, 470.0, 0.5) && center.y + radius.y > wall.max_y() + 400.0
+        grounds += 1
+    }
+    assert grounds == 1
+    for t in b.app.wall.tiles { if t.row > 0 { assert t.at.y < wall.height - 19.0 } }
+}
+
+test "the lamp hangs high over wide panes, and dims right above a well" {
+    let b = still_bench(1440.0, 900.0)
+    b.visit("nav_start")
+    let card = b.ui.layout_rect(slot(b.app.view, "terminal"))
+    b.send(.PointerMove(card.center()))
+    let _ = b.settle()
+    b.paint()
+    for name in ["terminal", "source", "dock", "piece_text"] {
+        let .Some(d) = b.surface_of(slot(b.app.view, name)) else { assert false }
+        assert d.lights.len() == 1 && d.lights[0].kind is .Point { height, .. } && height > 800.0
+        // Low gloss spreads the shine, and little power keeps the text in front of it.
+        let gloss = if d.surface is .Some(s) { s.gloss } else if d.backdrop is .Some(g) { g.gloss } else { 1.0 }
+        assert gloss < 0.3
+    }
+    let .Some(d) = b.surface_of(slot(b.app.view, "install_copy")) else { assert false }
+    assert d.lights[0].kind is .Point { height, .. } && height < 400.0
+    assert b.app.ripple.height > 350.0 && b.app.ripple.bloom < 0.1
+
+    let well = mosaic_core.Rect.new(400.0, 200.0, 320.0, 38.0)
+    let power: Vec<f32> = []
+    for y in [900.0f32, 270.0, 100.0] { power.push(Lamp { at: at(560.0, y), color: hex(SKIN) }.into(well, 1.0).intensity) }
+    assert power[1] < 0.5 && power[0] > 0.9 && power[2] > power[1]
+}
 
 test "a slider, the panes and the source all show one value" {
     let b = still_bench(1440.0, 900.0)

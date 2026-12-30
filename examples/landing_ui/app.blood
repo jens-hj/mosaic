@@ -47,6 +47,53 @@ priv fn Timer.poll(mut t: Timer, now: f64) -> bool {
     fires
 }
 
+/// The way of the light around the lens while a hand holds the lens. The light swings out from where
+/// it was, over the shorter side, and then goes on around the glass.
+@derive(Copy)
+priv struct Orbit {
+    /// Where the light was when the hand took hold, seen from the middle of the lens.
+    radius: f32
+    angle: f32
+    seconds: f32 = 0.0
+}
+
+/// Distance of the light from the middle of the lens, in sizes of the lens.
+priv const ORBIT_RADIUS: f32 = 1.114
+/// The upper left, where the light starts its round.
+priv const ORBIT_FROM: f32 = -2.439
+/// Radians in a second.
+priv const ORBIT_SPEED: f32 = 0.75
+/// Seconds that the light needs out to its round, and to catch up with the pointer after it.
+priv const SWING_S: f32 = 0.34
+
+priv fn Orbit.start(center: mosaic_core.Point, lamp: mosaic_core.Point) -> Orbit {
+    let d = lamp.sub(center)
+    let radius = d.length()
+    Orbit { radius, angle: if radius < 1.0 { ORBIT_FROM } else { std.f32.atan2(d.y, d.x) } }
+}
+
+/// Place of the light, seen from the middle of a lens of this size. With less motion it waits where
+/// the round starts.
+priv fn Orbit.place(o: Orbit, size: f32, still: bool) -> mosaic_core.Vec2 {
+    if still {
+        let (y, x) = std.f32.sin_cos(ORBIT_FROM)
+        return mosaic_core.Vec2.new(x, y).scale(size * ORBIT_RADIUS)
+    }
+    let u = ease(o.seconds / SWING_S)
+    let turn = ORBIT_FROM - o.angle
+    if turn > std.f32.PI { turn -= std.f32.TAU }
+    if turn < -std.f32.PI { turn += std.f32.TAU }
+    let (y, x) = std.f32.sin_cos(o.angle + turn * u + ORBIT_SPEED * o.seconds)
+    let r = o.radius + (size * ORBIT_RADIUS - o.radius) * u
+    mosaic_core.Vec2.new(x * r, y * r)
+}
+
+/// Rises from 0 to 1 without a jolt at either end.
+priv fn ease(u: f32) -> f32 {
+    let t = std.f32.clamp(u, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// What a copy button copies.
 @derive(Copy, Eq)
 priv enum Copying {
@@ -85,6 +132,9 @@ pub struct LandingApp {
     /// The lamp in page coordinates, and where it is going.
     pub lamp: Lamp
     goal: mosaic_core.Point
+    orbit: Option<Orbit> = .None
+    /// Seconds since the light left its round.
+    loose: f32 = SWING_S
     /// Whether the pointer has taken over the light.
     moved: bool
     pointer: mosaic_core.Point
@@ -109,7 +159,7 @@ pub struct LandingApp {
     /// Pointer on the screen while the lens is held.
     lens_pointer: Option<mosaic_core.Point>
     placed_lens: Option<(mosaic_core.Point, f32, bool, f32)> = .None
-    lens_lit: Option<(Facing, mosaic_core.Point, mosaic_core.Point, f32)>
+    lens_lit: Option<(Facing, mosaic_core.Point, mosaic_core.Point, LensGlass)>
     show_lens: bool
     pub back: mosaic_widgets.ElementId
 
@@ -123,7 +173,8 @@ pub struct LandingApp {
     pub ripple: Floor
     gauges: Vec<Gauge>
     surfaces: Vec<Surface>
-    wall_lit: Option<Facing>
+    /// The light on the plaster of the hero, and the share of the hero that the wall takes.
+    plaster_lit: Option<(Facing, f32)>
     pub links: Vec<LinkBinding>
     /// Rows of the view, and those of the platform list.
     flows: Vec<Flow>
@@ -166,8 +217,10 @@ pub fn LandingApp.mount(mut ui: mosaic_widgets.UiTree, viewport_w: f32, viewport
     let pieces = mount_pieces(mut ui, view)
     let install = Install.mount(mut ui, view)
     let ripple = Floor.new(slot(view, "floor"), 6, hex(0x4f0b17))
-    ripple.height = 230.0
-    ripple.bloom = 0.12
+    // Most of it lies under the frosted terminal, which would gather sparks into one bright spot.
+    ripple.height = 400.0
+    ripple.bloom = 0.05
+    ripple.gloss = 0.36
     let listed: Vec<Flow> = []
     let gauges = mount_platforms(mut ui, view, mut links, mut listed)
     let flower = mount_footer(mut ui, view, mut links)
@@ -192,7 +245,7 @@ pub fn LandingApp.mount(mut ui: mosaic_widgets.UiTree, viewport_w: f32, viewport
         lens: move lens, lens_pointer: .None, lens_lit: .None, show_lens: false, back,
         brand: Rosette.new(flower_id, ON_DARK, true), flower: Rosette.new(flower, ON_LIGHT, false),
         drop: DropShape.new(), lab: move lab, source: move source, pieces: move pieces, install: move install,
-        ripple: move ripple, gauges: move gauges, surfaces: move surfaces, wall_lit: .None, links: move links, flows: [], listed: move listed,
+        ripple: move ripple, gauges: move gauges, surfaces: move surfaces, plaster_lit: .None, links: move links, flows: [], listed: move listed,
         route: .None, effects: [], next_effect: 1, copies: [], source_timer: Timer { wait: 1700.0 }, install_timer: Timer { wait: 1700.0 },
     }
     app.source.show(mut ui, .Mosaic, breaks.stage_height(), app.lab.optics)
@@ -769,7 +822,7 @@ priv fn LandingApp.move_lens(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, d
     moving
 }
 
-/// The light follows the pointer, also over a slider in use, or the lens in hand.
+/// The light follows the pointer, also over a slider in use, and goes around a lens in the hand.
 priv fn LandingApp.move_lamp(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt: f32) -> bool {
     let p = ui.pointer_pos()
     if p != a.pointer {
@@ -777,15 +830,29 @@ priv fn LandingApp.move_lamp(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, d
         a.moved = true
     }
     if a.moved { a.goal = at(p.x - a.page_rect.x, p.y - a.page_rect.y) }
-    if a.lens_pointer is .Some(held) {
-        a.goal = at(held.x - a.page_rect.x - a.lens.size * 0.85, held.y - a.page_rect.y - a.lens.size * 0.72)
-    }
     a.lamp.color = hex(JEWELS[a.lab.optics.light_color].hex)
+    a.lamp.lift = a.lab.optics.lift()
+    if a.lens.held() || ui.is_pressed(a.lens.id) {
+        a.moved = true
+        let center = at(a.lens.at.x + a.lens.size * 0.5, a.lens.at.y + a.lens.size * 0.5)
+        let was = a.lamp.at
+        let o = if a.orbit is .Some(o) { Orbit { seconds: o.seconds + dt, ..o } } else { Orbit.start(center, was) }
+        a.orbit = .Some(o)
+        a.lamp.at = center.add(o.place(a.lens.size, a.still))
+        return !a.still || a.lamp.at != was
+    }
+    if a.orbit is .Some(_) {
+        a.orbit = .None
+        a.loose = 0.0
+    }
+    a.loose = std.f32.min(a.loose + dt, SWING_S)
     if a.lamp.at == a.goal { return false }
     if a.still || a.lamp.at.distance_to(a.goal) < 0.3 {
         a.lamp.at = a.goal
     } else {
-        a.lamp.at = mosaic_core.Point.lerp(a.lamp.at, a.goal, follow(if a.moved { 0.16 } else { 0.045 }, dt))
+        // Fresh from its round, the light gathers speed first.
+        let rate: f32 = if a.moved { 0.16 * ease(a.loose / SWING_S) } else { 0.045 }
+        a.lamp.at = mosaic_core.Point.lerp(a.lamp.at, a.goal, follow(rate, dt))
     }
     true
 }
@@ -884,7 +951,7 @@ priv fn LandingApp.seen(a: LandingApp) -> mosaic_core.Rect {
 
 /// The lamp's place on the screen, where the engine's lights are.
 priv fn LandingApp.screen_lamp(a: LandingApp) -> Lamp {
-    Lamp { at: at(a.lamp.at.x + a.page_rect.x, a.lamp.at.y + a.page_rect.y), color: a.lamp.color }
+    Lamp { at: at(a.lamp.at.x + a.page_rect.x, a.lamp.at.y + a.page_rect.y), ..a.lamp }
 }
 
 /// Points the light at everything that is on the screen.
@@ -893,7 +960,7 @@ priv fn LandingApp.relight(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt:
     let screen = a.screen_lamp()
     let bench = ui.layout_rect(a.lab.floor.id)
     let hung = a.lab.stage.lamp(a.lab.optics)
-    let stage_lamp = if a.moved { screen } else { Lamp { at: at(bench.x + hung.x, bench.y + hung.y), color: a.lamp.color } }
+    let stage_lamp = if a.moved { screen } else { Lamp { at: at(bench.x + hung.x, bench.y + hung.y), ..a.lamp } }
     let seen = a.seen()
     for s in mut a.surfaces {
         if s.warm(ui, dt, a.still) { moving = true }
@@ -919,11 +986,15 @@ priv fn LandingApp.relight(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt:
     let key = screen.key()
     let wall = ui.layout_rect(a.wall.id)
     if near(seen, wall) {
-        a.wall.relight(mut ui, at(screen.at.x - wall.x, screen.at.y - wall.y), key)
-        let f = screen.facing(wall)
-        if a.wall_lit != .Some(f) {
-            a.wall_lit = .Some(f)
-            ui.set_visual(a.wall.id, plaster(f))
+        a.wall.relight(mut ui, at(screen.at.x - wall.x, screen.at.y - wall.y), key, screen.lift)
+    }
+    // The mortar and the plaster below the wall are one surface, so the light has no edge between them.
+    let hero = ui.layout_rect(slot(a.view, "hero"))
+    if near(seen, hero) && hero.height > 0.0 {
+        let look = (screen.facing(hero), wall.height / hero.height)
+        if a.plaster_lit != .Some(look) {
+            a.plaster_lit = .Some(look)
+            ui.set_visual(slot(a.view, "hero"), plaster(look.0, look.1))
         }
     }
     for p in mut a.pieces {
@@ -931,12 +1002,12 @@ priv fn LandingApp.relight(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt:
         if near(seen, r) {
             p.floor.relight(mut ui, at(
                 std.f32.clamp(screen.at.x - r.x, -40.0, r.width + 40.0), std.f32.clamp(screen.at.y - r.y, -34.0, r.height + 34.0),
-            ), key)
+            ), key, screen.lift)
         }
     }
     let r = ui.layout_rect(a.ripple.id)
     if near(seen, r) {
-        a.ripple.relight(mut ui, at(std.f32.clamp(screen.at.x - r.x, 0.0, r.width), std.f32.clamp(screen.at.y - r.y, -60.0, r.height + 60.0)), key)
+        a.ripple.relight(mut ui, at(std.f32.clamp(screen.at.x - r.x, 0.0, r.width), std.f32.clamp(screen.at.y - r.y, -60.0, r.height + 60.0)), key, screen.lift)
     }
     a.place_lens(mut ui)
     moving
@@ -949,7 +1020,8 @@ priv fn LandingApp.place_lens(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) 
     // The way back goes above the glass where the page or the viewport ends below it.
     let above = y + 48.0 > std.f32.min(a.page_rect.height, a.size.height - a.page_rect.y)
     let screen = a.screen_lamp()
-    let look = (f, screen.at, l.at, l.size)
+    let glass = a.lab.optics.lens(l.size)
+    let look = (f, screen.at, l.at, glass)
     if a.placed_lens != .Some((l.at, l.size, above, a.page_rect.width)) {
         a.placed_lens = .Some((l.at, l.size, above, a.page_rect.width))
         ui.set_style(l.id, mosaic_layout.Style { z_index: 20, ..placed(l.at, l.size, l.size) })
@@ -961,15 +1033,18 @@ priv fn LandingApp.place_lens(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) 
     if a.lens_lit is .Some(old) && old == look { return }
     a.lens_lit = .Some(look)
     let seen = mosaic_core.Rect.new(l.at.x + a.page_rect.x, l.at.y + a.page_rect.y, l.size, l.size)
-    ui.set_visual(l.id, lens_visual(l.size, f, screen.over(seen, 0.6 * f.amount)))
+    ui.set_visual(l.id, lens_visual(l.size, glass, f, screen.over(seen, 0.6 * f.amount)))
 }
 
-/// The mortar of the wall, which the tiles thin out into.
-priv fn plaster(f: Facing) -> mosaic_widgets.Visual {
-    mosaic_widgets.Visual { fill: stacked([
+/// The ground of the hero: dark mortar behind the wall, which takes up the first `wall` of the
+/// height, and crimson plaster where the tiles thin out and below.
+priv fn plaster(f: Facing, wall: f32) -> mosaic_widgets.Visual {
+    mosaic_widgets.Visual { clip_children: true, fill: stacked([
         .LinearGradientAngle { angle_deg: 90.0, stops: [
-            stop(0.0, hex(0x1a0408)), stop(0.6, hex(0x1a0408)), stop(0.8, hex(0x4a0a14)), stop(1.0, hex(CRIMSON)),
+            stop(0.0, hex(0x1a0408)), stop(0.6 * wall, hex(0x1a0408)), stop(0.8 * wall, hex(0x4a0a14)),
+            stop(0.94 * wall, hex(0x6d0d19)), stop(std.f32.min(1.1 * wall, 1.0), hex(CRIMSON)),
         ] },
-        f.pool(420.0, 0.1),
+        // Red plaster sends back red light.
+        Facing { color: mosaic_core.Color.mix_oklab(f.color, hex(0xff2a3c), 0.45), ..f }.pool(680.0, 0.1),
     ]) }
 }

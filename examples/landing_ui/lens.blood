@@ -142,23 +142,44 @@ priv fn ease_in_out(u: f32) -> f32 {
 /// Part of the way to go this frame, when `rate` of it is gone after a sixtieth of a second.
 priv fn follow(rate: f32, dt: f32) -> f32 { 1.0 - std.f32.pow(1.0 - rate, dt * 60.0) }
 
+/// The glass of the lens, which the lab also sets.
+@derive(Copy, Eq)
+pub struct LensGlass {
+    pub bezel: f32
+    pub thickness: f32
+    pub dispersion: f32
+    pub gloss: f32
+}
+
+/// Fits the glass of the lab to a lens of this size. The values that the lab opens with give the lens
+/// that the page is designed with. The bezel leaves a flat spot in the middle.
+pub fn Optics.lens(o: Optics, size: f32) -> LensGlass {
+    let first = Optics {}
+    LensGlass {
+        bezel: std.f32.min(size * 0.285 * (o.bezel / first.bezel), size * 0.48),
+        thickness: size * 0.4 * (o.thickness / first.thickness),
+        dispersion: 0.4 * (o.dispersion / first.dispersion),
+        gloss: std.f32.min(0.62 + (o.gloss - first.gloss), 0.98),
+    }
+}
+
 /// The glass itself. It lets all light through, so the tiles in it are as bright as those around it.
 /// `light` is the lamp as the glass sees it on the screen.
-pub fn lens_visual(size: f32, f: Facing, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
+pub fn lens_visual(size: f32, g: LensGlass, f: Facing, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
     light.spill = .Some(mosaic_render.LightSpill { intensity: 0.16, reach: 22.0, radius: 460.0 })
     mosaic_widgets.Visual {
         clip_children: true, radii: mosaic_render.CornerRadii.all(size * 0.5),
         shadows: [f.shadow(14.0, 34.0, 0.5)],
         focus_stroke: focus_ring(),
         surface: .Some(mosaic_render.Surface {
-            profile: .Dome, bevel: size * 0.285, depth: size * 0.4, ease_px: 2.4, gloss: 0.62, specular: 2.0,
+            profile: .Dome, bevel: g.bezel, depth: g.thickness, ease_px: 2.4, gloss: g.gloss, specular: 2.0,
         }),
         glass: .Some(mosaic_render.GlassOptics { fresnel_strength: 0.6 }),
         lights: [move light],
         backdrop: .Some(mosaic_render.BackdropFilter {
             rect: mosaic_core.RECT_ZERO, scale: 1.24, blur_sigma: 0.0,
             refraction: .Some(mosaic_render.Refraction {
-                profile: .Dome, bezel: size * 0.285, thickness: size * 0.4, index: 1.52, dispersion: 0.4,
+                profile: .Dome, bezel: g.bezel, thickness: g.thickness, index: 1.52, dispersion: g.dispersion,
             }),
         }),
     }
