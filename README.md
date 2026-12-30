@@ -180,10 +180,10 @@ Custom optical kernels are compiled to pipelines at run time. The cache reuses t
 - **`web/mosaic_host.js`** forwards input, clipboard, history and text measurements.
 - **`web/mosaic_stream.js`** decodes the frames. They are streams of records with variable lengths, and the module and the page must agree on web ABI version 5.
 - **`web/ABI.md`** describes the retained batches, text masks, platform services, GPU interface and shared proof scene.
-- **`web/mosaic_renderer.js`** draws on a 2D canvas, with `web/mosaic_paint.js` for paints and masks and `web/mosaic_text.js` for text.
-- **`web/mosaic_web.js`** draws boxes and refracting glass with WebGPU. Without WebGPU, glass only blurs and tints.
+- **`web/mosaic_renderer.js`** composes frames on the GPU and caches text, outlines and shadows in texture atlases. It uses `web/mosaic_paint.js` for paints and masks and `web/mosaic_text.js` for text.
+- **`web/mosaic_web.js`** (WebGPU) and **`web/mosaic_webgl.js`** (WebGL2) draw directly to the visible canvas, including gradient stacks and refracting glass. If neither backend is available, Canvas 2D draws glass with blur and tint only.
 
-`just test-web` runs the tests in Node with the real module, a fake page and no GPU. They are part of the gate. Browsers are not: the page was checked by hand once, in headless Brave with software WebGPU.
+`just test-web` runs the tests in Node with the real module, a fake page and no GPU. They are part of the gate. Browser checks run separately.
 
 Known differences from the native renderer:
 

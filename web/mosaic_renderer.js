@@ -516,7 +516,9 @@ export class Atlas {
 
     /** The context that sprites are drawn with. Also measures text. */
     get context() {
-        return this.#scratch ??= newCanvas(SCRATCH_WIDTH, SCRATCH_HEIGHT).getContext("2d");
+        // Keep the same accelerated rasterizer even after repeated small WebGPU atlas reads.
+        return this.#scratch ??= newCanvas(SCRATCH_WIDTH, SCRATCH_HEIGHT).getContext("2d",
+            this.#engine.kind === "webgpu" ? { willReadFrequently: false } : undefined);
     }
 
     /** Sends what was drawn to the pages. */

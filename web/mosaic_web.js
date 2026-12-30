@@ -1335,14 +1335,14 @@ function createEngine(device, context, parts) {
         const t = device.createTexture({ size: [width, height], format, usage: usage | GPUTextureUsage.TEXTURE_BINDING });
         return { format, width, height, texture: t, view: t.createView(), id: ++made, groups: new Map() };
     }
-    function surface(format, width, height) {
+    function surface(format, width, height, usage = 0) {
         stats.surfaceBytes += width * height * SIZES[format];
-        return texture(format, width, height, GPUTextureUsage.RENDER_ATTACHMENT);
+        return texture(format, width, height, GPUTextureUsage.RENDER_ATTACHMENT | usage);
     }
     function drop(old) {
         old.texture.destroy();
-        // The groups of pages that had it do not come back.
-        pages.clear();
+        // Expiring a blur target must not invalidate unrelated atlas groups.
+        if (old.inPages) pages.clear();
     }
     function discard(old) {
         stats.surfaceBytes -= old.width * old.height * SIZES[old.format];
@@ -1388,7 +1388,11 @@ function createEngine(device, context, parts) {
     function pageGroup(list, picture) {
         const all = SLOTS.map(i => list[i] ?? nothing), shown = picture ? picture.surface ?? picture : nothing;
         const key = `${all.map(page => page.id)},${shown.id}`;
-        if (!pages.has(key)) pages.set(key, group("pages", ...all.map(page => page.view), shown.view, linear));
+        if (!pages.has(key)) {
+            for (const page of all) page.inPages = true;
+            shown.inPages = true;
+            pages.set(key, group("pages", ...all.map(page => page.view), shown.view, linear));
+        }
         return pages.get(key);
     }
 
@@ -1396,8 +1400,37 @@ function createEngine(device, context, parts) {
 
     let sheet = null, sheetGroup = null, places = new Float32Array(8 * 64);
     const moving = growing(GPUBufferUsage.STORAGE, places.length * 4);
-    const createPage = color => surface(color ? "rgba8unorm" : "r8unorm", ...pageSize(color));
+    const createPage = color => surface(color ? "rgba8unorm" : "r8unorm", ...pageSize(color), GPUTextureUsage.COPY_DST);
+
+    // Copy small batches straight into the atlas. Importing the whole scratch canvas for a
+    // changing label can stall the queue even when the requested rectangle is tiny.
+    const pixels = new Uint8Array(4 * 65536);
+    function writeSprite(data, stride, { from: [left, top], page, x, y, width, height }) {
+        const color = page.format === "rgba8unorm";
+        let j = 0;
+        for (let row = top; row < top + height; row++) {
+            const start = 4 * (row * stride + left);
+            for (let i = start; i < start + 4 * width; i += 4) {
+                const alpha = data[i + 3];
+                if (color) {
+                    // Canvas gives straight sRGB. Atlas colors are premultiplied.
+                    pixels[j++] = Math.round(data[i] * alpha / 255);
+                    pixels[j++] = Math.round(data[i + 1] * alpha / 255);
+                    pixels[j++] = Math.round(data[i + 2] * alpha / 255);
+                }
+                pixels[j++] = alpha;
+            }
+        }
+        queue.writeTexture({ texture: page.texture, origin: [x, y] }, pixels,
+            { bytesPerRow: width * (color ? 4 : 1) }, [width, height]);
+    }
+
     function stamp(source, width, height, moves) {
+        if (moves.length <= 8 && width * height <= pixels.length / 4) {
+            const { data } = source.getContext("2d").getImageData(0, 0, width, height);
+            for (const move of moves) writeSprite(data, width, move);
+            return;
+        }
         sheet ??= texture("rgba8unorm", SCRATCH_WIDTH, SCRATCH_HEIGHT, GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT);
         // What is premultiplied on the canvas stays exactly as it is.
         queue.copyExternalImageToTexture({ source, origin: [0, 0] }, { texture: sheet.texture, premultipliedAlpha: true }, [width, height]);

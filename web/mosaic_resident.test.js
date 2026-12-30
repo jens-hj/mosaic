@@ -11,7 +11,7 @@ import { mountMosaicHost } from "./mosaic_host.js";
 import { decode, isNative, maskAlpha, maskCoverage, packPaint, samplePaint, solidOf } from "./mosaic_paint.js";
 import { ATLAS_BYTES, Atlas, Compositor, createRenderer } from "./mosaic_renderer.js";
 import { FrameDecoder, decodeCommands } from "./mosaic_stream.js";
-import { BLUR_TAPS, GLASS_WGSL, RESIDENT_WGSL, blurLevel, blurWeights } from "./mosaic_web.js";
+import { BLUR_TAPS, GLASS_WGSL, RESIDENT_WGSL, blurLevel, blurWeights, openWebGpu } from "./mosaic_web.js";
 import { openPage } from "./test_page.mjs";
 
 const wasm = process.env.MOSAIC_WASM ?? new URL("../build/mosaic_web.wasm", import.meta.url);
@@ -121,6 +121,7 @@ function context2d(canvas) {
             calls.push([name, ...args]);
             if (name === "measureText") return { width: 8 * args[0].length, actualBoundingBoxLeft: 0,
                 actualBoundingBoxRight: 8 * args[0].length, actualBoundingBoxAscent: 12, actualBoundingBoxDescent: 4 };
+            if (name === "getImageData") return new ImageData(args[2], args[3]);
             if (name === "getTransform") return {};
             return { addColorStop() {}, setTransform() {} };
         },
@@ -912,6 +913,42 @@ const WEBGPU = {
     GPUBufferUsage: { COPY_DST: 1, UNIFORM: 2, STORAGE: 4, VERTEX: 8 }, GPUTextureUsage: { TEXTURE_BINDING: 1, COPY_DST: 2, RENDER_ATTACHMENT: 4 },
     GPUShaderStage: { VERTEX: 1, FRAGMENT: 2 },
 };
+
+test("WebGPU writes small mask and color sprites from one read, and stages large batches", async t => {
+    const gpu = fakeGpu(), { visible, document } = browser(t, { gpu });
+    setGlobals(t, WEBGPU);
+    const driver = await openWebGpu(document.createElement("canvas")), engine = driver.resident(visible);
+    const [device] = gpu.devices, mask = engine.createPage(false), color = engine.createPage(true);
+    const source = document.createElement("canvas"), ctx = source.getContext("2d");
+    let reads = 0;
+    ctx.getImageData = (x, y, w, h) => {
+        reads++;
+        assert.deepEqual([x, y, w, h], [0, 0, 3, 2]);
+        return { data: Uint8ClampedArray.of(
+            0, 0, 0, 17, 0, 0, 0, 23, 255, 128, 0, 128,
+            0, 0, 0, 37, 0, 0, 0, 42, 127, 255, 255, 0,
+        ) };
+    };
+    const writes = [];
+    device.queue.writeTexture = ({ texture, origin }, bytes, { bytesPerRow }, size) => {
+        assert.ok(texture.usage & GPUTextureUsage.COPY_DST);
+        writes.push([texture.format, origin, bytesPerRow, size, [...bytes.slice(0, bytesPerRow * size[1])]]);
+    };
+    engine.stamp(source, 3, 2, [
+        { from: [0, 0], page: mask, x: 7, y: 8, width: 2, height: 2 },
+        { from: [2, 0], page: color, x: 2, y: 5, width: 1, height: 2 },
+    ]);
+    assert.equal(reads, 1);
+    assert.deepEqual(writes, [
+        ["r8unorm", [7, 8], 2, [2, 2], [17, 23, 37, 42]],
+        ["rgba8unorm", [2, 5], 4, [1, 2], [128, 64, 0, 128, 0, 0, 0, 0]],
+    ]);
+    assert.ok(!device.calls.some(c => ["copy", "submit", "encoder", "createBindGroup"].includes(c.op)));
+    engine.stamp(source, 512, 512, [{ from: [0, 0], page: mask, x: 0, y: 0, width: 512, height: 512 }]);
+    assert.equal(reads, 1);
+    assert.equal(device.calls.filter(c => c.op === "copy").length, 1);
+    engine.dispose();
+});
 
 test("WebGPU draws a warm frame with one encoder and one submit, and makes nothing for it", async t => {
     const gpu = fakeGpu(), { visible } = browser(t, { gpu });
