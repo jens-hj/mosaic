@@ -179,6 +179,8 @@ priv fn Checker.element(mut c: Checker, node: Node, scope: Vec<Typed>, whole: bo
     }
     c.attrs(attrs, state_blocks, tag, kind, scope)
     c.handlers(handlers, tag, kind, scope)
+    // Classes and component calls can supply either half of these.
+    if whole && kind is .Some(k) { c.together(attrs, k) }
     if tag_spec(tag) is .Some(spec) {
         let given = for a in attrs { if a.name == spec.required { break true } } else { !classes.is_empty() }
         if !spec.required.is_empty() && !given { c.report(span, "'$tag' needs '${spec.required}'") }
@@ -190,6 +192,30 @@ priv fn Checker.element(mut c: Checker, node: Node, scope: Vec<Typed>, whole: bo
         }
     }
     c.nodes(children, scope, whole)
+}
+
+/// Attributes of one element that only work with each other.
+priv fn Checker.together(mut c: Checker, attrs: Vec<Attr>, kind: TagKind) {
+    for a in attrs {
+        if a.name == "medium" && attr_spec("medium", kind) is .Some(_) && a.value is .Record { fields } {
+            let part = for f in fields {
+                if f.name == "level" && constant_number(f.value) is .Some(v) && (v <= 0.0 || v >= 1.0) { break false }
+                if f.name == "level" { break true }
+            } else {
+                false
+            }
+            let fixed = match attr_value(attrs, "h") {
+                .Some(h) => is_pixels(h),
+                .None => false,
+            }
+            if part && !fixed {
+                c.report(a.span, "'medium' level between 0 and 1 is a share of the element's height; give it `h:` in pixels, or use `offset:`")
+            }
+        }
+        if a.name == "focus_stroke" && kind == .Input && attr_value(attrs, "focus_policy") is .Some(.Ident(policy)) && policy == "external" {
+            c.report(a.span, "'focus_stroke' is never drawn with `focus_policy: external`")
+        }
+    }
 }
 
 /// Checks a component call.

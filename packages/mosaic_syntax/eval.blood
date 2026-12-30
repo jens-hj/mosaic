@@ -502,6 +502,122 @@ priv fn EvalCx.radii(cx: EvalCx, radius: Option<Expr>) -> mosaic_render.CornerRa
     }
 }
 
+priv fn EvalCx.point(cx: EvalCx, x: Expr, y: Expr) -> mosaic_core.Point {
+    mosaic_core.Point.new(cx.num(x), cx.num(y))
+}
+
+/// Runtime form of a light, matching `gen_light`.
+priv fn EvalCx.light(cx: EvalCx, light: LightPlan) -> mosaic_render.Light {
+    let LightPlan { shape, color, intensity, wrap, spread, falloff, reach, spill } = light.clone()
+    let kind: mosaic_render.LightKind = match shape {
+        .Directional { angle, elevation } => .Directional { angle: cx.num(angle), elevation: cx.num(elevation) },
+        .Point { x, y, height } => .Point { pos: cx.point(x, y), height: cx.num(height) },
+        .Spot { x, y, height, aim_x, aim_y, cone } => .Spot {
+            pos: cx.point(x, y), height: cx.num(height), aim: cx.point(aim_x, aim_y), cone: cx.num(cone),
+        },
+    }
+    let out = mosaic_render.Light { kind: move kind, color: cx.color(color), intensity: cx.num(intensity), wrap: cx.num(wrap) }
+    if spread is .Some(e) { out.spread = cx.num(e) }
+    if falloff is .Some(e) { out.falloff = cx.num(e) }
+    if reach is .Some(e) { out.reach = cx.num(e) }
+    if spill is .Some(s) {
+        let SpillPlan { intensity: strength, reach: out_to, radius, falloff: fade, tint } = s.clone()
+        let own = mosaic_render.LightSpill {}
+        if strength is .Some(e) { own.intensity = cx.num(e) }
+        if out_to is .Some(e) { own.reach = cx.num(e) }
+        if radius is .Some(e) { own.radius = cx.num(e) }
+        if fade is .Some(e) { own.falloff = cx.num(e) }
+        if tint is .Some(e) { own.tint = cx.num(e) }
+        out.spill = .Some(own)
+    }
+    out
+}
+
+/// Runtime form of a surface, matching `gen_surface`.
+priv fn EvalCx.surface(cx: EvalCx, s: SurfacePlan) -> mosaic_render.Surface {
+    let SurfacePlan { profile, bevel, depth, gloss, ambient, diffuse, specular, fresnel, recess_shadow, ease } = s.clone()
+    let out = mosaic_render.Surface {}
+    if profile is .Some(e) { out.profile = eval_word(SURFACE_PROFILE_WORDS, e) }
+    if bevel is .Some(e) { out.bevel = cx.num(e) }
+    if depth is .Some(e) { out.depth = cx.num(e) }
+    if gloss is .Some(e) { out.gloss = cx.num(e) }
+    if ambient is .Some(e) { out.ambient = cx.num(e) }
+    if diffuse is .Some(e) { out.diffuse = cx.num(e) }
+    if specular is .Some(e) { out.specular = cx.num(e) }
+    if fresnel is .Some(e) { out.fresnel = cx.num(e) }
+    if recess_shadow is .Some(e) { out.recess_shadow = cx.num(e) }
+    if ease is .Some(e) { out.ease_px = cx.num(e) }
+    out
+}
+
+/// Liquid edge below the element's center, matching `gen_level`.
+priv fn EvalCx.level(cx: EvalCx, m: MediumPlan, level: Expr) -> f32 {
+    let value = cx.num(level)
+    if value >= 1.0 { return -1000000.0 }
+    if value <= 0.0 { return 1000000.0 }
+    let .Some(height) = m.height else { return 0.0 }
+    let inner = cx.num(height)
+    if m.inset is .Some(inset) { inner = inner - 2.0 * cx.num(inset) }
+    inner * (0.5 - value)
+}
+
+/// Runtime form of a medium, matching `gen_medium`.
+priv fn EvalCx.medium(cx: EvalCx, m: MediumPlan) -> mosaic_render.Medium {
+    let out = mosaic_render.Medium {}
+    if m.inset is .Some(e) { out.inset = cx.num(e) }
+    if m.level is .Some(level) {
+        out.plane_offset = cx.level(m, level)
+    } else if m.offset is .Some(e) {
+        out.plane_offset = cx.num(e)
+    }
+    if m.transmittance is .Some(e) { out.transmittance = cx.color(e) }
+    if m.reference_thickness is .Some(e) { out.reference_thickness = cx.num(e) }
+    out
+}
+
+/// Runtime form of an input's frame, matching `gen_input_style`.
+priv fn EvalCx.input_style(
+    cx: EvalCx,
+    frame: InputStylePlan,
+    bg: Expr,
+    border: Expr,
+    accent: Expr,
+) -> mosaic_widgets.TextInputStyle {
+    let InputStylePlan { align, pad_x, pad_y, radius, policy, focus: _ } = frame.clone()
+    let out = mosaic_widgets.TextInputStyle {
+        padding_x: cx.num(pad_x),
+        padding_y: cx.num(pad_y),
+        fill: cx.color(bg),
+        border: cx.color(border),
+        caret_color: cx.color(accent),
+        selection_color: cx.color(accent).with_alpha(0.32),
+    }
+    if align is .Some(e) {
+        match eval_word(TEXT_ALIGN_WORDS, e) {
+            1 => { out.align = .Center }
+            2 => { out.align = .Right }
+            _ => {}
+        }
+    }
+    if radius is .Some(e) { out.radius = cx.num(e) }
+    if policy is .Some(e) { out.focus_policy = eval_word(FOCUS_POLICY_WORDS, e) }
+    out
+}
+
+/// Runtime form of an input's focus indicator, matching `gen_focus_stroke`.
+priv fn EvalCx.focus_stroke(cx: EvalCx, frame: InputStylePlan, s: FocusStrokePlan) -> mosaic_render.Stroke {
+    let color = cx.color(s.color)
+    let width = cx.num(s.width)
+    let offset: f32 = match s.offset {
+        .Some(e) => cx.num(e),
+        .None => {
+            if !(frame.policy is .Some(.Ident("outer"))) { return mosaic_render.Stroke.inset(color, width) }
+            2.0
+        }
+    }
+    mosaic_render.Stroke { paint: .Solid(color), width, offset, edge_mask: 15 }
+}
+
 priv fn EvalCx.glass(cx: EvalCx, g: GlassPlan, radius: Option<Expr>) -> mosaic_render.BackdropFilter {
     let GlassPlan { blur, gloss, scale, sample, refraction, displacement, light, tint, border } = g.clone()
     let out = mosaic_render.BackdropFilter {
@@ -509,12 +625,7 @@ priv fn EvalCx.glass(cx: EvalCx, g: GlassPlan, radius: Option<Expr>) -> mosaic_r
         radii: cx.radii(radius),
         blur_sigma: cx.num(blur),
         gloss: cx.num(gloss),
-        lights: [mosaic_render.Light {
-            kind: .Directional { angle: cx.num(light.angle), elevation: cx.num(light.elevation) },
-            color: cx.color(light.color),
-            intensity: cx.num(light.intensity),
-            wrap: cx.num(light.wrap),
-        }],
+        lights: [cx.light(light)],
     }
     if scale is .Some(e) { out.scale = cx.num(e) }
     if sample is .Some(e) { out.sample = eval_word(SAMPLE_WORDS, e) }
@@ -543,6 +654,7 @@ priv fn EvalCx.glass(cx: EvalCx, g: GlassPlan, radius: Option<Expr>) -> mosaic_r
 priv fn EvalCx.visual(cx: EvalCx, v: VisualPlan) -> mosaic_widgets.Visual {
     let VisualPlan {
         fill, hover, press, focus, radius, rotation, opacity, clip, strokes, shadow, glass, text_pad, icon,
+        surface, medium, light,
     } = v.clone()
     let out = mosaic_widgets.Visual {
         fill: cx.fill(fill),
@@ -579,6 +691,9 @@ priv fn EvalCx.visual(cx: EvalCx, v: VisualPlan) -> mosaic_widgets.Visual {
         out.icon_color = .Some(cx.color(i.ink))
     }
     if glass is .Some(g) { out.backdrop = .Some(cx.glass(g, radius)) }
+    if surface is .Some(s) { out.surface = .Some(cx.surface(s)) }
+    if medium is .Some(m) { out.medium = .Some(cx.medium(m)) }
+    if light is .Some(l) { out.lights = [cx.light(l)] }
     out
 }
 
@@ -603,10 +718,16 @@ priv fn EvalCx.mount(cx: EvalCx, plan: ElementPlan, mut ui: mosaic_widgets.UiTre
             let interaction = if plan.interactive { mosaic_widgets.INTERACTION_BUTTON } else { mosaic_widgets.INTERACTION_NONE }
             ui.add_element(move style, cx.visual(plan.visual), interaction)
         }
-        .Input { text, placeholder, multiline, bg, border, accent, ink, muted } => ui.mount_text_input(
-            cx.text(text), cx.text(placeholder), multiline, cx.color(bg), cx.color(border), cx.color(accent),
-            cx.color(ink), cx.color(muted), move style,
-        ),
+        .Input { text, placeholder, multiline, bg, border, accent, ink, muted, frame } => match frame {
+            .Some(f) => ui.mount_text_input_styled(
+                cx.text(text), cx.text(placeholder), multiline, cx.input_style(f, bg, border, accent),
+                cx.color(ink), cx.color(muted), move style,
+            ),
+            .None => ui.mount_text_input(
+                cx.text(text), cx.text(placeholder), multiline, cx.color(bg), cx.color(border), cx.color(accent),
+                cx.color(ink), cx.color(muted), move style,
+            ),
+        },
         .Slider { min, max, step, value, accent, track, thumb } => ui.mount_slider_styled(
             cx.num(min), cx.num(max), cx.num(step), cx.num(value), cx.color(accent), cx.color(track),
             cx.color(thumb), 6.0, 8.5, move style,
@@ -662,7 +783,18 @@ pub fn image_key(src: str) -> u64 {
 
 priv fn EvalCx.step(mut cx: EvalCx, step: Step, plan: ElementPlan, id: mosaic_widgets.ElementId, mut ui: mosaic_widgets.UiTree) {
     match step {
-        .Visual => ui.set_visual(id, cx.visual(plan.visual)),
+        .Visual => {
+            ui.set_visual(id, cx.visual(plan.visual))
+            // `set_visual` replaces the frame of an input, so it is given back.
+            if plan.widget is .Input { bg, border, accent, frame, .. } && frame is .Some(f) {
+                ui.set_text_input_style(id, cx.input_style(f, bg, border, accent))
+            }
+        }
+        .FocusStroke => {
+            if plan.widget is .Input { frame, .. } && frame is .Some(f) && f.focus is .Some(s) {
+                ui.set_text_input_focus_stroke(id, cx.focus_stroke(f, s))
+            }
+        }
         .Font(font) => {
             ui.set_text_style(id, cx.font(font))
             // The text color of an input follows whether it shows its placeholder.

@@ -1,0 +1,161 @@
+/// Surfaces, lights, liquids, and input frames as `.mosaic` authors them.
+namespace mosaic_syntax
+
+/// The one element of `src`, evaluated and painted with that element focused from the keyboard.
+priv fn painted(src: str) -> (mosaic_widgets.UiTree, mosaic_widgets.ElementId, mosaic_render.Scene) fails { ParseError } {
+    let ui = mosaic_widgets.UiTree.new()
+    let view = eval_view(mut ui, parse(src)?, EvalEnv.new())
+    assert view.diagnostics.is_empty()
+    lay_out(mut ui, view.root)
+    ui.set_focused(.Some(view.root))
+    ui.focus_via_keyboard = true
+    for _ in 0..100 {
+        let _ = ui.tick(0.05)
+        let _ = ui.tick_widgets(0.05)
+    }
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    ui.paint(view.root, mut scene)
+    (move ui, view.root, move scene)
+}
+
+priv fn surface_draws(scene: mosaic_render.Scene) -> Vec<mosaic_render.SurfaceDraw> {
+    let out: Vec<mosaic_render.SurfaceDraw> = []
+    for command in scene.commands {
+        if command is .DrawSurface(d) { out.push(d.clone()) }
+    }
+    out
+}
+
+/// Every stroke painted, whether by a shape or a surface.
+priv fn painted_strokes(scene: mosaic_render.Scene) -> Vec<mosaic_render.Stroke> {
+    let out: Vec<mosaic_render.Stroke> = []
+    for command in scene.commands {
+        match command {
+            .Shape(s) => for stroke in s.strokes { out.push(stroke.clone()) },
+            .DrawSurface(d) => for stroke in d.strokes { out.push(stroke.clone()) },
+            _ => {}
+        }
+    }
+    out
+}
+
+test "a carved surface with a spilling light is a surface, not glass" {
+    let (_, _, scene) = painted("el w: 200px h: 60px bg: #2a1014 surface: (profile: carved, bevel: 6, depth: 3, recess_shadow: 70%) light: (angle: 0.6, elevation: 0.8, intensity: 0.5, spill: (intensity: 0.18, reach: 20, radius: 200, falloff: 80%, tint: 35%))")?
+    let draws = surface_draws(scene)
+    assert draws.len() == 1
+    assert draws[0].backdrop is .None
+    assert draws[0].glass is .None
+    let surface = draws[0].surface.clone() ?? mosaic_render.Surface {}
+    assert surface.profile is .Carved
+    assert (surface.bevel, surface.depth, surface.recess_shadow) == (6.0, 3.0, 0.7)
+    assert draws[0].lights.len() == 1
+    assert draws[0].spills.len() == 1
+    let settings = draws[0].spills[0].settings
+    assert (settings.intensity, settings.reach, settings.radius) == (0.18, 20.0, 200.0)
+    assert (settings.falloff, settings.tint) == (0.8, 0.35)
+}
+
+test "point and spot lights take scene positions and Wave 1 defaults" {
+    let (_, _, scene) = painted("el w: 80px h: 60px light: (kind: spot, at: (x: 10, y: 20), height: 90, aim: (x: 60, y: 90), cutoff: 300, spill: ())")?
+    let light = surface_draws(scene)[0].lights[0].clone()
+    let .Spot { pos, height, aim, cone } = light.kind else { assert false }
+    assert (pos.x, pos.y, height) == (10.0, 20.0, 90.0)
+    assert (aim.x, aim.y) == (60.0, 90.0)
+    assert cone > 0.52 && cone < 0.53
+    assert light.reach == 300.0
+    assert surface_draws(scene)[0].spills[0].settings == mosaic_render.LightSpill {}
+}
+
+test "a medium's level is a share of the height inside its inset" {
+    let (_, _, scene) = painted("el w: 40px h: 60px medium: (inset: 3, level: 0.75, transmittance: #1f7aeb, reference_thickness: 24)")?
+    let medium = surface_draws(scene)[0].medium ?? mosaic_render.Medium {}
+    assert (medium.inset, medium.reference_thickness) == (3.0, 24.0)
+    // 54 logical pixels inside the inset, three quarters full from the bottom.
+    assert medium.plane_offset == -13.5
+    for (level, offset) in [("0", 1000000.0f32), ("1", -1000000.0)] {
+        let (_, _, full) = painted("el w: 40px medium: (level: $level)")?
+        assert (surface_draws(full)[0].medium ?? mosaic_render.Medium {}).plane_offset == offset
+    }
+}
+
+test "a centered input has one focus stroke and keeps its frame under a surface" {
+    let src = "input \"Mosaic\" w: 168px h: 36px font_size: 18 text_align: center radius: 18 pad_x: 14 bg: #2a1014 accent: #ffd98c focus_stroke: (color: #ffb09d, width: 2.5, offset: 3) surface: (profile: carved, bevel: 6, depth: 3)"
+    let (ui, id, scene) = painted(src)?
+    let strokes = painted_strokes(scene)
+    assert strokes.len() == 1
+    assert (strokes[0].width, strokes[0].offset) == (2.5, 3.0)
+    let draws = surface_draws(scene)
+    assert draws.len() == 1
+    assert draws[0].fill is .Some(_)
+    assert draws[0].outline.radii == mosaic_render.CornerRadii.all(18.0)
+    // Padding 14, the 1px caret guard, and half of the free width. A root fills the 800px page, and
+    // the tests measure a character as half as wide as it is tall: (800 - 28 - 2 - 54) / 2 + 15.
+    let origins: Vec<f32> = []
+    for command in scene.commands {
+        if command is .Text(run) { origins.push(run.origin.x - ui.layout_rect(id).x) }
+    }
+    assert origins == [373.0]
+}
+
+test "an input's focus stroke follows its policy" {
+    // What is painted with keyboard focus, and the offset of the stroke on top.
+    for (attrs, count, offset) in [
+        ("focus_policy: replace", 1u64, -1.0f32),
+        ("focus_policy: replace focus_stroke: #ff0000", 1, -1.0),
+        ("focus_policy: outer", 2, 2.0),
+        ("focus_stroke: #ff0000 focus_policy: outer", 2, 2.0),
+        ("focus_policy: external", 1, -0.5),
+    ] {
+        let (_, _, scene) = painted("input \"a\" w: 100px bg: #000000 border: #ffffff $attrs")?
+        let strokes = painted_strokes(scene)
+        assert strokes.len() == count
+        assert strokes[strokes.len() - 1].offset == offset
+    }
+}
+
+test "frames and lights that cannot be drawn are diagnosed" {
+    for (src, wanted) in [
+        ("el surface: (profile: bowl)", "field 'profile' takes one of"),
+        ("el surface: (profile: carved, bevel: -6)", "a number of 0 or more"),
+        ("el surface: (profile: carved, depth: -1)", "a number of 0 or more"),
+        ("el surface: (depth: 3)", "needs a `profile`"),
+        ("el medium: (reference_thickness: 0)", "a number above 0"),
+        ("el medium: (level: 0.5)", "give it `h:` in pixels"),
+        ("el h: 40px medium: (level: 2)", "a number from 0 to 1"),
+        ("el h: 40px medium: (level: 0.5, offset: 3)", "not both"),
+        ("el light: (angle: 1, at: (x: 1, y: 2))", "'at' does not belong to a directional light"),
+        ("el light: (kind: point)", "needs `at: (x:, y:)`"),
+        ("el light: (at: (x: 1, y: 2), cone: 1)", "needs `aim: (x:, y:)`"),
+        ("el light: (spill: (reach: -4))", "a number of 0 or more"),
+        ("el light: (spill: (glow: 1))", "has no field 'glow'"),
+        ("input focus_stroke: #ffffff focus_policy: external", "never drawn"),
+        ("input text_align: middle", "takes one of left, center, right"),
+        ("slider surface: (profile: flat)", "does not apply to 'slider'"),
+    ] {
+        let messages = lint_messages(src)?
+        assert messages.len() == 1
+        assert messages[0].contains(wanted)
+    }
+}
+
+test "an input that sets no frame attribute is mounted as before" {
+    let plain = codegen_blood(parse("input bg: #181825 accent: #89b4fa")?, "plain")
+    assert plain.contains("ui.mount_text_input(")
+    assert !plain.contains("TextInputStyle")
+    let framed = codegen_blood(parse("input text_align: center")?, "framed")
+    assert framed.contains("ui.mount_text_input_styled(")
+    assert framed.contains("align: .Center")
+}
+
+test "formatting keeps nested material records" {
+    provide { std.sys.SystemFs } {
+        for name in ["group_material", "group_relight"] {
+            let doc = parse(std.sys.Fs.read_text("$CORPUS_DIR/$name.mosaic")?)?
+            assert validate_document(doc).is_empty()
+            let once = format_document(doc)
+            let again = parse(once)?
+            assert format_document(again) == once
+            assert codegen_blood(again, "formatted") == codegen_blood(doc, "formatted")
+        }
+    }
+}

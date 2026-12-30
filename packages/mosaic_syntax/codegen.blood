@@ -523,6 +523,129 @@ priv fn gen_shadow(s: ShadowPlan, cx: GenCx) -> str {
     }
 }
 
+/// `mosaic_render.Light` literal.
+priv fn gen_light(light: LightPlan, cx: GenCx) -> str {
+    let LightPlan { shape, color, intensity, wrap, spread, falloff, reach, spill } = light.clone()
+    let f = Fields {}
+    f.put("kind", match shape {
+        .Directional { angle, elevation } => ".Directional { angle: ${gen_num(angle, cx)}, elevation: ${gen_num(elevation, cx)} }",
+        .Point { x, y, height } => ".Point { pos: ${gen_point(x, y, cx)}, height: ${gen_num(height, cx)} }",
+        .Spot { x, y, height, aim_x, aim_y, cone } => ".Spot { pos: ${gen_point(x, y, cx)}, height: ${gen_num(height, cx)}, aim: ${gen_point(aim_x, aim_y, cx)}, cone: ${gen_num(cone, cx)} }",
+    })
+    f.put("color", gen_color(color, cx))
+    f.put("intensity", gen_num(intensity, cx))
+    f.put("wrap", gen_num(wrap, cx))
+    put_num(mut f, "spread", spread, cx)
+    put_num(mut f, "falloff", falloff, cx)
+    put_num(mut f, "reach", reach, cx)
+    if spill is .Some(s) {
+        let SpillPlan { intensity: strength, reach: out_to, radius, falloff: fade, tint } = s.clone()
+        let own = Fields {}
+        put_num(mut own, "intensity", strength, cx)
+        put_num(mut own, "reach", out_to, cx)
+        put_num(mut own, "radius", radius, cx)
+        put_num(mut own, "falloff", fade, cx)
+        put_num(mut own, "tint", tint, cx)
+        f.put("spill", ".Some(${own.finish("mosaic_render.LightSpill")})")
+    }
+    f.finish("mosaic_render.Light")
+}
+
+priv fn gen_point(x: Expr, y: Expr, cx: GenCx) -> str {
+    "mosaic_core.Point.new(${gen_num(x, cx)}, ${gen_num(y, cx)})"
+}
+
+/// Puts a number field that was given.
+priv fn put_num(mut f: Fields, name: str, value: Option<Expr>, cx: GenCx) {
+    if value is .Some(e) { f.put(name, gen_num(e, cx)) }
+}
+
+/// `mosaic_render.Surface` literal.
+priv fn gen_surface(s: SurfacePlan, cx: GenCx) -> str {
+    let SurfacePlan { profile, bevel, depth, gloss, ambient, diffuse, specular, fresnel, recess_shadow, ease } = s.clone()
+    let f = Fields {}
+    if profile is .Some(e) { f.put("profile", gen_word(SURFACE_PROFILE_WORDS, e)) }
+    put_num(mut f, "bevel", bevel, cx)
+    put_num(mut f, "depth", depth, cx)
+    put_num(mut f, "gloss", gloss, cx)
+    put_num(mut f, "ambient", ambient, cx)
+    put_num(mut f, "diffuse", diffuse, cx)
+    put_num(mut f, "specular", specular, cx)
+    put_num(mut f, "fresnel", fresnel, cx)
+    put_num(mut f, "recess_shadow", recess_shadow, cx)
+    put_num(mut f, "ease_px", ease, cx)
+    f.finish("mosaic_render.Surface")
+}
+
+/// Liquid edge in logical pixels below the element's center, for a fill `level` of its height.
+/// Full and empty put it far outside, so that neither leaves a seam along an edge.
+priv fn gen_level(m: MediumPlan, level: Expr, cx: GenCx) -> str {
+    if constant_number(level) is .Some(v) && (v >= 1.0 || v <= 0.0) {
+        return if v >= 1.0 { "-1000000.0" } else { "1000000.0" }
+    }
+    let .Some(height) = m.height else { return "0.0" }
+    let inner = match m.inset {
+        .Some(inset) => "(${gen_num(height, cx)} - 2.0 * ${gen_num(inset, cx)})",
+        .None => gen_num(height, cx),
+    }
+    let value = gen_num(level, cx)
+    let edge = "${inner} * (0.5 - ${value})"
+    if constant_number(level) is .Some(_) { return edge }
+    "if ${value} >= 1.0 { -1000000.0 } else if ${value} <= 0.0 { 1000000.0 } else { ${edge} }"
+}
+
+/// `mosaic_render.Medium` literal.
+priv fn gen_medium(m: MediumPlan, cx: GenCx) -> str {
+    let f = Fields {}
+    put_num(mut f, "inset", m.inset, cx)
+    if m.level is .Some(level) {
+        f.put("plane_offset", gen_level(m, level, cx))
+    } else {
+        put_num(mut f, "plane_offset", m.offset, cx)
+    }
+    if m.transmittance is .Some(e) { f.put("transmittance", gen_color(e, cx)) }
+    put_num(mut f, "reference_thickness", m.reference_thickness, cx)
+    f.finish("mosaic_render.Medium")
+}
+
+/// `mosaic_widgets.TextInputStyle` literal with the colors `mount_text_input` would use.
+priv fn gen_input_style(frame: InputStylePlan, bg: Expr, border: Expr, accent: Expr, cx: GenCx) -> str {
+    let InputStylePlan { align, pad_x, pad_y, radius, policy, focus: _ } = frame.clone()
+    let f = Fields {}
+    if align is .Some(e) { f.put("align", gen_word(TEXT_ALIGN_WORDS, e)) }
+    f.put("padding_x", gen_num(pad_x, cx))
+    f.put("padding_y", gen_num(pad_y, cx))
+    f.put("fill", gen_color(bg, cx))
+    f.put("border", gen_color(border, cx))
+    put_num(mut f, "radius", radius, cx)
+    f.put("caret_color", gen_color(accent, cx))
+    f.put("selection_color", "${gen_color(accent, cx)}.with_alpha(0.32)")
+    if policy is .Some(e) { f.put("focus_policy", gen_word(FOCUS_POLICY_WORDS, e)) }
+    f.finish("mosaic_widgets.TextInputStyle")
+}
+
+/// `mosaic_render.Stroke` literal for an input's own focus indicator.
+priv fn gen_focus_stroke(frame: InputStylePlan, s: FocusStrokePlan, cx: GenCx) -> str {
+    let color = gen_color(s.color, cx)
+    let width = gen_num(s.width, cx)
+    let offset: str = match s.offset {
+        .Some(e) => gen_num(e, cx),
+        .None => {
+            // Replacing the border keeps the stroke inside the outline, as the border was.
+            if !(frame.policy is .Some(.Ident("outer"))) { return "mosaic_render.Stroke.inset($color, $width)" }
+            "2.0"
+        }
+    }
+    "mosaic_render.Stroke { paint: .Solid($color), width: $width, offset: $offset, edge_mask: 15 }"
+}
+
+/// Statements that give a mounted input its whole frame again.
+priv fn gen_frame(plan: ElementPlan, target: str, cx: GenCx) -> str {
+    let .Input { bg, border, accent, frame, .. } = plan.widget else { return "" }
+    let .Some(f) = frame else { return "" }
+    "ui.set_text_input_style($target, ${gen_input_style(f, bg, border, accent, cx)})"
+}
+
 /// `BackdropFilter` literal.
 priv fn gen_glass(g: GlassPlan, radius: Option<Expr>, cx: GenCx) -> str {
     let GlassPlan { blur, gloss, scale, sample, refraction, displacement, light, tint, border } = g.clone()
@@ -539,7 +662,7 @@ priv fn gen_glass(g: GlassPlan, radius: Option<Expr>, cx: GenCx) -> str {
         f.put("displacement", ".Some(mosaic_render.Displacement { kind: ${gen_word(PUSH_WORDS, d.push)}, amplitude: ${gen_num(d.amplitude, cx)}, width: ${gen_num(d.width, cx)}, power: ${gen_num(d.power, cx)} })")
     }
     f.put("gloss", gen_num(gloss, cx))
-    f.put("lights", "[mosaic_render.Light { kind: .Directional { angle: ${gen_num(light.angle, cx)}, elevation: ${gen_num(light.elevation, cx)} }, color: ${gen_color(light.color, cx)}, intensity: ${gen_num(light.intensity, cx)}, wrap: ${gen_num(light.wrap, cx)} }]")
+    f.put("lights", "[${gen_light(light, cx)}]")
     if tint is .Some(e) { f.put("tint", ".Some(${gen_color(e, cx)})") }
     if border is .Some(b) { f.put("border", ".Some(${gen_stroke(b, cx)})") }
     f.finish("mosaic_render.BackdropFilter")
@@ -549,6 +672,7 @@ priv fn gen_glass(g: GlassPlan, radius: Option<Expr>, cx: GenCx) -> str {
 priv fn gen_visual(v: VisualPlan, cx: GenCx) -> str {
     let VisualPlan {
         fill, hover, press, focus, radius, rotation, opacity, clip, strokes, shadow, glass, text_pad, icon,
+        surface, medium, light,
     } = v.clone()
     let f = Fields {}
     if fill is .Some(_) { f.put("fill", gen_fill(fill, cx)) }
@@ -576,6 +700,9 @@ priv fn gen_visual(v: VisualPlan, cx: GenCx) -> str {
         f.put("icon_color", ".Some(${gen_color(i.ink, cx)})")
     }
     if glass is .Some(g) { f.put("backdrop", ".Some(${gen_glass(g, radius, cx)})") }
+    if surface is .Some(s) { f.put("surface", ".Some(${gen_surface(s, cx)})") }
+    if medium is .Some(m) { f.put("medium", ".Some(${gen_medium(m, cx)})") }
+    if light is .Some(l) { f.put("lights", "[${gen_light(l, cx)}]") }
     if f.list.is_empty() { "mosaic_widgets.Visual.none()" } else { f.finish("mosaic_widgets.Visual") }
 }
 
@@ -599,8 +726,9 @@ priv fn gen_mount(plan: ElementPlan, cx: GenCx) -> str {
     let style = gen_style(plan.style, cx)
     match plan.widget {
         .Element => "ui.add_element($style, ${gen_visual(plan.visual, cx)}, ${gen_interaction(plan)})",
-        .Input { text, placeholder, multiline, bg, border, accent, ink, muted } => {
-            "ui.mount_text_input(${gen_str(text, cx)}, ${gen_str(placeholder, cx)}, $multiline, ${gen_color(bg, cx)}, ${gen_color(border, cx)}, ${gen_color(accent, cx)}, ${gen_color(ink, cx)}, ${gen_color(muted, cx)}, $style)"
+        .Input { text, placeholder, multiline, bg, border, accent, ink, muted, frame } => match frame {
+            .Some(f) => "ui.mount_text_input_styled(${gen_str(text, cx)}, ${gen_str(placeholder, cx)}, $multiline, ${gen_input_style(f, bg, border, accent, cx)}, ${gen_color(ink, cx)}, ${gen_color(muted, cx)}, $style)",
+            .None => "ui.mount_text_input(${gen_str(text, cx)}, ${gen_str(placeholder, cx)}, $multiline, ${gen_color(bg, cx)}, ${gen_color(border, cx)}, ${gen_color(accent, cx)}, ${gen_color(ink, cx)}, ${gen_color(muted, cx)}, $style)",
         }
         .Slider { min, max, step, value, accent, track, thumb } => {
             "ui.mount_slider_styled(${gen_num(min, cx)}, ${gen_num(max, cx)}, ${gen_num(step, cx)}, ${gen_num(value, cx)}, ${gen_color(accent, cx)}, ${gen_color(track, cx)}, ${gen_color(thumb, cx)}, 6.0, 8.5, $style)"
@@ -661,7 +789,18 @@ priv fn gen_interaction(plan: ElementPlan) -> str {
 /// Statement that makes one step on the element `target`.
 priv fn gen_step(step: Step, plan: ElementPlan, target: str, cx: GenCx) -> str {
     match step {
-        .Visual => "ui.set_visual($target, ${gen_visual(plan.visual, cx)})",
+        .Visual => {
+            let visual = "ui.set_visual($target, ${gen_visual(plan.visual, cx)})"
+            // `set_visual` replaces the frame of an input, so it is given back.
+            let frame = gen_frame(plan, target, cx)
+            if frame.is_empty() { visual } else { "$visual\n    $frame" }
+        }
+        .FocusStroke => {
+            let .Input { frame, .. } = plan.widget else { return "" }
+            let .Some(f) = frame else { return "" }
+            let .Some(s) = f.focus else { return "" }
+            "ui.set_text_input_focus_stroke($target, ${gen_focus_stroke(f, s, cx)})"
+        }
         .Font(font) => {
             let style = "ui.set_text_style($target, ${gen_font(font, cx)})"
             // The text color of an input follows whether it shows its placeholder.
@@ -855,9 +994,21 @@ priv fn element_patches(plan: ElementPlan, cx: GenCx) -> Vec<ElementPatch> {
 
     let set_visual = "ui.set_visual(id, ${gen_visual(plan.visual, next)})"
     let paint = paint_values(plan.visual)
+    // An input's frame and its visual overwrite each other, so they are patched together.
+    let framed = plan.widget is .Input { frame, .. } && frame is .Some(_)
+    if framed {
+        let parts: Vec<str> = []
+        let visual_step = for s in plan.steps { if s == .Visual { break true } } else { false }
+        parts.push(if visual_step { gen_step(.Visual, plan, "id", next) } else { gen_frame(plan, "id", next) })
+        for s in plan.steps { if s == .FocusStroke { parts.push(gen_step(s, plan, "id", next)) } }
+        for v in frame_values(plan.widget) { paint.push(v.clone()) }
+        out.push(ElementPatch { map: "prop_bindings", values: paint.clone(), stmt: std.text.join(parts, "\n") })
+    }
     let repaints = for v in paint { if !state_deps(v, cx).is_empty() { break true } } else { false }
     let icon_only = plan.visual.icon is .Some(i) && paint_values(VisualPlan { icon: plan.visual.icon.clone() }) == paint
-    if icon_only && plan.visual.icon is .Some(i) {
+    if framed {
+        // Done above.
+    } else if icon_only && plan.visual.icon is .Some(i) {
         out.push(ElementPatch {
             map: "prop_bindings",
             values: move paint,
@@ -884,6 +1035,7 @@ priv fn element_patches(plan: ElementPlan, cx: GenCx) -> Vec<ElementPatch> {
         })
     }
     for step in plan.steps {
+        if step == .Visual || step == .FocusStroke { continue }
         let identity = step is .Key(_) || step is .Slot(_)
         let stmt = if identity { "" } else { gen_step(step, plan, "id", next) }
         if step is .Font(font) && font.color is .Some(color) {
@@ -1172,6 +1324,7 @@ priv fn element_values(plan: ElementPlan) -> Vec<Expr> {
     for v in fill_values(plan.visual.fill) { out.push(v.clone()) }
     for v in paint_values(plan.visual) { out.push(v.clone()) }
     for v in fixed_values(plan.widget) { out.push(v.clone()) }
+    for v in frame_values(plan.widget) { out.push(v.clone()) }
     if live_value(plan.widget) is .Some(v) { out.push(v) }
     for step in plan.steps {
         for v in step_values(step) { out.push(v.clone()) }
