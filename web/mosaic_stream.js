@@ -18,11 +18,23 @@ const HEADER_WORDS = 3;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 class Reader {
-    constructor(words, pool, start, end) {
+    /** Bytes of the pool that the strings of the record came from, as `[from, to)`. */
+    from = Infinity;
+    to = 0;
+    /** Where the record says where things are, if anyone asks: a word, the array it went to, and its place there. */
+    places = null;
+
+    constructor(words, pool, start = 0, end = words.length) {
         this.words = words;
         this.pool = pool;
+        this.move(start, end);
+    }
+    /** Points this reader at another part of the words, so that one can read a whole frame. */
+    move(start, end) {
         this.i = start;
         this.end = end;
+        this.from = Infinity;
+        this.to = 0;
     }
     word() {
         if (this.i >= this.end) throw new RangeError("Truncated Mosaic record");
@@ -38,32 +50,40 @@ class Reader {
     list(read) {
         const n = this.size();
         if (n > this.end - this.i) throw new RangeError("Invalid Mosaic item count");
-        return Array.from({ length: n }, read);
+        const items = [];
+        for (let k = 0; k < n; k++) items.push(read(this));
+        return items;
     }
     quad() { return [this.word(), this.word(), this.word(), this.word()]; }
+    /** Notes that `values`, just read, can change without anything else in the record. */
+    movable(values) {
+        if (this.places) for (let k = 0; k < values.length; k++) this.places.push(this.i - values.length + k, values, k);
+        return values;
+    }
     key() {
         return BigInt(this.size()) | BigInt(this.size()) << 32n;
     }
     string() {
         const start = this.size(), length = this.size();
         if (start + length > this.pool.length) throw new RangeError("Invalid Mosaic UTF-8 span");
+        this.from = Math.min(this.from, start);
+        this.to = Math.max(this.to, start + length);
         return decoder.decode(this.pool.subarray(start, start + length));
     }
     outline() {
-        return { rect: this.quad(), radii: this.quad(), exps: this.quad(), rotation: this.word() };
+        return { rect: this.movable(this.quad()), radii: this.quad(), exps: this.quad(), rotation: this.word() };
     }
     paint() {
         const kind = this.word();
         if (!kind) return null;
         if (kind === 1) return { kind, color: this.quad() };
-        if (kind === 8) return { kind, layers: this.list(() =>
-            ({ blend: this.word(), opacity: this.word(), paint: this.paint() })) };
-        const coords = this.quad();
+        if (kind === 8) return { kind, layers: this.list(paintLayer) };
+        const coords = this.movable(this.quad());
         if (kind === 7) return { kind, coords, cols: this.word(), rows: this.word(), space: this.word(),
-            colors: this.list(() => this.quad()) };
+            colors: this.list(quad) };
         if (kind > 8) throw new RangeError(`Unknown Mosaic paint ${kind}`);
         return { kind, coords, space: this.word(), extend: this.word(),
-            stops: this.list(() => ({ at: this.word(), color: this.quad() })) };
+            stops: this.list(paintStop) };
     }
     stroke() {
         return { width: this.word(), offset: this.word(), edges: this.word(), paint: this.paint() };
@@ -73,26 +93,31 @@ class Reader {
             family: this.string() };
     }
     shape() {
-        const shape = { ...this.outline(), geometry: this.word() };
-        if (shape.geometry === 1) Object.assign(shape,
-            { start: this.word(), sweep: this.word(), cap: this.word() });
-        if (shape.geometry === 2) Object.assign(shape, {
-            cap: this.word(), join: this.word(), miter: this.word(), evenOdd: this.word(),
-            contours: this.list(() => ({ closed: this.word(),
-                points: this.list(() => [this.word(), this.word()]) })),
-        });
+        const shape = this.outline();
+        shape.geometry = this.word();
+        if (shape.geometry === 1) {
+            shape.start = this.word();
+            shape.sweep = this.word();
+            shape.cap = this.word();
+        }
+        if (shape.geometry === 2) {
+            shape.cap = this.word();
+            shape.join = this.word();
+            shape.miter = this.word();
+            shape.evenOdd = this.word();
+            shape.contours = this.list(contour);
+        }
         shape.fill = this.paint();
-        shape.strokes = this.list(() => this.stroke());
-        shape.shadows = this.list(() => ({ props: this.quad(), color: this.quad() }));
+        shape.strokes = this.list(stroke);
+        shape.shadows = this.list(shadow);
         return shape;
     }
     text() {
         return {
             x: this.word(), y: this.word(), rotation: this.word(), font: this.font(),
             width: this.word(), height: this.word(), paint: this.paint(),
-            lines: this.list(() => ({ text: this.string(), x: this.word(), baseline: this.word(),
-                width: this.word() })),
-            glyphs: this.list(() => ({ key: this.key(), rect: this.quad() })),
+            lines: this.list(line),
+            glyphs: this.list(glyph),
         };
     }
     mask() {
@@ -109,7 +134,7 @@ class Reader {
             kernel: { kind: this.word(), strength: this.word() }, programs: this.word(),
             gloss: this.word(),
             // Four vec4 slots per light, ready for the GPU.
-            lights: this.list(() => [this.quad(), this.quad(), this.quad(), this.quad()].flat()),
+            lights: this.list(light),
             tint: this.quad(), border: this.word() ? this.stroke() : null, easePx: this.word(),
         };
     }
@@ -121,7 +146,7 @@ class Reader {
         case PUSH_CLIP: return { ...this.outline(), inverted: this.word() };
         case PUSH_LAYER: {
             const opacity = this.word(), bounded = this.word(), bounds = this.quad();
-            return { opacity, bounds: bounded ? bounds : null, masks: this.list(() => this.mask()) };
+            return { opacity, bounds: bounded ? bounds : null, masks: this.list(mask) };
         }
         case BACKDROP:
         case PUSH_FOREGROUND: return this.backdrop();
@@ -155,21 +180,143 @@ class Reader {
     }
 }
 
+const quad = r => r.quad(), stroke = r => r.stroke(), mask = r => r.mask();
+const paintLayer = r => ({ blend: r.word(), opacity: r.word(), paint: r.paint() });
+const paintStop = r => ({ at: r.word(), color: r.quad() });
+const point = r => [r.word(), r.word()];
+const contour = r => ({ closed: r.word(), points: r.list(point) });
+const shadow = r => ({ props: r.quad(), color: r.quad() });
+const line = r => ({ text: r.string(), x: r.word(), baseline: r.word(), width: r.word() });
+const glyph = r => ({ key: r.key(), rect: r.quad() });
+const light = r => {
+    const out = [];
+    for (let i = 0; i < 16; i++) out.push(r.word());
+    return r.movable(out);
+};
+
+/** Words of the record at `at`, header included. */
+function recordSize(reader, at) {
+    const { words } = reader;
+    reader.move(at + 1, Math.min(at + HEADER_WORDS, words.length));
+    const size = reader.size();
+    if (size < HEADER_WORDS || at + size > words.length) throw new RangeError("Invalid Mosaic record size");
+    return size;
+}
+
+function readRecord(reader, at, size) {
+    const op = reader.words[at];
+    reader.move(at + HEADER_WORDS, at + size);
+    const record = reader.record(op);
+    if (reader.i !== reader.end) throw new RangeError("Mosaic record is longer than its content");
+    record.op = op;
+    return record;
+}
+
 export function* decodeCommands(words, pool) {
+    const reader = new Reader(words, pool);
     for (let i = 0; i < words.length;) {
-        const size = new Reader(words, pool, i + 1, Math.min(i + HEADER_WORDS, words.length)).size();
-        if (size < HEADER_WORDS || i + size > words.length) throw new RangeError("Invalid Mosaic record size");
-        const op = words[i], reader = new Reader(words, pool, i + HEADER_WORDS, i + size);
-        const record = { op, ...reader.record(op) };
-        if (reader.i !== reader.end) throw new RangeError("Mosaic record is longer than its content");
-        yield record;
+        const size = recordSize(reader, i);
+        yield readRecord(reader, i, size);
         i += size;
     }
 }
 
+/** Records that carry data only once, or a view of the module's memory. */
+const passing = new Set([IMAGE_UPLOAD, GLYPH_UPLOAD, MEASURE, UPLOAD_QUAD_BATCH, RELEASE_QUAD_BATCH, TEXT_MASK, OPEN_URL, COPY_TEXT]);
+
+/**
+ * Decodes frame after frame, and keeps the objects of the records that did not change. Those that
+ * only moved are the same objects with other places: rectangles, the coordinates of paints and the
+ * lights of glass are updated in them. What a renderer worked out from the rest of a record stays
+ * true for as long as it gets the same object, and a frame that scrolls makes next to none. The
+ * records are valid until the next call.
+ */
+export class FrameDecoder {
+    #bits = new Uint32Array(0);
+    #pool = new Uint8Array(0);
+    #poolLength = 0;
+    #records = [];
+    /** By record: its first word, its length, the bytes that its strings span, and its places. */
+    #starts = [];
+    #sizes = [];
+    #from = [];
+    #to = [];
+    #places = [];
+    #count = 0;
+
+    /** Records of the last frame that were decoded anew. */
+    decoded = 0;
+
+    #same(n, words, bits, at, size, changedFrom, changedTo) {
+        if (n >= this.#count || this.#sizes[n] !== size || passing.has(words[at])) return false;
+        if (this.#from[n] < changedTo && this.#to[n] > changedFrom) return false;
+        const old = this.#bits, start = this.#starts[n], places = this.#places[n];
+        if (old[start] !== bits[at]) return false;
+        let next = 0, moved = false;
+        for (let k = HEADER_WORDS; k < size; k++) {
+            const place = places[next] === k;
+            if (place) next += 3;
+            if (old[start + k] === bits[at + k]) continue;
+            if (!place) return false;
+            moved = true;
+        }
+        if (moved) for (let k = 0; k < places.length; k += 3) places[k + 1][places[k + 2]] = words[at + places[k]];
+        return true;
+    }
+
+    /** The records of a frame, in an array that the next call uses again. */
+    read(words, pool) {
+        const bits = new Uint32Array(words.buffer, words.byteOffset, words.length), reader = new Reader(words, pool);
+        const records = this.#records;
+        // The strings hardly ever change, and then most often one of them.
+        let changedFrom = 0, changedTo = Infinity;
+        const shared = Math.min(pool.length, this.#poolLength);
+        while (changedFrom < shared && pool[changedFrom] === this.#pool[changedFrom]) changedFrom++;
+        if (pool.length === this.#poolLength) {
+            changedTo = shared;
+            while (changedTo > changedFrom && pool[changedTo - 1] === this.#pool[changedTo - 1]) changedTo--;
+        }
+        let n = 0;
+        this.decoded = 0;
+        try {
+            for (let i = 0; i < words.length; n++) {
+                const size = recordSize(reader, i);
+                if (!this.#same(n, words, bits, i, size, changedFrom, changedTo)) {
+                    reader.places = [];
+                    const record = records[n] = readRecord(reader, i, size);
+                    // A text has its place in the record itself.
+                    if (record.op === TEXT) reader.places.unshift(i + HEADER_WORDS, record, "x", i + HEADER_WORDS + 1, record, "y");
+                    for (let k = 0; k < reader.places.length; k += 3) reader.places[k] -= i;
+                    this.#places[n] = reader.places;
+                    this.#from[n] = reader.from;
+                    this.#to[n] = reader.to;
+                    this.decoded++;
+                }
+                this.#starts[n] = i;
+                this.#sizes[n] = size;
+                i += size;
+            }
+        } catch (error) {
+            // Half of a frame is nothing to compare the next one with.
+            this.#count = this.#poolLength = 0;
+            throw error;
+        }
+        this.#count = n;
+        records.length = n;
+        if (this.#bits.length < bits.length) this.#bits = new Uint32Array(Math.ceil(bits.length * 1.25));
+        this.#bits.set(bits);
+        if (this.#pool.length < pool.length) this.#pool = new Uint8Array(Math.ceil(pool.length * 1.25));
+        this.#pool.set(pool);
+        this.#poolLength = pool.length;
+        return records;
+    }
+}
+
+const noPool = new Uint8Array();
+
 /** Reads the frame metadata of `mosaic_web_tick_and_encode`. */
 export function decodeMeta(words) {
-    const reader = new Reader(words, new Uint8Array(), 0, META_WORDS);
+    const reader = new Reader(words, noPool, 0, META_WORDS);
     return {
         words: reader.size(), pool: reader.size(), pixels: reader.size(),
         cursor: reader.size(), route: reader.size(), unmeasured: reader.size(), routeIndex: reader.size(),
