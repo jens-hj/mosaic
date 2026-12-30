@@ -1,8 +1,8 @@
 // Mounts the module on a canvas: input, focus, clipboard, history and frames. Drawing is in
 // mosaic_renderer.js, and the layout of the exchanged memory in mosaic_stream.js.
-import { ABI_VERSION, META_WORDS, decodeCommands, decodeMeta } from "./mosaic_stream.js";
+import { ABI_VERSION, META_WORDS, TEXT_MASK, OPEN_URL, COPY_TEXT, decodeCommands, decodeMeta } from "./mosaic_stream.js";
 import { createRenderer } from "./mosaic_renderer.js";
-import { measureRuns } from "./mosaic_text.js";
+import { measureRuns, rasterTextMask } from "./mosaic_text.js";
 
 export { decodeCommands };
 
@@ -34,7 +34,10 @@ export class MosaicModule {
         this.exports = exports;
         this.handle = 0n;
     }
-    open(width, height) { this.handle = this.exports.mosaic_web_create(width, height); }
+    open(width, height, proof = false) {
+        this.handle = proof ? this.exports.mosaic_web_create_proof(width, height) :
+            this.exports.mosaic_web_create(width, height);
+    }
     close() {
         this.exports.mosaic_web_destroy(this.handle);
         for (const { ptr, size } of this.#buffers.values()) this.exports.blood_free(ptr, size);
@@ -79,16 +82,53 @@ export class MosaicModule {
         return { words: new Float32Array(memory, at[0], words), pool: new Uint8Array(memory, at[1], pool),
             pixels: new Uint8Array(memory, at[2], pixels) };
     }
-    /** Has `measure` answer for the text whose width the last frame had to guess. */
-    measure(measure) {
+    requests(name) {
         const ptr = this.#reserve("meta", 16);
-        if (!this.call("measure_requests", ptr, 4)) throw new Error("Failed to list Mosaic text");
+        if (!this.call(name, ptr, 4)) throw new Error(`Failed to read Mosaic ${name}`);
         const [a, b, c, d] = new Float32Array(this.exports.memory.buffer, ptr, 4);
         const { words, pool } = this.frame({ words: a + b * 65536, pool: c + d * 65536, pixels: 0 });
-        const values = measure(Array.from(decodeCommands(words, pool)));
+        return Array.from(decodeCommands(words, pool));
+    }
+    /** Decode all requests before calling back into WASM, which can grow memory. */
+    measure(measure, raster = rasterTextMask) {
+        const runs = [];
+        for (const request of this.requests("measure_requests")) {
+            if (request.op !== TEXT_MASK) { runs.push(request); continue; }
+            const { alpha, ink } = raster(request);
+            const ptr = this.#reserve("alpha", alpha.length);
+            new Uint8Array(this.exports.memory.buffer, ptr, alpha.length).set(alpha);
+            if (!this.call("supply_text_mask", request.key, request.width, request.height, ...ink, ptr, alpha.length))
+                throw new Error("Mosaic text mask does not match the request");
+        }
+        const values = measure(runs);
         const at = this.#reserve("values", values.byteLength);
         new Float32Array(this.exports.memory.buffer, at, values.length).set(values);
         if (!this.call("supply_measures", at, values.length)) throw new Error("Mosaic text measurements do not match the request");
+    }
+}
+
+/** Start privileged operations before leaving the event handler. Never
+ * replay a consumed effect while waiting for an asynchronous clipboard write. */
+export function drainEffects(event, app, done, page = window) {
+    if (!event.isTrusted) return;
+    for (const effect of app.requests("take_effects")) {
+        const finish = ok => done(effect.id, ok);
+        try {
+            if (effect.op === COPY_TEXT) {
+                page.navigator.clipboard.writeText(effect.text).then(() => finish(true), () => finish(false));
+                continue;
+            }
+            if (effect.op !== OPEN_URL) throw new Error("Invalid Mosaic effect");
+            const url = new URL(effect.url, page.location.href);
+            if (!["http:", "https:"].includes(url.protocol)) { finish(false); continue; }
+            if (effect.newTab) {
+                const tab = page.open("about:blank", "_blank");
+                if (!tab) { finish(false); continue; }
+                tab.opener = null;
+                tab.location.replace(url.href);
+            } else page.location.assign(url.href);
+        } catch { finish(false); continue; }
+        finish(true);
     }
 }
 
@@ -155,7 +195,7 @@ export class RouteHistory {
  */
 export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.wasm", {
     onDiagnostics = text => { if (text) console.warn(text); },
-    onEvent = () => {},
+    onEvent = () => {}, proof = false, initGpu,
 } = {}) {
     const response = await fetch(wasmUrl);
     if (!response.ok) throw new Error(`Mosaic WASM request failed (${response.status})`);
@@ -163,15 +203,21 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     const app = new MosaicModule(instance.exports);
     const reduced = [];
     const renderer = await createRenderer(canvas, {
+        initGpu,
+        onRestore() {
+            app.call("reset_quad_batches");
+            schedule();
+        },
         onReduced(text) {
             reduced.push(text);
             console.warn(text);
         },
     });
-    app.open(canvas.clientWidth, canvas.clientHeight);
+    app.open(canvas.clientWidth, canvas.clientHeight, proof);
 
     const controller = new AbortController(), { signal } = controller;
     const on = (target, type, fn, options) => target.addEventListener(type, fn, { ...options, signal });
+    const motion = matchMedia("(prefers-reduced-motion: reduce)");
     const theme = matchMedia("(prefers-color-scheme: dark)");
     const ruler = document.createElement("canvas").getContext("2d");
     const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
@@ -189,10 +235,22 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     const routes = new RouteHistory((path, index) => app.send("sync_route", path, index));
     const schedule = () => { if (!raf && !signal.aborted) raf = requestAnimationFrame(draw); };
 
+    const effects = event => drainEffects(event, app, (id, ok) => {
+        if (signal.aborted) return;
+        app.call("effect_result", id, +ok);
+        schedule();
+    });
+    function updateMotion() {
+        app.call("set_reduced_motion", +motion.matches);
+        schedule();
+    }
+    on(motion, "change", updateMotion);
+
     function draw(now) {
         raf = 0;
         clearTimeout(timer);
         // Time asleep counts too: the caret has to blink on.
+        app.call("set_time", now / 1000);
         let meta = app.tick(Math.max(0, now - last) / 1000);
         last = Math.max(last, now);
         for (let round = 0; meta.unmeasured && round < MEASURE_ROUNDS; round++) {
@@ -203,6 +261,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
         renderer.draw(words, pool, pixels, dpr);
         canvas.style.cursor = decoder.decode(pool.subarray(meta.cursor, meta.route));
         route = decoder.decode(pool.subarray(meta.route));
+        app.call("commit_frame");
         routes.settle(route, meta.routeIndex);
         if (meta.wantsText) {
             const rect = canvas.getBoundingClientRect(), [x, y, w, h] = meta.caret;
@@ -268,6 +327,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
             app.call("push_pointer_down", ...pos(ev), ev.button + 1, ev.timeStamp / 1000);
         // The virtual keyboard of iOS only opens within the gesture.
         (wants ? ime : canvas).focus({ preventScroll: true });
+        effects(ev);
         schedule();
     }
     function lose(ev) {
@@ -294,6 +354,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
             held.delete(ev.pointerId);
             app.call("push_pointer_up", ...pos(ev), ev.button + 1);
         }
+        effects(ev);
         schedule();
     });
     on(canvas, "pointercancel", lose);
@@ -316,6 +377,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
             if (!code) return;
             const mods = +ev.shiftKey | ((ev.ctrlKey || ev.metaKey) ? 2 : 0) | (ev.altKey ? 4 : 0);
             const used = app.call("push_key_down", code, mods);
+            effects(ev);
             if (used && (keys.has(ev.key) || mods & 2 || target === canvas)) ev.preventDefault();
             schedule();
         });
@@ -379,6 +441,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     });
 
     resize();
+    updateMotion();
     setDarkMode(theme.matches);
     follow();
     return {

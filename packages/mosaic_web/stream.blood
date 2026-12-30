@@ -5,7 +5,7 @@
 namespace mosaic_web
 
 /// Version of the exports, the frame metadata, and this stream. The page refuses any other.
-pub const WEB_ABI_VERSION: u32 = 4
+pub const WEB_ABI_VERSION: u32 = 5
 
 pub const OP_CLEAR: f32 = 1.0
 pub const OP_SHAPE: f32 = 2.0
@@ -22,6 +22,12 @@ pub const OP_IMAGE_UPLOAD: f32 = 12.0
 pub const OP_GLYPH_UPLOAD: f32 = 13.0
 /// Text for the page to measure. Only in the answer to `mosaic_web_measure_requests`.
 pub const OP_MEASURE: f32 = 14.0
+pub const OP_UPLOAD_QUAD_BATCH: f32 = 15.0
+pub const OP_DRAW_QUAD_BATCH: f32 = 16.0
+pub const OP_RELEASE_QUAD_BATCH: f32 = 17.0
+pub const OP_TEXT_MASK: f32 = 18.0
+pub const OP_OPEN_URL: f32 = 19.0
+pub const OP_COPY_TEXT: f32 = 20.0
 
 /// Words of the opcode and record length.
 const HEADER_WORDS: u64 = 3
@@ -53,10 +59,11 @@ pub struct WebText {
 /// single marker through UiTree.paint so clips, layers and scroll offsets survive.
 pub struct WebSceneEncoder {
     priv labels: Map<u64, WebText>
+    priv committed: Map<u64, u64>
 }
 
 pub fn WebSceneEncoder.new() -> WebSceneEncoder {
-    WebSceneEncoder { labels: Map.new() }
+    WebSceneEncoder { labels: Map.new(), committed: Map.new() }
 }
 
 pub fn WebSceneEncoder.text_run(
@@ -320,6 +327,7 @@ priv fn WebCommandStream.backdrop(mut s: WebCommandStream, op: f32, bd: mosaic_r
     s.color(bd.tint ?? mosaic_core.COLOR_TRANSPARENT)
     s.flag(bd.border.is_some())
     if bd.border is .Some(border) { s.stroke(border) }
+    s.words.push(if bd.refraction is .Some(r) { r.ease_px } else { 0.0 })
     s.finish(start)
 }
 
@@ -408,6 +416,70 @@ priv fn WebCommandStream.upload(
     s.finish(start)
 }
 
+pub fn WebCommandStream.effect(mut s: WebCommandStream, op: f32, id: u64, text: str, new_tab: bool) {
+    let start = s.begin(op)
+    s.key(id)
+    s.string_span(text)
+    if op == OP_OPEN_URL { s.flag(new_tab) }
+    s.finish(start)
+}
+
+pub fn WebCommandStream.text_mask(mut s: WebCommandStream, req: mosaic_render.TextMaskRequest) {
+    let start = s.begin(OP_TEXT_MASK)
+    s.key(req.key)
+    s.size(req.width.to_u64())
+    s.size(req.height.to_u64())
+    s.font(WebFont { family: req.font_family.clone(), size: req.font_size, weight: req.font_weight })
+    s.string_span(req.text)
+    s.finish(start)
+}
+
+priv fn WebCommandStream.upload_batch(mut s: WebCommandStream, batch: mosaic_render.QuadBatch) {
+    let start = s.begin(OP_UPLOAD_QUAD_BATCH)
+    s.key(batch.id.raw)
+    s.key(batch.revision)
+    s.size(batch.instances.len())
+    for q in batch.instances {
+        s.quad(q.p0.x, q.p0.y, q.p1.x, q.p1.y)
+        s.quad(q.p2.x, q.p2.y, q.p3.x, q.p3.y)
+        s.quad(q.tilt_x, q.tilt_y, q.phase, q.mix_factor)
+        s.color(q.color)
+    }
+    s.finish(start)
+}
+
+priv fn WebCommandStream.draw_batch(mut s: WebCommandStream, d: mosaic_render.QuadBatchDraw) {
+    let start = s.begin(OP_DRAW_QUAD_BATCH)
+    s.key(d.batch_id.raw)
+    s.key(d.revision)
+    s.rect(d.bounds)
+    s.quad(d.origin.x, d.origin.y, d.light_pos.x, d.light_pos.y)
+    s.color(d.light_color)
+    s.color(d.grout_color)
+    s.quad(d.light_height, d.ambient, d.time, d.progress)
+    s.quad(d.bevel, d.gloss, d.shadow_offset.x, d.shadow_offset.y)
+    s.words.push(d.bloom)
+    s.finish(start)
+}
+
+/// Only acknowledge a frame after consumption. Measurement reticks and short
+/// output buffers must never consume the resource delta.
+pub fn WebSceneEncoder.commit(mut e: WebSceneEncoder, scene: mosaic_render.Scene) {
+    e.committed.clear()
+    for b in scene.quad_batches { e.committed.insert(b.id.raw, b.revision) }
+}
+
+pub fn WebSceneEncoder.reset_batches(mut e: WebSceneEncoder) {
+    e.committed.clear()
+}
+
+priv fn has_batch(scene: mosaic_render.Scene, id: u64) -> bool {
+    for b in scene.quad_batches {
+        if b.id.raw == id { return true }
+    }
+    false
+}
+
 pub fn WebSceneEncoder.encode(e: WebSceneEncoder, scene: mosaic_render.Scene) -> WebCommandStream {
     let s = WebCommandStream {}
     if scene.load is .Clear(c) {
@@ -415,11 +487,22 @@ pub fn WebSceneEncoder.encode(e: WebSceneEncoder, scene: mosaic_render.Scene) ->
         s.color(c)
         s.finish(start)
     }
+    for id in e.committed.keys_view() {
+        if !has_batch(scene, id) {
+            let start = s.begin(OP_RELEASE_QUAD_BATCH)
+            s.key(id)
+            s.finish(start)
+        }
+    }
+    for b in scene.quad_batches {
+        if e.committed.lookup(b.id.raw) != .Some(b.revision) { s.upload_batch(b) }
+    }
     for img in scene.image_uploads { s.upload(OP_IMAGE_UPLOAD, img.key, img.width, img.height, img.rgba) }
     for g in scene.glyph_uploads { s.upload(OP_GLYPH_UPLOAD, g.key, g.width, g.height, g.pixels) }
     for cmd in scene.commands {
         match cmd {
             .Shape(sh) => s.shape(sh),
+            .DrawQuadBatch(draw) => s.draw_batch(draw),
             .Text(run) => s.text(e, run),
             .PushClip(c) => {
                 let start = s.begin(OP_PUSH_CLIP)

@@ -2,12 +2,14 @@
 // are built with the rotation of their shape, but filled without it: paints stay where they are
 // when a shape turns.
 import {
+    UPLOAD_QUAD_BATCH, DRAW_QUAD_BATCH, RELEASE_QUAD_BATCH,
     BACKDROP, CLEAR, GLYPH_UPLOAD, IMAGE, IMAGE_UPLOAD, POP_CLIP, POP_FOREGROUND, POP_LAYER,
     PUSH_CLIP, PUSH_FOREGROUND, PUSH_LAYER, SHAPE, TEXT, decodeCommands,
 } from "./mosaic_stream.js";
 import { css, encode, maskAlpha, paintWith } from "./mosaic_paint.js";
 import { drawText } from "./mosaic_text.js";
-import { BOX_FLOATS, MAX_BOXES, initWebGpu } from "./mosaic_web.js";
+import { BOX_FLOATS, MAX_BOXES, checkBackend } from "./mosaic_gpu_contract.js";
+import { initWebGpu } from "./mosaic_web.js";
 
 /**
  * Decides which picture a backdrop samples, like `backdrop_source_bits` in the native renderer.
@@ -202,10 +204,29 @@ function upload({ op, width, height, offset, length }, pixels) {
 const MAX_CACHED_MASKS = 16;
 
 /** `onReduced` gets a sentence for every effect that this browser has to leave out, once each. */
-export async function createRenderer(canvas, { onReduced = () => {} } = {}) {
-    const root = canvas.getContext("2d"), gpuCanvas = newCanvas(1, 1);
-    let gpu = await initWebGpu(gpuCanvas).catch(() => null);
-    gpu?.lost.then(() => { gpu = null; });
+export async function createRenderer(canvas, {
+    onReduced = () => {}, initGpu = initWebGpu, onRestore = () => {},
+} = {}) {
+    const root = canvas.getContext("2d");
+    let gpuCanvas, gpu, disposed = false;
+    async function connect() {
+        const target = newCanvas(1, 1);
+        let backend;
+        try { backend = await initGpu(target, recover); }
+        catch { backend = null; }
+        if (disposed) { backend?.dispose(); return; }
+        gpuCanvas = target;
+        gpu = backend && checkBackend(backend);
+    }
+    async function recover() {
+        if (!gpu || disposed) return;
+        const previous = gpu;
+        gpu = null;
+        previous.dispose();
+        await connect();
+        if (!disposed) onRestore();
+    }
+    await connect();
     const images = new Map(), glyphs = new Map(), masks = new Map(), reduced = new Set();
     let stamp = 0;
 
@@ -265,10 +286,8 @@ export async function createRenderer(canvas, { onReduced = () => {} } = {}) {
 
     function draw(words, pool, pixels, dpr) {
         const w = canvas.width / dpr, h = canvas.height / dpr;
-        if (gpuCanvas.width !== canvas.width || gpuCanvas.height !== canvas.height) {
-            gpuCanvas.width = canvas.width;
-            gpuCanvas.height = canvas.height;
-        }
+        if (gpu?.isLost()) void recover();
+        gpu?.resize(canvas.width, canvas.height, dpr);
         root.setTransform(dpr, 0, 0, dpr, 0, 0);
         const stack = [], runs = new SnapshotRuns();
         let ctx = root, boxes = [], behind = null;
@@ -276,7 +295,7 @@ export async function createRenderer(canvas, { onReduced = () => {} } = {}) {
         // Boxes in a row go to the GPU together. Anything else has to wait for them.
         function flush() {
             if (!boxes.length) return;
-            gpu.drawBoxes(new Float32Array(boxes), boxes.length / BOX_FLOATS, w, h);
+            gpu.drawBoxes(new Float32Array(boxes), w, h, dpr);
             blit(ctx, gpuCanvas, dpr);
             boxes = [];
         }
@@ -287,7 +306,7 @@ export async function createRenderer(canvas, { onReduced = () => {} } = {}) {
                 onReduced(missing);
             }
             if (gpu) {
-                gpu.drawBackdrop(s, source, mark, w, h, dpr);
+                gpu.drawBackdrop(s, source, { x: 0, y: 0, width: source.width, height: source.height, stamp: mark }, w, h, dpr);
                 blit(ctx, gpuCanvas, dpr);
             } else blurOnly(ctx, s, source, dpr);
             paintShape(ctx, { ...s, geometry: 0, shadows: [], strokes: s.border ? [s.border] : [],
@@ -303,6 +322,24 @@ export async function createRenderer(canvas, { onReduced = () => {} } = {}) {
             }
             flush();
             switch (s.op) {
+            case UPLOAD_QUAD_BATCH:
+                gpu?.uploadQuadBatch(s.id, s.revision, s.instances, s.count);
+                break;
+            case RELEASE_QUAD_BATCH:
+                gpu?.releaseQuadBatch(s.id);
+                break;
+            case DRAW_QUAD_BATCH: {
+                const [x, y, width, height] = s.bounds;
+                if (x + width <= 0 || y + height <= 0 || x >= w || y >= h) break;
+                if (gpu?.capabilities.quadBatches) {
+                    gpu.drawQuadBatch(s, w, h, dpr);
+                    blit(ctx, gpuCanvas, dpr);
+                } else if (!reduced.has("quads")) {
+                    reduced.add("quads");
+                    onReduced("Lit quad batches are unavailable on this renderer.");
+                }
+                break;
+            }
             case CLEAR:
                 ctx.clearRect(0, 0, w, h);
                 ctx.fillStyle = css(s.color);
@@ -376,7 +413,7 @@ export async function createRenderer(canvas, { onReduced = () => {} } = {}) {
     }
     return {
         draw,
-        get kind() { return gpu ? "webgpu" : "canvas2d"; },
-        destroy() { gpu?.destroy(); },
+        get kind() { return gpu?.kind ?? "canvas2d"; },
+        destroy() { disposed = true; gpu?.dispose(); },
     };
 }

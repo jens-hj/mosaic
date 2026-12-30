@@ -15,13 +15,19 @@ priv extern service WindowFixture {
 priv fn test_runtime() -> Runtime needs {
     WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys,
 } fails { RuntimeError } {
+    sized_test_runtime(400, 100)?
+}
+
+priv fn sized_test_runtime(width: i32, height: i32) -> Runtime needs {
+    WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys,
+} fails { RuntimeError } {
     WindowFixture.dummy()
     let window = try {
-        mosaic_platform.Window.open(c"test", mosaic_platform.WindowConfig { width: 400, height: 100 })?
+        mosaic_platform.Window.open(c"test", mosaic_platform.WindowConfig { width, height })?
     } catch { e => fail .Platform(e) }
     WindowFixture.flush()
     let metrics = window.metrics()
-    let renderer = try { mosaic_render_wgpu.WgpuRenderer.headless(400, 100)? } catch {
+    let renderer = try { mosaic_render_wgpu.WgpuRenderer.headless(width.to_u32(), height.to_u32())? } catch {
         e => {
             mosaic_platform.Window.close(move window)
             fail .Renderer(e)
@@ -571,5 +577,26 @@ test "headless runtime resizes, renders inspector separately and stops at four s
         let fourth = sample_text(mut r)
         assert r.present(mut fourth)
         assert !r.running && r.clock.frame_count == 4 && WindowFixture.video_initialized() == 0
+    }
+}
+
+test "quad proof presents native text and a moving lens over the section seam" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = sized_test_runtime(800, 500)?
+        defer Runtime.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        let proof = mosaic_widgets.QuadProof.mount(mut r.ui, mut scene)
+        r.layout_and_paint(proof.root, mut scene)
+        assert scene.quad_batches[0].instances.len() == 4000
+        assert r.present(mut scene)
+        let first = r.renderer.read_pixels(800, 500)?
+        assert has_ink(first)
+        scene.clear(mosaic_core.COLOR_BLACK)
+        proof.update(mut r.ui, 1.0)
+        r.layout_and_paint(proof.root, mut scene)
+        assert r.ui.layout_rect(proof.lens).x > 500.0
+        assert scene.quad_batches[0].instances.len() == 4000
+        assert r.present(mut scene)
+        assert first != r.renderer.read_pixels(800, 500)?
     }
 }

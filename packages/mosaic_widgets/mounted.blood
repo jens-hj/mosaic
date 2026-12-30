@@ -196,6 +196,9 @@ pub struct WidgetTextDraw {
     pub text: str
     pub font_size: f32
     pub font_weight: u16
+    pub font_family: str = "sans-serif"
+    pub font_italic: bool = false
+    pub letter_spacing: f32 = 0.0
     pub color: mosaic_core.Color
     pub max_width: f32
     pub centered: bool
@@ -529,7 +532,7 @@ pub fn UiTree.mount_select(
     let st = SelectState.new(move options, selected)
     let lbl = st.selected_label()
     ui.elements[id.index.to_u64()].widget = .Select { state: move st, bg, border, accent, text_color }
-    ui.set_text_style(id, InheritedTextStyle { font_size: .Some(14.0), font_color: .Some(text_color) })
+    ui.set_text_style(id, InheritedTextStyle { font_color: .Some(text_color) })
     ui.set_text_options(id, TextOptions { ellipsis: true })
     ui.set_text(id, lbl)
     ui.set_cursor(id, .Pointer)
@@ -697,6 +700,24 @@ pub fn UiTree.mount_popover(
 
 priv fn slider_a11y(s: Slider) -> AccessibilityState {
     AccessibilityState { value_num: .Some(s.value), min_num: .Some(s.min), max_num: .Some(s.max) }
+}
+
+pub fn UiTree.set_slider_thumb_hidden(mut ui: UiTree, id: ElementId, hidden: bool) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].widget is .Slider { state, accent, track, thumb, track_h, thumb_r } {
+        let next = state
+        next.hide_default_thumb = hidden
+        ui.elements[idx].widget = .Slider { state: next, accent, track, thumb, track_h, thumb_r }
+        ui.dirty = true
+    }
+}
+
+pub fn UiTree.slider_thumb_center(ui: UiTree, id: ElementId) -> Option<mosaic_core.Point> {
+    if ui.alive(id) && ui.elements[id.index.to_u64()].widget is .Slider { state, thumb_r, .. } {
+        return .Some(state.thumb_center(ui.layout_rect(id), thumb_r))
+    }
+    .None
 }
 
 pub fn UiTree.slider_value(ui: UiTree, id: ElementId) -> f32 {
@@ -1044,6 +1065,29 @@ pub fn UiTree.code_editor_set_lang(mut ui: UiTree, id: ElementId, lang: u8) {
     if (edit_code_editor(mut ui, id) { state => state.lang = lang }) is .Some(_) { ui.dirty = true }
 }
 
+/// Measure each editor with its own inherited font. Use the same cell
+/// geometry for selection, scroll, hit testing and token placement.
+pub fn UiTree.collect_editor_fonts(
+    ui: UiTree, root: ElementId, mut out: Vec<(ElementId, ResolvedTextStyle)>,
+) {
+    if !ui.alive(root) { return }
+    let idx = root.index.to_u64()
+    if ui.elements[idx].widget is .CodeEditor { .. } {
+        out.push((root, cascade_text(ui, root, ResolvedTextStyle {
+            font_family: "monospace", font_size: 13.0, line_height: 20.0 / 13.0,
+        })))
+    }
+    for c in ui.elements[idx].children { ui.collect_editor_fonts(c, mut out) }
+}
+
+pub fn UiTree.set_editor_metrics(mut ui: UiTree, id: ElementId, style: ResolvedTextStyle, width: f32) {
+    let _ = edit_code_editor(mut ui, id) { state =>
+        state.font_size = style.font_size
+        state.line_height = std.f32.max(style.font_size, style.font_size * style.line_height)
+        if width > 1.0 { state.char_width = width }
+    }
+}
+
 /// Recursively updates `char_width` on all mounted `CodeEditor` widgets under `root`.
 pub fn UiTree.sync_code_editor_char_width(mut ui: UiTree, root: ElementId, char_width: f32) {
     if !ui.alive(root) || char_width <= 1.0 { return }
@@ -1370,10 +1414,9 @@ pub fn UiTree.sync_text_input_display(mut ui: UiTree, id: ElementId) {
     }
     wake_caret(mut ui, id)
     let cur_ts = ui.elements[idx].text_style.clone()
-    let fsize: Option<f32> = .Some(cur_ts.font_size ?? 13.5)
     ui.set_text_style(id, InheritedTextStyle {
         font_family: cur_ts.font_family,
-        font_size: fsize,
+        font_size: cur_ts.font_size,
         font_weight: cur_ts.font_weight,
         font_italic: cur_ts.font_italic,
         font_color: .Some(col),
@@ -2341,7 +2384,7 @@ pub fn UiTree.dispatch_input(
         }
         .MouseWheel { pos, delta_x, delta_y } => {
             // Walk ancestors from hit element; bubble across scroll edges and prefer enclosing vertical ScrollView over horizontal fallback.
-            let hit = ui.hit_test(root, pos)
+            let hit = hit_target(ui, root, pos, true)
             if hit is .Some(hid) {
                 let fallback_hscroll: Option<ElementId> = .None
                 for anc in input_path(ui, hid) {
@@ -2835,6 +2878,7 @@ pub fn UiTree.collect_widget_text_draws(
     if !ui.alive(root) { return }
     let idx = root.index.to_u64()
     if !ui.elements[idx].visible { return }
+    let first = out.len()
     let rect = ui.layout_rect(root)
     match ui.elements[idx].widget {
         .Stepper { value, min: _, max: _, step: _, bg: _, border: _, accent: _, text_color } => {
@@ -3047,6 +3091,27 @@ pub fn UiTree.collect_widget_text_draws(
             })
         }
         _ => {}
+    }
+    if out.len() > first {
+        // Leave the widget's own defaults (including syntax weights) in
+        // place for every property the cascade did not supply.
+        let style = cascade_text(ui, root, ResolvedTextStyle {
+            font_family: "", font_size: 0.0, font_weight: 0,
+        })
+        for i in first..out.len() {
+            if !style.font_family.is_empty() {
+                out[i].font_family = style.font_family.clone()
+            } else if out[i].monospace {
+                out[i].font_family = "monospace"
+            }
+            if style.font_size > 0.0 {
+                out[i].origin.y -= (style.font_size - out[i].font_size) * 0.5
+                out[i].font_size = style.font_size
+            }
+            if style.font_weight > 0 { out[i].font_weight = style.font_weight }
+            out[i].font_italic = style.font_italic
+            out[i].letter_spacing = style.letter_spacing
+        }
     }
     for c in ui.elements[idx].children {
         ui.collect_widget_text_draws(c, viewport, mut out)

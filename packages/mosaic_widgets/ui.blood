@@ -200,6 +200,8 @@ priv struct ElementNode {
     key: str
     disabled: bool
     hit_testable: bool
+    wheel_passthrough: bool = false
+    quad_batch: Option<mosaic_render.QuadBatchDraw> = .None
     focusable: bool
     visible: bool
     cursor: ElementCursor
@@ -643,6 +645,14 @@ pub fn UiTree.set_style(mut ui: UiTree, id: ElementId, move style: mosaic_layout
     ui.dirty = true
 }
 
+/// Attach a draw to this element. Upload and release its shared payload on
+/// the retained Scene. Zero bounds use the element's full layout rectangle.
+pub fn UiTree.set_quad_batch(mut ui: UiTree, id: ElementId, move draw: Option<mosaic_render.QuadBatchDraw>) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].quad_batch = move draw
+    ui.dirty = true
+}
+
 pub fn UiTree.set_visual(mut ui: UiTree, id: ElementId, move visual: Visual) {
     if !ui.alive(id) {
         return
@@ -868,7 +878,16 @@ pub fn UiTree.set_text_options(mut ui: UiTree, id: ElementId, opts: TextOptions)
 /// Resolves cascading text styling by walking from `id` up to the root, using the displayed
 /// size and color while they are transitioning.
 pub fn UiTree.resolved_text_style(ui: UiTree, id: ElementId) -> ResolvedTextStyle {
-    let out = ResolvedTextStyle {}
+    let defaults = ResolvedTextStyle {}
+    if ui.alive(id) {
+        let idx = id.index.to_u64()
+        if ui.elements[idx].widget is .TextInput { .. } { defaults.font_size = 13.5 }
+        if ui.elements[idx].widget is .Select { .. } { defaults.font_size = 14.0 }
+    }
+    cascade_text(ui, id, move defaults)
+}
+
+priv fn cascade_text(ui: UiTree, id: ElementId, move out: ResolvedTextStyle) -> ResolvedTextStyle {
     let has_fam = false
     let has_size = false
     let has_weight = false
@@ -1140,27 +1159,31 @@ pub fn UiTree.push_widget_text_run(mut ui: UiTree, id: ElementId, move ctr: Clip
 /// Promoted overlays are tested before the tree and ignore ancestor clips. While a modal is open,
 /// nothing behind it can be hit: points outside its content resolve to the modal itself.
 pub fn UiTree.hit_test(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Option<ElementId> {
-    if !ui.alive(root) {
-        return .None
-    }
-    if ui.active_modal(root) is .Some(modal) {
-        return .Some(hit_layers(ui, modal, p) ?? modal)
-    }
-    hit_layers(ui, root, p)
+    hit_target(ui, root, p, false)
 }
 
-priv fn hit_layers(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Option<ElementId> {
+priv fn hit_target(ui: UiTree, root: ElementId, p: mosaic_core.Point, wheel: bool) -> Option<ElementId> {
+    if !ui.alive(root) { return .None }
+    if ui.active_modal(root) is .Some(modal) {
+        return .Some(hit_layers(ui, modal, p, wheel) ?? modal)
+    }
+    hit_layers(ui, root, p, wheel)
+}
+
+priv fn hit_layers(ui: UiTree, root: ElementId, p: mosaic_core.Point, wheel: bool) -> Option<ElementId> {
     let promoted = promoted_in_paint_order(ui, root, true)
     loop (i: u64 = promoted.len()) {
         if i == 0 {
             break
         }
-        if hit_subtree(ui, promoted[i - 1], p) is .Some(hit) {
+        let id = promoted[i - 1]
+        if wheel && wheel_blocked_by_ancestor(ui, id) { continue(i - 1) }
+        if hit_subtree(ui, id, p, wheel) is .Some(hit) {
             return .Some(hit)
         }
         continue(i - 1)
     }
-    hit_subtree(ui, root, p)
+    hit_subtree(ui, root, p, wheel)
 }
 
 /// Shape that clips the children of `id`, as currently animated, or `.None` when it does not clip.
@@ -1176,12 +1199,12 @@ priv fn clip_shape_of(ui: UiTree, id: ElementId) -> Option<mosaic_render.ClipSha
     })
 }
 
-priv fn hit_subtree(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Option<ElementId> {
+priv fn hit_subtree(ui: UiTree, root: ElementId, p: mosaic_core.Point, wheel: bool) -> Option<ElementId> {
     if !ui.alive(root) {
         return .None
     }
     let idx = root.index.to_u64()
-    if blocks_input(ui, idx) {
+    if blocks_input(ui, idx) || (wheel && ui.elements[idx].wheel_passthrough) {
         return .None
     }
     let rect = ui.layout_rect(root)
@@ -1198,7 +1221,7 @@ priv fn hit_subtree(ui: UiTree, root: ElementId, p: mosaic_core.Point) -> Option
         }
         let cid = ordered[i - 1]
         if ui.alive(cid) && !is_promoted(ui, cid.index.to_u64()) {
-            if hit_subtree(ui, cid, p) is .Some(hit) {
+            if hit_subtree(ui, cid, p, wheel) is .Some(hit) {
                 return .Some(hit)
             }
         }
@@ -1686,6 +1709,18 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     // 4. Descendants sorted by z_index (with optional analytical SDF clip).
     let clip = clip_shape_of(ui, root)
     if clip is .Some(shape) { scene.push_clip(shape) }
+    if ui.elements[idx].quad_batch is .Some(local) {
+        let draw = local.clone()
+        draw.origin.x += rect.x
+        draw.origin.y += rect.y
+        if draw.bounds == mosaic_core.RECT_ZERO {
+            draw.bounds = rect
+        } else {
+            draw.bounds.x += rect.x
+            draw.bounds.y += rect.y
+        }
+        scene.draw_quad_batch(move draw)
+    }
     let ordered = ui.ordered_children(idx)
     for c in ordered {
         if ui.alive(c) && !is_promoted(ui, c.index.to_u64()) {

@@ -1,0 +1,98 @@
+namespace mosaic_web
+
+/// Per-view platform services. Deadlines and time use the RAF clock in seconds.
+pub struct WebServices {
+    pub time: f64 = 0.0
+    pub reduced_motion: bool = false
+    pub wake_deadline: Option<f64> = .None
+    priv requests: Map<u64, mosaic_render.TextMaskRequest>
+    priv masks: Map<u64, mosaic_render.TextMaskResult>
+    priv effects: WebCommandStream
+    priv outstanding: Set<u64>
+    priv results: Map<u64, bool>
+    priv next_id: u64 = 1
+}
+
+pub fn WebServices.new() -> WebServices {
+    WebServices {
+        requests: Map.new(), masks: Map.new(), effects: WebCommandStream {},
+        outstanding: Set.new(), results: Map.new(),
+    }
+}
+
+pub fn WebServices.set_time(mut s: WebServices, seconds: f64) {
+    if !std.f64.is_finite(seconds) { return }
+    s.time = seconds
+    if s.wake_deadline is .Some(t) && seconds >= t { s.wake_deadline = .None }
+}
+
+pub fn WebServices.wake_at(mut s: WebServices, deadline: f64) {
+    if std.f64.is_finite(deadline) && deadline <= (s.wake_deadline ?? deadline) {
+        s.wake_deadline = .Some(deadline)
+    }
+}
+
+pub fn WebServices.next_wake(s: WebServices, idle_ms: i32) -> i32 {
+    let .Some(deadline) = s.wake_deadline else { return idle_ms }
+    let ms = std.f64.ceil(std.f64.clamp((deadline - s.time) * 1000.0, 0.0, 2147483647.0)).to_i32()
+    if idle_ms < 0 { ms } else { std.num.min(ms, idle_ms) }
+}
+
+/// A key is immutable until its answer is taken. Coalesce repeated layout requests.
+pub fn WebServices.request_text_mask(mut s: WebServices, move req: mosaic_render.TextMaskRequest) -> bool {
+    if req.width == 0 || req.height == 0 || req.width > 16384 || req.height > 16384
+        || req.width.to_u64() * req.height.to_u64() > 16777216
+        || !std.f32.is_finite(req.font_size) || req.font_size <= 0.0 { return false }
+    if !s.masks.contains(req.key) && !s.requests.contains(req.key) {
+        s.requests.insert(req.key, move req)
+    }
+    true
+}
+
+pub fn WebServices.take_text_mask(mut s: WebServices, key: u64) -> Option<mosaic_render.TextMaskResult> {
+    s.masks.remove(key)
+}
+
+pub fn WebServices.supply_mask(
+    mut s: WebServices, key: u64, width: u32, height: u32,
+    x: f32, y: f32, w: f32, h: f32, bytes: [u8],
+) -> bool {
+    let .Some(req) = s.requests.get_view(key) else { return false }
+    if req.width != width || req.height != height || bytes.len() != width.to_u64() * height.to_u64()
+        || !(x >= 0.0 && y >= 0.0 && w >= 0.0 && h >= 0.0
+            && x + w <= width.to_f32() && y + h <= height.to_f32()) { return false }
+    let alpha = Vec.filled<u8>(bytes.len(), 0)
+    let _ = std.slice.copy_from(mut alpha.items.slice_mut(0, bytes.len()), bytes)
+    s.requests.remove(key)
+    s.masks.insert(key, mosaic_render.TextMaskResult {
+        key, width, height, ink_x: x, ink_y: y, ink_w: w, ink_h: h, alpha: move alpha,
+    })
+    true
+}
+
+priv fn WebServices.enqueue(mut s: WebServices, op: f32, id: u64, text: str, new_tab: bool) -> bool {
+    if s.results.contains(id) || !s.outstanding.insert(id) { return false }
+    s.effects.effect(op, id, text, new_tab)
+    true
+}
+
+pub fn WebServices.open_url(mut s: WebServices, url: str, new_tab: bool) -> u64 {
+    while !s.enqueue(OP_OPEN_URL, s.next_id, url, new_tab) { s.next_id += 1 }
+    let id = s.next_id
+    s.next_id += 1
+    id
+}
+
+pub fn WebServices.copy_text(mut s: WebServices, id: u64, text: str) -> bool {
+    s.enqueue(OP_COPY_TEXT, id, text, false)
+}
+
+pub fn WebServices.acknowledge(mut s: WebServices, id: u64, ok: bool) -> bool {
+    if !s.outstanding.remove(id) { return false }
+    s.results.insert(id, ok)
+    true
+}
+
+pub fn WebServices.take_effect_result(mut s: WebServices, id: u64) -> Option<bool> {
+    s.results.remove(id)
+}

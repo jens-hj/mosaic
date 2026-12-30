@@ -783,3 +783,73 @@ test "Slider.set_from_x_styled parity, MouseWheel bubbling, CodeEditor hscroll, 
     let (_, _) = ui2.dispatch_input(root2, .KeyDown { keycode: 122, mods: 3, repeat: false }, vp)
     assert ui2.text_input_str(ti) == "abcd"
 }
+
+test "element quads use displayed scroll and remain inside the scroll clip" {
+    let ui = UiTree.new()
+    let root = ui.mount_scroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(100.0, 100.0))
+    let body = ui.container(mosaic_layout.Style.fixed(100.0, 400.0))
+    ui.set_children(root, [body])
+    ui.set_quad_batch(body, .Some(mosaic_render.QuadBatchDraw {
+        batch_id: mosaic_render.QuadBatchId { raw: 8 }, revision: 1, origin: mosaic_core.Point.new(2.0, 3.0),
+    }))
+    ui.compute_layout(root, mosaic_core.Size.new(100.0, 100.0))
+    ui.set_scroll_offset(root, 0.0, 20.0)
+    let scene = mosaic_render.Scene.overlay()
+    ui.paint(root, mut scene)
+    assert scene.commands[0] is .PushClip(_)
+    assert scene.commands[1] is .DrawQuadBatch(d) && d.bounds == ui.layout_rect(body)
+        && d.origin == mosaic_core.Point.new(2.0, -17.0)
+    assert scene.commands[2] is .PopClip
+}
+
+test "mounted slider hides only its thumb and exposes the same center for custom art" {
+    let ui = UiTree.new()
+    let slider = ui.mount_slider(0.0, 1.0, 0.0, 0.5, mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(200.0, 32.0))
+    ui.compute_layout(slider, mosaic_core.Size.new(200.0, 32.0))
+    let scene = mosaic_render.Scene.overlay()
+    ui.paint(slider, mut scene)
+    assert scene.commands.len() == 3
+    assert scene.commands[2] is .Shape(thumb) && ui.slider_thumb_center(slider) == .Some(thumb.rect.center())
+    ui.set_slider_thumb_hidden(slider, true)
+    scene.clear(mosaic_core.COLOR_BLACK)
+    ui.paint(slider, mut scene)
+    assert scene.commands.len() == 2
+    assert ui.slider_thumb_center(slider) == .Some(mosaic_core.Point.new(100.0, 16.0))
+}
+
+test "composite draws and editor measurement inherit configured font properties" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let editor = ui.mount_code_editor("let n = 1", CODE_LANG_BLOOD, CodeEditorTheme.dark(), mosaic_layout.Style.fixed(400.0, 200.0))
+    ui.set_children(root, [editor])
+    ui.set_text_style(root, InheritedTextStyle {
+        font_family: .Some("DM Mono"), font_size: .Some(18.0), font_weight: .Some(550),
+    })
+    let vp = mosaic_core.Size.new(400.0, 200.0)
+    ui.compute_layout(root, vp)
+    let fonts: Vec<(ElementId, ResolvedTextStyle)> = []
+    ui.collect_editor_fonts(root, mut fonts)
+    assert fonts.len() == 1
+    let (id, style) = fonts[0]
+    assert style.font_family == "DM Mono" && style.font_size == 18.0 && style.font_weight == 550
+    ui.set_editor_metrics(id, style, 10.0)
+    let draws: Vec<WidgetTextDraw> = []
+    ui.collect_widget_text_draws(root, vp, mut draws)
+    assert draws.len() > 1
+    for d in draws { assert d.font_family == "DM Mono" && d.font_size == 18.0 && d.font_weight == 550 }
+}
+
+test "select and input keep inherited size when refreshing the displayed text" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let c = mosaic_core.COLOR_WHITE
+    let field = ui.mount_text_input("", "Placeholder", false, c, c, c, c, c, mosaic_layout.Style {})
+    let menu = ui.mount_select(["One"], 0, c, c, c, c, mosaic_layout.Style {})
+    ui.set_children(root, [field, menu])
+    assert ui.resolved_text_style(field).font_size == 13.5
+    assert ui.resolved_text_style(menu).font_size == 14.0
+    ui.set_text_style(root, InheritedTextStyle { font_size: .Some(22.0) })
+    ui.sync_text_input_display(field)
+    assert ui.resolved_text_style(field).font_size == 22.0
+    assert ui.resolved_text_style(menu).font_size == 22.0
+}

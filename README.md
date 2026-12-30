@@ -175,7 +175,8 @@ Custom optical kernels are compiled to pipelines at run time. The cache reuses t
 `just build-wasm` builds `packages/mosaic_web` into a WebAssembly module that imports nothing. `web/index.html` mounts it with these files:
 
 - **`web/mosaic_host.js`** forwards input, clipboard, history and text measurements.
-- **`web/mosaic_stream.js`** decodes the frames. They are streams of records with variable lengths, and the module and the page must agree on web ABI version 4.
+- **`web/mosaic_stream.js`** decodes the frames. They are streams of records with variable lengths, and the module and the page must agree on web ABI version 5.
+- **`web/ABI.md`** describes the retained batches, text masks, platform services, GPU interface and shared proof scene.
 - **`web/mosaic_renderer.js`** draws on a 2D canvas, with `web/mosaic_paint.js` for paints and masks and `web/mosaic_text.js` for text.
 - **`web/mosaic_web.js`** draws boxes and refracting glass with WebGPU. Without WebGPU, glass only blurs and tints.
 

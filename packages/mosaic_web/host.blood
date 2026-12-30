@@ -13,11 +13,14 @@ pub struct WebFrameOutput {
     pub needs_redraw: bool
     /// Milliseconds until an idle view needs a frame, such as the caret's next blink, or `-1`.
     pub next_wake_ms: i32
-    /// Runs in this frame with estimated widths. See `TextMeasures.requests`.
+    /// Count of estimated text runs plus pending text masks.
     pub unmeasured: u64
 }
 
 pub struct WebAppHost {
+    /// Retained quad resources survive frame clears. Commands are rebuilt by paint.
+    pub scene: mosaic_render.Scene
+    pub services: WebServices
     pub ui: mosaic_widgets.UiTree
     pub root: mosaic_widgets.ElementId
     pub router: mosaic_core.Router
@@ -37,6 +40,7 @@ pub struct WebAppHost {
     /// Last place of the pointer. The tree does not follow it while a widget drag holds it.
     priv pointer: mosaic_core.Point = mosaic_core.Point { x: -1.0, y: -1.0 }
     priv touch: TouchState
+    priv proof: Option<mosaic_widgets.QuadProof> = .None
     priv demo: Option<DemoControls> = .None
     priv live: Option<LiveView> = .None
 }
@@ -56,6 +60,7 @@ pub fn WebAppHost.from_tree(
     let size = mosaic_core.Size.new(width, height)
     ui.compute_layout(root, size)
     WebAppHost {
+        scene: mosaic_render.Scene.overlay(), services: WebServices.new(),
         ui: move ui, root, viewport: size, router: mosaic_core.Router.new("/"),
         design: mosaic_core.DesignSystem.from_theme(mosaic_core.Theme.dark()),
         held_keys: Set.new(), encoder: WebSceneEncoder.new(), measures: TextMeasures.new(), touch: TouchState {},
@@ -285,9 +290,15 @@ pub fn WebAppHost.tick_and_encode(mut h: WebAppHost, dt: f32) -> WebFrameOutput 
     let step = std.f32.clamp(dt, 0.0, MAX_STEP_S)
     h.ui.advance_idle(dt - step)
     let active = h.ui.tick(step)
+    if h.proof is .Some(proof) {
+        proof.update(mut h.ui, if h.services.reduced_motion { 0.0 } else { h.services.time.to_f32() })
+        if !h.services.reduced_motion { active = true }
+    }
     let base = h.design.color_token("base")
-    let scene = mosaic_render.Scene.new(h.design.resolve_color(base))
+    let scene = std.mem.replace(mut h.scene, mosaic_render.Scene.overlay())
+    scene.clear(h.design.resolve_color(base))
     layout_and_paint(mut h, mut scene)
+    h.scene = move scene
     let area = h.ui.focused_text_input_area()
     let caret = match area {
         .Some((r, dx)) => mosaic_core.Rect.new(r.x + dx, r.y, 1.5, r.height),
@@ -296,9 +307,19 @@ pub fn WebAppHost.tick_and_encode(mut h: WebAppHost, dt: f32) -> WebFrameOutput 
     let _ = h.ui.take_dirty()
     report_layout(mut h)
     WebFrameOutput {
-        stream: h.encoder.encode(scene), cursor: css_cursor(h.ui),
+        stream: h.encoder.encode(h.scene), cursor: css_cursor(h.ui),
         wants_text_input: area.is_some(), ime_caret: caret, route: h.router.current(),
-        route_index: h.router.position(), needs_redraw: active, next_wake_ms: h.ui.next_wake_ms(),
-        unmeasured: h.measures.requests().len,
+        route_index: h.router.position(), needs_redraw: active, next_wake_ms: h.services.next_wake(h.ui.next_wake_ms()),
+        unmeasured: h.measures.requests().len + h.services.requests.len(),
     }
+}
+
+/// Call after drawing the final tick, before modifying scene resources.
+pub fn WebAppHost.commit_frame(mut h: WebAppHost) {
+    h.encoder.commit(h.scene)
+}
+
+/// The next frame will include every live batch again.
+pub fn WebAppHost.reset_quad_batches(mut h: WebAppHost) {
+    h.encoder.reset_batches()
 }

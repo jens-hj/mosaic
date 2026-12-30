@@ -240,3 +240,35 @@ test "touch pan captures a scroll view, preserves taps, and suppresses clicks af
     assert release(mut ui, sv, 50.0, 30.0).is_empty()
     assert ui.captured_element() is .None
 }
+
+test "a circular promoted drag target passes only wheel hits to the scrolling pane" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let pane = ui.mount_scroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(400.0, 300.0))
+    let body = ui.container(mosaic_layout.Style.fixed(400.0, 900.0))
+    ui.set_children(pane, [body])
+    let lens = ui.button(mosaic_layout.Style.fixed(100.0, 100.0), Visual {
+        clip_children: true, radii: mosaic_render.CornerRadii.all(50.0),
+    })
+    ui.set_overlay(lens, true)
+    ui.set_draggable(lens, .InPlace)
+    ui.set_children(root, [pane, lens])
+    let vp = mosaic_core.Size.new(400.0, 300.0)
+    ui.compute_layout(root, vp)
+    let c = ui.layout_rect(lens).center()
+    assert ui.hit_test(root, c) == .Some(lens)
+    assert ui.hit_test(root, mosaic_core.Point.new(c.x - 47.0, c.y - 47.0)) == .Some(pane)
+    let wheel = UiInput.MouseWheel { pos: c, delta_x: 0.0, delta_y: -1.0 }
+    let (before, _) = ui.dispatch_input(root, wheel, vp)
+    assert !before
+    ui.set_wheel_passthrough(lens, true)
+    let _ = press(mut ui, root, c.x, c.y)
+    assert ui.captured_element() == .Some(lens)
+    let started = drag_to(mut ui, root, c.x + 10.0, c.y)
+    assert started[0] == .DragStart { id: lens, pos: c }
+    let (used, events) = ui.dispatch_input(root, wheel, vp)
+    assert used && events[0] is .Scrolled { id, .. } && id == pane
+    let moved = drag_to(mut ui, root, c.x + 80.0, c.y)
+    assert moved[0] is .DragMove { id, .. } && id == lens
+    assert release(mut ui, root, c.x + 80.0, c.y)[0] is .DragEnd { .. }
+}

@@ -2,13 +2,17 @@
 // opcode and its length in words, header included. Lengths, counts and offsets are two 16-bit
 // limbs, low first, because an f32 word is only exact up to 2^24.
 
+import { QUAD_FLOATS } from "./mosaic_gpu_contract.js";
+
 /** Version of the module's exports, frame metadata and records that these files speak. */
-export const ABI_VERSION = 4;
+export const ABI_VERSION = 5;
 export const META_WORDS = 23;
 
 export const CLEAR = 1, SHAPE = 2, TEXT = 3, PUSH_CLIP = 4, POP_CLIP = 5, PUSH_LAYER = 6,
     POP_LAYER = 7, BACKDROP = 8, IMAGE = 9, PUSH_FOREGROUND = 10, POP_FOREGROUND = 11,
-    IMAGE_UPLOAD = 12, GLYPH_UPLOAD = 13, MEASURE = 14;
+    IMAGE_UPLOAD = 12, GLYPH_UPLOAD = 13, MEASURE = 14,
+    UPLOAD_QUAD_BATCH = 15, DRAW_QUAD_BATCH = 16, RELEASE_QUAD_BATCH = 17,
+    TEXT_MASK = 18, OPEN_URL = 19, COPY_TEXT = 20;
 
 const HEADER_WORDS = 3;
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -26,7 +30,7 @@ class Reader {
     }
     size() {
         const low = this.word(), high = this.word(), size = low + high * 65536;
-        if (!Number.isInteger(low) || !Number.isInteger(high) || low < 0 || high < 0 || low > 65535)
+        if (!Number.isInteger(low) || !Number.isInteger(high) || low < 0 || high < 0 || low > 65535 || high > 65535)
             throw new RangeError("Invalid Mosaic length");
         return size;
     }
@@ -38,8 +42,7 @@ class Reader {
     }
     quad() { return [this.word(), this.word(), this.word(), this.word()]; }
     key() {
-        const [a, b, c, d] = this.quad().map(BigInt);
-        return a | b << 16n | c << 32n | d << 48n;
+        return BigInt(this.size()) | BigInt(this.size()) << 32n;
     }
     string() {
         const start = this.size(), length = this.size();
@@ -107,7 +110,7 @@ class Reader {
             gloss: this.word(),
             // Four vec4 slots per light, ready for the GPU.
             lights: this.list(() => [this.quad(), this.quad(), this.quad(), this.quad()].flat()),
-            tint: this.quad(), border: this.word() ? this.stroke() : null,
+            tint: this.quad(), border: this.word() ? this.stroke() : null, easePx: this.word(),
         };
     }
     record(op) {
@@ -126,6 +129,25 @@ class Reader {
         case IMAGE_UPLOAD:
         case GLYPH_UPLOAD: return { key: this.key(), width: this.word(), height: this.word(),
             offset: Number(this.key()), length: Number(this.key()) };
+        case UPLOAD_QUAD_BATCH: {
+            const id = this.key(), revision = this.key(), count = this.size();
+            if (count * QUAD_FLOATS !== this.end - this.i) throw new RangeError("Invalid Mosaic quad count");
+            const instances = this.words.subarray(this.i, this.end);
+            this.i = this.end;
+            return { id, revision, count, instances };
+        }
+        case DRAW_QUAD_BATCH: return {
+            id: this.key(), revision: this.key(), bounds: this.quad(),
+            origin: [this.word(), this.word()], lightPos: [this.word(), this.word()],
+            lightColor: this.quad(), groutColor: this.quad(),
+            lightHeight: this.word(), ambient: this.word(), time: this.word(), progress: this.word(),
+            bevel: this.word(), gloss: this.word(), shadowOffset: [this.word(), this.word()], bloom: this.word(),
+        };
+        case RELEASE_QUAD_BATCH: return { id: this.key() };
+        case TEXT_MASK: return { key: this.key(), width: this.size(), height: this.size(),
+            font: this.font(), text: this.string() };
+        case OPEN_URL: return { id: this.key(), url: this.string(), newTab: Boolean(this.word()) };
+        case COPY_TEXT: return { id: this.key(), text: this.string() };
         case MEASURE: return { font: this.font(), text: this.string() };
         case POP_CLIP: case POP_LAYER: case POP_FOREGROUND: return {};
         default: throw new RangeError(`Unknown Mosaic record ${op}`);

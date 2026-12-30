@@ -220,10 +220,14 @@ priv fn sync_metrics(mut h: WebAppHost) {
 /// Shapes what changed and lays the tree out, wrapped text included.
 priv fn settle_layout(mut h: WebAppHost) {
     let scale = h.dpr
-    let mono = WebFont { family: "monospace", size: 13.0 }
-    let cells = layout_text(mut h.measures, [TextPart { text: "MMMMMMMMMM", font: move mono, step: 13.0 }],
-        LayoutLimits { scale })
-    if cells.size.width > 20.0 { h.ui.sync_code_editor_char_width(h.root, cells.size.width / 10.0) }
+    let editors: Vec<(mosaic_widgets.ElementId, mosaic_widgets.ResolvedTextStyle)> = []
+    h.ui.collect_editor_fonts(h.root, mut editors)
+    for (id, style) in editors {
+        let cells = layout_text(mut h.measures, [TextPart {
+            text: "MMMMMMMMMM", font: style_font(style), step: style.font_size,
+        }], LayoutLimits { scale })
+        h.ui.set_editor_metrics(id, style, cells.size.width / 10.0)
+    }
 
     let epoch = h.measures.epoch.to_f32()
     let pre: Vec<mosaic_widgets.TextShapeReq> = []
@@ -248,7 +252,8 @@ priv fn layout_and_paint(mut h: WebAppHost, mut scene: mosaic_render.Scene) {
     for i in 0..labels.len() {
         let w = labels[i]
         let font = WebFont {
-            family: if w.monospace { "monospace" } else { "sans-serif" }, size: w.font_size, weight: w.font_weight,
+            family: w.font_family.clone(), size: w.font_size, weight: w.font_weight,
+            italic: w.font_italic, spacing: w.letter_spacing,
         }
         let factor = if w.monospace { MONO_LINE_HEIGHT } else { SANS_LINE_HEIGHT }
         let part = TextPart { text: w.text.clone(), font: font.clone(), step: line_step(w.font_size, factor, scale) }

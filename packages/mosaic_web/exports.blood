@@ -11,6 +11,8 @@ priv struct Browser {
 }
 
 priv struct StoredHost {
+    priv scene: mosaic_render.Scene
+    priv services: WebServices
     priv ui: mosaic_widgets.StoredTree
     priv root: mosaic_widgets.ElementId
     priv router: mosaic_core.Router
@@ -26,31 +28,32 @@ priv struct StoredHost {
     priv encoder: WebSceneEncoder
     priv pointer: mosaic_core.Point
     priv touch: TouchState
+    priv proof: Option<mosaic_widgets.QuadProof>
     priv demo: Option<DemoControls>
     priv live: Option<LiveView>
 }
 
 priv fn WebAppHost.suspend(move value: WebAppHost) -> StoredHost {
     let WebAppHost {
-        ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, encoder, pointer, touch, demo, live,
+        scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
+        problems_changed, encoder, pointer, touch, proof, demo, live,
     } = value
     let ui = mosaic_widgets.UiTree.suspend(move ui)
     StoredHost {
-        ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, encoder, pointer, touch, demo, live,
+        scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
+        problems_changed, encoder, pointer, touch, proof, demo, live,
     }
 }
 
 priv fn StoredHost.resume(move value: StoredHost) -> WebAppHost {
     let StoredHost {
-        ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, encoder, pointer, touch, demo, live,
+        scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
+        problems_changed, encoder, pointer, touch, proof, demo, live,
     } = value
     let ui = mosaic_widgets.StoredTree.resume(move ui)
     WebAppHost {
-        ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, encoder, pointer, touch, demo, live,
+        scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
+        problems_changed, encoder, pointer, touch, proof, demo, live,
     }
 }
 
@@ -77,6 +80,17 @@ pub fn mosaic_web_version() -> u32 {
 @export("mosaic_web_create")
 pub fn mosaic_web_create(width: f32, height: f32) -> u64 {
     std.hot.box_new(StoredBrowser { host: WebAppHost.suspend(WebAppHost.new(width, height)), frame: WebCommandStream {} })
+}
+
+@export("mosaic_web_create_proof")
+pub fn mosaic_web_create_proof(width: f32, height: f32) -> u64 {
+    let ui = mosaic_widgets.UiTree.new()
+    let scene = mosaic_render.Scene.overlay()
+    let proof = mosaic_widgets.QuadProof.mount(mut ui, mut scene)
+    let h = WebAppHost.from_tree(move ui, proof.root, width, height)
+    h.scene = move scene
+    h.proof = .Some(proof)
+    std.hot.box_new(StoredBrowser { host: WebAppHost.suspend(move h), frame: WebCommandStream {} })
 }
 
 @export("mosaic_web_destroy")
@@ -264,7 +278,7 @@ pub fn mosaic_web_cut_selection(handle: u64, mut out: [u8]) -> u32 {
 /// |---|---|
 /// | 0, 2, 4 | lengths of the words, text pool, and pixels |
 /// | 6, 8 | pool offsets of the CSS cursor and of the route, which ends the pool |
-/// | 10 | runs that `mosaic_web_measure_requests` reports |
+/// | 10 | runs and text masks that `mosaic_web_measure_requests` reports |
 /// | 12 | history index of the route |
 /// | 14 | 1 when an animation needs the next frame |
 /// | 15 | milliseconds until an idle view needs a frame, or -1 |
@@ -313,7 +327,7 @@ pub fn mosaic_web_tick_and_encode(handle: u64, dt: f32, mut meta: [f32]) -> bool
     true
 }
 
-/// Encodes the runs that the last frame estimated as `OP_MEASURE` records, in place of the frame
+/// Encodes estimated runs (OP_MEASURE) and pending masks (OP_TEXT_MASK) in place of the frame
 /// that `mosaic_web_copy_frame` returns. Fills `sizes` with the lengths of the words and of the text
 /// pool, two limbs each, or returns false when it is too short.
 @export("mosaic_web_measure_requests")
@@ -321,6 +335,7 @@ pub fn mosaic_web_measure_requests(handle: u64, mut sizes: [f32]) -> bool {
     if sizes.len() < 4 { return false }
     let b = take_browser(handle)
     b.frame = WebCommandStream.measures(b.host.measures.requests())
+    for req in b.host.services.requests.values_view() { b.frame.text_mask(req) }
     put_size(mut sizes, 0, b.frame.words.len())
     put_size(mut sizes, 2, b.frame.text_pool.len())
     put_browser(handle, move b)
@@ -393,4 +408,64 @@ pub fn mosaic_web_take_calls(handle: u64, mut out: [u8]) -> u32 {
     if out.len() >= text.len() { b.host.calls.clear() }
     put_browser(handle, move b)
     n
+}
+
+@export("mosaic_web_commit_frame")
+pub fn mosaic_web_commit_frame(handle: u64) {
+    let b = take_browser(handle)
+    b.host.commit_frame()
+    put_browser(handle, move b)
+}
+
+@export("mosaic_web_reset_quad_batches")
+pub fn mosaic_web_reset_quad_batches(handle: u64) {
+    let b = take_browser(handle)
+    b.host.reset_quad_batches()
+    put_browser(handle, move b)
+}
+
+@export("mosaic_web_supply_text_mask")
+pub fn mosaic_web_supply_text_mask(
+    handle: u64, key: u64, width: u32, height: u32,
+    x: f32, y: f32, w: f32, h: f32, bytes: [u8],
+) -> bool {
+    let b = take_browser(handle)
+    let accepted = b.host.services.supply_mask(key, width, height, x, y, w, h, bytes)
+    put_browser(handle, move b)
+    accepted
+}
+
+/// Called synchronously after a trusted gesture. Like measure_requests, this
+/// replaces the copyable stream. Results can arrive out of order.
+@export("mosaic_web_take_effects")
+pub fn mosaic_web_take_effects(handle: u64, mut sizes: [f32]) -> bool {
+    if sizes.len() < 4 { return false }
+    let b = take_browser(handle)
+    b.frame = std.mem.replace(mut b.host.services.effects, WebCommandStream {})
+    put_size(mut sizes, 0, b.frame.words.len())
+    put_size(mut sizes, 2, b.frame.text_pool.len())
+    put_browser(handle, move b)
+    true
+}
+
+@export("mosaic_web_effect_result")
+pub fn mosaic_web_effect_result(handle: u64, id: u64, ok: i32) -> bool {
+    let b = take_browser(handle)
+    let accepted = b.host.services.acknowledge(id, ok != 0)
+    put_browser(handle, move b)
+    accepted
+}
+
+@export("mosaic_web_set_reduced_motion")
+pub fn mosaic_web_set_reduced_motion(handle: u64, reduced: i32) {
+    let b = take_browser(handle)
+    b.host.services.reduced_motion = reduced != 0
+    put_browser(handle, move b)
+}
+
+@export("mosaic_web_set_time")
+pub fn mosaic_web_set_time(handle: u64, seconds: f64) {
+    let b = take_browser(handle)
+    b.host.services.set_time(seconds)
+    put_browser(handle, move b)
 }

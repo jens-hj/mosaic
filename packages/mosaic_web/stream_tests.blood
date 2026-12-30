@@ -198,3 +198,99 @@ test "web app routes input through retained widgets, emits cursor, IME and typed
     let _ = h.push_pointer_down(300.0, 180.0, 1)
     assert !h.tick_and_encode(0.016).wants_text_input
 }
+
+test "v5 upload deltas wait for commit, replace revisions, replay and release" {
+    assert WEB_ABI_VERSION == 5
+    let e = WebSceneEncoder.new()
+    let scene = mosaic_render.Scene.overlay()
+    let id = mosaic_render.QuadBatchId { raw: 0xfedcba9876543210 }
+    let q = mosaic_render.QuadInstance {
+        p0: mosaic_core.Point.new(1.0, 2.0), p1: mosaic_core.Point.new(3.0, 4.0),
+        p2: mosaic_core.Point.new(5.0, 6.0), p3: mosaic_core.Point.new(7.0, 8.0),
+        tilt_x: 9.0, tilt_y: 10.0, phase: 0.25, mix_factor: 0.5, color: mosaic_core.COLOR_WHITE,
+    }
+    scene.upload_quad_batch(mosaic_render.QuadBatch { id, revision: 1, instances: [q] })
+    scene.draw_quad_batch(mosaic_render.QuadBatchDraw { batch_id: id, revision: 1 })
+    let first = e.encode(scene)
+    assert opcodes(first) == [OP_UPLOAD_QUAD_BATCH, OP_DRAW_QUAD_BATCH]
+    assert first.words.slice(13, 29) == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+        9.0, 10.0, 0.25, 0.5, 1.0, 1.0, 1.0, 1.0]
+    assert e.encode(scene).words == first.words
+    e.commit(scene)
+    assert opcodes(e.encode(scene)) == [OP_DRAW_QUAD_BATCH]
+    e.reset_batches()
+    assert e.encode(scene).words == first.words
+    e.commit(scene)
+    scene.clear(mosaic_core.COLOR_BLACK)
+    scene.upload_quad_batch(mosaic_render.QuadBatch { id, revision: 2, instances: [q] })
+    assert opcodes(e.encode(scene)) == [OP_CLEAR, OP_UPLOAD_QUAD_BATCH]
+    e.commit(scene)
+    assert scene.release_quad_batch(id)
+    assert opcodes(e.encode(scene)) == [OP_CLEAR, OP_RELEASE_QUAD_BATCH]
+    assert opcodes(e.encode(scene)) == [OP_CLEAR, OP_RELEASE_QUAD_BATCH]
+    e.commit(scene)
+    assert opcodes(e.encode(scene)) == [OP_CLEAR]
+}
+
+test "text mask requests coalesce and validate dimensions, bounds and coverage" {
+    let services = WebServices.new()
+    let req = mosaic_render.TextMaskRequest {
+        key: 42, text: "é", font_family: "Test", font_size: 12.0, font_weight: 550, width: 2, height: 2,
+    }
+    assert services.request_text_mask(req.clone()) && services.request_text_mask(req.clone())
+    assert services.requests.len() == 1
+    let stream = WebCommandStream {}
+    stream.text_mask(req)
+    assert opcodes(stream) == [OP_TEXT_MASK]
+    let alpha: Vec<u8> = [0, 255, 0, 70]
+    assert !services.supply_mask(42, 2, 2, 1.0, 0.0, 2.0, 2.0, alpha)
+    assert !services.supply_mask(42, 2, 2, 1.0, 0.0, 1.0, 2.0, alpha.view_of()[0..3])
+    assert services.supply_mask(42, 2, 2, 1.0, 0.0, 1.0, 2.0, alpha)
+    assert !services.supply_mask(42, 2, 2, 1.0, 0.0, 1.0, 2.0, alpha)
+    assert services.take_text_mask(42) is .Some(mask) && mask.alpha == alpha && mask.ink_x == 1.0
+    assert services.take_text_mask(42).is_none()
+}
+
+test "platform effects have unique pending ids and one acknowledgement each" {
+    let s = WebServices.new()
+    assert s.copy_text(1, "é")
+    assert !s.copy_text(1, "again")
+    let id = s.open_url("https://example.org", true)
+    assert id != 1 && opcodes(s.effects) == [OP_COPY_TEXT, OP_OPEN_URL]
+    assert s.acknowledge(id, false) && !s.acknowledge(id, true)
+    assert s.acknowledge(1, true)
+    assert s.take_effect_result(1) == .Some(true)
+    assert s.take_effect_result(id) == .Some(false) && s.take_effect_result(id).is_none()
+    s.set_time(1.0)
+    s.wake_at(1.25)
+    s.wake_at(1.5)
+    assert s.next_wake(-1) == 250 && s.next_wake(100) == 100
+    s.set_time(1.25)
+    assert s.next_wake(-1) == -1
+}
+
+test "v5 service exports preserve queued requests and accepted results across host suspension" {
+    let handle = mosaic_web_create(400.0, 300.0)
+    defer { mosaic_web_destroy(handle) }
+    let b = take_browser(handle)
+    assert b.host.services.request_text_mask(mosaic_render.TextMaskRequest {
+        key: 12, text: "Q", font_family: "Test", font_size: 10.0, font_weight: 450, width: 1, height: 1,
+    })
+    assert b.host.services.copy_text(42, "OK")
+    put_browser(handle, move b)
+    let sizes = Vec.filled<f32>(4, 0.0)
+    assert mosaic_web_measure_requests(handle, mut sizes.items.slice_mut(0, 4))
+    let pending = take_browser(handle)
+    assert opcodes(pending.frame) == [OP_TEXT_MASK]
+    put_browser(handle, move pending)
+    assert mosaic_web_supply_text_mask(handle, 12, 1, 1, 0.0, 0.0, 1.0, 1.0, [123])
+    assert mosaic_web_take_effects(handle, mut sizes.items.slice_mut(0, 4))
+    assert sizes[0] > 0.0
+    assert mosaic_web_take_effects(handle, mut sizes.items.slice_mut(0, 4))
+    assert sizes[0] == 0.0
+    assert mosaic_web_effect_result(handle, 42, 1)
+    let answered = take_browser(handle)
+    assert answered.host.services.take_text_mask(12) is .Some(mask) && mask.alpha == [123]
+    assert answered.host.services.take_effect_result(42) == .Some(true)
+    put_browser(handle, move answered)
+}

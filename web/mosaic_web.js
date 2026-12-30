@@ -1,9 +1,8 @@
 // WebGPU passes of the browser renderer: batched boxes and the glass of backdrops, which a canvas
 // cannot bend. Both draw to a transparent canvas that the renderer lays over its own.
 
-/** Floats per box in `drawBoxes`: rect, fill, stroke, then radius, exponent, ellipse, stroke width. */
-export const BOX_FLOATS = 16;
-export const MAX_BOXES = 512;
+import { BOX_FLOATS, MAX_BOXES } from "./mosaic_gpu_contract.js";
+export { BOX_FLOATS, MAX_BOXES };
 
 const QUAD_WGSL = /* wgsl */ `
 fn quad_corner(vi: u32) -> vec2f {
@@ -386,7 +385,7 @@ export function packBackdrop(s, width, height, dpr) {
     return out;
 }
 
-export async function initWebGpu(canvas) {
+export async function initWebGpu(canvas, onLost = () => {}) {
     const gpu = globalThis.navigator?.gpu, adapter = await gpu?.requestAdapter();
     const context = adapter && canvas.getContext("webgpu");
     if (!context) return null;
@@ -449,11 +448,26 @@ export async function initWebGpu(canvas) {
         return levels.get(reduction);
     }
 
+    let lost = false;
+    device.lost.then(() => {
+        if (lost) return;
+        lost = true;
+        onLost();
+    });
     return {
-        lost: device.lost,
-        destroy() { device.destroy(); },
-        /** Draws the first `count` boxes of `data`, as BOX_WGSL reads them. */
-        drawBoxes(data, count, width, height) {
+        kind: "webgpu",
+        capabilities: { quadBatches: false, easedRim: false },
+        isLost() { return lost; },
+        dispose() { lost = true; device.destroy(); },
+        resize(w, h, dpr) {
+            if (canvas.width !== w) canvas.width = w;
+            if (canvas.height !== h) canvas.height = h;
+        },
+        uploadQuadBatch() {},
+        drawQuadBatch() {},
+        releaseQuadBatch() {},
+        drawBoxes(data, width, height, dpr) {
+            const count = data.length / BOX_FLOATS;
             device.queue.writeBuffer(viewport, 0, new Float32Array([width, height, 0, 0]));
             device.queue.writeBuffer(boxes, 0, data, 0, count * BOX_FLOATS);
             const encoder = device.createCommandEncoder();
@@ -464,7 +478,7 @@ export async function initWebGpu(canvas) {
          * Draws `source` through the glass of the decoded backdrop `s`. Sources with the same
          * `stamp` have the same content, and are neither uploaded nor blurred twice in a row.
          */
-        drawBackdrop(s, source, stamp, width, height, dpr) {
+        drawBackdrop(s, source, { stamp }, width, height, dpr) {
             resize();
             if (uploaded !== stamp) {
                 device.queue.copyExternalImageToTexture({ source }, { texture: snapshot }, [canvas.width, canvas.height]);

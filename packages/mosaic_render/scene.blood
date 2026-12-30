@@ -603,6 +603,8 @@ pub fn Shape.arc(
 /// Physical Snell-law bezel refraction and chromatic dispersion parameters.
 @derive(Eq)
 pub struct Refraction {
+    /// Logical pixels of smooth rim depth. Zero preserves the original two-edge fade.
+    pub ease_px: f32 = 0.0
     pub profile: SurfaceProfile = .Dome
     pub bezel: f32 = 20.0
     pub thickness: f32 = 24.0
@@ -977,6 +979,77 @@ pub struct LayerDesc {
     pub masks: Vec<MaskSpec> = []
 }
 
+@derive(Copy, Eq)
+pub struct QuadBatchId { pub raw: u64 }
+
+/// Four consecutive vec4 attributes, 64 bytes. Local clockwise convex corners
+/// (top left first, y down), tilt slopes + normalized stagger + material mix,
+/// then straight linear RGBA. Bevel and gloss are shared draw parameters.
+@derive(Copy, Eq)
+pub struct QuadInstance {
+    pub p0: mosaic_core.Point
+    pub p1: mosaic_core.Point
+    pub p2: mosaic_core.Point
+    pub p3: mosaic_core.Point
+    pub tilt_x: f32 = 0.0
+    pub tilt_y: f32 = 0.0
+    pub phase: f32 = 0.0
+    pub mix_factor: f32 = 1.0
+    pub color: mosaic_core.Color
+}
+
+/// Immutable per (id, revision). Replace a batch by changing its revision.
+pub struct QuadBatch {
+    pub id: QuadBatchId
+    pub revision: u64
+    pub instances: Vec<QuadInstance>
+}
+
+/// Origin and bounds are in scene pixels after placement. Light position is
+/// local to origin, height above the plane. Time is seconds, progress is 0..1.
+/// Transparent grout leaves the surface underneath visible.
+@derive(Eq)
+pub struct QuadBatchDraw {
+    pub batch_id: QuadBatchId
+    pub revision: u64
+    pub origin: mosaic_core.Point = mosaic_core.POINT_ZERO
+    pub bounds: mosaic_core.Rect = mosaic_core.RECT_ZERO
+    pub light_pos: mosaic_core.Point = mosaic_core.POINT_ZERO
+    pub light_height: f32 = 160.0
+    pub light_color: mosaic_core.Color = mosaic_core.COLOR_WHITE
+    pub ambient: f32 = 0.35
+    pub grout_color: mosaic_core.Color = mosaic_core.COLOR_TRANSPARENT
+    pub time: f32 = 0.0
+    pub progress: f32 = 1.0
+    pub bevel: f32 = 1.0
+    pub gloss: f32 = 0.5
+    pub shadow_offset: mosaic_core.Vec2 = mosaic_core.Vec2 { x: 0.0, y: 0.0 }
+    pub bloom: f32 = 0.0
+}
+
+/// A key identifies the complete request including font and dimensions.
+pub struct TextMaskRequest {
+    pub key: u64
+    pub text: str
+    pub font_family: str
+    pub font_weight: u16
+    pub font_size: f32
+    pub width: u32
+    pub height: u32
+}
+
+/// Tightly packed, top-down A8 coverage. Ink bounds enclose nonzero pixels.
+pub struct TextMaskResult {
+    pub key: u64
+    pub width: u32
+    pub height: u32
+    pub ink_x: f32
+    pub ink_y: f32
+    pub ink_w: f32
+    pub ink_h: f32
+    pub alpha: Vec<u8>
+}
+
 /// Retained draw command in painter order.
 @derive(Eq)
 pub enum PaintCmd {
@@ -984,6 +1057,7 @@ pub enum PaintCmd {
     Backdrop(BackdropFilter)
     Text(TextRun)
     Image(ImageDraw)
+    DrawQuadBatch(QuadBatchDraw)
     PushClip(ClipShape)
     PopClip
     PushLayer(LayerDesc)
@@ -998,6 +1072,9 @@ pub enum PaintCmd {
 pub struct Scene {
     pub load: TargetLoad = .Clear(mosaic_core.COLOR_BLACK)
     pub commands: Vec<PaintCmd> = []
+    /// Live resources survive clear. Backends reconcile by id/revision and
+    /// evict absent ids. Keep the scene to replay after device loss.
+    pub quad_batches: Vec<QuadBatch> = []
     pub glyph_uploads: Vec<GlyphUpload> = []
     pub image_uploads: Vec<ImageUpload> = []
 }
@@ -1015,6 +1092,29 @@ pub fn Scene.clear(mut s: Scene, clear_color: mosaic_core.Color) {
     s.commands.clear()
     s.glyph_uploads.clear()
     s.image_uploads.clear()
+}
+
+pub fn Scene.upload_quad_batch(mut s: Scene, move batch: QuadBatch) {
+    for i in 0..s.quad_batches.len() {
+        if s.quad_batches[i].id == batch.id {
+            s.quad_batches[i] = move batch
+            return
+        }
+    }
+    s.quad_batches.push(move batch)
+}
+
+pub fn Scene.release_quad_batch(mut s: Scene, id: QuadBatchId) -> bool {
+    for i in 0..s.quad_batches.len() {
+        if s.quad_batches[i].id == id {
+            return (try s.quad_batches.swap_remove(i)).is_ok()
+        }
+    }
+    false
+}
+
+pub fn Scene.draw_quad_batch(mut s: Scene, move draw: QuadBatchDraw) {
+    s.commands.push(.DrawQuadBatch(move draw))
 }
 
 pub fn Scene.push_shape(mut s: Scene, move shape: Shape) {

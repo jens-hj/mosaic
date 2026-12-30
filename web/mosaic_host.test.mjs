@@ -19,7 +19,7 @@ const stroke = [2, -1, 15, 1, ...color];
 const font = [17, 550, 1, 0.5, ...size(6), ...size(4)];
 const light = Array.from({ length: 16 }, (_, i) => i);
 const glass = behind => [...outline, behind, 6.5, 1.25, 3, -4, 12, 20, 1.5, 0.5, 6, 7, 18, 2.5, 2, 1, 9, 0, 0.75,
-    ...size(1), ...light, ...color, 1, ...stroke];
+    ...size(1), ...light, ...color, 1, ...stroke, 2.5];
 
 test("all scene records decode in order with UTF-8 byte spans and full-width keys", () => {
     const pool = new TextEncoder().encode("é🍒mono");
@@ -55,6 +55,7 @@ test("all scene records decode in order with UTF-8 byte spans and full-width key
     assert.deepEqual(text.font, { size: 17, weight: 550, italic: 1, spacing: 0.5, family: "mono" });
     assert.equal(text.glyphs[0].key, 0xfedcba9876543210n);
     assert.equal(lens.border.width, 2);
+    assert.equal(lens.easePx, 2.5);
     assert.deepEqual([lens.behind, foreground.behind, foreground.index], [1, 0, 1.5]);
     assert.equal(image.key, 0xfedcba9876543210n);
     assert.equal(measure.text, "é");
@@ -75,7 +76,7 @@ test("U-3 lengths and offsets past 2^24 and 2^16 stay exact", () => {
 });
 
 test("U-3 a module of another version is refused before anything runs", () => {
-    assert.throws(() => new MosaicModule({ mosaic_web_version: () => 3 }), /version 3.*needs 4/);
+    assert.throws(() => new MosaicModule({ mosaic_web_version: () => 4 }), /version 4.*needs 5/);
     assert.throws(() => new MosaicModule({}), /version unknown/);
 });
 

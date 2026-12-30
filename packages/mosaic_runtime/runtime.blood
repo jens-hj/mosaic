@@ -647,6 +647,14 @@ priv fn Runtime.shape_rich_text(
     !reqs.is_empty()
 }
 
+priv fn widget_font(w: mosaic_widgets.WidgetTextDraw) -> mosaic_text.FontSpec {
+    font_spec_from_resolved(mosaic_widgets.ResolvedTextStyle {
+        font_family: w.font_family.clone(), font_weight: w.font_weight, font_size: w.font_size,
+        font_italic: w.font_italic, letter_spacing: w.letter_spacing,
+        line_height: if w.monospace { 1.4 } else { 1.3 },
+    })
+}
+
 /// Shapes dirty declarative text, runs incremental layout (with safe-area insets),
 /// re-shapes wrapped text to laid-out widths, and paints the entire retained `UiTree`
 /// including mounted widgets, floating overlays (`Select`), and hover tooltips.
@@ -664,10 +672,13 @@ pub fn Runtime.layout_and_paint(
     let safe = scaled_safe_area(r.metrics.safe_area(), r.ui_scale)
     let scale = r.effective_scale()
 
-    // Sync exact measured monospace glyph width onto any mounted `CodeEditor`s.
-    let mono_cw = r.text.measure("MMMMMMMMMM", mosaic_text.FontSpec.mono(13.0, 400), scale, 0.0).width / 10.0
-    if mono_cw > 2.0 {
-        r.ui.sync_code_editor_char_width(root, mono_cw)
+    let editors: Vec<(mosaic_widgets.ElementId, mosaic_widgets.ResolvedTextStyle)> = []
+    r.ui.collect_editor_fonts(root, mut editors)
+    let mono_cw: f32 = 0.0
+    for (id, style) in editors {
+        let width = r.text.measure("MMMMMMMMMM", font_spec_from_resolved(style), scale, 0.0).width / 10.0
+        r.ui.set_editor_metrics(id, style, width)
+        if r.ui.is_focused(id) { mono_cw = width }
     }
 
     // 1. Pre-layout intrinsic text shaping for dirty/unshaped elements.
@@ -700,11 +711,7 @@ pub fn Runtime.layout_and_paint(
     r.ui.collect_widget_text_draws(root, vp, mut wtexts)
     for wt in wtexts {
         if wt.overlay { continue }
-        let spec = if wt.monospace {
-            mosaic_text.FontSpec.mono(wt.font_size, wt.font_weight)
-        } else {
-            mosaic_text.FontSpec.sans(wt.font_size, wt.font_weight)
-        }
+        let spec = widget_font(wt)
         let shaped = r.text.shape(wt.text, spec, scale, wt.max_width)
         let ox = if wt.centered {
             wt.origin.x - shaped.size.width * 0.5
@@ -735,11 +742,7 @@ pub fn Runtime.layout_and_paint(
     r.ui.paint_overlays(root, vp, mut scene)
     for wt in wtexts {
         if !wt.overlay { continue }
-        let spec = if wt.monospace {
-            mosaic_text.FontSpec.mono(wt.font_size, wt.font_weight)
-        } else {
-            mosaic_text.FontSpec.sans(wt.font_size, wt.font_weight)
-        }
+        let spec = widget_font(wt)
         let ox = if wt.centered {
             let sz = r.text.measure(wt.text, spec, scale, 0.0)
             wt.origin.x - sz.width * 0.5

@@ -99,3 +99,30 @@ function glyphBounds({ x, y, glyphs }) {
     return [x + left, y + top, Math.max(...glyphs.map(g => g.rect[0] + g.rect[2])) - left,
         Math.max(...glyphs.map(g => g.rect[1] + g.rect[3])) - top];
 }
+
+/** One logical pixel per A8 sample. Align the ink's top left to the bitmap
+ * origin and report the bounds of actual coverage, including clipping. */
+export function rasterTextMask({ width, height, text, font }, canvas = document.createElement("canvas")) {
+    if (!width || !height || width > 16384 || height > 16384 || width * height > 16777216)
+        throw new RangeError("Invalid Mosaic text mask extent");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    setFont(ctx, font);
+    const metrics = ctx.measureText(text);
+    ctx.fillText(text, metrics.actualBoundingBoxLeft, metrics.actualBoundingBoxAscent);
+    const { data } = ctx.getImageData(0, 0, width, height);
+    const alpha = new Uint8Array(width * height);
+    let left = width, top = height, right = 0, bottom = 0;
+    for (let i = 0; i < alpha.length; i++) {
+        alpha[i] = data[4 * i + 3];
+        if (!alpha[i]) continue;
+        const x = i % width, y = Math.floor(i / width);
+        left = Math.min(left, x);
+        top = Math.min(top, y);
+        right = Math.max(right, x + 1);
+        bottom = y + 1;
+    }
+    const ink = right ? [left, top, right - left, bottom - top] : [0, 0, 0, 0];
+    return { alpha, ink };
+}

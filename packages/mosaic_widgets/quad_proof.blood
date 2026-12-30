@@ -1,0 +1,71 @@
+/// Shared 800 by 500 logical pixel scene for backend parity tests. Retain
+/// the scene, clear each frame, call update before layout, then paint the
+/// tree and overlays with the platform's normal text shaping path.
+namespace mosaic_widgets
+
+@derive(Copy)
+pub struct QuadProof {
+    pub root: ElementId
+    pub lens: ElementId
+    pub field: ElementId
+}
+
+priv fn proof_style(x: f32, y: f32, w: f32, h: f32) -> mosaic_layout.Style {
+    mosaic_layout.Style { width: .Px(w), height: .Px(h), translate: mosaic_core.Vec2.new(x, y) }
+}
+
+priv const PROOF_BATCH: mosaic_render.QuadBatchId = mosaic_render.QuadBatchId { raw: 0xfedcba9876543210 }
+
+pub fn QuadProof.mount(mut ui: UiTree, mut scene: mosaic_render.Scene) -> QuadProof {
+    let quads = Vec.with_capacity<mosaic_render.QuadInstance>(4000)
+    for i in 0..4000 {
+        let x = (i % 80).to_f32() * 10.0
+        let y = (i / 80).to_f32() * 10.0
+        let phase = ((i * 37) % 101).to_f32() / 100.0
+        quads.push(mosaic_render.QuadInstance {
+            p0: mosaic_core.Point.new(x + 1.0, y + phase),
+            p1: mosaic_core.Point.new(x + 9.0, y + 1.0),
+            p2: mosaic_core.Point.new(x + 9.0 + phase, y + 9.0),
+            p3: mosaic_core.Point.new(x + 1.0, y + 9.0),
+            tilt_x: phase - 0.5, tilt_y: 0.25 - phase * 0.5, phase, mix_factor: 0.75,
+            color: mosaic_core.Color.rgba(0.65, 0.12 + phase * 0.4, 0.08, 0.55),
+        })
+    }
+    scene.upload_quad_batch(mosaic_render.QuadBatch { id: PROOF_BATCH, revision: 1, instances: move quads })
+    let root = ui.container(mosaic_layout.Style.stack())
+    let top = ui.add_element(proof_style(0.0, 0.0, 800.0, 250.0),
+        Visual.card(.Solid(mosaic_core.Color.from_hex(0x17142a)), 0.0), INTERACTION_NONE)
+    let bottom = ui.add_element(proof_style(0.0, 250.0, 800.0, 250.0),
+        Visual.card(.Solid(mosaic_core.Color.from_hex(0xffe6c6)), 0.0), INTERACTION_NONE)
+    let field = ui.container(mosaic_layout.Style.fixed(800.0, 500.0))
+    let label = ui.mount_label("Glass over type", proof_style(225.0, 180.0, 400.0, 66.0),
+        InheritedTextStyle { font_size: .Some(42.0), font_weight: .Some(700) })
+    let button = ui.mount_button("Continue", proof_style(325.0, 266.0, 150.0, 48.0),
+        Visual.card(.Solid(mosaic_core.Color.from_hex(0x392056)), 16.0),
+        InheritedTextStyle { font_size: .Some(20.0) })
+    let lens = ui.add_element(mosaic_layout.Style.fixed(200.0, 200.0), Visual {
+        clip_children: true, radii: mosaic_render.CornerRadii.all(100.0),
+        backdrop: .Some(mosaic_render.BackdropFilter {
+            rect: mosaic_core.RECT_ZERO, scale: 1.24,
+            refraction: .Some(mosaic_render.Refraction {
+                bezel: 57.0, thickness: 80.0, index: 1.52, dispersion: 0.7, ease_px: 2.4,
+            }),
+            gloss: 0.34, border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE, 1.0)),
+        }),
+    }, INTERACTION_POINTER)
+    ui.set_overlay(lens, true)
+    ui.set_children(root, [top, bottom, field, label, button, lens])
+    let proof = QuadProof { root, lens, field }
+    proof.update(mut ui, 0.0)
+    proof
+}
+
+pub fn QuadProof.update(proof: QuadProof, mut ui: UiTree, seconds: f32) {
+    let x = 300.0 + 240.0 * std.f32.sin(seconds)
+    ui.set_style(proof.lens, proof_style(x, 150.0, 200.0, 200.0))
+    ui.set_quad_batch(proof.field, .Some(mosaic_render.QuadBatchDraw {
+        batch_id: PROOF_BATCH, revision: 1, time: seconds,
+        light_pos: mosaic_core.Point.new(x + 100.0, 170.0),
+        shadow_offset: mosaic_core.Vec2.new(1.0, 2.0), bloom: 0.1,
+    }))
+}

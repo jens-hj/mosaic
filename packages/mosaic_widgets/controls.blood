@@ -10,6 +10,7 @@ pub struct Slider {
     pub step: f32 = 0.0
     pub value: f32 = 0.0
     pub dragging: bool = false
+    pub hide_default_thumb: bool = false
 }
 
 pub fn Slider.new(min: f32, max: f32, step: f32, initial: f32) -> Slider {
@@ -26,6 +27,16 @@ pub fn Slider.fraction(s: Slider) -> f32 {
     }
 }
 
+priv fn slider_track(rect: mosaic_core.Rect, thumb_r: f32) -> (f32, f32) {
+    let pad = std.f32.max(thumb_r, 4.0) + 1.5
+    (rect.x + pad, std.f32.max(rect.width - pad * 2.0, 4.0))
+}
+
+pub fn Slider.thumb_center(s: Slider, rect: mosaic_core.Rect, thumb_r: f32) -> mosaic_core.Point {
+    let (x, width) = slider_track(rect, thumb_r)
+    mosaic_core.Point.new(x + width * s.fraction(), rect.center().y)
+}
+
 /// Maps a pointer x-coordinate inside `track_rect` to a clamped, step-snapped value,
 /// matching `paint_styled`'s horizontal track inset (`max(thumb_r, 4.0) + 1.5`).
 pub fn Slider.set_from_x_styled(
@@ -34,9 +45,8 @@ pub fn Slider.set_from_x_styled(
     pointer_x: f32,
     thumb_r: f32,
 ) -> bool {
-    let pad = std.f32.max(thumb_r, 4.0) + 1.5
-    let usable = std.f32.max(track_rect.width - pad * 2.0, 1.0)
-    let t = std.f32.clamp((pointer_x - (track_rect.x + pad)) / usable, 0.0, 1.0)
+    let (start, usable) = slider_track(track_rect, thumb_r)
+    let t = std.f32.clamp((pointer_x - start) / usable, 0.0, 1.0)
     let raw = s.min + (s.max - s.min) * t
     let snapped = if s.step > 0.0 {
         let steps = std.f32.round((raw - s.min) / s.step)
@@ -71,10 +81,8 @@ pub fn Slider.paint_styled(
 ) {
     let th = std.f32.max(track_h, 2.0)
     let base_r = std.f32.max(thumb_r, 4.0)
-    let pad = base_r + 1.5
+    let (track_x, track_w) = slider_track(rect, thumb_r)
     let cy = rect.y + rect.height * 0.5
-    let track_w = std.f32.max(rect.width - pad * 2.0, 4.0)
-    let track_x = rect.x + pad
     let track_y = cy - th * 0.5
 
     scene.push_shape(mosaic_render.Shape {
@@ -93,10 +101,10 @@ pub fn Slider.paint_styled(
         fill: .Some(.Solid(accent)),
     })
 
+    if s.hide_default_thumb { return }
     let eff_r = if s.dragging { base_r + 2.0 } else if hovered { base_r + 1.0 } else { base_r }
-    let thumb_cx = track_x + track_w * frac
     scene.push_shape(mosaic_render.Shape {
-        rect: mosaic_core.Rect.from_center_half(mosaic_core.Point.new(thumb_cx, cy), eff_r, eff_r),
+        rect: mosaic_core.Rect.from_center_half(s.thumb_center(rect, thumb_r), eff_r, eff_r),
         radii: mosaic_render.CornerRadii.all(eff_r),
         exps: mosaic_render.CORNER_EXPS_CIRCULAR,
         fill: .Some(.Solid(thumb)),

@@ -413,3 +413,19 @@ test "Shape.paint_bounds covers strokes, shadows, spills, and rotation" {
     turned.rotation = std.f32.PI * 0.5
     assert std.f32.abs(turned.paint_bounds().height - (40.0 + 2.0 * PAINT_AA_PAD)) < 1e-2
 }
+
+test "glass easing defaults off and retained quad resources outlive paint commands" {
+    let glass = Refraction {}
+    assert glass.ease_px == 0.0
+    let scene = Scene.overlay()
+    let id = QuadBatchId { raw: 0xfedcba9876543210 }
+    scene.upload_quad_batch(QuadBatch { id, revision: 1, instances: [] })
+    scene.draw_quad_batch(QuadBatchDraw { batch_id: id, revision: 1 })
+    assert scene.commands[0] is .DrawQuadBatch(d) && d.batch_id == id && d.progress == 1.0
+    scene.clear(mosaic_core.COLOR_BLACK)
+    assert scene.commands.is_empty() && scene.quad_batches.len() == 1
+    scene.upload_quad_batch(QuadBatch { id, revision: 2, instances: [] })
+    assert scene.quad_batches.len() == 1 && scene.quad_batches[0].revision == 2
+    assert scene.release_quad_batch(id)
+    assert scene.quad_batches.is_empty() && !scene.release_quad_batch(id)
+}
