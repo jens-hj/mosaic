@@ -148,7 +148,17 @@ typedef struct MosaicPaintStopGpu {
     float pad2;
 } MosaicPaintStopGpu;
 
+typedef struct MosaicSurfaceGpu {
+    float tile[4], mapping[4], local[4], profile[4], response[4], optics[4], liquid[4], plane[4];
+    float lights[16][4];
+} MosaicSurfaceGpu;
+
+typedef struct MosaicContourTile {
+    float rect[4], scale, gutter;
+} MosaicContourTile;
+
 typedef struct MosaicBackdropParamsGpu {
+    uint32_t marks[4]; /* underlay start/count, trim start/count */
     float bounds[4];
     float radii[4];
     float exps[4];
@@ -320,6 +330,12 @@ void mosaic_wgpu_begin_frame(uint64_t handle, uint64_t *glyphs, uint32_t *glyph_
                              uint64_t *images, uint32_t *image_count);
 /* Between begin_frame and submission, retain or upload each live scene batch,
  * then evict absent ids and write just the small per-draw parameters. */
+int32_t mosaic_wgpu_retain_contour(uint64_t handle, uint64_t id, uint64_t revision,
+                                   float scale, float padding, MosaicContourTile *tile);
+int32_t mosaic_wgpu_upload_contour(uint64_t handle, uint64_t id, uint64_t revision,
+                                   MosaicContourTile *tile, const uint8_t *pixels, uint64_t len);
+int32_t mosaic_wgpu_finish_materials(uint64_t handle, const MosaicSurfaceGpu *data, uint64_t count);
+void mosaic_wgpu_contour_stats(uint64_t handle, uint32_t *uploads, uint32_t *resident, uint64_t *copied);
 void mosaic_wgpu_quad_stats(uint64_t handle, uint32_t *uploads, uint32_t *resident);
 int32_t mosaic_wgpu_retain_quads(uint64_t handle, uint64_t id, uint64_t revision);
 int32_t mosaic_wgpu_upload_quads(uint64_t handle, uint64_t id, uint64_t revision,

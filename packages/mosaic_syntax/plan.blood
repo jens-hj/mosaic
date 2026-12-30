@@ -93,13 +93,81 @@ priv struct DisplacementPlan {
     power: Expr
 }
 
+/// Geometry of a light. Positions are scene logical pixels.
+@derive(Eq)
+priv enum LightShape {
+    Directional { angle: Expr, elevation: Expr }
+    Point { x: Expr, y: Expr, height: Expr }
+    Spot { x: Expr, y: Expr, height: Expr, aim_x: Expr, aim_y: Expr, cone: Expr }
+}
+
+/// Fields of a nested `spill`. Those not given keep the defaults of `mosaic_render.LightSpill`.
+@derive(Eq)
+priv struct SpillPlan {
+    intensity: Option<Expr> = .None
+    reach: Option<Expr> = .None
+    radius: Option<Expr> = .None
+    falloff: Option<Expr> = .None
+    tint: Option<Expr> = .None
+}
+
 @derive(Eq)
 priv struct LightPlan {
-    angle: Expr
-    elevation: Expr
+    shape: LightShape
     color: Expr
     intensity: Expr
     wrap: Expr
+    spread: Option<Expr> = .None
+    falloff: Option<Expr> = .None
+    reach: Option<Expr> = .None
+    spill: Option<SpillPlan> = .None
+}
+
+/// Fields of a `surface`. Those not given keep the defaults of `mosaic_render.Surface`.
+@derive(Eq)
+priv struct SurfacePlan {
+    profile: Option<Expr> = .None
+    bevel: Option<Expr> = .None
+    depth: Option<Expr> = .None
+    gloss: Option<Expr> = .None
+    ambient: Option<Expr> = .None
+    diffuse: Option<Expr> = .None
+    specular: Option<Expr> = .None
+    fresnel: Option<Expr> = .None
+    recess_shadow: Option<Expr> = .None
+    ease: Option<Expr> = .None
+}
+
+/// Liquid under a surface. `level` fills that share of the element's height from the bottom, and
+/// `offset` places the liquid's edge in logical pixels below the element's center.
+@derive(Eq)
+priv struct MediumPlan {
+    inset: Option<Expr> = .None
+    level: Option<Expr> = .None
+    offset: Option<Expr> = .None
+    /// Height of the element in logical pixels, when `level` needs it.
+    height: Option<Expr> = .None
+    transmittance: Option<Expr> = .None
+    reference_thickness: Option<Expr> = .None
+}
+
+@derive(Eq)
+priv struct FocusStrokePlan {
+    color: Expr
+    width: Expr
+    /// Without one the policy decides where the stroke sits.
+    offset: Option<Expr> = .None
+}
+
+/// Frame and text placement of an input, in place of the ones `mount_text_input` chooses.
+@derive(Eq)
+priv struct InputStylePlan {
+    align: Option<Expr> = .None
+    pad_x: Expr
+    pad_y: Expr
+    radius: Option<Expr> = .None
+    policy: Option<Expr> = .None
+    focus: Option<FocusStrokePlan> = .None
 }
 
 /// Liquid Glass backdrop. Its tint is the element's `bg` and its border the first `stroke`.
@@ -145,6 +213,10 @@ priv struct VisualPlan {
     glass: Option<GlassPlan> = .None
     text_pad: TextPad = .None
     icon: Option<IconPlan> = .None
+    surface: Option<SurfacePlan> = .None
+    medium: Option<MediumPlan> = .None
+    /// Light on an element that is not glass. Glass carries its own in `GlassPlan`.
+    light: Option<LightPlan> = .None
 }
 
 @derive(Eq)
@@ -167,6 +239,8 @@ priv struct A11yPlan {
 priv enum Step {
     /// `ElementPlan.visual`, for elements whose mount function brings a visual of its own.
     Visual
+    /// The `focus_stroke` of an input, which replaces the one its style resolves to.
+    FocusStroke
     Font(FontPlan)
     TextOptions { wrap: Option<Expr>, ellipsis: Option<Expr> }
     Content(Expr)
@@ -193,7 +267,7 @@ priv enum Step {
 @derive(Eq)
 priv enum WidgetPlan {
     Element
-    Input { text: Expr, placeholder: Expr, multiline: bool, bg: Expr, border: Expr, accent: Expr, ink: Expr, muted: Expr }
+    Input { text: Expr, placeholder: Expr, multiline: bool, bg: Expr, border: Expr, accent: Expr, ink: Expr, muted: Expr, frame: Option<InputStylePlan> }
     Slider { min: Expr, max: Expr, step: Expr, value: Expr, accent: Expr, track: Expr, thumb: Expr }
     Toggle { on: Expr, accent: Expr, track_off: Expr, knob: Expr, border: Expr }
     Checkbox { on: Expr, accent: Expr, border: Expr }
@@ -337,6 +411,8 @@ priv struct PaintAttrs {
     sample: Option<Expr> = .None
     light: Option<Expr> = .None
     scale: Option<Expr> = .None
+    surface: Option<Expr> = .None
+    medium: Option<Expr> = .None
 }
 
 /// Arguments of a `mount_*` function that were given.
@@ -367,6 +443,9 @@ priv struct WidgetArgs {
     track_off: Option<Expr> = .None
     thumb: Option<Expr> = .None
     knob: Option<Expr> = .None
+    align: Option<Expr> = .None
+    focus_stroke: Option<Expr> = .None
+    focus_policy: Option<Expr> = .None
 }
 
 /// Text attributes before they become steps.
@@ -496,6 +575,8 @@ priv fn Picked.take_visual(mut p: Picked, op: VisualOp, value: Expr) {
         .Gloss => { p.paint.gloss = v }
         .Sample => { p.paint.sample = v }
         .Light => { p.paint.light = v }
+        .Surface => { p.paint.surface = v }
+        .Medium => { p.paint.medium = v }
         .Scale => { p.paint.scale = v }
     }
 }
@@ -543,6 +624,9 @@ priv fn Picked.take_arg(mut p: Picked, arg: WidgetArg, value: Expr) {
         .TrackOff => { p.args.track_off = v }
         .Thumb => { p.args.thumb = v }
         .Knob => { p.args.knob = v }
+        .TextAlign => { p.args.align = v }
+        .FocusStroke => { p.args.focus_stroke = v }
+        .FocusPolicy => { p.args.focus_policy = v }
     }
 }
 
@@ -601,10 +685,110 @@ priv fn pick_attrs(kind: TagKind, attrs: Vec<Attr>) -> Picked {
 // Elements
 // ---------------------------------------------------------------------------
 
+/// Whether `e` is a length in logical pixels.
+priv fn is_pixels(e: Expr) -> bool {
+    match e {
+        .Num { value: _, unit } => unit == .None || unit == .Px,
+        .Ident(name) => find_word(LENGTH_WORDS, name) is .None,
+        _ => true,
+    }
+}
+
+/// A fraction written as a percentage becomes the number it stands for.
+priv fn fraction(e: Expr) -> Expr {
+    match e {
+        .Num { value, unit } if unit == .Pct => num(value / 100.0),
+        _ => e.clone(),
+    }
+}
+
+priv fn maybe_fraction(e: Option<Expr>) -> Option<Expr> {
+    match e {
+        .Some(v) => .Some(fraction(v)),
+        .None => .None,
+    }
+}
+
+priv fn light_plan(light: Expr) -> LightPlan {
+    let fields: Vec<RecordField> = match light {
+        .Record { fields: given } => given.clone(),
+        _ => [],
+    }
+    let at = field_or(light, "at", "", .Record { fields: [] })
+    let aim = field_or(light, "aim", "", .Record { fields: [] })
+    let x = field_or(at, "x", "", num(0.0))
+    let y = field_or(at, "y", "", num(0.0))
+    let height = field_or(light, "height", "", num(100.0))
+    let kind = light_kind_of(fields)
+    let shape: LightShape = if kind == "point" {
+        .Point { x: move x, y: move y, height: move height }
+    } else if kind == "spot" {
+        .Spot {
+            x: move x,
+            y: move y,
+            height: move height,
+            aim_x: field_or(aim, "x", "", num(0.0)),
+            aim_y: field_or(aim, "y", "", num(0.0)),
+            cone: field_or(light, "cone", "", num(0.5235988)),
+        }
+    } else {
+        .Directional {
+            angle: field_or(light, "angle", "", num(1.5707964)),
+            elevation: field_or(light, "elevation", "", num(0.08)),
+        }
+    }
+    let spill: Option<SpillPlan> = match record_field(light, "spill", "") {
+        .Some(s) => .Some(SpillPlan {
+            intensity: record_field(s, "intensity", ""),
+            reach: record_field(s, "reach", ""),
+            radius: record_field(s, "radius", ""),
+            falloff: maybe_fraction(record_field(s, "falloff", "")),
+            tint: maybe_fraction(record_field(s, "tint", "")),
+        }),
+        .None => .None,
+    }
+    LightPlan {
+        shape: move shape,
+        color: field_or(light, "color", "", hex(0xffffff)),
+        intensity: field_or(light, "intensity", "", num(0.34)),
+        wrap: field_or(light, "wrap", "", num(0.45)),
+        spread: record_field(light, "spread", ""),
+        falloff: maybe_fraction(record_field(light, "falloff", "")),
+        reach: record_field(light, "reach", "cutoff"),
+        spill: move spill,
+    }
+}
+
+priv fn surface_plan(e: Expr) -> SurfacePlan {
+    SurfacePlan {
+        profile: record_field(e, "profile", ""),
+        bevel: record_field(e, "bevel", ""),
+        depth: record_field(e, "depth", ""),
+        gloss: maybe_fraction(record_field(e, "gloss", "")),
+        ambient: record_field(e, "ambient", ""),
+        diffuse: record_field(e, "diffuse", ""),
+        specular: record_field(e, "specular", ""),
+        fresnel: maybe_fraction(record_field(e, "fresnel", "")),
+        recess_shadow: maybe_fraction(record_field(e, "recess_shadow", "")),
+        ease: record_field(e, "ease", ""),
+    }
+}
+
+priv fn medium_plan(e: Expr) -> MediumPlan {
+    MediumPlan {
+        inset: record_field(e, "inset", ""),
+        level: maybe_fraction(record_field(e, "level", "")),
+        offset: record_field(e, "offset", ""),
+        transmittance: record_field(e, "transmittance", ""),
+        reference_thickness: record_field(e, "reference_thickness", ""),
+    }
+}
+
 priv fn glass_plan(attrs: PaintAttrs) -> Option<GlassPlan> {
     let paint = attrs.clone()
+    // A light alone does not make glass.
     let plain = paint.blur is .None && paint.refract is .None && paint.displace is .None && paint.gloss is .None
-        && paint.sample is .None && paint.light is .None && paint.scale is .None
+        && paint.sample is .None && paint.scale is .None
     if plain { return .None }
     let refraction: Option<RefractionPlan> = match paint.refract {
         .Some(r) => .Some(RefractionPlan {
@@ -633,13 +817,7 @@ priv fn glass_plan(attrs: PaintAttrs) -> Option<GlassPlan> {
         sample: paint.sample,
         refraction: move refraction,
         displacement: move displacement,
-        light: LightPlan {
-            angle: field_or(light, "angle", "", num(1.5707964)),
-            elevation: field_or(light, "elevation", "", num(0.08)),
-            color: field_or(light, "color", "", hex(0xffffff)),
-            intensity: field_or(light, "intensity", "", num(0.34)),
-            wrap: field_or(light, "wrap", "", num(0.45)),
-        },
+        light: light_plan(light),
         tint: paint.fill,
         border: if attrs.strokes.is_empty() { .None } else { .Some(attrs.strokes[0].clone()) },
     })
@@ -651,6 +829,9 @@ priv fn finish_visual(move visual: VisualPlan, paint: PaintAttrs) -> VisualPlan 
     let out = visual
     out.glass = glass_plan(paint)
     let glass = out.glass is .Some(_)
+    if !glass && paint.light is .Some(light) { out.light = .Some(light_plan(light)) }
+    if paint.surface is .Some(surface) { out.surface = .Some(surface_plan(surface)) }
+    if paint.medium is .Some(medium) { out.medium = .Some(medium_plan(medium)) }
     if paint.from is .Some(from) && paint.to is .Some(to) {
         out.fill = .Some(.Gradient { from: from.clone(), to: to.clone(), angle: given(paint.angle, num(135.0)) })
     } else if !glass && paint.fill is .Some(color) {
@@ -694,6 +875,8 @@ priv fn widget_plan(kind: TagKind, a: WidgetArgs, styled: bool) -> WidgetPlan {
             accent: move accent,
             ink: move ink,
             muted: given(a.muted, hex(0x9399b2)),
+            // Filled in by `plan_element`, which knows what else paints the input.
+            frame: .None,
         },
         .Slider => .Slider {
             min: move min,
@@ -794,6 +977,12 @@ priv fn plan_element(
     }
     for a in attrs { all.push(a.clone()) }
     let p = pick_attrs(kind, all)
+    // The radius of an input is part of its frame, which `set_visual` alone would drop.
+    let input_radius: Option<Expr> = .None
+    if kind == .Input {
+        input_radius = p.visual.radius.clone()
+        p.visual.radius = .None
+    }
     let widget = widget_plan(kind, p.args, p.styled)
     let is_box = widget == .Element
 
@@ -817,6 +1006,11 @@ priv fn plan_element(
     }
 
     let visual = finish_visual(p.visual.clone(), p.paint)
+    if visual.medium is .Some(medium) && medium.level is .Some(_) {
+        let m = medium.clone()
+        if style.height is .Some(h) && is_pixels(h) { m.height = .Some(h.clone()) }
+        visual.medium = .Some(move m)
+    }
     visual.hover = state_fill(state_blocks, "hover")
     visual.press = state_fill(state_blocks, "pressed")
     visual.focus = state_fill(state_blocks, "focused")
@@ -830,11 +1024,48 @@ priv fn plan_element(
             style.padding = padded.clone()
             if kind == .Button { visual.text_pad = .Inset(Inset { x: num(18.0), y: num(10.0) }) }
         }
-    } else {
+    } else if kind != .Input {
         style.padding = padded.clone()
     }
-    if widget is .Input { multiline, .. } {
-        visual.text_pad = .Inset(Inset { x: num(10.0), y: num(if multiline { 8.0 } else { 4.0 }) })
+    let extra_paint = kind == .Input && has_paint(kind, p.visual, p.paint, state_blocks)
+    if widget is .Input { text, placeholder, multiline, bg, border, accent, ink, muted, .. } {
+        let base_y: f32 = if multiline { 8.0 } else { 4.0 }
+        let pad_x = given(p.pad.x, given(p.pad.all, num(10.0)))
+        let pad_y = given(p.pad.y, given(p.pad.all, num(base_y)))
+        visual.text_pad = .Inset(Inset { x: pad_x.clone(), y: pad_y.clone() })
+        let framed = extra_paint || p.args.align is .Some(_) || p.args.focus_stroke is .Some(_)
+            || p.args.focus_policy is .Some(_) || input_radius is .Some(_) || padded is .Some(_)
+        if framed {
+            let focus: Option<FocusStrokePlan> = match p.args.focus_stroke {
+                .Some(f) => {
+                    let color = if f is .Record { .. } { accent.clone() } else { f.clone() }
+                    .Some(FocusStrokePlan {
+                        color: field_or(f, "color", "", color),
+                        width: field_or(f, "width", "", num(2.0)),
+                        offset: record_field(f, "offset", ""),
+                    })
+                }
+                .None => .None,
+            }
+            widget = .Input {
+                text: text.clone(),
+                placeholder: placeholder.clone(),
+                multiline,
+                bg: bg.clone(),
+                border: border.clone(),
+                accent: accent.clone(),
+                ink: ink.clone(),
+                muted: muted.clone(),
+                frame: .Some(InputStylePlan {
+                    align: p.args.align.clone(),
+                    pad_x: move pad_x,
+                    pad_y: move pad_y,
+                    radius: move input_radius,
+                    policy: p.args.focus_policy.clone(),
+                    focus: move focus,
+                }),
+            }
+        }
     }
     if kind == .Select { visual.text_pad = .Edges { top: 6.0, right: 28.0, bottom: 6.0, left: 12.0 } }
     if kind == .Scroll || kind == .CodeEditor { visual.clip = .Some(.Bool(true)) }
@@ -847,6 +1078,7 @@ priv fn plan_element(
     let steps: Vec<Step> = []
     // Generic elements and icons are created with their visual.
     if !is_box && kind != .Icon && has_paint(kind, p.visual, p.paint, state_blocks) { steps.push(.Visual) }
+    if widget is .Input { frame, .. } && frame is .Some(f) && f.focus is .Some(_) { steps.push(.FocusStroke) }
     push_text_steps(p.text, mut steps)
     for step in call_steps(kind, p, widget, handlers, interactive, id) { steps.push(step.clone()) }
     let shows_pointer = visual.hover is .Some(_) || visual.press is .Some(_) || p.calls.tooltip is .Some(_) || p.calls.cursor is .Some(_)
@@ -1068,9 +1300,37 @@ priv fn fill_values(fill: Option<FillPlan>) -> Vec<Expr> {
 }
 
 /// Everything in `v` besides its fill.
+priv fn push_light_values(mut out: Vec<Expr>, light: LightPlan) {
+    let LightPlan { shape, color, intensity, wrap, spread, falloff, reach, spill } = light.clone()
+    match shape.clone() {
+        .Directional { angle, elevation } => push_all(mut out, [.Some(angle), .Some(elevation)]),
+        .Point { x, y, height } => push_all(mut out, [.Some(x), .Some(y), .Some(height)]),
+        .Spot { x, y, height, aim_x, aim_y, cone } => {
+            push_all(mut out, [.Some(x), .Some(y), .Some(height), .Some(aim_x), .Some(aim_y), .Some(cone)])
+        }
+    }
+    push_all(mut out, [.Some(color), .Some(intensity), .Some(wrap), spread, falloff, reach])
+    if spill is .Some(s) {
+        let SpillPlan { intensity: strength, reach: out_to, radius, falloff: fade, tint } = s.clone()
+        push_all(mut out, [strength, out_to, radius, fade, tint])
+    }
+}
+
+/// Everything an input's frame reads besides the colors `mount_text_input` takes.
+priv fn frame_values(w: WidgetPlan) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    if w is .Input { frame, .. } && frame is .Some(f) {
+        let InputStylePlan { align, pad_x, pad_y, radius, policy, focus } = f.clone()
+        push_all(mut out, [align, .Some(pad_x), .Some(pad_y), radius, policy])
+        if focus is .Some(s) { push_all(mut out, [.Some(s.color), .Some(s.width), s.offset]) }
+    }
+    out
+}
+
 priv fn paint_values(v: VisualPlan) -> Vec<Expr> {
     let VisualPlan {
         fill: _, hover, press, focus, radius, rotation, opacity, clip, strokes, shadow, glass, text_pad, icon,
+        surface, medium, light: own_light,
     } = v.clone()
     let out: Vec<Expr> = []
     push_all(mut out, [hover, press, focus, radius, rotation, opacity, clip])
@@ -1083,7 +1343,7 @@ priv fn paint_values(v: VisualPlan) -> Vec<Expr> {
     if glass is .Some(g) {
         let GlassPlan { blur, gloss, scale, sample, refraction, displacement, light, tint, border } = g
         push_all(mut out, [.Some(blur), .Some(gloss), scale, sample, tint])
-        push_all(mut out, [.Some(light.angle), .Some(light.elevation), .Some(light.color), .Some(light.intensity), .Some(light.wrap)])
+        push_light_values(mut out, light)
         if refraction is .Some(r) {
             push_all(mut out, [.Some(r.profile), .Some(r.bezel), .Some(r.thickness), .Some(r.index), .Some(r.dispersion)])
         }
@@ -1092,6 +1352,17 @@ priv fn paint_values(v: VisualPlan) -> Vec<Expr> {
         }
         if border is .Some(b) { push_all(mut out, [.Some(b.color), .Some(b.width)]) }
     }
+    if surface is .Some(s) {
+        let SurfacePlan {
+            profile, bevel, depth, gloss, ambient, diffuse, specular, fresnel, recess_shadow, ease,
+        } = s.clone()
+        push_all(mut out, [profile, bevel, depth, gloss, ambient, diffuse, specular, fresnel, recess_shadow, ease])
+    }
+    if medium is .Some(m) {
+        let MediumPlan { inset, level, offset, height, transmittance, reference_thickness } = m.clone()
+        push_all(mut out, [inset, level, offset, height, transmittance, reference_thickness])
+    }
+    if own_light is .Some(light) { push_light_values(mut out, light) }
     out
 }
 
@@ -1103,8 +1374,8 @@ priv fn step_values(step: Step) -> Vec<Expr> {
         .Accessibility(a) => push_all(mut out, [.Some(a.role), .Some(a.name)]),
         .Content(e) | .Key(e) | .Slot(e) | .Disabled(e) | .Tooltip(e) | .Cursor(e) | .Overlay(e) | .Draggable(e)
         | .Resizable(e) => out.push(e),
-        // The visual is patched as a whole, and the rest cannot depend on state.
-        .Visual | .AutoKey(_) | .Transition(_) | .Effect(_) | .HitTestable => {}
+        // The visual and the input frame are patched as wholes, and the rest cannot depend on state.
+        .Visual | .FocusStroke | .AutoKey(_) | .Transition(_) | .Effect(_) | .HitTestable => {}
     }
     out
 }
@@ -1126,7 +1397,7 @@ priv fn live_value(w: WidgetPlan) -> Option<Expr> {
 priv fn fixed_values(w: WidgetPlan) -> Vec<Expr> {
     match w.clone() {
         .Element => [],
-        .Input { text: _, placeholder, multiline: _, bg, border, accent, ink, muted } => [placeholder, bg, border, accent, ink, muted],
+        .Input { text: _, placeholder, multiline: _, bg, border, accent, ink, muted, frame: _ } => [placeholder, bg, border, accent, ink, muted],
         .Slider { min, max, step, value: _, accent, track, thumb } => [min, max, step, accent, track, thumb],
         .Toggle { on: _, accent, track_off, knob, border } => [accent, track_off, knob, border],
         .Checkbox { on: _, accent, border } => [accent, border],

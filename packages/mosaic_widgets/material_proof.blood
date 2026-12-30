@@ -10,18 +10,33 @@ pub struct MaterialProof {
     pub field: ElementId
 }
 
+priv fn proof_cubic(mut path: Vec<mosaic_core.Point>, a: mosaic_core.Point, b: mosaic_core.Point,
+    end: mosaic_core.Point, steps: u64) {
+    let start = path[path.len() - 1]
+    for i in 1..steps {
+        let t = i.to_f32() / steps.to_f32()
+        let mid = a.lerp(b, t)
+        path.push(start.lerp(a, t).lerp(mid, t).lerp(mid.lerp(b.lerp(end, t), t), t))
+    }
+    path.push(end)
+}
+
 priv fn proof_drop() -> mosaic_render.Contour {
-    // An ordinary asymmetric closed polygon. No renderer knows its shape.
+    // At 5 px/unit the chord error is bounded by 5 * max|B''| / (8 * steps²).
+    // The sides have max|B''| <= 49 and the bowl <= 34, both under 0.05 px.
+    let tip = mosaic_core.Point.new(10.0, 0.0)
+    let path: Vec<mosaic_core.Point> = [tip]
+    proof_cubic(mut path, mosaic_core.Point.new(16.0, 6.0), mosaic_core.Point.new(24.0, 13.0),
+        mosaic_core.Point.new(24.0, 19.0), 28)
+    proof_cubic(mut path, mosaic_core.Point.new(24.0, 25.0), mosaic_core.Point.new(18.6, 30.0),
+        mosaic_core.Point.new(12.0, 30.0), 24)
+    proof_cubic(mut path, mosaic_core.Point.new(5.4, 30.0), mosaic_core.Point.new(0.0, 25.0),
+        mosaic_core.Point.new(0.0, 19.0), 24)
+    proof_cubic(mut path, mosaic_core.Point.new(0.0, 13.0), mosaic_core.Point.new(8.0, 6.0), tip, 28)
     mosaic_render.Contour {
-        id: mosaic_render.ContourId { raw: 0xfedcba9876543211 }, revision: 1,
+        id: mosaic_render.ContourId { raw: 0xfedcba9876543211 }, revision: 2,
         view_box: mosaic_core.Rect.new(0.0, 0.0, 24.0, 30.0),
-        contours: [[mosaic_core.Point.new(10.0, 0.0), mosaic_core.Point.new(17.0, 7.0),
-            mosaic_core.Point.new(22.0, 14.0), mosaic_core.Point.new(24.0, 19.0),
-            mosaic_core.Point.new(23.0, 24.0), mosaic_core.Point.new(19.0, 28.0),
-            mosaic_core.Point.new(13.0, 30.0), mosaic_core.Point.new(7.0, 29.0),
-            mosaic_core.Point.new(2.0, 25.0), mosaic_core.Point.new(0.0, 19.0),
-            mosaic_core.Point.new(2.0, 13.0), mosaic_core.Point.new(8.0, 5.0),
-            mosaic_core.Point.new(10.0, 0.0)]],
+        contours: [move path],
     }
 }
 

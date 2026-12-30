@@ -41,7 +41,19 @@ priv struct QuadInstanceGpu {
     color: [f32; 4]
 }
 
+@repr(C)
+@derive(Copy)
+priv struct ContourTile {
+    rect: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    scale: f32 = 0.0
+    gutter: f32 = 0.0
+}
+
 pub extern service WgpuSys {
+    fn retain_contour(handle: u64, id: u64, revision: u64, scale: f32, padding: f32, mut tile: ContourTile) -> i32 = "mosaic_wgpu_retain_contour"
+    fn upload_contour(handle: u64, id: u64, revision: u64, mut tile: ContourTile, @ptr pixels: [u8], len: u64) -> i32 = "mosaic_wgpu_upload_contour"
+    fn finish_materials(handle: u64, @ptr data: [SurfaceGpu], count: u64) -> i32 = "mosaic_wgpu_finish_materials"
+    fn contour_stats(handle: u64, mut uploads: u32, mut resident: u32, mut copied: u64) = "mosaic_wgpu_contour_stats"
     fn quad_stats(handle: u64, mut uploads: u32, mut resident: u32) = "mosaic_wgpu_quad_stats"
     fn retain_quads(handle: u64, id: u64, revision: u64) -> i32 = "mosaic_wgpu_retain_quads"
     fn upload_quads(handle: u64, id: u64, revision: u64, @ptr data: [QuadInstanceGpu], count: u64) -> i32 = "mosaic_wgpu_upload_quads"
@@ -538,6 +550,70 @@ priv fn WgpuRenderer.prepare_quads(r: WgpuRenderer, scene: mosaic_render.Scene) 
     WgpuSys.finish_quads(r.raw, r.scratch.quad_draws.view_of(), r.scratch.quad_draws.len()) != 0
 }
 
+priv fn contour_fit(bounds: mosaic_core.Rect, view_box: mosaic_core.Rect) -> f32 {
+    std.f32.min(bounds.width / view_box.width, bounds.height / view_box.height)
+}
+
+// One tile per revision, sized for the largest use and the widest local halo. A
+// smaller instance reuses the same samples, including while its grip animates.
+priv fn WgpuRenderer.prepare_materials(mut r: WgpuRenderer, scene: mosaic_render.Scene, scale: f32) -> bool needs { WgpuSys } {
+    if r.scratch.materials.len() > 16777216 { return false }
+    let cached = r.scratch.exact.len()
+    while cached > 0 {
+        cached -= 1
+        let live = for c in scene.contours {
+            if c.handle() == r.scratch.exact[cached].handle { break true }
+        } else { false }
+        if !live && !(try r.scratch.exact.swap_remove(cached)).is_ok() { return false }
+    }
+    let resolved: u64 = 0
+    for c in scene.contours {
+        let v = c.view_box
+        let density: f32 = 0.0
+        let pad: f32 = 0.0
+        for use in r.scratch.fields {
+            if use.handle != c.handle() { continue }
+            let fit = contour_fit(use.bounds, v)
+            if !(fit > 0.0) { return false }
+            density = std.f32.max(density, fit * std.f32.max(scale, 1.0))
+            pad = std.f32.max(pad, use.padding / fit)
+        }
+        // At 8 samples/device pixel the Lipschitz bound for bilinear interpolation
+        // plus fixed-point rounding is (sqrt(0.5) + 1/16) / 8 < 0.1 px.
+        let spacing = 8.0 * density
+        let tile = ContourTile {}
+        let hit = WgpuSys.retain_contour(r.raw, c.id.raw, c.revision, spacing, pad, mut tile)
+        if density == 0.0 { continue }
+        if hit == 0 {
+            let padding = std.f32.min(std.f32.ceil(pad * spacing), 2049.0).to_u64()
+            let uploaded: i32 = -1
+            if mosaic_render.build_contour_atlas(c, spacing, padding) is .Some(atlas) {
+                tile = ContourTile { rect: [0.0, 0.0, atlas.width.to_f32(), atlas.height.to_f32()],
+                    scale: atlas.scale, gutter: padding.to_f32() + 1.0 }
+                uploaded = WgpuSys.upload_contour(r.raw, c.id.raw, c.revision, mut tile, atlas.rgba.view_of(), atlas.rgba.len())
+                if uploaded == 0 { return false }
+            }
+            if uploaded < 0 {
+                tile.rect = append_exact_field(mut r.scratch, c)
+                if r.scratch.path_points.len() > 16777216 || tile.rect[0] == tile.rect[1] { return false }
+            }
+        }
+        for use in r.scratch.fields {
+            if use.handle != c.handle() { continue }
+            let fit = contour_fit(use.bounds, v)
+            let i = use.index
+            r.scratch.materials[i].tile = tile.rect
+            r.scratch.materials[i].mapping = [tile.rect[0] + tile.gutter + 0.5 * v.width * tile.scale,
+                tile.rect[1] + tile.gutter + 0.5 * v.height * tile.scale, tile.scale / fit, fit]
+            r.scratch.materials[i].local[0] = v.center().x
+            r.scratch.materials[i].local[1] = v.center().y
+            resolved += 1
+        }
+    }
+    resolved == r.scratch.fields.len() &&
+        WgpuSys.finish_materials(r.raw, r.scratch.materials.view_of(), r.scratch.materials.len()) != 0
+}
+
 priv fn WgpuRenderer.prepare_viewport(
     mut r: WgpuRenderer, scene: mosaic_render.Scene, logical: mosaic_core.Size,
     scale: f32, viewport: mosaic_core.Size,
@@ -574,7 +650,7 @@ priv fn WgpuRenderer.prepare_viewport(
         r.raw, mut r.draw_keys.glyphs.items.slice_mut(0, ng.to_u64()), mut ng,
         mut r.draw_keys.images.items.slice_mut(0, ni.to_u64()), mut ni,
     )
-    if !r.prepare_quads(scene) { r.prepared = .None }
+    if !r.prepare_quads(scene) || !r.prepare_materials(scene, scale) { r.prepared = .None }
     let missing = FrameNeeds { glyphs: [], images: [] }
     let seen = Set.new<u64>()
     for i in 0..ng.to_u64() {

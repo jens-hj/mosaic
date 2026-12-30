@@ -1,12 +1,13 @@
 // WebGL2 renderers. The resident engine draws whole frames on the canvas of the page, see
 // mosaic_gpu_contract.js. The blitting driver draws on a scratch canvas, which Canvas2D copies
-// synchronously. Framebuffers always contain premultiplied, encoded sRGB.
+// synchronously. Colors use premultiplied, encoded sRGB. Light blends separately in linear space.
 import {
     BOX_FLOATS, CLIP_WORDS, COVER, GLASS, ITEMS, ITEM_WORDS, PAGE_HEIGHT, PAGE_SLOTS, PAGE_WIDTH, PAINT, PAINTED,
     QUAD_FLOATS, SCRATCH_HEIGHT, SCRATCH_WIDTH, SurfacePool, pageSize,
+    SURFACE, SURFACE_SLOT, SURFACE_WORDS, LIGHT_WORDS, SPILL_WORDS, packSurface,
 } from "./mosaic_gpu_contract.js";
-import { encode } from "./mosaic_paint.js";
-import { BLUR_TAPS, blurLevel, blurWeights, packBackdrop } from "./mosaic_web.js";
+import { encode, packPaint } from "./mosaic_paint.js";
+import { BLUR_TAPS, EMISSION, blurLevel, blurWeights, packBackdrop } from "./mosaic_web.js";
 
 const HEAD = `#version 300 es
 precision highp float;
@@ -174,122 +175,28 @@ vec4 backdrop(vec2 logical) {
 function optics() { return `
 in vec2 world;
 uniform float easePx;
+#define reliefDepth refraction.y
 const float PI = 3.14159265;
 
-vec3 fieldGrad(vec2 p, vec2 h) {
-    int i = p.y < 0. ? (p.x < 0. ? 0 : 1) : (p.x < 0. ? 3 : 2);
-    float r = min(radii[i], min(h.x, h.y)), n = exps[i];
-    vec2 q = abs(p) - h + r, m = max(q, 0.), g;
-    float raw;
-    if (m.x > 0. && m.y > 0.) {
-        float norm = pnorm(m, n);
-        raw = norm - r;
-        if (abs(n - 2.) < 1e-4) g = m / max(norm, 1e-6);
-        else g = pow(max(norm, 1e-6), 1. - n) * pow(max(m, n < 1. ? .5 : 0.), vec2(n - 1.));
-    } else {
-        raw = m.x + m.y - r + min(max(q.x, q.y), 0.);
-        g = q.x > q.y ? vec2(1, 0) : vec2(0, 1);
-    }
-    return vec3(raw, g * (step(vec2(0), p) * 2. - 1.)) / max(length(g), 1e-6);
-}
+` + fields() + rim() + lightingLobe() + `
 
-float deflection(float t, float s, float ior) {
-    float a = s / max(ior, 1.0001), b = a / sqrt(max(1. - a * a, 1e-6));
-    return (t - b) / max(1. + t * b, 1e-6);
-}
-float profileSlope(float x, float preset) {
-    if (preset >= 3.5) {
-        float v = clamp(1. - x, 0., .999), root = max(1. - v * v * v * v, 0.);
-        float slope = v * v * v / max(sqrt(root) * sqrt(sqrt(root)), .001);
-        return preset >= 4.5 ? -slope : slope;
-    }
-    if (preset >= 2.5) return PI * cos(PI * x);
-    return preset > 1.5 ? 2. * x : 2. * (1. - x);
-}
-float surfaceHeight(float x) {
-    if (refraction.w < 6.5)
-        return 1. - x * x * (3. - 2. * x) - (6. / 34.) * pow(max(1. - x / (12. / 44.), 0.), 3.);
-    float v = 1. - x;
-    return 1. - v * v * v * v;
-}
-float slopeAt(float x, float dx) {
-    if (refraction.w > 5.5) {
-        float eps = max(1. / 1024., dx);
-        return (surfaceHeight(min(x + eps, 1.)) - surfaceHeight(max(x - eps, 0.))) / (2. * eps);
-    }
-    return .5 * (profileSlope(max(x - .5 * dx, dx), refraction.w)
-               + profileSlope(min(x + .5 * dx, 1.), refraction.w));
-}
-vec3 easedBend(float d, float bz, float dx, float delta) {
-    float slope = slopeAt(clamp(length(vec2(d, easePx)) / bz, dx, 1.), dx) * refraction.y / bz;
-    float t = abs(slope), a = t * inversesqrt(1. + t * t), ior = refraction.z;
-    return refraction.y * sign(slope) * vec3(deflection(t, a, ior - delta),
-        deflection(t, a, ior), deflection(t, a, ior + delta));
-}
-vec4 rimSample(vec2 at, vec2 normal, vec3 bend, float delta) {
-    vec4 green = backdrop(at - normal * bend.y);
-    if (delta <= 0.) return green;
-    vec4 red = backdrop(at - normal * bend.x), blue = backdrop(at - normal * bend.z);
-    return vec4(red.r, green.g, blue.b, (red.a + green.a + blue.a) / 3.);
-}
-// Match WebGPU's eased_rim: integrate along the normal over one physical pixel.
-vec4 easedRim(vec2 base, vec2 normal, float d, float bz, float dx, float fade, float delta) {
-    float aa = 1. / rotation.w;
-    vec3 travel = abs(easedBend(d + .5 * aa, bz, dx, delta) - easedBend(d - .5 * aa, bz, dx, delta)) * fade;
-    float texels = (max(travel.x, max(travel.y, travel.z)) + aa / transform.x) * rotation.w / rotation.z;
-    int taps = int(clamp(ceil(texels), 1., 16.));
-    vec4 color;
-    // Most of the rim bends so evenly that its one tap is in the middle of the pixel.
-    if (taps == 1) color = rimSample(base, normal, easedBend(d, bz, dx, delta) * fade, delta);
-    else {
-        vec4 sum = vec4(0);
-        for (int i = 0; i < taps; ++i) {
-            float along = aa * ((float(i) + .5) / float(taps) - .5);
-            sum += rimSample(base + normal * (along / transform.x), normal, easedBend(d + along, bz, dx, delta) * fade, delta);
-        }
-        color = sum / float(taps);
-    }
-    color.a = clamp(max(color.a, max(color.r, max(color.g, color.b))), 0., 1.);
-    return color;
-}
-float falloff(float dist, float reach) {
-    if (reach * reach <= 1e-7) return 0.;
-    float x = clamp(1. - dist * dist / (reach * reach), 0., 1.);
-    return x * x;
-}
 vec3 litBy(int i, vec2 normal, float slope, float plateau) {
     vec4 a = params[i], b = params[i + 1], energy = params[i + 2], shape = params[i + 3];
     vec3 light = b.xyz;
     float attenuation = 1.;
     if (a.w < .5 || a.w > 1.5) {
         light = normalize(a.xyz - vec3(world, 0));
-        if (a.w > 1.5) {
-            float angle = dot(-light, normalize(vec3(b.xy, 0) - a.xyz));
-            attenuation = smoothstep(0., max((1. - b.z) * .25, 1e-6), angle - b.z);
-        }
+        if (a.w > 1.5) attenuation = cone(a, b, light);
         if (b.w > 0.) attenuation *= falloff(distance(a.xy, world), b.w);
     }
-    float ct = inversesqrt(slope * slope + 1.), st = slope * ct, ce = length(light.xy);
-    float az = ce > 1e-5 ? dot(normal, light.xy / ce) : 1.;
-    float nl = st * ce * az + ct * light.z, window = 1.;
-    if (energy.w >= 0.) {
-        float facing = ce > 1e-5 && st < 0. ? -1. : 1.;
-        nl = abs(st) * ce + ct * light.z;
-        float angle = acos(clamp(az * facing, -1., 1.));
-        float extent = clamp(energy.w, 0., 1.) * PI, core = extent * (1. - clamp(shape.y, 0., 1.));
-        window = mix(angle <= core ? 1. : falloff(angle - core, extent - core), 1., plateau);
-    }
-    nl = mix(nl, light.z, plateau);
-    float cs = sqrt(max(1. - shape.x * shape.x, 0.));
-    float lobe = nl >= cs ? 1. : nl * cs + sqrt(max(1. - nl * nl, 0.)) * shape.x;
-    return energy.rgb * pow(max(lobe, 1e-4), exp2(mix(3., 10., lighting.y))) * window * attenuation;
+    return energy.rgb * attenuation * highlight(light, normal, slope, plateau, energy.w, shape, lighting.y);
 }
 
 void main() {
     vec2 rel = world - bounds.xy;
     float c = rotation.x, s = rotation.y;
     mat2 turn = mat2(c, s, -s, c);
-    vec3 field = fieldGrad(rel * turn, bounds.zw);
+    vec3 field = fieldGrad(rel * turn, bounds.zw, radii, exps);
     vec2 normal = turn * field.yz;
     float d = field.x, aa = 1. / rotation.w, mask = clamp(.5 - d / aa, 0., 1.) * clipping();
     if (mask <= 0.) discard;
@@ -338,6 +245,149 @@ void main() {
     }
     result = vec4(encode(color.rgb / max(color.a, 1e-5)) * color.a, color.a) * mask;
 }
+`; }
+
+function fields() { return `
+vec3 fieldGrad(vec2 p, vec2 h, vec4 rs, vec4 powers) {
+    int i = p.y < 0. ? (p.x < 0. ? 0 : 1) : (p.x < 0. ? 3 : 2);
+    float r = min(rs[i], min(h.x, h.y)), n = powers[i];
+    vec2 q = abs(p) - h + r, m = max(q, 0.), g;
+    float raw;
+    if (m.x > 0. && m.y > 0.) {
+        float norm = pnorm(m, n);
+        raw = norm - r;
+        if (abs(n - 2.) < 1e-4) g = m / max(norm, 1e-6);
+        else g = pow(max(norm, 1e-6), 1. - n) * pow(max(m, n < 1. ? .5 : 0.), vec2(n - 1.));
+    } else {
+        raw = m.x + m.y - r + min(max(q.x, q.y), 0.);
+        g = q.x > q.y ? vec2(1, 0) : vec2(0, 1);
+    }
+    return vec3(raw, g * (step(vec2(0), p) * 2. - 1.)) / max(length(g), 1e-6);
+}
+
+`; }
+
+function legacyProfile() { return `
+float profileSlope(float x, float preset) {
+    if (preset >= 3.5) {
+        float v = clamp(1. - x, 0., .999), root = max(1. - v * v * v * v, 0.);
+        float slope = v * v * v / max(sqrt(root) * sqrt(sqrt(root)), .001);
+        return preset >= 4.5 ? -slope : slope;
+    }
+    if (preset >= 2.5) return PI * cos(PI * x);
+    return preset > 1.5 ? 2. * x : 2. * (1. - x);
+}
+float surfaceHeight(float x) {
+    if (refraction.w < 6.5)
+        return 1. - x * x * (3. - 2. * x) - (6. / 34.) * pow(max(1. - x / (12. / 44.), 0.), 3.);
+    float v = 1. - x;
+    return 1. - v * v * v * v;
+}
+float slopeAt(float x, float dx) {
+    if (refraction.w > 5.5) {
+        float eps = max(1. / 1024., dx);
+        return (surfaceHeight(min(x + eps, 1.)) - surfaceHeight(max(x - eps, 0.))) / (2. * eps);
+    }
+    return .5 * (profileSlope(max(x - .5 * dx, dx), refraction.w)
+               + profileSlope(min(x + .5 * dx, 1.), refraction.w));
+}
+`; }
+
+function materialProfile() { return `
+// Height and signed analytic derivative, including the nonzero edge
+// heights of Cove and CoveLens. Only glass filters the derivative.
+vec2 profile(float x, int kind) {
+    float v = 1. - x;
+    if (kind == 0) return vec2(0);
+    if (kind == 1 || kind == 8) return vec2(1. - v*v, 2.*v);
+    if (kind == 2) return vec2(x*x, 2.*x);
+    if (kind == 3) return vec2(sin(PI*x), PI*cos(PI*x));
+    if (kind == 9) return vec2(v*v - 1., -2.*v);
+    if (kind == 7) return vec2(1. - v*v*v*v, 4.*v*v*v);
+    if (kind == 6) {
+        float t = max(1. - x*(44./12.), 0.);
+        return vec2(1. - x*x*(3. - 2.*x) - (6./34.)*t*t*t, -6.*x*v + (66./34.)*t*t);
+    }
+    float h = sqrt(sqrt(max(1. - v*v*v*v, 0.)));
+    float w = min(v, .999), root = 1. - w*w*w*w;
+    float slope = w*w*w / max(sqrt(root) * sqrt(sqrt(root)), .001);
+    return kind == 4 ? vec2(h, slope) : vec2(1. - h, -slope);
+}
+float slopeAt(float x, float dx) {
+    int code = int(refraction.w);
+    return .5 * (profile(max(x - .5 * dx, dx), code).y + profile(min(x + .5 * dx, 1.), code).y);
+}
+`; }
+
+function rim(material = false) { return `
+float deflection(float t, float s, float ior) {
+    float a = s / max(ior, 1.0001), b = a / sqrt(max(1. - a * a, 1e-6));
+    return (t - b) / max(1. + t * b, 1e-6);
+}
+` + (material ? materialProfile() : legacyProfile()) + `
+vec3 easedBend(float d, float bz, float dx, float delta) {
+    float slope = slopeAt(clamp(length(vec2(d, easePx)) / bz, dx, 1.), dx) * reliefDepth / bz;
+    ${material ? "slope = clamp(slope, -256., 256.);" : ""}
+    float t = abs(slope), a = t * inversesqrt(1. + t * t), ior = refraction.z;
+    return refraction.y * sign(slope) * vec3(deflection(t, a, ior - delta),
+        deflection(t, a, ior), deflection(t, a, ior + delta));
+}
+vec4 rimSample(vec2 at, vec2 normal, vec3 bend, float delta) {
+    vec4 green = backdrop(at - normal * bend.y);
+    if (delta <= 0.) return green;
+    vec4 red = backdrop(at - normal * bend.x), blue = backdrop(at - normal * bend.z);
+    return vec4(red.r, green.g, blue.b, (red.a + green.a + blue.a) / 3.);
+}
+// Match WebGPU's eased_rim: integrate along the normal over one physical pixel.
+vec4 easedRim(vec2 base, vec2 normal, float d, float bz, float dx, float fade, float delta) {
+    float aa = 1. / rotation.w;
+    vec3 travel = abs(easedBend(d + .5 * aa, bz, dx, delta) - easedBend(d - .5 * aa, bz, dx, delta)) * fade;
+    float texels = (max(travel.x, max(travel.y, travel.z)) + aa / transform.x) * rotation.w / rotation.z;
+    int taps = int(clamp(ceil(texels), 1., 16.));
+    vec4 color;
+    // Most of the rim bends so evenly that its one tap is in the middle of the pixel.
+    if (taps == 1) color = rimSample(base, normal, easedBend(d, bz, dx, delta) * fade, delta);
+    else {
+        vec4 sum = vec4(0);
+        for (int i = 0; i < taps; ++i) {
+            float along = aa * ((float(i) + .5) / float(taps) - .5);
+            sum += rimSample(base + normal * (along / transform.x), normal, easedBend(d + along, bz, dx, delta) * fade, delta);
+        }
+        color = sum / float(taps);
+    }
+    color.a = clamp(max(color.a, max(color.r, max(color.g, color.b))), 0., 1.);
+    return color;
+}
+`; }
+
+function lightingLobe() { return `
+float cone(vec4 a, vec4 b, vec3 light) {
+    vec3 axis = vec3(b.xy, 0) - a.xyz;
+    float angle = dot(-light, axis) * inversesqrt(max(dot(axis, axis), 1e-6));
+    return smoothstep(0., max((1. - b.z) * .25, 1e-6), angle - b.z);
+}
+float falloff(float dist, float reach) {
+    if (reach <= 0.) return 0.;
+    float x = clamp(1. - dist * dist / (reach * reach), 0., 1.);
+    return x * x;
+}
+float highlight(vec3 light, vec2 normal, float slope, float plateau, float wrap, vec4 shape, float gloss) {
+    float ct = inversesqrt(slope * slope + 1.), st = slope * ct, ce = length(light.xy);
+    float az = ce > 1e-5 ? dot(normal, light.xy / ce) : 1.;
+    float nl = st * ce * az + ct * light.z, window = 1.;
+    if (wrap >= 0.) {
+        float facing = ce > 1e-5 && st < 0. ? -1. : 1.;
+        nl = abs(st) * ce + ct * light.z;
+        float angle = acos(clamp(az * facing, -1., 1.));
+        float extent = clamp(wrap, 0., 1.) * PI, core = extent * (1. - clamp(shape.y, 0., 1.));
+        window = mix(angle <= core ? 1. : falloff(angle - core, extent - core), 1., plateau);
+    }
+    nl = mix(nl, light.z, plateau);
+    float cs = sqrt(max(1. - shape.x * shape.x, 0.));
+    float lobe = nl >= cs ? 1. : nl * cs + sqrt(max(1. - nl * nl, 0.)) * shape.x;
+    return pow(max(lobe, 1e-4), exp2(mix(3., 10., gloss))) * window;
+}
+
 `; }
 
 // The same stagger, four edge planes, and ceramic/metal response as the
@@ -509,8 +559,36 @@ void main() {
 }
 `;
 
+// Nearest RGBA8 samples. Carry between the two distance bytes makes filtering
+// before decoding incorrect. The atlas has a gutter even at zero padding.
+const ATLAS = `
+vec2 unit2(vec2 v) { return v * inversesqrt(max(dot(v, v), 1e-12)); }
+vec3 sampleField(sampler2D page, ivec2 at) {
+    vec4 bytes = floor(texelFetch(page, at, 0) * 255. + .5);
+    return vec3((dot(bytes.rg, vec2(1, 256)) - 32768.) * .125, bytes.ba / 127.5 - 1.);
+}
+vec3 atlasField(sampler2D page, vec2 uv) {
+    ivec2 last = textureSize(page, 0) - 1;
+    vec2 pos = uv * vec2(last + 1) - .5;
+    vec2 bounded = clamp(pos, vec2(0), vec2(last));
+    ivec2 a = ivec2(bounded), b = min(a + 1, last);
+    vec2 t = fract(bounded);
+    vec3 f = mix(mix(sampleField(page, a), sampleField(page, ivec2(b.x, a.y)), t.x),
+                 mix(sampleField(page, ivec2(a.x, b.y)), sampleField(page, b), t.x), t.y);
+    // Outside the padded field continue away from the closest edge, never
+    // stretch a border texel into an infinite strip of spill.
+    vec2 n = length(f.yz) > .01 ? unit2(f.yz) : vec2(0, 1);
+    if (pos == bounded) return vec3(f.x, n);
+    vec2 v = pos - bounded + n * f.x;
+    return vec3(length(v), unit2(v));
+}
+`;
+
 // How much of a pixel outlines and clips leave.
 const COVERED = STORE + `
+uniform sampler2D clipMask;
+uniform bool masked;
+float contourCoverage() { return masked ? texelFetch(clipMask, ivec2(gl_FragCoord.xy), 0).r : 1.; }
 float along(float at, float reach) { return clamp(min(at + .5, reach) - max(at - .5, -reach), 0., 1.); }
 float distanceTo(vec2 p, vec2 h, vec4 radii, vec4 exps) {
     int i = p.y < 0. ? (p.x < 0. ? 0 : 1) : (p.x < 0. ? 3 : 2);
@@ -604,13 +682,12 @@ void main() {
         result = texel(inSprite()) * color.a;
         if (how.w > 0) result *= clippedBy(how.z, how.w);
     } else result = color * covered();
+    result *= contourCoverage();
 }
 `;
 
 // Paints of mosaic_paint.js, see `packPaint` for the words.
-const PAINT_FRAGMENT = ITEM_COVER + DECODE + constants("P_", PAINT) + `
-uniform float dpr;
-uniform sampler2D picture;
+const PAINT_FUNCTIONS = DECODE + constants("P_", PAINT) + `
 const float PI = 3.14159265;
 vec3 fromOklab(vec3 c) {
     vec3 v = vec3(c.x + .39633778 * c.y + .21580376 * c.z, c.x - .105561346 * c.y - .06385417 * c.z, c.x - .08948418 * c.y - 1.2914855 * c.z);
@@ -699,6 +776,33 @@ vec4 painted(int i, int count, vec2 p) {
     }
     return all;
 }
+`;
+// Keep light above coverage (in particular zero-alpha spill) when
+// converting between the encoded canvas and linear material compositing.
+const LINEAR_COLOR = `
+vec4 linearColor(vec4 encoded) {
+    vec3 covered = min(encoded.rgb, encoded.a);
+    return vec4(decode(covered / max(encoded.a, 1e-6)) * encoded.a + decode(encoded.rgb - covered), encoded.a);
+}
+vec4 displayColor(vec4 sum) {
+    vec3 covered = encode(sum.rgb / max(sum.a, 1e-6)) * sum.a;
+    return vec4(covered + encode(max(sum.rgb - sum.a, 0.)), sum.a);
+}
+`;
+const COMPOSITE = LINEAR_COLOR + `
+uniform sampler2D destination;
+uniform ivec2 destOrigin;
+uniform bool lighting;
+vec4 overDestination(vec4 top) {
+    if (lighting) return top;
+    vec4 dst = texelFetch(destination, ivec2(gl_FragCoord.xy) - destOrigin, 0);
+    return displayColor(top + linearColor(dst) * (1. - top.a));
+}
+`;
+const PAINT_FRAGMENT = ITEM_COVER + PAINT_FUNCTIONS + COMPOSITE + `
+uniform bool emitting;
+uniform float dpr;
+uniform sampler2D picture;
 // The canvas spreads the error of a gradient over 8 by 8 pixels.
 float dither() {
     ivec2 at = ivec2(gl_FragCoord.xy);
@@ -708,15 +812,26 @@ float dither() {
 float level(float v) { return clamp(ceil(v * 255. - .004), 0., 255.) / 255.; }
 vec3 level3(vec3 v) { return vec3(level(v.r), level(v.g), level(v.b)); }
 void main() {
-    float all = covered();
-    if (all <= 0.) discard;
-    vec2 p = gl_FragCoord.xy / dpr;
     int at = int(more.x);
     vec4 op = word(at);
+    if (emitting) {
+        float mask = clippedBy(how.z, how.w) * contourCoverage();
+        ivec2 pixel = ivec2(gl_FragCoord.xy);
+        if (how.x == MASK) mask *= texel(ivec2(b.xy) + clamp(pixel - ivec2(a.xy), ivec2(0), ivec2(a.zw) - 1)).r;
+        vec3 light = texelFetch(picture, pixel, 0).rgb;
+        result = overDestination(vec4(light * (op.z * mask), 0));
+        return;
+    }
+    float all = covered() * contourCoverage();
+    if (all <= 0.) discard;
+    vec2 p = gl_FragCoord.xy / dpr;
     if (int(op.x) == P_PICTURE) {
         vec4 place = word(at + 1), uv = word(at + 2), size = word(at + 3);
         vec2 q = uv.xy + (turned(p - place.xy, place.zw) * size.xy + .5) * uv.zw;
-        result = (size.z > .5 ? texelFetch(picture, ivec2(gl_FragCoord.xy), 0) : textureLod(picture, q, 0.)) * op.z * all;
+        vec4 pixel = size.z > .5 ? texelFetch(picture, ivec2(gl_FragCoord.xy), 0) : textureLod(picture, q, 0.);
+        result = pixel * (op.z * all);
+        // Match the box pass's byte rounding for fractional layer opacity.
+        if (size.z > .5) result = floor(result * 255. + .5) / 255.;
         return;
     }
     vec4 c = painted(at, int(more.y), p);
@@ -734,26 +849,44 @@ void main() {
 `;
 
 // Part of a surface from its texel `origin`, as if nothing were past `last`.
-const PART = FRAGMENT + DECODE + `
+const PART = FRAGMENT + DECODE + LINEAR_COLOR + `
 uniform sampler2D source;
 uniform ivec2 origin, last;
 vec4 fetchAt(ivec2 p) { return texelFetch(source, origin + clamp(p, ivec2(0), last), 0); }
-vec4 linear(vec4 c) { return vec4(decode(c.rgb / max(c.a, 1e-5)) * c.a, c.a); }
 `;
 // What clear glass looks at. The target encodes the colors again, and
 // decodes them when it is sampled, so they mix as light.
-const LOOK_FRAGMENT = PART + `
-void main() { result = linear(fetchAt(ivec2(gl_FragCoord.xy))); }
+const CAPTURE = PART + `
+uniform sampler2D glow;
+uniform bool lit;
+vec4 capture(ivec2 p) {
+    vec4 color = linearColor(fetchAt(p));
+    if (lit) color.rgb += texelFetch(glow, origin + clamp(p, ivec2(0), last), 0).rgb;
+    return color;
+}
 `;
-const SHRINK_FRAGMENT = PART + `
+const LOOK_FRAGMENT = CAPTURE + `
+void main() { result = capture(ivec2(gl_FragCoord.xy)); }
+`;
+const SHRINK_FRAGMENT = CAPTURE + `
 uniform int blockSize;
 void main() {
     ivec2 at = ivec2(gl_FragCoord.xy) * blockSize;
     vec4 sum = vec4(0);
     for (int y = 0; y < blockSize; ++y)
         for (int x = 0; x < blockSize; ++x)
-            sum += linear(fetchAt(at + ivec2(x, y)));
+            sum += capture(at + ivec2(x, y));
     result = sum / float(blockSize * blockSize);
+}
+`;
+const PRESENT_LIGHT = FRAGMENT + DECODE + LINEAR_COLOR + `
+uniform sampler2D source, glow;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    p.y = textureSize(source, 0).y - 1 - p.y;
+    vec4 color = linearColor(texelFetch(source, p, 0));
+    color.rgb += texelFetch(glow, p, 0).rgb;
+    result = displayColor(color);
 }
 `;
 const SOFTEN_FRAGMENT = PART + `
@@ -777,19 +910,264 @@ void main() {
 
 const CLIPPED = `
 uniform ivec2 clips;
-float clipping() { return clips.y > 0 ? clippedBy(clips.x, clips.y) : 1.; }
+float clipping() { return contourCoverage() * clippedBy(clips.x, clips.y); }
 `;
 const LENS_VERTEX = GLASS_VERTEX.replace(VERTEX, DOWN);
-const LENS_FRAGMENT = FRAGMENT + COVERED + CLIPPED + GLASS_PARAMS + `
+const BACKDROP = `
 uniform sampler2D source;
 uniform vec4 region; // first texel and size, of what the texture holds
 vec4 backdrop(vec2 logical) {
     vec2 texel = clamp(logical * rotation.w / rotation.z - region.xy, vec2(.5), region.zw - .5);
     return textureLod(source, texel / vec2(textureSize(source, 0)), 0.);
 }
-` + optics();
+`;
+const LENS_FRAGMENT = FRAGMENT + COVERED + CLIPPED + GLASS_PARAMS + BACKDROP + optics();
 const WALL_VERTEX = TILE_VERTEX.replace(VERTEX, DOWN);
 const WALL_FRAGMENT = FRAGMENT + COVERED + CLIPPED + TILE_PARAMS + tiles();
+
+const MASK_FRAGMENT = FRAGMENT + ATLAS + `
+uniform sampler2D outerAtlas;
+uniform vec4 mapping, turn;
+uniform vec2 center;
+uniform float height;
+void main() {
+    vec2 p = gl_FragCoord.xy;
+    if (height > 0.) p.y = height - p.y;
+    p -= center;
+    vec2 local = vec2(dot(p, turn.xy), dot(p, vec2(-turn.y, turn.x)));
+    float d = atlasField(outerAtlas, local * mapping.xy + mapping.zw).x * turn.z;
+    result = vec4(clamp(.5 - d * turn.w, 0., 1.));
+}
+`;
+
+// One program for the ordered marks of a material. Device-space write bounds
+// are enforced by scissor, independently of the source crop.
+const MATERIAL_FRAGMENT = FRAGMENT + COVERED + PAINT_FUNCTIONS + COMPOSITE + fields() + ATLAS +
+    constants("S_", SURFACE_SLOT) + `
+uniform int first, mark;
+uniform bool separateLight;
+uniform vec4 detail, ink;
+uniform sampler2D outerAtlas, innerAtlas;
+uniform vec4 localFit, innerUV;
+uniform float reduction;
+vec4 rotation, transform, refraction;
+float reliefDepth, easePx;
+` + BACKDROP + rim(true) + lightingLobe() + `
+vec4 header(int slot) { return word(first + slot); }
+vec2 localAt(vec2 p) { return p * localFit.xy + localFit.zw; }
+vec3 outlineField(vec2 p, vec2 h, int geometry) {
+    if (geometry == 2) {
+        vec4 uv = header(S_uv);
+        vec3 f = atlasField(outerAtlas, localAt(p) * uv.xy + uv.zw);
+        f.x /= header(S_inner).y * localFit.x;
+        return f;
+    }
+    if (geometry == 1) {
+        // Solve for the closest point on the ellipse. The implicit gradient
+        // alone is only accurate at the boundary, not across a deep bevel.
+        bool swapAxes = h.y > h.x;
+        vec2 r = max(swapAxes ? h.yx : h, 1e-5), a = abs(swapAxes ? p.yx : p);
+        float diff = r.x*r.x - r.y*r.y;
+        vec2 foot = vec2(r.x, 0);
+        if (a.y > 1e-6) {
+            float lo = r.y * a.y, hi = length(r * a);
+            for (int i = 0; i < 18; ++i) {
+                float t = .5 * (lo + hi);
+                vec2 v = r * a / vec2(t + diff, t);
+                if (dot(v, v) > 1.) lo = t;
+                else hi = t;
+            }
+            foot = r * normalize(r * a / vec2(hi + diff, hi));
+        } else if (diff > r.x * a.x) {
+            float c = r.x * a.x / diff;
+            foot = r * vec2(c, sqrt(max(1. - c*c, 0.)));
+        }
+        vec2 g = normalize(foot / (r * r));
+        return vec3(dot(a - foot, g), (swapAxes ? g.yx : g) * (step(vec2(0), p) * 2. - 1.));
+    }
+    return fieldGrad(p, h, header(S_radii), header(S_exps));
+}
+
+vec3 spill(int i, vec2 edge, vec2 o, float d) {
+    vec4 a = word(i), b = word(i + 1), energy = word(i + 2), shape = word(i + 3);
+    if (energy.w <= 0. || d > energy.w) return vec3(0);
+    float fade = energy.w * shape.x, tail = d - (energy.w - fade);
+    float weight = tail > 0. && fade > 1e-6 ? falloff(tail, fade) : 1.;
+    vec3 L = b.xyz;
+    float response = clamp(L.z + dot(o, L.xy), 0., 1.);
+    if (a.w != 1.) {
+        vec3 delta = a.xyz - vec3(edge, 0);
+        float len2 = dot(delta, delta);
+        L = delta * inversesqrt(max(len2, 1e-6));
+        response = len2 < 1e-6 ? 1. : L.z * L.z;
+        weight *= falloff(length(delta.xy), b.w);
+        if (a.w == 2.) weight *= cone(a, b, L);
+    }
+    if (shape.w > .5) response = max(response, dot(normalize(vec3(o * shape.z, 1)), L));
+    if (weight * response <= 0.) return vec3(0);
+    vec3 tint = vec3(1);
+    if (shape.y > 0.) {
+        ivec2 span = ivec2(word(i + 4).xy);
+        vec4 pigment = painted(span.x, span.y, edge);
+        if (pigment.a > 0.) tint = mix(tint, pigment.rgb / pigment.a, shape.y);
+    }
+    return energy.rgb * tint * (weight * response);
+}
+
+vec3 transmission(vec4 ref, float path) {
+    return exp(log(clamp(ref.rgb, 1e-6, 1.)) * (path / max(ref.a, 1e-6)));
+}
+float schlick(float n, float cosine) {
+    float r = (n - 1.) / (n + 1.);
+    return r*r + (1. - r*r) * pow(clamp(1. - cosine, 0., 1.), 5.);
+}
+void main() {
+    vec4 outline = header(S_outline), rect = header(S_rect), atlas = header(S_inner);
+    ivec4 spans = ivec4(header(S_lights)), paint = ivec4(header(S_paint));
+    float clip = clippedBy(paint.z, paint.w) * contourCoverage();
+    if (clip <= 0.) discard;
+    float aa = 1. / atlas.w;
+    vec2 world = gl_FragCoord.xy * aa, h = .5 * rect.zw, center = rect.xy + h;
+    float c = cos(outline.x), s = sin(outline.x);
+    mat2 turn = mat2(c, s, -s, c);
+    vec2 p = (world - center) * turn;
+    int geometry = int(outline.y), flags = int(outline.z);
+    vec3 field = outlineField(p, h, geometry);
+    vec2 o = turn * field.yz;
+    float d = field.x, face = clamp(.5 - d / aa, 0., 1.);
+    if (mark == 1) {
+        // A partially covered edge still sees the light underneath the face.
+        if (d < -aa) discard;
+        vec3 light = vec3(0);
+        for (int j = 0; j < spans.w; ++j)
+            light += spill(spans.z + j * ${SPILL_WORDS}, world - o * d, o, max(d, 0.));
+        if (light == vec3(0)) discard;
+        result = overDestination(vec4(light * clip, 0));
+        return;
+    }
+    if (mark == 2) {
+        float shifted = outlineField(p - detail.xy * turn, h, geometry).x;
+        float shadow = 1. - smoothstep(0., max(detail.z, .001), shifted - detail.w);
+        result = overDestination(premul(ink) * (clip * shadow * (1. - face)));
+        return;
+    }
+    if (mark == 3) {
+        vec2 q = abs(p) - h;
+        int side = q.x > q.y ? (p.x < 0. ? 1 : 2) : (p.y < 0. ? 4 : 8);
+        if (geometry == 0 && (int(detail.z) & side) == 0) discard;
+        float band = abs(d - detail.y) - .5 * detail.x;
+        vec4 stroke = painted(int(ink.x), int(ink.y), world);
+        result = vec4(encode(stroke.rgb / max(stroke.a, 1e-6)) * stroke.a, stroke.a)
+               * (clip * clamp(.5 - band / aa, 0., 1.));
+        return;
+    }
+    if (face <= 0.) discard;
+    bool glass = (flags & 2) != 0;
+    vec4 mat = header(S_material), gains = header(S_material + 1), aux = header(S_material + 2);
+    vec4 g = header(S_glass), ray = header(S_glass + 1), disp = header(S_glass + 2);
+    vec4 kernel = header(S_glass + 3), absorption = header(S_glass + 4);
+    float bezel = mat.y;
+    easePx = aux.y;
+    reliefDepth = mat.z;
+    if (glass && easePx > 0.) bezel = min(bezel, min(h.x, h.y));
+    float bz = max(bezel, 1e-5), dx = min(.5 * aa / bz, 1.);
+    float x = clamp(-d / bz, 0., 1.);
+    if (glass) x = clamp((easePx > 0. ? length(vec2(d, easePx)) : -d) / bz, dx, 1.);
+    vec2 hs = profile(x, int(mat.x));
+    float z = bezel > 0. ? reliefDepth * (hs.x - profile(0., int(mat.x)).x) : 0.;
+    bool rim = bezel > 0. && d > -bezel && reliefDepth > 0.;
+    refraction = vec4(bezel, ray.yz, mat.x);
+    float slope = rim ? clamp((glass ? slopeAt(x, dx) : hs.y) * reliefDepth / bz, -256., 256.) : 0.;
+    vec3 N = normalize(vec3(o * slope, 1));
+    float r = max(-d, 0.), recess = max(-z, 0.);
+    float ao = 1. - aux.x * recess / (r + recess + 1e-6);
+    vec3 diffuse = vec3(0), shine = vec3(0), meniscus = vec3(0);
+    vec4 plane = header(S_medium);
+    vec2 up = -turn * unit2(plane.yz);
+    for (int j = 0; j < spans.y; ++j) {
+        int i = spans.x + j * ${LIGHT_WORDS};
+        vec4 a = word(i), b = word(i + 1), energy = word(i + 2), shape = word(i + 3);
+        vec3 L = b.xyz;
+        float att = 1.;
+        if (a.w != 1.) {
+            vec3 delta = a.xyz - vec3(world, 0);
+            L = delta * inversesqrt(max(dot(delta, delta), 1e-6));
+            if (a.w == 2.) att *= cone(a, b, L);
+            if (b.w > 0.) att *= falloff(length(delta.xy), b.w);
+        }
+        float edge = dot(o, L.xy);
+        if (!glass && recess > 0. && edge > 0.) {
+            float soft = aa + shape.x * r;
+            att *= mix(1., smoothstep(-soft, soft, r * L.z - recess * edge), aux.x);
+        }
+        vec3 E = energy.rgb * att;
+        diffuse += E * max(dot(N, L), 0.);
+        shine += E * highlight(L, o, slope, glass ? smoothstep(.8, 1., x) : 0., glass ? energy.w : -1., shape, mat.w);
+        meniscus += E * max(dot(normalize(vec3(up, 1)), L), 0.);
+    }
+    vec4 pigment = painted(paint.x, paint.y, world), color = pigment;
+    vec2 bend = vec2(0);
+    float path = max(mat.z, 1.);
+    vec2 base = world;
+    if (glass) {
+        rotation = vec4(c, s, reduction, atlas.w);
+        transform = vec4(max(g.z, .05), g.w, ray.x, kernel.y);
+        base = center + (world - center - transform.yz) / transform.x;
+        if (disp.x > 0. && disp.w > .5)
+            base += (disp.w < 1.5 ? -o : o) * disp.x * pow(clamp(1. + d / max(disp.y, 1e-4), 0., 1.), max(disp.z, .01));
+        if (rim && ray.y > 0. && mat.x != 0.) {
+            float t = abs(slope), a = t * inversesqrt(1. + t*t);
+            float fade = smoothstep(0., aa, d + bezel);
+            if (easePx <= 0.) fade *= smoothstep(0., aa, -d);
+            float delta = (ray.z - 1.) * clamp(ray.w, 0., 1.) * .25;
+            float travel = ray.y * sign(slope) * fade;
+            bend = -o * travel * deflection(t, a, ray.z);
+            if (easePx > 0.) color = easedRim(base, o, d, bz, dx, fade, delta);
+            else if (delta > 0.) color = rimSample(base, o, travel * vec3(deflection(t, a, ray.z - delta),
+                deflection(t, a, ray.z), deflection(t, a, ray.z + delta)), delta);
+            else color = backdrop(base + bend);
+        } else color = backdrop(base);
+        if (kernel.x == 1. && (rim || mat.x == 0.)) {
+            vec2 shift = vec2(-o.y, o.x) * kernel.y;
+            vec4 red = backdrop(base + bend + shift), green = backdrop(base + bend), blue = backdrop(base + bend - shift);
+            color = vec4(red.r, green.g, blue.b, max(red.a, max(green.a, blue.a)));
+        }
+        path = length(vec3(bend, ray.y));
+        color.rgb *= transmission(vec4(kernel.w, absorption.xyz), path);
+    }
+    if ((flags & 4) != 0) {
+        vec2 at = p + bend * turn, local = localAt(at);
+        float wall = atlas.x >= 0. ? atlasField(innerAtlas, local * innerUV.xy + innerUV.zw).x / (atlas.z * localFit.x)
+                                   : outlineField(at, h, geometry).x + plane.x;
+        float level = (plane.w - dot(local, plane.yz)) / max(length(plane.yz) * localFit.x, 1e-6);
+        float liquid = clamp(.5 - max(wall, level) / aa, 0., 1.);
+        color.rgb *= mix(vec3(1), transmission(header(S_medium + 1), path), liquid);
+        meniscus *= .12 * (1. - smoothstep(0., 1.5 * aa, abs(level))) * clamp(.5 - wall / aa, 0., 1.);
+    } else meniscus = vec3(0);
+    if (glass) {
+        float F = gains.w * schlick(ray.z, N.z);
+        // The unbent source is the environment proxy. A neutral field
+        // stays neutral, even on a steep rim with full Fresnel strength.
+        if (gains.w > 0.) {
+            vec4 environment = backdrop(base);
+            color.rgb = mix(color.rgb, environment.rgb * color.a / max(environment.a, 1e-6), F);
+        }
+        color.rgb += gains.z * shine * (1. - gains.w + F) + meniscus;
+        color = pigment + color * (1. - pigment.a);
+    } else if ((flags & 1) != 0) {
+        color.rgb *= gains.x * ao + gains.y * diffuse;
+        color.rgb += color.a * (gains.z * shine * mix(1., schlick(1.5, N.z), gains.w) + meniscus);
+    }
+    if (lighting) result = vec4(max(color.rgb - color.a, 0.), color.a) * (clip * face);
+    else {
+        if (separateLight) color.rgb = min(color.rgb, color.a);
+        result = displayColor(color) * (clip * face);
+    }
+}
+`;
+
+const zero = [0, 0, 0, 0];
+const capabilities = Object.freeze({ surfaces: true, contours: true, lightSpill: true, quadBatches: true, easedRim: true });
 
 // Everything made in one context generation. This also covers partial
 // initialization if a later compile, link or probe fails.
@@ -913,7 +1291,7 @@ function createDevice(gl, canvas) {
 
     // Half floats are filterable in WebGL2 as it is, and enough to blur in.
     let useFloat = Boolean(gl.getExtension("EXT_color_buffer_float") ?? gl.getExtension("EXT_color_buffer_half_float"));
-    function target(previous, w, h) {
+    function target(previous, w, h, probe = false) {
         if (previous?.w === w && previous.h === h) return previous;
         if (previous) { drop(previous.texture); drop(previous.fbo); }
         const t = texture(), fbo = make("Framebuffer");
@@ -921,7 +1299,7 @@ function createDevice(gl, canvas) {
         function allocate(format, type) {
             gl.texImage2D(gl.TEXTURE_2D, 0, format, w, h, 0, gl.RGBA, type, null);
             gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
-            return gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+            return !probe || gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
         }
         if (useFloat && !allocate(gl.RGBA16F, gl.HALF_FLOAT)) useFloat = false;
         if (!useFloat && !allocate(gl.RGBA8, gl.UNSIGNED_BYTE)) throw new Error("Incomplete Mosaic framebuffer");
@@ -958,7 +1336,7 @@ function createDevice(gl, canvas) {
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         gl.disable(gl.DITHER);
         // Probe the same attachment format and readback path used for rendering.
-        ping = target(null, 1, 1);
+        ping = target(null, 1, 1, true);
         clear(ping);
         clear();
         gl.clearColor(1, 0, 0, 1);
@@ -1064,7 +1442,26 @@ function createDevice(gl, canvas) {
         gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
 
-    return { drawBoxes, drawBackdrop, uploadQuadBatch, drawQuadBatch, releaseQuadBatch, dispose };
+    // Only the ABI 6 entry points need the resident engine on a scratch canvas.
+    let engine;
+    const resident = () => engine ??= createEngine(gl, true);
+    function clipped(draw) {
+        return (...args) => {
+            gl.activeTexture(gl.TEXTURE0);
+            draw(...args);
+            engine?.clipBlit(args.at(-1), canvas.height);
+        };
+    }
+    return {
+        drawBoxes: clipped(drawBoxes), drawBackdrop: clipped(drawBackdrop), drawQuadBatch: clipped(drawQuadBatch),
+        uploadQuadBatch, releaseQuadBatch,
+        uploadContour: (...args) => resident().uploadContour(...args),
+        releaseContour: id => engine?.releaseContour(id),
+        pushContourClip: cmd => resident().pushContourClip(cmd),
+        popClip: () => engine?.popClip(),
+        drawSurface: (...args) => resident().drawSurface(...args),
+        dispose() { engine?.dispose(); dispose(); },
+    };
 }
 
 /** Accept the host's (scratchCanvas, onLost) or create a private canvas for standalone draws. */
@@ -1082,7 +1479,7 @@ export async function initWebGl(opts = {}, onLost = opts.onLost) {
         canvas = opts.getContext ? opts : opts.canvas ?? document.createElement("canvas");
         gl = canvas.getContext("webgl2", {
             alpha: true, premultipliedAlpha: true, antialias: false,
-            depth: false, stencil: false, preserveDrawingBuffer: true,
+            depth: false, stencil: false, preserveDrawingBuffer: false,
         });
     } catch { return null; }
     if (!gl) return null;
@@ -1104,7 +1501,7 @@ export async function initWebGl(opts = {}, onLost = opts.onLost) {
     canvas.addEventListener("webglcontextrestored", restored);
     return {
         canvas, kind: "webgl2",
-        capabilities: { surfaces: false, contours: false, lightSpill: false, quadBatches: true, easedRim: true },
+        capabilities,
         isLost() { return !device || gl.isContextLost(); },
         resize(w, h, dpr) {
             if (canvas.width !== w) canvas.width = w;
@@ -1115,6 +1512,11 @@ export async function initWebGl(opts = {}, onLost = opts.onLost) {
         uploadQuadBatch(id, revision, data, count) { device?.uploadQuadBatch(id, revision, data, count); },
         drawQuadBatch(cmd, w, h, dpr) { device?.drawQuadBatch(cmd, w, h, dpr); },
         releaseQuadBatch(id) { device?.releaseQuadBatch(id); },
+        uploadContour(...args) { return device?.uploadContour(...args); },
+        releaseContour(id) { device?.releaseContour(id); },
+        pushContourClip(cmd) { device?.pushContourClip(cmd); },
+        popClip() { device?.popClip(); },
+        drawSurface(...args) { device?.drawSurface(...args); },
         dispose() {
             if (disposed) return;
             disposed = true;
@@ -1126,14 +1528,33 @@ export async function initWebGl(opts = {}, onLost = opts.onLost) {
     };
 }
 
+// The resident planner already supplies these bounds. Keep standalone
+// surface draws and their destination copies local to the same marks.
+function materialBounds(cmd, width, height, dpr) {
+    const [x, y, w, h] = cmd.rect, angle = cmd.rotation ?? 0;
+    const c = Math.abs(Math.cos(angle)), s = Math.abs(Math.sin(angle));
+    let pad = 0;
+    for (const { slots } of cmd.spills ?? []) pad = Math.max(pad, slots[11]);
+    for (const { width, offset } of cmd.strokes ?? []) pad = Math.max(pad, offset + width / 2);
+    for (const { props: [dx, dy, blur, spread] } of cmd.shadows ?? [])
+        pad = Math.max(pad, Math.max(Math.abs(dx), Math.abs(dy)) + blur + spread);
+    const hx = (c * w + s * h) / 2 + pad, hy = (s * w + c * h) / 2 + pad;
+    const left = Math.max(0, Math.floor((x + w / 2 - hx) * dpr) - 1);
+    const top = Math.max(0, Math.floor((y + h / 2 - hy) * dpr) - 1);
+    const right = Math.min(width, Math.ceil((x + w / 2 + hx) * dpr) + 1);
+    const bottom = Math.min(height, Math.ceil((y + h / 2 + hy) * dpr) + 1);
+    return left < right && top < bottom ? [left, top, right, bottom] : null;
+}
+
 // Bytes per pixel of the formats that surfaces have.
-const SIZES = { RGBA8: 4, SRGB8_ALPHA8: 4, RGBA16F: 8 };
+const SIZES = { R8: 1, RGBA8: 4, SRGB8_ALPHA8: 4, RGBA16F: 8 };
 
 /** Resident engine in a context that nothing else uses. Throws if the context cannot do it. */
-function createEngine(gl) {
+function createEngine(gl, blitting = false) {
     const objects = createObjects(gl), { make, drop, dispose, uniformsOf, batches } = objects;
     const stats = { framebufferChecks: 0, surfaceBytes: 0 };
     let frameNumber = 0;
+    const maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) ?? PAGE_WIDTH;
 
     // ---- programs ----
 
@@ -1150,7 +1571,8 @@ function createEngine(gl) {
         gl.linkProgram(p);
         return { p, shaders };
     }
-    const UNITS = ["source", "store", ...SLOTS.map(i => `page${i}`), "picture"];
+    const UNITS = ["source", "store", ...SLOTS.map(i => `page${i}`), "picture",
+        "outerAtlas", "innerAtlas", "destination", "clipMask", "glow"];
     function finish({ p, shaders }) {
         const linked = gl.getProgramParameter(p, gl.LINK_STATUS);
         const why = linked ? "" : [gl.getProgramInfoLog(p), ...shaders.map(shader => gl.getShaderInfoLog(shader))].filter(Boolean).join("\n");
@@ -1215,12 +1637,15 @@ function createEngine(gl) {
     const [item, paint, lens, wall, look, shrink, soften, stamper] = begin();
     function begin() {
         try {
-            const programs = [[ITEM_VERTEX, ITEM_FRAGMENT], [ITEM_VERTEX, PAINT_FRAGMENT], [LENS_VERTEX, LENS_FRAGMENT],
-                [WALL_VERTEX, WALL_FRAGMENT], [FULLSCREEN, LOOK_FRAGMENT], [FULLSCREEN, SHRINK_FRAGMENT],
-                [FULLSCREEN, SOFTEN_FRAGMENT], [FULLSCREEN, STAMP_FRAGMENT]].map(sources => start(...sources)).map(finish);
+            const programs = [
+                !blitting && [ITEM_VERTEX, ITEM_FRAGMENT], !blitting && [ITEM_VERTEX, PAINT_FRAGMENT],
+                !blitting && [LENS_VERTEX, LENS_FRAGMENT], !blitting && [WALL_VERTEX, WALL_FRAGMENT],
+                [FULLSCREEN, LOOK_FRAGMENT], [FULLSCREEN, SHRINK_FRAGMENT], [FULLSCREEN, SOFTEN_FRAGMENT],
+                !blitting && [FULLSCREEN, STAMP_FRAGMENT],
+            ].map(sources => sources && start(...sources)).map(job => job && finish(job));
             gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
             gl.disable(gl.DITHER);
-            if (gl.getParameter(gl.MAX_TEXTURE_SIZE) < PAGE_WIDTH) throw new Error("Mosaic needs larger WebGL textures");
+            if (maxTextureSize < PAGE_WIDTH) throw new Error("Mosaic needs larger WebGL textures");
             // Either extension makes half floats drawable. Without them blurs lose a little in the dark.
             if (!gl.getExtension("EXT_color_buffer_float") && !gl.getExtension("EXT_color_buffer_half_float")) complete.set("RGBA16F", false);
             for (const format of ["RGBA8", "SRGB8_ALPHA8", "R8", "RGBA16F"]) {
@@ -1235,7 +1660,7 @@ function createEngine(gl) {
             throw error;
         }
     }
-    const blurFormat = complete.get("RGBA16F") ? "RGBA16F" : "SRGB8_ALPHA8";
+    const linearFormat = complete.get("RGBA16F") ? "RGBA16F" : "SRGB8_ALPHA8";
 
     // ---- sprites ----
 
@@ -1270,6 +1695,213 @@ function createEngine(gl) {
         return { texture: t };
     }
 
+    // Retain only GPU data and small owned metadata. The bytes may be a
+    // borrowed view of the WASM heap and expire immediately after upload.
+    const contours = new Map(), clipStack = [];
+    let material, mask, presentLight;
+    function releaseContour(id) {
+        const old = contours.get(id);
+        if (!old) return;
+        drop(old.texture);
+        contours.delete(id);
+    }
+    function uploadContour(id, revision, data, width, height, viewBox, meta = {}) {
+        if (!ArrayBuffer.isView(data)) {
+            meta = data.atlas ?? data;
+            viewBox = data.viewBox ?? meta.viewBox;
+            ({ width, height, rgba: data } = meta);
+        }
+        const scale = meta.scale ?? 1;
+        const old = contours.get(id);
+        if (old?.revision === revision && old.scale === scale && old.width === width && old.height === height) return old;
+        releaseContour(id);
+        if (!(scale > 0 && width > 0 && height > 0 && width <= maxTextureSize && height <= maxTextureSize && data?.byteLength === width * height * 4))
+            throw new RangeError("Invalid Mosaic contour atlas");
+        const box = viewBox ?? [0, 0, width / scale, height / scale];
+        const [x, y, w, h] = box;
+        const [ox, oy] = meta.origin ?? [x - (width - Math.ceil(w * scale)) * .5 / scale,
+            y - (height - Math.ceil(h * scale)) * .5 / scale];
+        const t = texture("RGBA8", width, height, gl.NEAREST);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, data);
+        const atlas = { id, revision, texture: t, width, height, scale, viewBox: [...box],
+            uv: [scale / width, scale / height, -ox * scale / width, -oy * scale / height] };
+        contours.set(id, atlas);
+        return atlas;
+    }
+    function lookup(ref) {
+        const atlas = ref && contours.get(ref.id);
+        return atlas && atlas.revision === ref.revision ? atlas : null;
+    }
+    function fit(rect, atlas) {
+        const [, , w, h] = rect;
+        if (!atlas) return [1, 1, w / 2, h / 2];
+        const [x, y, vw, vh] = atlas.viewBox, inverse = Math.max(vw / w, vh / h);
+        return [inverse, inverse, x + vw / 2, y + vh / 2];
+    }
+    function pushContourClip(cmd) { clipStack.push(cmd); }
+    function popClip() { clipStack.pop(); }
+
+    // Multiply the whole stack into one mask. Nesting doesn't cost sampler
+    // slots or depend on a stencil attachment. For legacy scratch draws
+    // multiply the canvas directly, with its bottom-up framebuffer.
+    function drawClips(stack, dpr, height) {
+        mask ??= finish(start(FULLSCREEN, MASK_FRAGMENT));
+        const u = mask();
+        gl.bindVertexArray(plain);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ZERO, gl.SRC_ALPHA);
+        gl.uniform1f(u.height, height);
+        for (const cmd of stack) {
+            const atlas = lookup(cmd.contour ?? cmd);
+            if (!atlas) {
+                gl.clearColor(0, 0, 0, 0);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                break;
+            }
+            const [x, y, w, h] = cmd.rect, angle = cmd.rotation ?? 0;
+            const [inverse, , cx, cy] = fit(cmd.rect, atlas), [sx, sy, tx, ty] = atlas.uv;
+            gl.uniform2f(u.center, (x + .5 * w) * dpr, (y + .5 * h) * dpr);
+            gl.uniform4f(u.turn, Math.cos(angle), Math.sin(angle), dpr / (inverse * atlas.scale), cmd.inverted ? -1 : 1);
+            gl.uniform4f(u.mapping, sx * inverse / dpr, sy * inverse / dpr, tx + cx * sx, ty + cy * sy);
+            bind("outerAtlas", atlas.texture);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        unit("source");
+    }
+    function clipBlit(dpr, height) {
+        if (clipStack.length) drawClips(clipStack, dpr, height);
+    }
+
+    // An immutable destination crop is separate from the optical snapshot,
+    // which may be older (Behind) or from another layer (Foreground).
+    function saveDestination(u, target, frame, [left, top, right, bottom]) {
+        const saved = pool.borrow("RGBA8", right - left, bottom - top);
+        onto(target, frame.width, frame.height, false);
+        bind("source", nothing);
+        bind("destination", saved.texture);
+        gl.uniform2i(u.destOrigin, left, top);
+        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, left, top, right - left, bottom - top);
+        gl.disable(gl.BLEND);
+        return saved;
+    }
+    function finishComposite(saved) {
+        bind("destination", nothing);
+        gl.enable(gl.BLEND);
+        pool.give(saved);
+    }
+    function drawMaterial(draw, frame, target, masked, lighting) {
+        const { words } = frame, { first, record, snap } = draw;
+        const at = slot => (first + SURFACE_SLOT[slot]) * 4;
+        const rect = words.subarray(at("rect"), at("rect") + 4);
+        const outer = lookup(record?.contour ?? draw.pages?.[words[at("outline") + 3]]);
+        const inner = lookup(record?.medium?.inner ?? draw.pages?.[words[at("inner")]]);
+        if ((words[at("outline") + 1] === 2 && !outer) || ((record?.medium?.inner || words[at("inner")] >= 0) && !inner)) return;
+        material ??= finish(start(FULLSCREEN, MATERIAL_FRAGMENT));
+        const u = material();
+        gl.uniform1i(u.first, first);
+        gl.uniform1i(u.masked, +masked);
+        gl.uniform1i(u.lighting, +lighting);
+        gl.uniform1i(u.separateLight, +Boolean(target.glow));
+        gl.uniform4fv(u.localFit, fit(rect, outer));
+        gl.uniform4fv(u.innerUV, inner?.uv ?? zero);
+        gl.uniform4fv(u.region, snap?.region ?? zero);
+        gl.uniform1f(u.reduction, snap?.reduction ?? 1);
+
+        bind("outerAtlas", outer?.texture ?? nothing);
+        bind("innerAtlas", inner?.texture ?? nothing);
+        gl.bindVertexArray(plain);
+        function mark(kind, detail = zero, ink = zero) {
+            // Faces add their excess light. Shadows and strokes only occlude.
+            if (lighting) gl.blendFunc(kind < 2 ? gl.ONE : gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
+            gl.uniform1i(u.mark, kind);
+            gl.uniform4fv(u.detail, detail);
+            gl.uniform4fv(u.ink, ink);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+        function composite(kind, detail, ink) {
+            const saved = !lighting && saveDestination(u, target, frame, draw.area);
+            mark(kind, detail, ink);
+            if (saved) finishComposite(saved);
+        }
+        if (words[at("lights") + 3] > 0 && (lighting || !target.glow)) composite(1);
+        for (const { props, color } of draw.shadows ?? []) composite(2, props, color);
+        bind("source", snap?.surface?.texture ?? nothing);
+        const flags = words[at("outline") + 2];
+        if ((flags || words[at("paint") + 1]) && (snap || !(flags & 2))) mark(0);
+        for (const { detail, ink } of draw.strokes ?? []) mark(3, detail, ink);
+    }
+
+    // The synchronous blitter uses the same frame store, shaders and pool
+    // as render(). Pack a decoded record only when no planner did it for us.
+    let scratchWords = new Float32Array(512);
+    function drawSurface(cmd, source, crop, w, h, dpr) {
+        // Accept both (cmd, canvas, crop, w, h, dpr) and the bundled source.
+        if (typeof crop === "number") {
+            dpr = h; h = w; w = crop;
+            crop = source?.cropRect ?? source?.crop;
+            source = source?.sourceCanvas ?? source?.source ?? source?.canvas ?? source;
+        }
+        const width = Math.round(w * dpr), height = Math.round(h * dpr);
+        const outer = lookup(cmd.contour), inner = lookup(cmd.medium?.inner);
+        const lights = cmd.lights ?? [], spills = cmd.spills ?? [];
+        const direct = SURFACE_WORDS, emit = direct + lights.length * LIGHT_WORDS;
+        let size = 0;
+        const room = n => {
+            const at = size;
+            size += n;
+            if (size > scratchWords.length) {
+                const next = new Float32Array(2 ** Math.ceil(Math.log2(size)));
+                next.set(scratchWords);
+                scratchWords = next;
+            }
+            return { out: scratchWords, at };
+        };
+        const brush = paint => {
+            if (!paint) return [0, 0];
+            const start = size / 4;
+            return [start, packPaint(paint, cmd.rect, room).ops.length];
+        };
+        room(4 * (emit + spills.length * SPILL_WORDS));
+        const paint = brush(cmd.fill);
+        lights.forEach((v, j) => scratchWords.set(v, (direct + j * LIGHT_WORDS) * 4));
+        spills.forEach(({ slots, paint }, j) => {
+            const span = brush(paint);
+            scratchWords.set([...slots, ...span, 0, 0], (emit + j * SPILL_WORDS) * 4);
+        });
+        const strokes = (cmd.strokes ?? []).map(s => ({ detail: [s.width, s.offset, s.edges, 0], ink: [...brush(s.paint), 0, 0] }));
+        let snap = null, input = null;
+        if (cmd.glass && source) {
+            const x = Math.max(0, Math.floor(crop?.x ?? 0)), y = Math.max(0, Math.floor(crop?.y ?? 0));
+            const cw = Math.min(source.width - x, Math.ceil(crop?.width ?? source.width));
+            const ch = Math.min(source.height - y, Math.ceil(crop?.height ?? source.height));
+            if (cw > 0 && ch > 0) {
+                input = pool.borrow("RGBA8", cw, ch);
+                bind("source", input.texture);
+                gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, x);
+                gl.pixelStorei(gl.UNPACK_SKIP_ROWS, y);
+                gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+                try {
+                    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, cw, ch, gl.RGBA, gl.UNSIGNED_BYTE, source);
+                } finally {
+                    gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+                    gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+                    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+                }
+                snap = { x, y, width: cw, height: ch, input, ...blurLevel(cmd.glass.sigma * dpr) };
+            }
+        }
+        const area = materialBounds(cmd, width, height, dpr);
+        packSurface(scratchWords, 0, cmd, { write: area, read: snap && [snap.x, snap.y, snap.x + snap.width, snap.y + snap.height],
+            uv: outer?.uv, page: outer ? 0 : -1, scale: outer?.scale, innerPage: inner ? 1 : -1, innerScale: inner?.scale,
+            lights: [direct, lights.length, emit, spills.length], paint, dpr });
+        const draw = { kind: SURFACE, first: 0, area, record: cmd, snap, shadows: cmd.shadows, strokes };
+        render({ width, height, dpr, words: scratchWords, wordCount: size / 4, itemCount: 0,
+            passes: [{ clear: zero, snaps: snap ? [snap] : [], draws: area ? [draw] : [] }] });
+        pool.give(input);
+        unit("source");
+    }
+
     // ---- frames ----
 
     // Three stores in turn, so that none is written while the GPU reads it.
@@ -1301,24 +1933,30 @@ function createEngine(gl) {
     function take(snap) {
         const { x, y, reduction, sigma } = snap, blurs = sigma > 0;
         const width = Math.ceil(snap.width / reduction), height = Math.ceil(snap.height / reduction);
-        const first = pool.borrow(blurs ? blurFormat : "SRGB8_ALPHA8", width, height);
+        const input = snap.input ?? on(snap.source);
+        const format = snap.material && linearFormat !== "RGBA16F" ? "RGBA8" : linearFormat;
+        const first = pool.borrow(blurs ? format : "SRGB8_ALPHA8", width, height);
         const pass = (target, u, input, left, top, right, bottom) => {
             gl.uniform2i(u.origin, left, top);
             gl.uniform2i(u.last, right - 1, bottom - 1);
             bind("source", input.texture);
+            if (u.lit) {
+                gl.uniform1i(u.lit, +Boolean(input.glow));
+                bind("glow", input.glow?.texture ?? nothing);
+            }
             onto(target, width, height, true);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
         };
         snap.surface = first;
         snap.region = [x / reduction, y / reduction, width, height];
         if (!blurs) {
-            pass(first, look(), on(snap.source), x, y, snap.width, snap.height);
+            pass(first, look(), input, snap.input ? 0 : x, snap.input ? 0 : y, snap.width, snap.height);
             return;
         }
         let u = shrink();
         gl.uniform1i(u.blockSize, reduction);
-        pass(first, u, on(snap.source), x, y, snap.width, snap.height);
-        const second = pool.borrow(blurFormat, width, height);
+        pass(first, u, input, snap.input ? 0 : x, snap.input ? 0 : y, snap.width, snap.height);
+        const second = pool.borrow(first.format, width, height);
         u = soften();
         gl.uniform1i(u.radius, blurWeights(sigma, weights));
         gl.uniform1fv(u.weights, weights);
@@ -1329,26 +1967,47 @@ function createEngine(gl) {
         pool.give(second);
     }
 
+    function emits(draw, frame) {
+        if (draw.kind === EMISSION) return Boolean(draw.picture.surface.glow);
+        if (draw.kind !== SURFACE) return false;
+        const lights = 4 * (draw.first + SURFACE_SLOT.lights);
+        return draw.record?.glass || frame.words[lights + 3] > 0;
+    }
+
     const params = new Float32Array(100);
-    function drawOne(draw, { width, height, dpr }, base) {
+    function drawOne(draw, frame, base, target, masked, lighting = false) {
+        const { width, height, dpr } = frame;
         const { kind, area: [left, top, right, bottom] } = draw;
-        if (kind === ITEMS || kind === PAINTED) {
+        const emit = kind === EMISSION;
+        if (emit && (!draw.picture.surface.glow || (target.glow && !lighting))) return;
+        if (lighting) gl.blendFunc(emit ? gl.ONE : gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
+        if (kind === ITEMS || kind === PAINTED || emit) {
             const u = kind === ITEMS ? item() : paint();
+            gl.uniform1i(u.masked, +masked);
             gl.uniform1i(u.first, base + draw.first * ITEM_WORDS);
             gl.uniform2f(u.extent, width, height);
             for (const i of SLOTS) if (draw.pages[i]) bind(`page${i}`, draw.pages[i].texture);
-            if (kind === PAINTED) {
+            let saved;
+            if (kind !== ITEMS) {
+                const picture = draw.picture?.surface ?? draw.picture;
                 gl.uniform1f(u.dpr, dpr);
-                bind("picture", draw.picture ? (draw.picture.surface ?? draw.picture).texture : nothing);
+                gl.uniform1i(u.emitting, +emit);
+                gl.uniform1i(u.lighting, +lighting);
+                if (emit && !lighting) saved = saveDestination(u, target, frame, draw.area);
+                bind("picture", emit ? picture.glow.texture : picture?.texture ?? nothing);
             }
             gl.bindVertexArray(plain);
             gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, draw.count);
+            if (saved) finishComposite(saved);
             return;
         }
         gl.enable(gl.SCISSOR_TEST);
         gl.scissor(left, top, right - left, bottom - top);
-        if (kind === GLASS) {
+        if (kind === SURFACE) {
+            drawMaterial(draw, frame, target, masked, lighting);
+        } else if (kind === GLASS) {
             const u = lens();
+            gl.uniform1i(u.masked, +masked);
             gl.uniform4fv(u.params, packBackdrop(draw.record, width / dpr, height / dpr, dpr, params));
             gl.uniform4fv(u.region, draw.snap.region);
             gl.uniform1f(u.easePx, draw.record.easePx ?? 0);
@@ -1360,6 +2019,7 @@ function createEngine(gl) {
             const batch = batches.get(draw.record.id);
             if (batch) {
                 const u = wall();
+                gl.uniform1i(u.masked, +masked);
                 gl.uniform2i(u.clips, draw.clips, draw.clipCount);
                 objects.drawTiles(u, batch, draw.record, width / dpr, height / dpr, dpr);
             }
@@ -1371,23 +2031,62 @@ function createEngine(gl) {
         const { width, height, passes } = frame;
         frameNumber++;
         if (main?.width !== width || main.height !== height) {
-            if (main) discard(main);
+            if (main) {
+                pool.give(main.glow);
+                discard(main);
+            }
             main = surface("RGBA8", width, height);
         }
         const base = store(frame);
         gl.bindVertexArray(plain);
+        let clipSurface, activeStack;
+        // A Behind capture may precede the pass that uses it.
+        for (const { draws } of passes) for (const draw of draws)
+            if (draw.kind === SURFACE && draw.snap) draw.snap.material = true;
         for (const { target, clear, snaps, draws } of passes) {
             if (target) target.surface ??= pool.borrow("RGBA8", width, height);
             gl.disable(gl.BLEND);
             for (const snap of snaps) take(snap);
             if (clear || draws.length) {
-                onto(on(target), width, height, Boolean(clear));
+                const shown = on(target);
+                onto(shown, width, height, Boolean(clear));
                 if (clear) {
+                    shown.solid = blitting || clear[3] >= 1;
+                    pool.give(shown.glow);
+                    shown.glow = null;
                     gl.clearColor(...clear);
                     gl.clear(gl.COLOR_BUFFER_BIT);
                 }
                 gl.enable(gl.BLEND);
-                for (const draw of draws) drawOne(draw, frame, base);
+                for (const draw of draws) {
+                    const stack = draw.contourClips ?? clipStack;
+                    if (stack.length && activeStack !== stack) {
+                        activeStack = stack;
+                        clipSurface ??= pool.borrow("R8", width, height);
+                        onto(clipSurface, width, height, true);
+                        gl.clearColor(1, 1, 1, 1);
+                        gl.clear(gl.COLOR_BUFFER_BIT);
+                        drawClips(stack, frame.dpr, 0);
+                        onto(shown, width, height, false);
+                        bind("clipMask", clipSurface.texture);
+                    }
+                    // On a transparent layer even light below alpha must survive separately.
+                    // Prefer half floats to avoid quantizing at every mask and nested layer.
+                    if (!shown.solid && !shown.glow && emits(draw, frame)) {
+                        shown.glow = pool.borrow(linearFormat, width, height);
+                        onto(shown.glow, width, height, true);
+                        gl.clearColor(0, 0, 0, 0);
+                        gl.clear(gl.COLOR_BUFFER_BIT);
+                        onto(shown, width, height, false);
+                    }
+                    drawOne(draw, frame, base, shown, stack.length > 0);
+                    if (shown.glow) {
+                        onto(shown.glow, width, height, false);
+                        drawOne(draw, frame, base, shown, stack.length > 0, true);
+                        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+                        onto(shown, width, height, false);
+                    }
+                }
             }
             // A layer is only looked at once, by what puts it on the one below.
             for (const { source } of snaps) if (source && source !== target) release(source);
@@ -1397,19 +2096,36 @@ function createEngine(gl) {
             pool.give(snap.surface);
             snap.surface = null;
         }
+        pool.give(clipSurface);
         // Rows of the canvas count from the bottom.
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, main.fbo);
-        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-        gl.blitFramebuffer(0, 0, width, height, 0, height, width, 0, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        if (main.glow) {
+            presentLight ??= finish(start(FULLSCREEN, PRESENT_LIGHT));
+            presentLight();
+            gl.disable(gl.BLEND);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.viewport(0, 0, width, height);
+            gl.bindVertexArray(plain);
+            bind("source", main.texture);
+            bind("glow", main.glow.texture);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+        } else {
+            gl.bindFramebuffer(gl.READ_FRAMEBUFFER, main.fbo);
+            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+            gl.blitFramebuffer(0, 0, width, height, 0, height, width, 0, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        }
         pool.tidy();
     }
     function release(layer) {
+        if (!layer.surface) return;
+        pool.give(layer.surface.glow);
+        layer.surface.glow = null;
         pool.give(layer.surface);
         layer.surface = null;
     }
 
     return {
         stats, render, stamp, createPicture, createPage, dispose, dropPage: discard,
+        uploadContour, releaseContour, drawSurface, pushContourClip, popClip, clipBlit,
         dropPicture(picture) { drop(picture.texture); },
         uploadQuadBatch: objects.uploadQuadBatch, releaseQuadBatch: objects.releaseQuadBatch,
     };
@@ -1423,7 +2139,7 @@ const attributes = { alpha: true, premultipliedAlpha: true, antialias: false, de
  * whose context went, and came back empty.
  */
 export async function openWebGl(canvas, { onLost = () => {}, onRestored = () => {} } = {}) {
-    const probe = canvas.getContext("webgl2", { ...attributes, preserveDrawingBuffer: true });
+    const probe = canvas.getContext("webgl2", { ...attributes, preserveDrawingBuffer: false });
     if (!probe || probe.isContextLost()) return null;
     const leave = () => probe.getExtension("WEBGL_lose_context")?.loseContext();
     return {
@@ -1433,7 +2149,7 @@ export async function openWebGl(canvas, { onLost = () => {}, onRestored = () => 
             leave();
             let inner = createEngine(gl), lost = false;
             const engine = {
-                kind: "webgl2", canvas: target,
+                kind: "webgl2", canvas: target, capabilities: { ...capabilities, resident: true, emission: true },
                 get stats() { return inner.stats; },
                 isLost: () => lost || gl.isContextLost(),
                 dispose() {
@@ -1443,8 +2159,9 @@ export async function openWebGl(canvas, { onLost = () => {}, onRestored = () => 
                     lost = true;
                 },
             };
-            for (const name of ["render", "stamp", "createPage", "dropPage", "createPicture", "dropPicture", "uploadQuadBatch", "releaseQuadBatch"])
-                engine[name] = (...args) => inner[name](...args);
+            for (const name of ["render", "stamp", "createPage", "dropPage", "createPicture", "dropPicture", "uploadQuadBatch", "releaseQuadBatch",
+                "uploadContour", "releaseContour", "pushContourClip", "popClip", "drawSurface"])
+                engine[name] = (...args) => { if (!lost) return inner[name](...args); };
             function lose(event) {
                 // Without this the context would not come back.
                 event.preventDefault();

@@ -200,7 +200,12 @@ priv fn value_words(kind: ValueKind) -> str {
         .Shadow => "true, false, or `(color: #000000, x: 0, y: 4, blur: 12, spread: 0)`",
         .Refraction => "`(profile: dome, bezel: 20, thickness: 24, ior: 1.48, dispersion: 0.25)`",
         .Displacement => "`(push: inward, amplitude: 18, width: 24, power: 2.6)`",
-        .Light => "`(angle: 1.57, elevation: 0.08, color: #ffffff, intensity: 0.34, wrap: 0.45)`",
+        .Light => "`(angle: 1.57, elevation: 0.08)`, `(at: (x: 40, y: 20), height: 100)`, or that with `aim` and `cone`, plus `color`, `intensity`, and `spill: (...)`",
+        .Spill => "`(intensity: 0.25, reach: 24, radius: 160, falloff: 1, tint: 35%)`",
+        .Surface => "`(profile: carved, bevel: 6, depth: 3, gloss: 0.55, ambient: 0.5)`",
+        .Medium => "`(inset: 2, level: 0.6, transmittance: #1f7aeb, reference_thickness: 24)`",
+        .FocusStroke => "a color or `(color: #ffb09d, width: 2.5, offset: 3)`",
+        .Fraction => "a number from 0 to 1 or a percentage",
         .Motion => "seconds, an easing, or `(dur: 0.2, ease: ease-out, cascade: true)`",
         .Effect => "fade, slide, slide-x, fly, or `(kind: fly, dx: 0, dy: 16, dur: 0.2, ease: ease-out, fade: true)`",
         .Drag => "true, false, or `overlay`",
@@ -233,9 +238,83 @@ priv fn record_problem(kind: ValueKind, fields: Vec<RecordField>, scope: Vec<Typ
         let fixed = kind == .Motion || kind == .Effect
         if fixed && !is_constant(f.value) { return .Some("field '${f.name}' cannot depend on state") }
         if value_problem(field.value, f.value, scope) is .Some(p) { return .Some("field '${f.name}' $p") }
+        if constant_number(f.value) is .Some(v) {
+            let bad = match field.range {
+                .Any => false,
+                .NonNegative => v < 0.0,
+                .Positive => v <= 0.0,
+            }
+            if bad {
+                let need = if field.range == .Positive { "a number above 0" } else { "a number of 0 or more" }
+                return .Some("field '${f.name}' takes $need, not ${format_num(v)}")
+            }
+        }
     }
+    if composite_problem(kind, fields) is .Some(p) { return .Some(p) }
     if kind == .Effect && !(for f in fields { if f.name == "kind" { break true } } else { false }) {
         return .Some("needs a `kind`")
+    }
+    .None
+}
+
+/// Value of a number written out in the document, with `-x` read as the parser reads it.
+priv fn constant_number(e: Expr) -> Option<f32> {
+    match e {
+        .Num { value, unit } => .Some(if unit == .Pct { value / 100.0 } else { value }),
+        .Binary { op, left, right } if op == "-" => {
+            let .Some(l) = constant_number(left) else { return .None }
+            let .Some(r) = constant_number(right) else { return .None }
+            .Some(l - r)
+        }
+        _ => .None,
+    }
+}
+
+/// Whether `fields` holds `name`.
+priv fn has_field(fields: Vec<RecordField>, name: str) -> bool {
+    for f in fields { if f.name == name { return true } }
+    false
+}
+
+/// Kind of light a record describes: its `kind`, or else what its geometry fields belong to.
+priv fn light_kind_of(fields: Vec<RecordField>) -> str {
+    for f in fields {
+        if f.name == "kind" && f.value is .Ident(word) { return word.clone() }
+    }
+    if has_field(fields, "angle") || has_field(fields, "elevation") { return "directional" }
+    if has_field(fields, "aim") || has_field(fields, "cone") { return "spot" }
+    if has_field(fields, "at") || has_field(fields, "height") { return "point" }
+    "directional"
+}
+
+/// Fields of one record that cannot go together.
+priv fn composite_problem(kind: ValueKind, fields: Vec<RecordField>) -> Option<str> {
+    if kind == .Light {
+        let light = light_kind_of(fields)
+        let foreign: Vec<str> = if light == "directional" {
+            ["at", "height", "aim", "cone", "reach", "cutoff"]
+        } else if light == "point" {
+            ["angle", "elevation", "aim", "cone"]
+        } else {
+            ["angle", "elevation"]
+        }
+        for name in foreign {
+            if has_field(fields, name) { return .Some("field '$name' does not belong to a $light light") }
+        }
+        if light != "directional" && !has_field(fields, "at") {
+            return .Some("is a $light light, which needs `at: (x:, y:)` in scene logical pixels")
+        }
+        if light == "spot" && !has_field(fields, "aim") {
+            return .Some("is a spot light, which needs `aim: (x:, y:)` in scene logical pixels")
+        }
+    }
+    if kind == .Surface && !has_field(fields, "profile") {
+        for name in ["bevel", "depth"] {
+            if has_field(fields, name) { return .Some("field '$name' needs a `profile`; a surface without one is flat") }
+        }
+    }
+    if kind == .Medium && has_field(fields, "level") && has_field(fields, "offset") {
+        return .Some("takes `level` or `offset`, not both")
     }
     .None
 }
@@ -288,7 +367,11 @@ priv fn suits(kind: ValueKind, e: Expr, scope: Vec<Typed>) -> bool {
             .Some(w) => name_in(w.replace("-", "_"), words_of(set)),
             .None => false,
         },
-        .Stroke => ty == .Color,
+        .Stroke | .FocusStroke => ty == .Color,
+        .Fraction => match constant_number(e) {
+            .Some(v) => v >= 0.0 && v <= 1.0 && !(e is .Num { value: _, unit: .Fr }),
+            .None => is_numeric(ty),
+        },
         .Shadow => truth_problem(e, scope) is .None,
         .Drag => match word {
             .Some(w) => w == "overlay",
@@ -305,7 +388,7 @@ priv fn suits(kind: ValueKind, e: Expr, scope: Vec<Typed>) -> bool {
             .Some(w) => name_in(w.replace("-", "_"), words_of(.Effect)),
             .None => false,
         },
-        .Offset | .Refraction | .Displacement | .Light => false,
+        .Offset | .Refraction | .Displacement | .Light | .Spill | .Surface | .Medium => false,
     }
 }
 

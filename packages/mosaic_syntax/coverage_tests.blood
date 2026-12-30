@@ -23,6 +23,10 @@ priv fn sample_value(kind: ValueKind) -> str {
             .Axis => "vertical",
             .Sample => "behind",
             .Profile => "lip",
+            .SurfaceProfile => "carved",
+            .LightKind => "point",
+            .TextAlign => "right",
+            .FocusPolicy => "outer",
             .Push => "outward",
             .Ease => "linear",
             .Effect => "slide",
@@ -33,6 +37,11 @@ priv fn sample_value(kind: ValueKind) -> str {
         .Refraction => "(profile: lip, bezel: 9)",
         .Displacement => "(push: outward, amplitude: 9)",
         .Light => "(angle: 0.5, intensity: 0.9)",
+        .Spill => "(intensity: 0.5)",
+        .Surface => "(profile: carved, bevel: 6, depth: 3)",
+        .Medium => "(level: 0.6)",
+        .FocusStroke => "(color: #123456, width: 3)",
+        .Fraction => "0.7",
         .Motion => "0.9",
         .Effect => "fly",
     }
@@ -55,7 +64,9 @@ priv fn context_for(name: str, kind: TagKind) -> str {
         "grad_to" => "grad_from: #ff0000",
         "grad_from" => "grad_to: #00ff00",
         "grad_angle" => "grad_from: #ff0000 grad_to: #00ff00",
-        "refract" | "displace" | "gloss" | "sample" | "light" | "scale" => "blur: 6",
+        "refract" | "displace" | "gloss" | "sample" | "scale" => "blur: 6",
+        // A liquid level is a share of a height in pixels.
+        "medium" => "h: 40px",
         "cascade" => "transition: 0.4",
         "placeholder_color" if kind == .Input => "placeholder: \"Type\"",
         "color" if kind == .Input => "label: \"typed\"",
@@ -200,27 +211,50 @@ priv fn attribute_taking(kind: ValueKind) -> str {
     ""
 }
 
+/// Two records that differ in `field` alone, or in it and what it cannot do without.
+priv fn records_without_and_with(f: FieldSpec) -> (str, str) {
+    let value = match f.name {
+        "kind" if f.of == .Effect => "slide",
+        "dispersion" | "wrap" | "elevation" | "intensity" => "0.7",
+        "fade" if f.of == .Effect => "false",
+        _ => sample_value(f.value),
+    }
+    let at = "at: (x: 1, y: 2)"
+    let first = if f.of == .Effect {
+        "kind: fly, dx: 3"
+    } else if f.of == .Motion {
+        "dur: 0.6"
+    } else if f.of == .Light && (f.name == "height" || f.name == "reach" || f.name == "aim" || f.name == "kind") {
+        at
+    } else if f.of == .Light && f.name == "cone" {
+        "at: (x: 1, y: 2), aim: (x: 5, y: 6)"
+    } else if f.of == .Surface && (f.name == "bevel" || f.name == "depth") {
+        "profile: convex"
+    } else {
+        ""
+    }
+    // A point light is what `at` alone already is, so its `kind` is compared with no light geometry.
+    if f.of == .Light && f.name == "kind" { return ("", "kind: point, $at") }
+    let without: str = first.clone()
+    let replaces = f.name == "kind" || (f.name == "dur" && f.of == .Motion)
+    let with = if first.is_empty() || replaces { "${f.name}: $value" } else { "$first, ${f.name}: $value" }
+    (move without, move with)
+}
+
 test "R-DSL-03 both back ends lower every field of a record" {
     let out: Vec<str> = []
     for f in FIELDS {
-        let name = attribute_taking(f.of)
-        let first = if f.of == .Effect { "kind: fly, dx: 3" } else if f.of == .Motion { "dur: 0.6" } else { "" }
-        let context = context_for(name, .El)
-        let value = match f.name {
-            "kind" => "slide",
-            "dispersion" | "wrap" | "elevation" | "intensity" => "0.7",
-            "fade" => "false",
-            _ => sample_value(f.value),
-        }
-        let without = if first.is_empty() { "$context $name: ()" } else { "$context $name: ($first)" }
-        let with = if first.is_empty() {
-            "$context $name: (${f.name}: $value)"
-        } else if f.name == "kind" || (f.name == "dur" && f.of == .Motion) {
-            "$context $name: (${f.name}: $value)"
-        } else {
-            "$context $name: ($first, ${f.name}: $value)"
-        }
-        let missing = missing_from(build_both(document_with(TAGS[0], with)?), build_both(document_with(TAGS[0], without)?))
+        let (without, with) = records_without_and_with(f)
+        // A spill is only written inside a light, and a focus stroke only on an input.
+        let name = if f.of == .Spill { "light" } else { attribute_taking(f.of) }
+        let tag = if f.of == .FocusStroke { TAGS[8].clone() } else { TAGS[0].clone() }
+        let context = context_for(name, tag.kind)
+        let plain = if f.of == .Spill { "(spill: ($without))" } else { "($without)" }
+        let given = if f.of == .Spill { "(spill: ($with))" } else { "($with)" }
+        let missing = missing_from(
+            build_both(document_with(tag, "$context $name: $given")?),
+            build_both(document_with(tag, "$context $name: $plain")?),
+        )
         if !missing.is_empty() { out.push("$name.${f.name}: $missing") }
     }
     assert std.text.join(out, "\n") == ""

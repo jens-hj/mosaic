@@ -126,6 +126,10 @@ pub enum WordSet {
     Axis
     Sample
     Profile
+    SurfaceProfile
+    LightKind
+    TextAlign
+    FocusPolicy
     Push
     Ease
     Effect
@@ -162,8 +166,18 @@ pub enum ValueKind {
     Refraction
     /// `(push: inward, amplitude: 18, width: 24, power: 2.6)`
     Displacement
-    /// `(angle: 1.57, elevation: 0.08, color: #ffffff, intensity: 0.34, wrap: 0.45)`
+    /// A directional, point, or spot light, optionally with a nested `spill`.
     Light
+    /// `(intensity: 0.25, reach: 24, radius: 160, falloff: 1, tint: 35%)`
+    Spill
+    /// `(profile: carved, bevel: 6, depth: 3)`
+    Surface
+    /// `(inset: 2, level: 0.6, transmittance: #1f7aeb, reference_thickness: 24)`
+    Medium
+    /// A color or `(color: #ffb09d, width: 2.5, offset: 3)`
+    FocusStroke
+    /// A number from 0 to 1, or a percentage
+    Fraction
     /// `0.2`, an easing or spring name, or `(dur: 0.2, ease: ease-out, cascade: true)`
     Motion
     /// `fade`, `slide`, `slide-x`, `fly`, or `(kind: fly, dx: 0, dy: 16, dur: 0.2, ease: ease-out, fade: true)`
@@ -228,6 +242,8 @@ pub enum VisualOp {
     Gloss
     Sample
     Light
+    Surface
+    Medium
     Scale
 }
 
@@ -273,6 +289,9 @@ pub enum WidgetArg {
     TrackOff
     Thumb
     Knob
+    TextAlign
+    FocusStroke
+    FocusPolicy
 }
 
 /// Setter called on the mounted element.
@@ -313,7 +332,7 @@ pub struct AttrSpec {
     pub op: AttrOp
 }
 
-pub const ATTRS: [AttrSpec; 97] = [
+pub const ATTRS: [AttrSpec; 102] = [
     AttrSpec { name: "w", alias: "width", value: .Length, tags: EVERY, op: .Style(.Width) },
     AttrSpec { name: "h", alias: "height", value: .Length, tags: EVERY, op: .Style(.Height) },
     AttrSpec { name: "min_w", value: .Number, tags: EVERY, op: .Style(.MinWidth) },
@@ -321,9 +340,9 @@ pub const ATTRS: [AttrSpec; 97] = [
     AttrSpec { name: "max_w", alias: "max_width", value: .Number, tags: EVERY, op: .Style(.MaxWidth) },
     AttrSpec { name: "max_h", value: .Number, tags: EVERY, op: .Style(.MaxHeight) },
     AttrSpec { name: "margin", value: .Number, tags: EVERY, op: .Style(.Margin) },
-    AttrSpec { name: "pad", alias: "padding", value: .Number, tags: CONTAINERS, op: .Style(.Padding) },
-    AttrSpec { name: "pad_x", value: .Number, tags: CONTAINERS, op: .Style(.PaddingX) },
-    AttrSpec { name: "pad_y", value: .Number, tags: CONTAINERS, op: .Style(.PaddingY) },
+    AttrSpec { name: "pad", alias: "padding", value: .Number, tags: CONTAINERS | INPUT, op: .Style(.Padding) },
+    AttrSpec { name: "pad_x", value: .Number, tags: CONTAINERS | INPUT, op: .Style(.PaddingX) },
+    AttrSpec { name: "pad_y", value: .Number, tags: CONTAINERS | INPUT, op: .Style(.PaddingY) },
     AttrSpec { name: "gap", value: .Number, tags: BOXES | SCROLL | MODAL, op: .Style(.Gap) },
     AttrSpec { name: "row_gap", value: .Number, tags: BOXES | SCROLL | MODAL, op: .Style(.RowGap) },
     AttrSpec { name: "col_gap", value: .Number, tags: BOXES | SCROLL | MODAL, op: .Style(.ColGap) },
@@ -347,7 +366,7 @@ pub const ATTRS: [AttrSpec; 97] = [
     AttrSpec { name: "grad_from", value: .Color, tags: PAINTED, op: .Visual(.GradientFrom) },
     AttrSpec { name: "grad_to", value: .Color, tags: PAINTED, op: .Visual(.GradientTo) },
     AttrSpec { name: "grad_angle", value: .Number, tags: PAINTED, op: .Visual(.GradientAngle) },
-    AttrSpec { name: "radius", value: .Number, tags: PAINTED | IMAGE, op: .Visual(.Radius) },
+    AttrSpec { name: "radius", value: .Number, tags: PAINTED | IMAGE | INPUT, op: .Visual(.Radius) },
     AttrSpec { name: "opacity", value: .Number, tags: PAINTED | CONTROLS | PROGRESS | ICON | IMAGE, op: .Visual(.Opacity) },
     AttrSpec { name: "clip", value: .Flag, tags: BOXES | SPLIT, op: .Visual(.Clip) },
     AttrSpec { name: "rotate", value: .Number, tags: PAINTED | ICON, op: .Visual(.Rotation) },
@@ -362,7 +381,9 @@ pub const ATTRS: [AttrSpec; 97] = [
     AttrSpec { name: "displace", value: .Displacement, tags: PAINTED, op: .Visual(.Displace) },
     AttrSpec { name: "gloss", value: .Number, tags: PAINTED, op: .Visual(.Gloss) },
     AttrSpec { name: "sample", value: .Word(.Sample), tags: PAINTED, op: .Visual(.Sample) },
-    AttrSpec { name: "light", value: .Light, tags: PAINTED, op: .Visual(.Light) },
+    AttrSpec { name: "light", value: .Light, tags: PAINTED | INPUT, op: .Visual(.Light) },
+    AttrSpec { name: "surface", value: .Surface, tags: PAINTED | INPUT, op: .Visual(.Surface) },
+    AttrSpec { name: "medium", value: .Medium, tags: PAINTED, op: .Visual(.Medium) },
     AttrSpec { name: "scale", value: .Number, tags: PAINTED, op: .Visual(.Scale) },
 
     AttrSpec { name: "label", alias: "text", value: .Text, tags: BOXES, op: .Text(.Content) },
@@ -384,6 +405,9 @@ pub const ATTRS: [AttrSpec; 97] = [
     AttrSpec { name: "selected", value: .Count, tags: SELECT | TABS, op: .Widget(.Selected) },
     AttrSpec { name: "placeholder", value: .Text, tags: INPUT, op: .Widget(.Placeholder) },
     AttrSpec { name: "multiline", value: .Switch, tags: INPUT, op: .Widget(.Multiline) },
+    AttrSpec { name: "text_align", value: .Word(.TextAlign), tags: INPUT, op: .Widget(.TextAlign) },
+    AttrSpec { name: "focus_stroke", value: .FocusStroke, tags: INPUT, op: .Widget(.FocusStroke) },
+    AttrSpec { name: "focus_policy", value: .Word(.FocusPolicy), tags: INPUT, op: .Widget(.FocusPolicy) },
     AttrSpec { name: "options", value: .TextList, tags: SELECT | TABS, op: .Widget(.Options) },
     AttrSpec { name: "group", value: .Count, tags: RADIO, op: .Widget(.Group) },
     AttrSpec { name: "index", value: .Count, tags: RADIO, op: .Widget(.Index) },
@@ -417,15 +441,24 @@ pub const ATTRS: [AttrSpec; 97] = [
     AttrSpec { name: "resizable", value: .Flag, tags: MOVABLE, op: .Call(.Resizable) },
 ]
 
+/// Numbers a record field accepts. Only values written out in the document are checked.
+@derive(Copy, Eq)
+priv enum Range {
+    Any
+    NonNegative
+    Positive
+}
+
 /// Field of a record value.
 priv struct FieldSpec {
     name: str
     alias: str = ""
     of: ValueKind
     value: ValueKind
+    range: Range = .Any
 }
 
-priv const FIELDS: [FieldSpec; 32] = [
+priv const FIELDS: [FieldSpec; 64] = [
     FieldSpec { name: "x", of: .Offset, value: .Number },
     FieldSpec { name: "y", of: .Offset, value: .Number },
     FieldSpec { name: "color", of: .Stroke, value: .Color },
@@ -447,8 +480,40 @@ priv const FIELDS: [FieldSpec; 32] = [
     FieldSpec { name: "angle", of: .Light, value: .Number },
     FieldSpec { name: "elevation", of: .Light, value: .Number },
     FieldSpec { name: "color", of: .Light, value: .Color },
-    FieldSpec { name: "intensity", of: .Light, value: .Number },
+    FieldSpec { name: "intensity", of: .Light, value: .Number, range: .NonNegative },
     FieldSpec { name: "wrap", of: .Light, value: .Number },
+    FieldSpec { name: "kind", of: .Light, value: .Word(.LightKind) },
+    FieldSpec { name: "at", of: .Light, value: .Offset },
+    FieldSpec { name: "height", of: .Light, value: .Number, range: .NonNegative },
+    FieldSpec { name: "aim", of: .Light, value: .Offset },
+    FieldSpec { name: "cone", of: .Light, value: .Number, range: .Positive },
+    FieldSpec { name: "spread", of: .Light, value: .Number, range: .NonNegative },
+    FieldSpec { name: "falloff", of: .Light, value: .Fraction },
+    FieldSpec { name: "reach", alias: "cutoff", of: .Light, value: .Number, range: .NonNegative },
+    FieldSpec { name: "spill", of: .Light, value: .Spill },
+    FieldSpec { name: "intensity", of: .Spill, value: .Number, range: .NonNegative },
+    FieldSpec { name: "reach", of: .Spill, value: .Number, range: .NonNegative },
+    FieldSpec { name: "radius", of: .Spill, value: .Number, range: .NonNegative },
+    FieldSpec { name: "falloff", of: .Spill, value: .Fraction },
+    FieldSpec { name: "tint", of: .Spill, value: .Fraction },
+    FieldSpec { name: "profile", of: .Surface, value: .Word(.SurfaceProfile) },
+    FieldSpec { name: "bevel", of: .Surface, value: .Number, range: .NonNegative },
+    FieldSpec { name: "depth", of: .Surface, value: .Number, range: .NonNegative },
+    FieldSpec { name: "gloss", of: .Surface, value: .Fraction },
+    FieldSpec { name: "ambient", of: .Surface, value: .Number, range: .NonNegative },
+    FieldSpec { name: "diffuse", of: .Surface, value: .Number, range: .NonNegative },
+    FieldSpec { name: "specular", of: .Surface, value: .Number, range: .NonNegative },
+    FieldSpec { name: "fresnel", of: .Surface, value: .Fraction },
+    FieldSpec { name: "recess_shadow", of: .Surface, value: .Fraction },
+    FieldSpec { name: "ease", of: .Surface, value: .Number, range: .NonNegative },
+    FieldSpec { name: "inset", of: .Medium, value: .Number, range: .NonNegative },
+    FieldSpec { name: "level", of: .Medium, value: .Fraction },
+    FieldSpec { name: "offset", of: .Medium, value: .Number },
+    FieldSpec { name: "transmittance", of: .Medium, value: .Color },
+    FieldSpec { name: "reference_thickness", of: .Medium, value: .Number, range: .Positive },
+    FieldSpec { name: "color", of: .FocusStroke, value: .Color },
+    FieldSpec { name: "width", of: .FocusStroke, value: .Number, range: .NonNegative },
+    FieldSpec { name: "offset", of: .FocusStroke, value: .Number },
     FieldSpec { name: "dur", alias: "duration", of: .Motion, value: .Number },
     FieldSpec { name: "ease", alias: "easing", of: .Motion, value: .Word(.Ease) },
     FieldSpec { name: "cascade", of: .Motion, value: .Switch },
@@ -583,6 +648,32 @@ priv const PROFILE_WORDS: [Word<mosaic_render.SurfaceProfile>; 7] = [
     Word { word: "smooth_dome", variant: "SmoothDome", value: .SmoothDome },
 ]
 
+/// Surface relief also has a flat plane and the signed recess that glass cannot use.
+priv const SURFACE_PROFILE_WORDS: [Word<mosaic_render.SurfaceProfile>; 9] = [
+    Word { word: "flat", variant: "Flat", value: .Flat },
+    Word { word: "convex", variant: "Convex", value: .Convex },
+    Word { word: "concave", variant: "Concave", value: .Concave },
+    Word { word: "lip", variant: "Lip", value: .Lip },
+    Word { word: "dome", variant: "Dome", value: .Dome },
+    Word { word: "cove", variant: "Cove", value: .Cove },
+    Word { word: "cove_lens", variant: "CoveLens", value: .CoveLens },
+    Word { word: "smooth_dome", variant: "SmoothDome", value: .SmoothDome },
+    Word { word: "carved", variant: "Carved", value: .Carved },
+]
+
+/// `value` is `mosaic_text.TextAlign.code`.
+priv const TEXT_ALIGN_WORDS: [Word<u32>; 3] = [
+    Word { word: "left", variant: "Left", value: 0 },
+    Word { word: "center", variant: "Center", value: 1 },
+    Word { word: "right", variant: "Right", value: 2 },
+]
+
+priv const FOCUS_POLICY_WORDS: [Word<mosaic_widgets.FocusPolicy>; 3] = [
+    Word { word: "replace", variant: "ReplaceBorder", value: .ReplaceBorder },
+    Word { word: "outer", variant: "Outer", value: .Outer },
+    Word { word: "external", variant: "External", value: .External },
+]
+
 priv const PUSH_WORDS: [Word<mosaic_render.DisplacementKind>; 2] = [
     Word { word: "inward", variant: "Inward", value: .Inward },
     Word { word: "outward", variant: "Outward", value: .Outward },
@@ -620,6 +711,10 @@ priv fn words_of(set: WordSet) -> Vec<str> {
         .Axis => table_words(AXIS_WORDS),
         .Sample => table_words(SAMPLE_WORDS),
         .Profile => table_words(PROFILE_WORDS),
+        .SurfaceProfile => table_words(SURFACE_PROFILE_WORDS),
+        .LightKind => ["directional", "point", "spot"],
+        .TextAlign => table_words(TEXT_ALIGN_WORDS),
+        .FocusPolicy => table_words(FOCUS_POLICY_WORDS),
         .Push => table_words(PUSH_WORDS),
         .Ease => ["ease", "linear", "ease_in", "ease_out", "ease_in_out", "spring", "smooth", "snappy", "bouncy"],
         .Effect => ["fade", "slide", "slide_x", "fly"],

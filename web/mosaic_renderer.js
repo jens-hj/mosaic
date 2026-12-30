@@ -5,15 +5,15 @@
 import {
     UPLOAD_QUAD_BATCH, DRAW_QUAD_BATCH, RELEASE_QUAD_BATCH, DRAW_SURFACE, PUSH_FOREGROUND_SURFACE, PUSH_CONTOUR_CLIP,
     BACKDROP, CLEAR, GLYPH_UPLOAD, IMAGE, IMAGE_UPLOAD, POP_CLIP, POP_FOREGROUND, POP_LAYER,
-    PUSH_CLIP, PUSH_FOREGROUND, PUSH_LAYER, SHAPE, TEXT, FrameDecoder,
+    PUSH_CLIP, PUSH_FOREGROUND, PUSH_LAYER, RELEASE_CONTOUR, SHAPE, TEXT, UPLOAD_CONTOUR, FrameDecoder, decodeCommands,
 } from "./mosaic_stream.js";
 import { css, encode, isNative, maskAlpha, packPaint, paintWith, placesOf, solidOf } from "./mosaic_paint.js";
 import { drawText, fontCss, inkBox, inkRun, lineBounds } from "./mosaic_text.js";
 import {
-    BOX_FLOATS, COVER, GLASS, ITEMS, ITEM_WORDS, MAX_BOXES, PAGE_SLOTS, PAINT, PAINTED, QUADS,
-    SCRATCH_HEIGHT, SCRATCH_WIDTH, checkBackend, pageSize,
+    BOX_FLOATS, COVER, GLASS, ITEMS, ITEM_WORDS, LIGHT_WORDS, MAX_BOXES, PAGE_SLOTS, PAINT, PAINTED, QUADS,
+    SCRATCH_HEIGHT, SCRATCH_WIDTH, SPILL_WORDS, SURFACE, SURFACE_WORDS, checkBackend, packSurface, pageSize,
 } from "./mosaic_gpu_contract.js";
-import { alignCrop, blurLevel, openWebGpu } from "./mosaic_web.js";
+import { EMISSION, alignCrop, blurLevel, openWebGpu, packContourClip } from "./mosaic_web.js";
 
 /**
  * Decides which picture a backdrop samples, like `backdrop_source_bits` in the native renderer.
@@ -63,14 +63,16 @@ export function missingEffect(s, gpu) {
 /**
  * The part of a canvas, in its pixels, that the glass of `s` can look at: what the lens covers,
  * undone by its magnification, and as far around as it bends, displaces, disperses and blurs.
+ * Null if that is no number.
  */
-export function backdropCrop(s, width, height, dpr) {
+function backdropReach(s, dpr) {
     const [x, y, w, h] = s.rect, scale = Math.max(s.scale, 0.05), { amplitude, kind } = s.displacement;
     // Snell bends by up to this much where the surface stands upright. Blue bends the most.
     const index = Math.max(s.index, 1.0001), blue = index + (index - 1) * Math.min(1, Math.max(0, s.dispersion)) * 0.25;
     const bend = s.bezel > 0 && s.thickness > 0 ? s.thickness * Math.sqrt(blue * blue - 1) : 0;
     // These profiles only bend toward the middle, so what they show lies within the lens or across it.
-    const inward = [0, 1, 2, 4, 7].includes(s.profile) || s.profile > 7;
+    // The middle of a contour can be anywhere, so its bend always adds up.
+    const inward = s.geometry !== 2 && ([0, 1, 2, 4, 7].includes(s.profile) || s.profile === 8);
     const half = v => inward ? Math.max(v / 2 / scale, bend) : v / 2 / scale + bend;
     const reduction = blurLevel(s.sigma * dpr).reduction;
     const pad = (kind ? Math.max(0, amplitude) : 0) + (s.kernel.kind === 1 ? Math.abs(s.kernel.strength) : 0) +
@@ -79,8 +81,12 @@ export function backdropCrop(s, width, height, dpr) {
     const ex = c * hx + sn * hy + pad, ey = sn * hx + c * hy + pad;
     const cx = x + w / 2 - s.translate[0] / scale, cy = y + h / 2 - s.translate[1] / scale;
     const crop = { x: (cx - ex) * dpr, y: (cy - ey) * dpr, width: 2 * ex * dpr, height: 2 * ey * dpr };
-    if (!Object.values(crop).every(Number.isFinite)) return { x: 0, y: 0, width, height };
-    return alignCrop(crop, width, height);
+    return Object.values(crop).every(Number.isFinite) ? crop : null;
+}
+/** That part in whole blocks, for a picture of it. */
+export function backdropCrop(s, width, height, dpr) {
+    const reach = backdropReach(s, dpr);
+    return reach ? alignCrop(reach, width, height) : { x: 0, y: 0, width, height };
 }
 
 function turn(ctx, { rect: [x, y, w, h], rotation }) {
@@ -348,6 +354,74 @@ function maskImage(list, images, { left, top, right, bottom }, dpr) {
     const image = new ImageData(width, height);
     for (let i = 0; i < alpha.length; i++) image.data[4 * i + 3] = alpha[i];
     return new Upload(image).canvas;
+}
+
+// ---- contours ----
+
+/** Bytes of distances to contours that an engine keeps. Those of a frame always stay. */
+export const CONTOUR_BYTES = 8 << 20;
+/** Texels of the longer side of a contour, and around it. */
+const CONTOUR_TEXELS = [128, 1024], CONTOUR_PADDING = [8, 128];
+const contoursOf = s => s.op < DRAW_SURFACE ? [] : [s.contour, s.medium?.inner].filter(Boolean);
+
+/** How far from its outline `s` draws, and light and shadows with it. */
+const lightReach = s => s.spills.reduce((far, { slots }) => Math.max(far, slots[11]), 0);
+const shadowReach = s => s.shadows.reduce((far, { props: [dx, dy, blur, spread] }) =>
+    Math.max(far, Math.max(0, blur + spread) + Math.max(Math.abs(dx), Math.abs(dy))), 0);
+const strokeReach = s => s.strokes.reduce((far, { width, offset }) => Math.max(far, offset + width / 2), 0);
+
+/**
+ * Has `build(upload, scale, padding)` make the distances of every contour that the frame uploads, and
+ * returns whether it did. They are made once per revision, as large as the frame shows them, and
+ * belong to `media` so that a new engine gets the same ones. Only a page that is zoomed in needs finer
+ * ones. Building can move the memory with the frame in it.
+ */
+function buildContours({ contours }, words, pool, dpr, build) {
+    let some = false;
+    // A record without a length ends the search. The decoder says what is wrong with it.
+    for (let i = 0, size = 1; i < words.length && size > 0 && !some; i += size) {
+        some = words[i] === UPLOAD_CONTOUR;
+        size = words[i + 1] + 65536 * words[i + 2];
+    }
+    for (const { dpr: known } of contours.values()) some ||= dpr > 1.5 * known;
+    if (!some) return false;
+    const uses = new Map(), wanted = new Map();
+    for (const { id, revision, viewBox, dpr: known } of contours.values()) if (dpr > 1.5 * known) wanted.set(id, { id, revision, viewBox });
+    for (const s of decodeCommands(words, pool)) {
+        if (s.op === UPLOAD_CONTOUR) {
+            const known = contours.get(s.id);
+            if (known?.revision !== s.revision || !known.atlas || dpr > 1.5 * known.dpr) wanted.set(s.id, s);
+        }
+        for (const { id } of contoursOf(s)) {
+            const use = uses.get(id) ?? { sizes: [], reach: 0 };
+            use.sizes.push(s.rect);
+            if (s.spills) use.reach = Math.max(use.reach, lightReach(s), shadowReach(s), strokeReach(s));
+            uses.set(id, use);
+        }
+    }
+    for (const upload of wanted.values()) {
+        const { id, revision, viewBox: [, , w, h] } = upload, { sizes = [], reach = 0 } = uses.get(id) ?? {};
+        const between = (v, [least, most]) => Math.min(most, Math.max(least, v));
+        const fit = Math.max(0, ...sizes.map(([, , width, height]) => Math.min(width / w, height / h)));
+        const longest = Math.max(w, h), scale = between(fit * dpr * longest, CONTOUR_TEXELS) / longest;
+        const padding = Math.ceil(between(fit ? reach / fit * scale : 0, CONTOUR_PADDING));
+        contours.set(id, { ...contours.get(id), id, revision, viewBox: upload.viewBox, dpr, atlas: build(upload, scale, padding) });
+    }
+    return wanted.size > 0;
+}
+
+/** Notes the contours that `records` bring and take. Their points are for those who draw paths. */
+function keepContours({ contours }, records, released = () => {}) {
+    for (const s of records) {
+        if (s.op === UPLOAD_CONTOUR) {
+            const known = contours.get(s.id);
+            contours.set(s.id, { dpr: Infinity, atlas: null, ...(known?.revision === s.revision && known),
+                id: s.id, revision: s.revision, viewBox: s.viewBox, rings: s.contours, evenOdd: s.evenOdd });
+        } else if (s.op === RELEASE_CONTOUR) {
+            contours.delete(s.id);
+            released(s.id);
+        }
+    }
 }
 
 /** Bytes of atlas that stay. A frame that shows more than fits gets pages that are gone after it. */
@@ -676,7 +750,13 @@ export class Compositor {
     #passes = [];
     /** Revision and size of the batches that the engine has, by id. */
     #batches = new Map();
-    /** Layers that are open, the page first: `{ target, pass, drawn, clips }`. */
+    /** What the engine has of the distances of contours, by id: `{ tile, atlas, used }`. */
+    #tiles = new Map();
+    /**
+     * Layers that are open, the page first: `{ target, pass, drawn, clips, lit, glow, solid }`. `lit` is where
+     * the last light of the pass ends, in its draws and in `drawn`, and `glow` the pixels of the layer
+     * that may have light besides their colors. `solid` ones have no holes to the page behind.
+     */
     #surfaces = [];
     #batch = null;
     #moved = 0;
@@ -690,12 +770,14 @@ export class Compositor {
 
     /** Whether something was drawn in a hurry, and another frame would show it better. */
     unsettled = false;
-    stats = { frames: 0, passes: 0, draws: 0, items: 0, snaps: 0, sprites: 0, evictions: 0, uploads: 0, uploadedPixels: 0, atlasBytes: 0 };
+    stats = { frames: 0, passes: 0, draws: 0, items: 0, snaps: 0, sprites: 0, evictions: 0,
+        uploads: 0, uploadedPixels: 0, atlasBytes: 0, contours: 0 };
 
     /** `media` has the uploaded `images` and `glyphs`, which outlive an engine. */
     constructor(media, reduce) {
         this.#media = media;
         this.#reduce = reduce;
+        media.contours ??= new Map();
     }
 
     get engine() { return this.#engine; }
@@ -704,6 +786,7 @@ export class Compositor {
         this.#engine = engine;
         this.#atlas = engine && new Atlas(engine, this.stats);
         this.#batches.clear();
+        this.#tiles.clear();
         for (const image of this.#media.images.values()) image.picture = null;
     }
     /** What sprites look like has changed. */
@@ -712,18 +795,26 @@ export class Compositor {
     // ---- frames ----
 
     draw(words, pool, pixels, width, height, dpr) {
-        const records = legacyMaterials(this.#decoder.read(words, pool), message => this.#reduce(message));
+        const stream = this.#decoder.read(words, pool);
+        keepContours(this.#media, stream, id => {
+            if (this.#tiles.delete(id)) this.#engine?.releaseContour(id);
+        });
         this.unsettled = false;
         if (!this.#engine || this.#engine.isLost()) {
             // There will be a frame for the next engine, but uploads only come once.
-            for (const s of records) if (s.op === IMAGE_UPLOAD || s.op === GLYPH_UPLOAD) this.#keep(s, pixels);
-            return records.filter(s => s.op === TEXT).map(s => s.said ??= saidBy(s));
+            for (const s of stream) if (s.op === IMAGE_UPLOAD || s.op === GLYPH_UPLOAD) this.#keep(s, pixels);
+            return stream.filter(s => s.op === TEXT).map(s => s.said ??= saidBy(s));
         }
         if (dpr !== this.#dpr) this.refresh();
         this.#width = width;
         this.#height = height;
         this.#dpr = dpr;
         this.#frame++;
+        const { surfaces, contours, lightSpill } = this.#engine.capabilities ?? {};
+        if (contours) this.#shareContours(stream);
+        // Whatever the engine cannot do is drawn like before there were surfaces.
+        const records = plainMaterials(stream, this.#media, this.#reduce, s => surfaces &&
+            (lightSpill || !s.spills?.length) && contoursOf(s).every(it => this.#tile(it)));
         this.#wordCount = this.#itemCount = this.#moved = 0;
         this.#passes = [];
         this.#surfaces = [];
@@ -743,6 +834,7 @@ export class Compositor {
                 texts.push(s.said ??= saidBy(s));
                 break;
             case PUSH_CLIP: this.#pushClip(s); break;
+            case PUSH_CONTOUR_CLIP: this.#pushContourClip(s); break;
             case POP_CLIP: if (this.#surface.clips.length > 1) this.#surface.clips.pop(); break;
             case CLEAR: this.#clear(s.color); break;
             case DRAW_QUAD_BATCH: this.#quads(s); break;
@@ -755,15 +847,23 @@ export class Compositor {
                 this.#batches.delete(s.id);
                 break;
             case BACKDROP:
-                if (s.behind && !runs.shares(s, layers.length)) {
-                    // Later glass of the run may look at any part of what is here now.
-                    if (this.#surface.pass.draws.length) this.#next();
-                    behind = this.#surface.pass;
-                } else if (!s.behind) runs.shares(s, layers.length);
-                this.#glass(s, null, s.behind ? behind : null);
+            case DRAW_SURFACE: {
+                const surface = s.op === DRAW_SURFACE, back = surface ? s.glass?.behind : s.behind;
+                if (!surface || s.glass) {
+                    const shared = runs.shares({ behind: back, rect: s.rect }, layers.length);
+                    if (back && !shared) {
+                        // Later glass of the run may look at any part of what is here now.
+                        if (this.#surface.pass.draws.length || this.#surface.pass.clear) this.#next();
+                        behind = this.#surface.pass;
+                    }
+                }
+                if (surface) this.#material(s, null, back ? behind : null);
+                else this.#glass(s, null, back ? behind : null);
                 break;
+            }
             case PUSH_LAYER:
             case PUSH_FOREGROUND:
+            case PUSH_FOREGROUND_SURFACE:
                 layers.push(s);
                 this.#open({ layer: true });
                 if (s.bounds) this.#pushClip({ rect: s.bounds, radii: SHARP, exps: ROUND_EXPS, rotation: 0, inverted: 0 });
@@ -771,10 +871,11 @@ export class Compositor {
             case POP_LAYER:
             case POP_FOREGROUND: {
                 if (!layers.length) throw new RangeError("Unbalanced Mosaic layers");
-                const layer = layers.pop(), { target } = this.#close();
+                const layer = layers.pop(), { target, glow } = this.#close();
                 runs.leave(layers.length);
-                if (s.op === POP_FOREGROUND) this.#glass(layer, target, null);
-                else this.#layer(layer, target);
+                if (layer.op === PUSH_FOREGROUND_SURFACE) this.#material(layer, target, null, glow);
+                else if (s.op === POP_FOREGROUND) this.#glass(layer, target, null);
+                else this.#layer(layer, target, glow);
                 break;
             }
             case IMAGE: this.#image(s); break;
@@ -814,9 +915,10 @@ export class Compositor {
     get #clip() { return this.#surfaces.at(-1).clips.at(-1); }
 
     #open(target) {
-        const all = { x0: 0, y0: 0, x1: this.#width, y1: this.#height, first: 0, count: 0, soft: [] };
+        const all = { x0: 0, y0: 0, x1: this.#width, y1: this.#height, first: 0, count: 0, soft: [], contours: NONE };
         // The page keeps what the last frame left there, unless its stream clears it.
-        this.#surfaces.push({ target, pass: { target, clear: target && [0, 0, 0, 0], snaps: [], draws: [] }, drawn: [], clips: [all] });
+        this.#surfaces.push({ target, pass: { target, clear: target && [0, 0, 0, 0], snaps: [], draws: [] },
+            drawn: [], clips: [all], lit: null, glow: null, solid: false });
         this.#batch = null;
     }
     #close() {
@@ -831,7 +933,42 @@ export class Compositor {
         this.#passes.push(surface.pass);
         surface.pass = { target: surface.target, clear: null, snaps: [], draws: [] };
         surface.drawn.length = 0;
+        surface.lit = null;
         this.#batch = null;
+    }
+
+    // ---- contours ----
+
+    /** What the engine keeps of a contour, if it is still that revision. */
+    #tile({ id, revision }) {
+        const it = this.#tiles.get(id);
+        return it?.tile.revision === revision ? it.tile : null;
+    }
+    /** Gives the engine the distances that `records` look at, and takes back what none did for longest. */
+    #shareContours(records) {
+        const { contours } = this.#media, tiles = this.#tiles;
+        for (const s of records) for (const { id, revision } of contoursOf(s)) {
+            const known = contours.get(id), atlas = known?.revision === revision ? known.atlas : null, old = tiles.get(id);
+            if (!atlas) continue;
+            if (old?.atlas === atlas) {
+                old.used = this.#frame;
+                continue;
+            }
+            const { rgba, width, height, scale, origin } = atlas;
+            tiles.delete(id);
+            tiles.set(id, { atlas, used: this.#frame,
+                tile: this.#engine.uploadContour(id, revision, rgba, width, height, known.viewBox, { scale, origin }) ?? { id, revision } });
+            this.stats.contours++;
+        }
+        let bytes = 0;
+        for (const { atlas } of tiles.values()) bytes += atlas.rgba.length;
+        if (bytes <= CONTOUR_BYTES) return;
+        for (const [id, { atlas, used }] of [...tiles].sort(([, a], [, b]) => a.used - b.used)) {
+            if (bytes <= CONTOUR_BYTES || used === this.#frame) return;
+            this.#engine.releaseContour(id);
+            tiles.delete(id);
+            bytes -= atlas.rgba.length;
+        }
     }
 
     // ---- quads ----
@@ -848,7 +985,7 @@ export class Compositor {
         y1 = Math.min(y1, clip.y1);
         if (x0 >= x1 || y0 >= y1) return;
         let batch = this.#batch, slot = 0;
-        if (batch && (batch.kind !== kind || batch.picture !== picture)) batch = null;
+        if (batch && (batch.kind !== kind || batch.picture !== picture || (batch.contourClips ?? NONE) !== clip.contours)) batch = null;
         if (batch && page) {
             slot = batch.pages.indexOf(page);
             if (slot < 0 && batch.pages.length < PAGE_SLOTS) slot = batch.pages.push(page) - 1;
@@ -878,6 +1015,8 @@ export class Compositor {
     #draw(kind, x0, y0, x1, y1) {
         const { pass, drawn } = this.#surface;
         const draw = { kind, first: 0, count: 0, pages: [], picture: null, record: null, area: [x0, y0, x1, y1], clips: 0, clipCount: 0, snap: null };
+        // An engine that has its contours apart takes the clips to them with each draw.
+        if (this.#clip.contours.length) draw.contourClips = this.#clip.contours;
         pass.draws.push(draw);
         drawn.push(x0, y0, x1, y1);
         this.stats.draws++;
@@ -959,6 +1098,8 @@ export class Compositor {
         const flat = [level(color[0]), level(color[1]), level(color[2]), alpha];
         if (clips.length === 1) {
             pass.draws.length = drawn.length = 0;
+            this.#surface.lit = null;
+            this.#surface.solid = alpha === 1;
             pass.clear = flat;
             this.#batch = null;
             return;
@@ -969,26 +1110,48 @@ export class Compositor {
         this.#emit(ITEMS, null, 0, 0, this.#width, this.#height);
     }
 
-    #pushClip({ rect, radii, exps, rotation, inverted }) {
-        const outer = this.#clip, dpr = this.#dpr, [x, y, w, h] = rect;
-        const inner = { x0: outer.x0, y0: outer.y0, x1: outer.x1, y1: outer.y1, first: outer.first, count: outer.count, soft: outer.soft };
-        const left = x * dpr, top = y * dpr, right = (x + w) * dpr, bottom = (y + h) * dpr;
+    /** Opens a clip within the box around `rect`, or anywhere if it is `inverted`. */
+    #narrow({ rect: [x, y, w, h], rect, rotation, inverted }) {
+        const inner = { ...this.#clip }, dpr = this.#dpr;
         this.#surface.clips.push(inner);
+        if (inverted) return inner;
+        const [hx, hy] = halfExtent({ rect, rotation }), cx = (x + w / 2) * dpr, cy = (y + h / 2) * dpr;
+        // Rounding of the sum must not add a row.
+        inner.x0 = Math.max(inner.x0, Math.floor(cx - hx * dpr + EPSILON));
+        inner.y0 = Math.max(inner.y0, Math.floor(cy - hy * dpr + EPSILON));
+        inner.x1 = Math.min(inner.x1, Math.ceil(cx + hx * dpr - EPSILON));
+        inner.y1 = Math.min(inner.y1, Math.ceil(cy + hy * dpr - EPSILON));
+        return inner;
+    }
+    /** Room for one more clip after those of `inner`, which get it in front of them. Returns where. */
+    #clipWords(inner, soft) {
+        const old = 4 * inner.first, size = 16 * inner.count, { at } = this.#room(size + 16);
+        this.#words.copyWithin(at, old, old + size);
+        inner.first = at / 4;
+        inner.count++;
+        inner.soft = [...inner.soft, soft];
+        return at + size;
+    }
+
+    #pushContourClip(s) {
+        const tile = this.#tile(s.contour), inner = this.#narrow(s);
+        if (inner.x0 >= inner.x1 || inner.y0 >= inner.y1) return;
+        if (tile.page) packContourClip(this.#words, this.#clipWords(inner, null), s, tile, this.#dpr);
+        else inner.contours = [...inner.contours, s];
+    }
+
+    #pushClip({ rect, radii, exps, rotation, inverted }) {
+        const dpr = this.#dpr, [x, y, w, h] = rect;
+        const left = x * dpr, top = y * dpr, right = (x + w) * dpr, bottom = (y + h) * dpr;
+        const inner = this.#narrow({ rect, rotation, inverted });
         if (!inverted) {
-            const [hx, hy] = halfExtent({ rect, rotation }), cx = (left + right) / 2, cy = (top + bottom) / 2;
-            // Rounding of the sum must not add a row.
-            inner.x0 = Math.max(inner.x0, Math.floor(cx - hx * dpr + EPSILON));
-            inner.y0 = Math.max(inner.y0, Math.floor(cy - hy * dpr + EPSILON));
-            inner.x1 = Math.min(inner.x1, Math.ceil(cx + hx * dpr - EPSILON));
-            inner.y1 = Math.min(inner.y1, Math.ceil(cy + hy * dpr - EPSILON));
             const whole = v => Math.abs(v - Math.round(v)) < EPSILON;
             if (!rotation && radii.every(r => r <= 0) && whole(left) && whole(top) && whole(right) && whole(bottom)) return;
             // Nothing shows inside, so nothing asks for the words.
             if (inner.x0 >= inner.x1 || inner.y0 >= inner.y1) return;
         }
-        const old = 4 * outer.first, more = 16, { at } = this.#room(16 * outer.count + more), out = this.#words;
-        out.copyWithin(at, old, old + 16 * outer.count);
-        const to = at + 16 * outer.count, soft = Math.max(...radii, 0) * dpr;
+        const soft = Math.max(...radii, 0) * dpr;
+        const to = this.#clipWords(inner, rotation || inverted ? null : [left, top, right, bottom, soft]), out = this.#words;
         out[to] = (left + right) / 2;
         out[to + 1] = (top + bottom) / 2;
         out[to + 2] = (right - left) / 2;
@@ -1001,9 +1164,6 @@ export class Compositor {
         out[to + 13] = Math.sin(rotation);
         out[to + 14] = +!!inverted;
         out[to + 15] = 0;
-        inner.first = at / 4;
-        inner.count = outer.count + 1;
-        inner.soft = [...outer.soft, rotation || inverted ? null : [left, top, right, bottom, soft]];
     }
 
     /** Whether something stands where it was in the last frame, or appears while nothing else moves. */
@@ -1280,31 +1440,169 @@ export class Compositor {
         if (batch.count) this.#special(QUADS, s, x * dpr, y * dpr, (x + w) * dpr, (y + h) * dpr);
     }
 
-    /** Glass over what `source` shows, or over what is below it. `pass` is the one to look in front of. */
-    #glass(s, source, pass) {
-        const dpr = this.#dpr, [left, top, w, h] = around(s, 1);
-        if (this.#hidden(left * dpr, top * dpr, (left + w) * dpr, (top + h) * dpr)) return;
-        this.#reduce(missingEffect(s, true));
-        const { x, y, width, height } = backdropCrop(s, this.#width, this.#height, dpr), { reduction, sigma } = blurLevel(s.sigma * dpr);
+    /**
+     * The picture that the glass `s` looks at: what `source` shows, or what is below it. `pass` is the one
+     * to look in front of, or else the last one that starts after everything this glass can see. Glass
+     * that sees the same place shares one picture, and surfaces `near` each other one of all their places:
+     * nothing that a pass draws shows in its pictures.
+     */
+    #look(s, source, pass, near = false) {
+        const dpr = this.#dpr, { x, y, width, height } = backdropCrop(s, this.#width, this.#height, dpr);
+        const { reduction, sigma } = blurLevel(s.sigma * dpr);
         if (!pass) {
-            // Glass that looks past everything drawn in this pass can look before it starts.
-            if (!source && overlaps(this.#surface.drawn, x, y, x + width, y + height)) this.#next();
+            // Glass that looks past everything drawn in this pass can look before it starts. Until a
+            // surface is cleared it still has what someone else drew.
+            if (!source && (this.#surface.pass.clear || this.#covered(s))) this.#next();
             pass = this.#surface.pass;
         }
         const from = source ?? this.#surface.target;
-        let snap = pass.snaps.find(o => o.source === from && o.x === x && o.y === y && o.width === width && o.height === height &&
-            o.reduction === reduction && o.sigma === sigma);
-        if (!snap) {
-            snap = { source: from, x, y, width, height, reduction, sigma };
-            pass.snaps.push(snap);
-            this.stats.snaps++;
+        for (const snap of pass.snaps) {
+            if (snap.source !== from || snap.reduction !== reduction || snap.sigma !== sigma) continue;
+            const left = Math.min(x, snap.x), top = Math.min(y, snap.y);
+            const w = Math.max(x + width, snap.x + snap.width) - left, h = Math.max(y + height, snap.y + snap.height) - top;
+            const same = left === x && top === y && w === width && h === height && w === snap.width && h === snap.height;
+            if (!same && !(near && w * h <= snap.width * snap.height + width * height + SHARED_PIXELS)) continue;
+            snap.x = left;
+            snap.y = top;
+            snap.width = w;
+            snap.height = h;
+            return snap;
         }
-        const draw = this.#special(GLASS, s, left * dpr, top * dpr, (left + w) * dpr, (top + h) * dpr);
+        const snap = { source: from, x, y, width, height, reduction, sigma };
+        pass.snaps.push(snap);
+        this.stats.snaps++;
+        return snap;
+    }
+    /** Whether something in this pass was drawn where the glass `s` looks. Past the page it sees the edge. */
+    #covered(s) {
+        const { drawn } = this.#surface, reach = backdropReach(s, this.#dpr);
+        if (!reach) return drawn.length > 0;
+        const { x, y, width, height } = reach;
+        return overlaps(drawn, Math.min(x, this.#width - 1), Math.min(y, this.#height - 1),
+            Math.max(x + width, 1), Math.max(y + height, 1));
+    }
+    /** Whether any of the box, in logical pixels, can be seen. */
+    #shows([left, top, w, h]) {
+        const dpr = this.#dpr;
+        return !this.#hidden(left * dpr, top * dpr, (left + w) * dpr, (top + h) * dpr);
+    }
+    #marks(kind, record, [left, top, w, h]) {
+        const dpr = this.#dpr;
+        return this.#special(kind, record, left * dpr, top * dpr, (left + w) * dpr, (top + h) * dpr);
+    }
+
+    /** Glass over what `source` shows, or over what is below it. `pass` is the one to look in front of. */
+    #glass(s, source, pass) {
+        const box = around(s, 1);
+        if (!this.#shows(box)) return;
+        this.#reduce(missingEffect(s, true));
+        const snap = this.#look(s, source, pass), draw = this.#marks(GLASS, s, box);
         if (draw) draw.snap = snap;
-        s.overlay ??= { rect: s.rect, radii: s.radii, exps: s.exps, rotation: s.rotation, geometry: 0, shadows: [],
-            strokes: s.border ? [s.border] : [], fill: s.tint[3] > 0 ? { kind: 1, color: s.tint } : null };
+        s.overlay ??= shapeOf(s, { strokes: s.border ? [s.border] : [], fill: s.tint[3] > 0 ? { kind: 1, color: s.tint } : null });
         s.overlay.plan ??= planShape(s.overlay, false);
         if (s.overlay.plan.parts.length) this.#shape(s.overlay);
+    }
+
+    /**
+     * A surface over what `source` shows, or over what is below it. Glass looks first, so that it never
+     * sees the shadow and the light of its own that go around it. `glow` tells that `source` has light
+     * besides its colors.
+     */
+    #material(s, source, pass, glow = null) {
+        const { glass, medium, strokes, shadows, geometry, contour } = s, m = s.material, layered = Boolean(this.#surface.target);
+        const face = around(s, 1), seen = this.#shows(face), reach = shadowReach(s) + 1;
+        const lens = s.lens ??= glass && { ...shapeOf(s), ...glass, op: BACKDROP, lights: s.lights, tint: [0, 0, 0, 0], border: null,
+            profile: m[0], bezel: m[1], gloss: m[3], easePx: m[9] };
+        const snap = glass && seen ? this.#look(lens, source, pass, true) : null;
+        if (glass && seen) this.#reduce(missingEffect(lens, true));
+
+        if (s.spills.length) this.#light(s, around(s, lightReach(s) + 1));
+        // Below a face that lets something through, a shadow is only there around it.
+        const solid = glass ? this.#surface.solid : s.fill && solidOf(s.fill)?.[3] >= 1, marked = contour || (geometry === 1 && !solid);
+        if (shadows.length && !marked && this.#shows(around(s, reach))) {
+            s.under ??= shapeOf(s, { shadows });
+            if (!solid) this.#pushClip({ ...s.under, inverted: 1 });
+            this.#shape(s.under);
+            if (!solid) this.#surface.clips.pop();
+        }
+
+        // The floor of a recess is dark even without a light.
+        const lit = m && (s.lights.length || m[4] !== 1 || m[8] > 0);
+        if (!contour && !glass && !medium && !lit && !(marked && shadows.length)) {
+            s.over ??= shapeOf(s, { fill: s.fill, strokes });
+            if (seen) this.#shape(s.over);
+            return;
+        }
+        // Clear glass that only bends and shines is that of backdrops, whose shader does less.
+        if (snap && !geometry && !medium && !glow && !layered && m[6] === 1 && !m[7] && m[0] < 8 && m[2] === glass.thickness &&
+            (m[1] > 0 || !s.lights.length) && glass.transmission[0] === 1 && glass.transmission[1] === 1 && glass.transmission[2] === 1) {
+            const draw = this.#marks(GLASS, lens, face);
+            if (draw) draw.snap = snap;
+            s.over ??= shapeOf(s, { fill: s.fill, strokes });
+            if (s.fill || strokes.length) this.#shape(s.over);
+            return;
+        }
+        const draw = this.#marks(SURFACE, s, marked ? around(s, Math.max(reach, strokeReach(s) + 1)) : face);
+        if (draw) {
+            draw.snap = snap;
+            this.#surfaceWords(draw, s.flags, s.fill, s.lights, []);
+            if (marked) draw.shadows = shadows;
+            if (contour) draw.strokes = strokes.filter(({ width, edges, paint }) => width > 0 && edges && paint)
+                .map(({ width, offset, paint }) => ({ detail: [width, offset, 15, 0], ink: [...this.#brush(paint, s.rect), 0, 0] }));
+            if (layered && glass) this.#glows(draw.area);
+        }
+        if (contour || !strokes.length) return;
+        s.over ??= shapeOf(s, { strokes });
+        this.#shape(s.over);
+    }
+
+    /** The light that a surface throws around it. All light of a pass that nothing covers in between goes at once. */
+    #light(s, box) {
+        const surface = this.#surface, { pass, drawn } = surface, batch = this.#batch, from = drawn.length;
+        const draw = this.#marks(SURFACE, s, box);
+        if (!draw) return;
+        this.#surfaceWords(draw, 0, null, [], s.spills);
+        this.#glows(draw.area);
+        const lit = surface.lit, [x0, y0, x1, y1] = draw.area;
+        if (lit && !overlaps(drawn, x0, y0, x1, y1, lit.drawn, from)) {
+            // Sums have no order, so light over other light can go along.
+            pass.draws.splice(lit.draws++, 0, pass.draws.pop());
+            drawn.length = from;
+            drawn.splice(lit.drawn, 0, x0, y0, x1, y1);
+            lit.drawn += 4;
+            this.#batch = batch;
+        } else surface.lit = { draws: pass.draws.length, drawn: drawn.length };
+    }
+    /** Notes that a layer has light in `area` that its alpha does not tell. */
+    #glows([x0, y0, x1, y1]) {
+        const surface = this.#surface, old = surface.glow;
+        if (!surface.target) return;
+        surface.glow = old ? [Math.min(old[0], x0), Math.min(old[1], y0), Math.max(old[2], x1), Math.max(old[3], y1)] : [x0, y0, x1, y1];
+    }
+    /** Where the words of a paint are, and how many operations it has. */
+    #brush(paint, rect) {
+        if (!paint) return [0, 0];
+        const first = this.#wordCount;
+        return [first, packPaint(paint, rect, this.#room).ops.length];
+    }
+    /** Writes the words of a surface for `draw`. */
+    #surfaceWords(draw, flags, fill, lights, spills) {
+        const s = draw.record, first = this.#wordCount, direct = first + SURFACE_WORDS, spilt = direct + lights.length * LIGHT_WORDS;
+        this.#room(4 * (SURFACE_WORDS + lights.length * LIGHT_WORDS + spills.length * SPILL_WORDS));
+        const paint = this.#brush(fill, s.rect), tints = spills.map(it => this.#brush(it.paint, s.rect)), out = this.#words;
+        lights.forEach((slots, i) => out.set(slots, 4 * (direct + i * LIGHT_WORDS)));
+        spills.forEach(({ slots }, i) => {
+            out.set(slots, 4 * (spilt + i * SPILL_WORDS));
+            out.set([...tints[i], 0, 0], 4 * (spilt + i * SPILL_WORDS + 4));
+        });
+        const outer = s.contour && this.#tile(s.contour), inner = s.medium?.inner && this.#tile(s.medium.inner), { snap } = draw;
+        packSurface(out, first, flags === s.flags ? s : { ...s, flags }, {
+            write: draw.area, read: snap && [snap.x, snap.y, snap.x + snap.width, snap.y + snap.height],
+            uv: outer?.uv, page: outer ? 0 : -1, innerPage: inner ? 0 : -1, scale: outer?.scale, innerScale: inner?.scale,
+            lights: [lights.length && direct, lights.length, spills.length && spilt, spills.length],
+            paint: [...paint, draw.clips, draw.clipCount], dpr: this.#dpr,
+        });
+        draw.first = first;
     }
 
     /** Words of a paint that shows a picture, whose `rect` is turned about its middle. */
@@ -1328,14 +1626,16 @@ export class Compositor {
         this.#emit(PAINTED, null, Math.floor(cx - ex), Math.floor(cy - ey), Math.ceil(cx + ex), Math.ceil(cy + ey), image.picture);
     }
 
-    /** Puts a finished layer on the one below. */
-    #layer({ opacity, masks }, target) {
+    /** Puts a finished layer on the one below. The light that it has besides in `glow` is added after it. */
+    #layer({ opacity, masks }, target, glow) {
         const dpr = this.#dpr, width = this.#width, height = this.#height, alpha = Math.min(1, Math.max(0, opacity));
         if (!alpha) return;
+        if (!this.#engine.capabilities?.emission) glow = null;
         this.#picture({ rect: [0, 0, width / dpr, height / dpr], uv: [0, 0, 1, 1] }, alpha, true);
         if (!masks.length) {
             this.#item[4] = COVER.ALL;
             this.#emit(PAINTED, null, 0, 0, width, height, target);
+            if (glow) this.#emission(null, glow, target);
             return;
         }
         const box = maskBounds(masks, width, height, dpr), { key, left, top, right, bottom } = box;
@@ -1346,11 +1646,33 @@ export class Compositor {
             ctx.drawImage(image, x, y);
         });
         this.#sprite(sprite, left, top, 0, 0, ENDLESS, ENDLESS, (page, l, t, r, b) => this.#emit(PAINTED, page, l, t, r, b, target));
+        // Light past the mask goes by the closest pixel of it, so the pieces at its edges have no end there.
+        if (glow) this.#sprite(sprite, left, top, 0, 0, ENDLESS, ENDLESS, (page, l, t, r, b) => {
+            this.#item[10] = r - l;
+            this.#item[11] = b - t;
+            this.#emission(page, [l > left ? Math.max(l, glow[0]) : glow[0], t > top ? Math.max(t, glow[1]) : glow[1],
+                r < right ? Math.min(r, glow[2]) : glow[2], b < bottom ? Math.min(b, glow[3]) : glow[3]], target);
+        });
+    }
+    /** Adds the light of a layer with the item that was put together. */
+    #emission(page, [x0, y0, x1, y1], target) {
+        if (x0 >= x1 || y0 >= y1) return;
+        this.#batch = null;
+        this.#emit(EMISSION, page, x0, y0, x1, y1, target);
+        this.#batch = null;
+        this.#glows([x0, y0, x1, y1]);
     }
 }
 
 const EPSILON = 1 / 256, ENDLESS = 1 << 20;
-const SHARP = [0, 0, 0, 0], ROUND_EXPS = [2, 2, 2, 2];
+const SHARP = [0, 0, 0, 0], ROUND_EXPS = [2, 2, 2, 2], NONE = [];
+/** Pixels that a picture for several glasses may have over those that they look at. */
+const SHARED_PIXELS = 4096;
+
+/** A shape with the outline of `s`, which moves along with it. */
+const shapeOf = ({ rect, radii, exps, rotation, geometry }, more) =>
+    ({ op: SHAPE, rect, radii, exps, rotation, geometry, start: 0, sweep: 2 * Math.PI, cap: 0,
+        fill: null, strokes: [], shadows: [], ...more });
 
 /** `array`, or a longer copy of it with room for `more` floats after `used`. */
 function grown(array, used, more) {
@@ -1370,8 +1692,8 @@ function cuts({ soft }, x0, y0, x1, y1) {
     });
 }
 
-function overlaps(rects, x0, y0, x1, y1) {
-    for (let i = 0; i < rects.length; i += 4)
+function overlaps(rects, x0, y0, x1, y1, from = 0, to = rects.length) {
+    for (let i = from; i < to; i += 4)
         if (rects[i] < x1 && rects[i + 2] > x0 && rects[i + 1] < y1 && rects[i + 3] > y0) return true;
     return false;
 }
@@ -1458,7 +1780,7 @@ export async function createRenderer(canvas, {
 } = {}) {
     if (!["auto", "canvas", ...Object.keys(openers)].includes(forceBackend))
         throw new TypeError(`Unknown Mosaic backend ${forceBackend}`);
-    const reduced = new Set(), media = { images: new Map(), glyphs: new Map(), revision: 0 };
+    const reduced = new Set(), media = { images: new Map(), glyphs: new Map(), contours: new Map(), revision: 0 };
     function reduce(message) {
         if (!message || reduced.has(message)) return;
         reduced.add(message);
@@ -1547,6 +1869,14 @@ export async function createRenderer(canvas, {
             if (painter) return painter.draw(words, pool, pixels, dpr);
             return compositor.draw(words, pool, pixels, canvas.width, canvas.height, dpr);
         },
+        /**
+         * Call before `draw`. If the frame brings contours that the GPU takes as distances, gets them from
+         * `build(upload, scale, padding)` and returns true. The words may have moved then.
+         */
+        prepareContours(words, pool, dpr, build) {
+            const able = painter ? painter.capabilities : compositor.engine?.capabilities;
+            return Boolean(able?.contours) && buildContours(media, words, pool, dpr, build);
+        },
         get kind() { return painter ? painter.kind : compositor.engine?.kind ?? "canvas2d"; },
         get canvas() { return canvas; },
         /** Whether another frame of the same content would show it better. */
@@ -1573,6 +1903,8 @@ function createPainter(canvas, root, media, reduce, open, onRestore) {
     let gpuCanvas, gpu = null, crops = false, disposed = false, stamp = 0;
     /** Batches for the canvas to draw. A GPU that draws them keeps its own. */
     const batches = new Map();
+    /** The distances of contours that the GPU has, by id. */
+    const tiles = new Map();
     async function connect() {
         const made = open && await attempt(() => open(recover));
         if (!made) return;
@@ -1588,6 +1920,7 @@ function createPainter(canvas, root, media, reduce, open, onRestore) {
         const previous = gpu;
         gpu = null;
         previous.dispose();
+        tiles.clear();
         await connect();
         batches.clear();
         if (!disposed) onRestore();
@@ -1662,8 +1995,27 @@ function createPainter(canvas, root, media, reduce, open, onRestore) {
             paintShape(ctx, { ...s, geometry: 0, shadows: [], strokes: s.border ? [s.border] : [],
                 fill: s.tint[3] > 0 ? { kind: 1, color: s.tint } : null }, dpr);
         }
+        /** A surface that the GPU draws whole, with the light and the shadow around it. */
+        function material(s, source) {
+            const lens = s.glass && { ...s, ...s.glass, profile: s.material[0], bezel: s.material[1] };
+            if (lens) reduce(missingEffect(lens, gpu));
+            gpu.drawSurface(s, lens ? source : null, lens && backdropCrop(lens, source.width, source.height, dpr), w, h, dpr);
+            blit(ctx, gpuCanvas, dpr);
+        }
 
-        for (const s of legacyMaterials(decoder.read(words, pool), reduce)) {
+        const stream = decoder.read(words, pool), able = gpu?.capabilities;
+        keepContours(media, stream, id => { if (tiles.delete(id)) gpu?.releaseContour(id); });
+        if (able?.contours) for (const s of stream) for (const { id, revision } of contoursOf(s)) {
+            const { atlas, revision: known, viewBox } = media.contours.get(id) ?? {};
+            if (!atlas || known !== revision || tiles.get(id) === atlas) continue;
+            const { rgba, width, height, scale, origin } = atlas;
+            gpu.uploadContour(id, revision, rgba, width, height, viewBox, { scale, origin });
+            tiles.set(id, atlas);
+        }
+        // The canvas clips to paths by itself.
+        const drawn = s => s.op !== PUSH_CONTOUR_CLIP && able?.surfaces && (able.lightSpill || !s.spills.length) &&
+            contoursOf(s).every(({ id }) => tiles.has(id) && tiles.get(id) === media.contours.get(id)?.atlas);
+        for (const s of plainMaterials(stream, media, reduce, drawn, true)) {
             const box = gpu && s.op === SHAPE && packBox(s);
             if (box) {
                 const [x, y, width, height] = s.rect;
@@ -1716,6 +2068,7 @@ function createPainter(canvas, root, media, reduce, open, onRestore) {
             case POP_CLIP: ctx.restore(); break;
             case PUSH_LAYER:
             case PUSH_FOREGROUND:
+            case PUSH_FOREGROUND_SURFACE:
                 stack.push({ parent: ctx, layer: s });
                 ctx = surface(dpr);
                 if (s.bounds) {
@@ -1731,7 +2084,8 @@ function createPainter(canvas, root, media, reduce, open, onRestore) {
                 ctx = parent;
                 runs.leave(stack.length);
                 if (s.op === POP_FOREGROUND) {
-                    backdrop(layer, child.canvas, ++stamp);
+                    if (layer.op === PUSH_FOREGROUND_SURFACE) material(layer, child.canvas);
+                    else backdrop(layer, child.canvas, ++stamp);
                     break;
                 }
                 if (layer.masks.length) {
@@ -1746,10 +2100,12 @@ function createPainter(canvas, root, media, reduce, open, onRestore) {
                 ctx.restore();
                 break;
             }
-            case BACKDROP: {
-                const shared = runs.shares(s, stack.length);
-                if (!s.behind) {
-                    backdrop(s, ctx.canvas, ++stamp);
+            case BACKDROP:
+            case DRAW_SURFACE: {
+                const put = s.op === BACKDROP ? backdrop : material, back = s.op === BACKDROP ? s.behind : s.glass?.behind;
+                const shared = (s.op === BACKDROP || s.glass) && runs.shares({ behind: back, rect: s.rect }, stack.length);
+                if (!back) {
+                    put(s, ctx.canvas, ++stamp);
                     break;
                 }
                 if (!shared) {
@@ -1757,7 +2113,7 @@ function createPainter(canvas, root, media, reduce, open, onRestore) {
                     copy.getContext("2d").drawImage(ctx.canvas, 0, 0);
                     behind = { copy, mark: ++stamp };
                 }
-                backdrop(s, behind.copy, behind.mark);
+                put(s, behind.copy, behind.mark);
                 break;
             }
             case IMAGE: drawImage(ctx, s); break;
@@ -1776,6 +2132,7 @@ function createPainter(canvas, root, media, reduce, open, onRestore) {
         draw,
         ready: connect(),
         get kind() { return gpu?.kind ?? "canvas2d"; },
+        get capabilities() { return gpu?.capabilities; },
         dispose() {
             disposed = true;
             gpu?.dispose();
@@ -1783,35 +2140,53 @@ function createPainter(canvas, root, media, reduce, open, onRestore) {
     };
 }
 
-// Temporary compatibility path for drivers that cannot consume resident surface words.
-// Preserve group boundaries and paint the exterior through an inverse clip after capture.
-function legacyMaterials(records, reduce) {
-    if (!records.some(s => s.op >= DRAW_SURFACE)) return records;
+/** The outline of a contour that is fit in the middle of `rect`, as the path of a shape. */
+function contourPath({ contours }, { id, revision }, [, , w, h]) {
+    const known = contours.get(id);
+    if (known?.revision !== revision || !known.rings) return null;
+    const [left, top, width, height] = known.viewBox, fit = Math.min(w / width, h / height);
+    const x = left + width / 2, y = top + height / 2;
+    return { geometry: 2, join: 0, miter: 4, evenOdd: known.evenOdd,
+        contours: known.rings.map(ring => ({ closed: 1, points: ring.map(([px, py]) => [(px - x) * fit, (py - y) * fit]) })) };
+}
+
+/** What a surface or a clip to a contour becomes where there is no shader for it: flat shapes and plain glass. */
+function plainMaterial(s, media, reduce, paths) {
+    const path = s.contour && contourPath(media, s.contour, s.rect), outline = shapeOf(s, path ?? { geometry: s.geometry === 1 ? 1 : 0 });
+    if (s.op === PUSH_CONTOUR_CLIP) {
+        if (!paths || !path) reduce("Contour clips use bounding boxes on this backend.");
+        return [{ ...outline, op: PUSH_CLIP, inverted: s.inverted }];
+    }
+    const { glass, material: m, shadows, fill, strokes } = s, out = [];
+    if ((s.contour && !path) || s.medium || s.spills.length || (m && (!glass || m[0] >= 8 || m[7])) ||
+        glass?.transmission.slice(0, 3).some(x => x !== 1))
+        reduce("Surface lighting, transmission, contours and spill are unavailable on this backend.");
+    if (!glass) return [{ ...outline, fill, strokes, shadows }];
+    const lens = { ...outline, ...glass, lights: s.lights, op: BACKDROP,
+        profile: m[0], bezel: m[1], gloss: m[3], easePx: m[9], tint: [0, 0, 0, 0], border: null };
+    const clip = { ...outline, op: PUSH_CLIP, inverted: 0 }, pop = { op: POP_CLIP };
+    // The shadow comes after the glass, which must not see it, and only shows around it.
+    if (shadows.length) out.push({ ...clip, inverted: 1 }, { ...outline, shadows }, pop);
+    // What is between the push and the pop of a foreground is what its glass shows.
+    if (s.op === PUSH_FOREGROUND_SURFACE) return [...out, { ...lens, op: PUSH_FOREGROUND,
+        tint: fill?.kind === 1 ? fill.color : lens.tint, border: strokes[0] ?? null }];
+    if (fill || strokes.length) out.push({ ...outline, fill, strokes });
+    return [...(path ? [clip, lens, pop] : [lens]), ...out];
+}
+
+/** `records`, with plain ones in place of the surfaces that `able` says no to. `paths` tells that clips can be paths. */
+function plainMaterials(records, media, reduce, able, paths = false) {
+    if (!records.some(s => s.op >= DRAW_SURFACE && !able(s))) return records;
     const out = [];
     for (const s of records) {
-        if (s.op < DRAW_SURFACE) { out.push(s); continue; }
-        if (s.op === PUSH_CONTOUR_CLIP) {
-            reduce("Contour clips use bounding boxes on this backend.");
-            out.push({ ...s, op: PUSH_CLIP });
+        if (s.op < DRAW_SURFACE || able(s)) {
+            out.push(s);
             continue;
         }
-        const foreground = s.op === PUSH_FOREGROUND_SURFACE;
-        const shape = { ...s, op: SHAPE, geometry: s.geometry === 2 ? 0 : s.geometry, sweep: 2 * Math.PI, start: 0, cap: 0 };
-        const m = s.material;
-        if (s.geometry === 2 || s.medium || s.spills.length || (m && (!s.glass || m[0] >= 8 || m[7])) ||
-            s.glass?.transmission.slice(0, 3).some(x => x !== 1))
-            reduce("Surface lighting, transmission, contours and spill are unavailable on this backend.");
-        if (s.glass) {
-            const glass = { ...shape, ...s.glass, op: foreground ? PUSH_FOREGROUND : BACKDROP,
-                profile: m[0], bezel: m[1], gloss: m[3], easePx: m[9], tint: [0, 0, 0, 0], border: null };
-            if (!foreground) out.push(glass);
-            if (s.shadows.length) {
-                out.push({ ...shape, op: PUSH_CLIP, inverted: true }, { ...shape, fill: null, strokes: [] }, { op: POP_CLIP });
-                shape.shadows = [];
-            }
-            if (foreground) out.push(glass);
-        }
-        if (shape.fill || shape.strokes.length || shape.shadows.length) out.push(shape);
+        // What a renderer works out for a shape stays with it, so the shapes stay too.
+        const [, , w, h] = s.rect;
+        if (s.plain?.w !== w || s.plain.h !== h) s.plain = { w, h, list: plainMaterial(s, media, reduce, paths) };
+        out.push(...s.plain.list);
     }
     return out;
 }

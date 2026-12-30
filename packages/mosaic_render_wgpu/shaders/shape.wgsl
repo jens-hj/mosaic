@@ -23,16 +23,6 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
-// Polyline vertices for `KIND_PATH` instances, in logical pixels relative to
-// the instance's center. Shares the paint bind group — see
-// `paint_bind_group_layout`.
-struct PathPoint {
-    pos: vec2<f32>,
-    contour_end: u32,
-    closed: u32,
-};
-@group(PAINT_GROUP) @binding(2) var<storage, read> path_points: array<PathPoint>;
-
 const TAU: f32 = 6.28318530718;
 
 // The low two bits of the integer in clip_rot.w carry the outline kind.
@@ -68,7 +58,7 @@ struct Inst {
     @location(4) params: vec4<f32>,
     // (cos, sin, mode, padding) — mode 0 fill / 1 stroke / 2 shadow.
     @location(5) rot_misc: vec4<f32>,
-    // Clip shape, same layout as the drawn shape. Always a box.
+    // Inline clip. Negative exps.x tags a retained field in radii.x.
     @location(6) clip_bounds: vec4<f32>,
     @location(7) clip_radii: vec4<f32>,
     @location(8) clip_exps: vec4<f32>,
@@ -109,7 +99,8 @@ fn quad_corner(vi: u32) -> vec2<f32> {
 fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
     let center = inst.bounds.xy;
     let half_size = inst.bounds.zw;
-    let padding = inst.rot_misc.w;
+    // Deferred marks must share the exact sample grid of the backdrop.
+    let padding = abs(inst.rot_misc.w);
 
     // Local coordinate, expanded so AA feather / stroke outset / shadow blur fit.
     let local = quad_corner(vi) * (half_size + vec2<f32>(padding, padding));
@@ -123,7 +114,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
     // Logical pixels -> clip space (screen y is downward). Nudge by half a
     // physical pixel so geometry samples at pixel centers (crisp axis-aligned
     // edges); `u.scale` converts that half physical pixel into logical units.
-    let half_px = 0.5 / max(u.scale, 1e-6);
+    let half_px = select(0.5 / max(u.scale, 1e-6), 0.0, inst.rot_misc.w < 0.0);
     let wp = world + vec2<f32>(half_px, half_px);
     let ndc = vec2<f32>(
         (wp.x - u.region.x) / u.region.z * 2.0 - 1.0,
@@ -151,6 +142,16 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
 }
 
 // BEGIN CLIP MODULE
+// Polyline vertices for `KIND_PATH` instances, in logical pixels relative to
+// the instance's center. Oversized contours use pairs of
+// points here too, with closed indicating a visible boundary interval.
+struct PathPoint {
+    pos: vec2<f32>,
+    contour_end: u32,
+    closed: u32,
+};
+@group(PAINT_GROUP) @binding(2) var<storage, read> path_points: array<PathPoint>;
+
 // Whether a corner exponent is the circular n = 2 — `CornerExponents::CIRCULAR`,
 // the default, and so the case worth not paying `pow` for. Both the p-norm and
 // its gradient branch on this; sharing the test keeps them from disagreeing
@@ -169,8 +170,8 @@ fn shape_pnorm(v: vec2<f32>, n: f32) -> f32 {
 }
 
 // Signed distance to a superellipse rounded box with per-corner radius/exponent,
-// paired with the analytic magnitude of the field's gradient. `p` is in the
-// shape's local frame; `.x` is the field (negative inside), `.y` is |∇field|.
+// paired with its analytic outward unit gradient. `p` is in the
+// shape's local frame; `.x` is distance (negative inside), `.yz` is the normal.
 //
 // The field is a true distance only for n = 2; for other exponents |∇field| != 1,
 // so callers divide the field by |∇| to recover a first-order distance estimate.
@@ -179,7 +180,7 @@ fn shape_pnorm(v: vec2<f32>, n: f32) -> f32 {
 // otherwise spawn phantom stroke bands) and no noise at the arc→edge junction.
 // Keep the corner choice, radius clamp and zero of this field in sync with
 // clip_field in mosaic_render/clip.blood (ClipShape.contains for hit-testing).
-fn sd_shape(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, exps: vec4<f32>) -> vec2<f32> {
+fn field_grad(p: vec2f, half_size: vec2f, radii: vec4f, exps: vec4f) -> vec3f {
     var r: f32;
     var n: f32;
     if (p.x >= 0.0) {
@@ -236,12 +237,203 @@ fn sd_shape(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, exps: vec4<f32
         }
     }
 
-    return vec2<f32>(field, length(grad));
+    let direction = select(vec2f(-1), vec2f(1), p >= vec2f(0));
+    return vec3f(field, grad * direction) / max(length(grad), 1e-6);
+}
+
+fn sd_shape(p: vec2f, half_size: vec2f, radii: vec4f, exps: vec4f) -> vec2f {
+    return vec2f(field_grad(p, half_size, radii, exps).x, 1.0);
 }
 
 fn signed_distance(shape: vec2<f32>) -> f32 {
     // Field / |gradient| — a first-order distance estimate in logical pixels.
     return shape.x / max(shape.y, 1e-6);
+}
+
+// Shared by clipped draws, opaque faces and refracting faces. Geometry data
+// is independent of every light and of the source image behind the material.
+struct Material {
+    tile: vec4f,
+    mapping: vec4f,
+    local: vec4f,
+    profile: vec4f,
+    response: vec4f,
+    optics: vec4f,
+    liquid: vec4f,
+    plane: vec4f,
+    lights: array<vec4f, 16>,
+};
+@group(PAINT_GROUP) @binding(4) var contour_map: texture_2d<f32>;
+@group(PAINT_GROUP) @binding(5) var<storage, read> materials: array<Material>;
+
+fn contour_texel(p: vec2i) -> vec3f {
+    let v = round(textureLoad(contour_map, p, 0) * 255.0);
+    return vec3f((dot(v.rg, vec2f(1, 256)) - 32768.0) * 0.125, v.ba / 127.5 - 1.0);
+}
+
+// Exact fallback when a tile at the requested accuracy cannot fit. Every
+// interval contributes to winding. Only exposed boundaries affect distance.
+fn contour_segments(span: vec4f, p: vec2f) -> vec3f {
+    var best = 1e30;
+    var grad = vec2f(0, 1);
+    var winding = 0i;
+    for (var i = u32(span.x); i < u32(span.y); i += 2u) {
+        let edge = path_points[i];
+        let a = edge.pos;
+        let b = path_points[i+1u].pos;
+        let v = b - a;
+        if ((a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y)*v.x/v.y) {
+            winding += select(-1i, 1i, v.y > 0.0);
+        }
+        if (edge.closed == 0u) { continue; }
+        let delta = p - a - v * clamp(dot(p-a, v) / dot(v, v), 0.0, 1.0);
+        let d = length(delta);
+        if (d < best) {
+            best = d;
+            let n = normalize(vec2f(v.y, -v.x));
+            grad = select(select(n, -n, edge.closed == 2u), delta / max(d, 1e-8), d > 0.0);
+        }
+    }
+    let inside = select(winding != 0, (winding & 1) != 0, span.w > 0.5);
+    return vec3f(select(best, -best, inside), select(grad, -grad, inside && best > 0.0));
+}
+
+fn contour_field(id: u32, p: vec2f) -> vec3f {
+    let rect = materials[id].tile;
+    let m = materials[id].mapping;
+    if (rect.z == 0.0) {
+        let field = contour_segments(rect, p / m.w);
+        return vec3f(field.x * m.w, field.yz);
+    }
+    let texel = m.xy + p * m.z - 0.5;
+    let q = clamp(texel, rect.xy, rect.xy + rect.zw - 1.0);
+    let at = vec2i(min(floor(q), rect.xy + rect.zw - 2.0));
+    let f = q - vec2f(at);
+    // Filter decoded signed distances, including across carries in the low byte.
+    let top = mix(contour_texel(at), contour_texel(at + vec2i(1, 0)), f.x);
+    let bottom = mix(contour_texel(at + vec2i(0, 1)), contour_texel(at + vec2i(1)), f.x);
+    let v = mix(top, bottom, f.y);
+    let n = select(vec2f(0, 1), v.yz / max(length(v.yz), 1e-5), length(v.yz) > 0.01);
+    // Inverted clips and displaced rays can be arbitrarily far outside the tile.
+    return vec3f((v.x + length(texel - q)) / m.z, n);
+}
+
+// Closest point on an ellipse by the monotone Lagrange multiplier equation.
+// Sort axes to handle the two equal minima on the interior major axis.
+fn ellipse_field(p: vec2f, radius: vec2f) -> vec3f {
+    let swap = radius.y > radius.x;
+    let r = select(radius, radius.yx, swap);
+    let a = abs(select(p, p.yx, swap));
+    let diff = r.x * r.x - r.y * r.y;
+    var foot = vec2f(r.x, 0);
+    if (a.y > 1e-6) {
+        var lo = r.y * a.y;
+        var hi = length(r * a);
+        for (var i = 0; i < 18; i++) {
+            let t = (lo + hi) * 0.5;
+            let unit = r * a / vec2f(t + diff, t);
+            if (dot(unit, unit) > 1.0) { lo = t; } else { hi = t; }
+        }
+        foot = r * normalize(r * a / vec2f(hi + diff, hi));
+    } else if (diff > r.x * a.x) {
+        let c = r.x * a.x / diff;
+        foot = r * vec2f(c, sqrt(max(1.0 - c*c, 0.0)));
+    }
+    let g = normalize(foot / (r * r));
+    let n = select(g, g.yx, swap) * select(vec2f(-1), vec2f(1), p >= vec2f(0));
+    return vec3f(dot(a - foot, g), n);
+}
+
+fn material_field(id: u32, p: vec2f, half_size: vec2f, radii: vec4f, exps: vec4f) -> vec3f {
+    let kind = materials[id].local.z;
+    if (kind == 3.0) { return contour_field(id, p); }
+    if (kind == 1.0) { return ellipse_field(p, half_size); }
+    return field_grad(p, half_size, radii, exps);
+}
+
+// (height, derivative) in rim-to-plateau coordinates. Program glass replaces
+// its slope dynamically. Its portable edge fallback is Convex.
+fn height_slope(x: f32, code: f32) -> vec2f {
+    let v = 1.0 - x;
+    switch u32(code) {
+        case 0u: { return vec2f(0); }
+        case 2u: { return vec2f(x*x, 2.0*x); }
+        case 3u: { return vec2f(sin(3.14159265*x), 3.14159265*cos(3.14159265*x)); }
+        case 4u, 5u: {
+            let w = min(v, 0.999);
+            let root = 1.0 - w*w*w*w;
+            let h = sqrt(sqrt(max(1.0 - v*v*v*v, 0.0)));
+            let slope = w*w*w / max(sqrt(root) * sqrt(sqrt(root)), 0.001);
+            return select(vec2f(h, slope), vec2f(1.0 - h, -slope), code == 5.0);
+        }
+        case 6u: {
+            let t = max(1.0 - x*(44.0/12.0), 0.0);
+            return vec2f(1.0 - x*x*(3.0 - 2.0*x) - (6.0/34.0)*t*t*t,
+                         -6.0*x*v + (66.0/34.0)*t*t);
+        }
+        case 7u: { return vec2f(1.0 - v*v*v*v, 4.0*v*v*v); }
+        case 9u: { return vec2f(v*v - 1.0, -2.0*v); }
+        default: { return vec2f(1.0 - v*v, 2.0*v); }
+    }
+}
+
+fn schlick(f0: f32, cosine: f32) -> f32 {
+    let v = 1.0 - clamp(cosine, 0.0, 1.0);
+    return f0 + (1.0 - f0) * v*v*v*v*v;
+}
+
+fn radial_falloff(dist: f32, radius: f32) -> f32 {
+    if (radius <= 0.0) { return 0.0; }
+    let x = clamp(1.0 - dist * dist / (radius * radius), 0.0, 1.0);
+    return x * x;
+}
+
+// Direction and attenuation. Zero direct reach is unlimited. Spill uses
+// independent radius, where zero explicitly extinguishes point and spot.
+fn incident(a: vec4f, b: vec4f, world: vec2f, spill: bool) -> vec4f {
+    if (a.w == 1.0) { return vec4f(b.xyz, 1); }
+    let delta = vec3f(a.xy - world, a.z);
+    let l = delta * inverseSqrt(max(dot(delta, delta), 1e-6));
+    var weight = 1.0;
+    if (spill || b.w > 0.0) { weight = radial_falloff(length(delta.xy), b.w); }
+    if (a.w == 2.0) {
+        let axis = vec3f(b.xy - a.xy, -a.z);
+        let cosine = -dot(l, axis) * inverseSqrt(max(dot(axis, axis), 1e-6));
+        let t = clamp((cosine - b.z) / max(0.25 * (1.0 - b.z), 1e-6), 0.0, 1.0);
+        weight *= t*t*(3.0 - 2.0*t);
+    }
+    return vec4f(l, weight);
+}
+
+// Plane lives in the contour view box (rect-local coordinates for analytic
+// geometry). Inset and AA remain logical distances, independent of the fit.
+fn liquid_mask(id: u32, p: vec2f, half_size: vec2f, radii: vec4f, exps: vec4f, aa: f32) -> vec2f {
+    let surface = materials[id].local;
+    let plane = materials[id].plane;
+    let fit = materials[id].mapping.w;
+    let position = surface.xy + p / fit;
+    var wall = 0.0;
+    if (surface.w > 0.0) {
+        let inner = u32(surface.w);
+        // An analytic shell fits the inner contour to its rect. Two paths
+        // share authored coordinates, including nonzero view-box origins.
+        let inner_fit = materials[inner].mapping.w;
+        let shared_view = surface.z == 3.0;
+        let q = select(p, (position - materials[inner].local.xy) * inner_fit, shared_view);
+        wall = contour_field(inner, q).x * select(1.0, fit / inner_fit, shared_view);
+    } else {
+        wall = material_field(id, p, half_size, radii, exps).x + materials[id].liquid.w;
+    }
+    let level = (dot(position, plane.xy) - plane.z) * fit / max(length(plane.xy), 1e-6);
+    let fill = clamp(0.5 - max(wall, -level) / aa, 0.0, 1.0);
+    let rim = (1.0 - smoothstep(0.0, 1.5 * aa, abs(level))) * clamp(0.5 - wall / aa, 0.0, 1.0);
+    return vec2f(fill, rim);
+}
+
+fn meniscus(id: u32, rot: vec2f, l: vec3f) -> f32 {
+    let n = normalize(materials[id].plane.xy);
+    let world = vec2f(rot.x*n.x - rot.y*n.y, rot.y*n.x + rot.x*n.y);
+    return 0.12 * max(0.0, dot(normalize(vec3f(-world, 1)), l));
 }
 
 struct ClipGpu {
@@ -256,7 +448,9 @@ fn clip_sample(world: vec2<f32>, bounds: vec4<f32>, radii: vec4<f32>, exps: vec4
                rot: vec2<f32>, inverted: bool) -> f32 {
     let rel = world - bounds.xy;
     let local = vec2<f32>(dot(rot, rel), dot(vec2<f32>(-rot.y, rot.x), rel));
-    let d = signed_distance(sd_shape(local, bounds.zw, radii, exps));
+    var d = 0.0;
+    if (exps.x < 0.0) { d = contour_field(u32(radii.x), local).x; }
+    else { d = field_grad(local, bounds.zw, radii, exps).x; }
     return clamp(0.5 - select(d, -d, inverted) * u.scale, 0.0, 1.0);
 }
 
@@ -272,6 +466,19 @@ fn clip_coverage(world: vec2<f32>, bounds: vec4<f32>, radii: vec4<f32>, exps: ve
     }
     return coverage;
 }
+// Mirrors `mosaic_render::spread_lobe`: widen the highlight by the source's
+// own angular size before the material's lobe shapes it. `cos(psi - sigma)`,
+// expanded so no inverse trig is needed, clamped to 1 inside the source's
+// disc. At sigma = 0 it returns `n_dot_l` untouched.
+fn spread_lobe(n_dot_l: f32, sin_spread: f32) -> f32 {
+    let cos_spread = sqrt(max(1.0 - sin_spread * sin_spread, 0.0));
+    if (n_dot_l >= cos_spread) {
+        return 1.0;
+    }
+    let sin_psi = sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0));
+    return n_dot_l * cos_spread + sin_psi * sin_spread;
+}
+
 // END CLIP MODULE
 
 // Signed distance to the ellipse inscribed in the instance, paired with
@@ -407,51 +614,47 @@ fn sd_path(p: vec2<f32>, a: vec4<f32>, b: vec4<f32>, mode: f32, stroke: vec2<f32
     return vec2<f32>(select(nearest, -nearest, inside && !stroking), 1.0);
 }
 
-// The instance's outline, whichever one it is. Every arm returns the same
-// (field, |∇field|) pair, so nothing downstream has to know which it got.
-fn sd_geometry(
-    p: vec2<f32>,
-    half_size: vec2<f32>,
-    a: vec4<f32>,
-    b: vec4<f32>,
-    kind: f32,
-    mode: f32,
-    stroke: vec2<f32>,
-) -> vec2<f32> {
-    if (kind <= KIND_BOX) {
-        return sd_shape(p, half_size, a, b);
+fn opaque_face(id: u32, input: VsOut, d: f32, outward: vec2f, albedo: vec4f, aa: f32) -> vec4f {
+    let profile = materials[id].profile;
+    let gain = materials[id].response;
+    let bevel = profile.y;
+    let radius = max(-d, 0.0);
+    let x = clamp(radius / max(bevel, 1e-6), 0.0, 1.0);
+    let h = height_slope(x, profile.x);
+    let z = select(0.0, profile.z * (h.x - height_slope(0.0, profile.x).x), bevel > 0.0);
+    let slope = select(0.0, clamp(h.y * profile.z / max(bevel, 1e-6), -256.0, 256.0), radius < bevel);
+    let normal = normalize(vec3f(outward * slope, 1));
+    let cavity = max(-z, 0.0);
+    let shadow = materials[id].optics.w;
+    let ao = 1.0 - shadow * cavity / (radius + cavity + 1e-6);
+    let fresnel = mix(1.0, schlick(0.04, normal.z), gain.w);
+    let exponent = exp2(3.0 + 7.0 * profile.w);
+    var base = albedo.rgb;
+    var rim = 0.0;
+    if (materials[id].liquid.w >= 0.0) {
+        let mask = liquid_mask(id, input.local, input.half_size, input.radii, input.exps, aa);
+        base *= mix(vec3f(1), exp(materials[id].liquid.xyz * max(profile.z, 1.0)), mask.x);
+        rim = mask.y;
     }
-    if (kind <= KIND_ELLIPSE) {
-        return sd_ellipse(p, a);
+    var color = base * (gain.x * ao);
+    for (var i = 0u; i < u32(materials[id].plane.w); i++) {
+        let k = 4u * i;
+        let l = incident(materials[id].lights[k], materials[id].lights[k+1u], input.world, false);
+        let energy = materials[id].lights[k+2u].rgb;
+        let spread = materials[id].lights[k+3u].x;
+        let edge = dot(outward, l.xy);
+        var visible = 1.0;
+        if (cavity > 0.0 && edge > 0.0) {
+            // Local lip occlusion, softened by one pixel and the emitter disc.
+            let width = aa + radius * spread;
+            visible = mix(1.0, smoothstep(-width, width, radius*l.z - cavity*edge), shadow);
+        }
+        let cosine = dot(normal, l.xyz);
+        let spec = pow(max(spread_lobe(cosine, spread), 1e-4), exponent);
+        let gloss = spec * gain.z * fresnel + rim * meniscus(id, input.rot_misc.xy, l.xyz);
+        color += energy * (l.w * visible) * (base * gain.y * max(cosine, 0.0) + albedo.a * gloss);
     }
-    return sd_path(p, a, b, mode, stroke);
-}
-
-fn spill_profile_slope(preset: f32) -> f32 {
-    if (preset < 1.5) { return 2.0; }
-    if (preset < 2.5) { return 0.0; }
-    if (preset < 3.5) { return 3.14159265; }
-    if (preset < 4.5) {
-        let v = 0.999;
-        let root = max(1.0 - v * v * v * v, 0.0);
-        return v * v * v / max(sqrt(root) * sqrt(sqrt(root)), 0.001);
-    }
-    let v = 0.999;
-    let root = max(1.0 - v * v * v * v, 0.0);
-    return -v * v * v / max(sqrt(root) * sqrt(sqrt(root)), 0.001);
-}
-
-fn spill_spot_attenuation(cos_angle: f32, cos_cone: f32) -> f32 {
-    let inner = cos_cone + (1.0 - cos_cone) * 0.25;
-    let t = clamp((cos_angle - cos_cone) / max(inner - cos_cone, 1e-6), 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
-
-fn spill_radial_falloff(distance: f32, radius: f32) -> f32 {
-    let r2 = radius * radius;
-    if (r2 <= 1e-6) { return 0.0; }
-    let x = clamp(1.0 - distance * distance / r2, 0.0, 1.0);
-    return x * x;
+    return vec4f(color, albedo.a);
 }
 
 @fragment
@@ -459,18 +662,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let packed = u32(in.clip_rot.w);
     let kind = f32(packed & 3u);
     let head_index = i32(packed >> 2u) - 1;
-    let d = signed_distance(sd_geometry(in.local, in.half_size, in.radii, in.exps, kind, in.rot_misc.z, in.params.xy));
-    // One derivative pair serves both readers: spill fragments use the vector
-    // itself to find the edge they emit from, and `aa` is its length — the
-    // isotropic one-pixel filter width. Euclidean (L2) rather than `fwidth`'s
-    // L1 sum |dx| + |dy|, which is ~41% larger where the gradient runs
-    // diagonally (the 45° of a corner) than along an axis-aligned edge, so a
-    // corner would anti-alias softer than its edges and read as a seam.
-    // Derivative builtins must run in uniform control flow, so this stays
-    // above every branch below.
-    let grad_d = vec2<f32>(dpdx(d), dpdy(d));
-    // `d` is already a unit-gradient logical-pixel distance field, so exact `1 / u.scale`
-    // avoids 2x2-quad finite-difference jitter on tight rounded strokes and squircle corners.
+    var field = vec3f(0);
+    if (kind == 3.0) {
+        field = contour_field(u32(in.radii.x), in.local);
+    } else if (kind == KIND_BOX) {
+        field = field_grad(in.local, in.half_size, in.radii, in.exps);
+    } else if (kind == KIND_ELLIPSE && in.radii.w >= TAU - 1e-4) {
+        field = ellipse_field(in.local, in.half_size);
+    } else if (kind == KIND_ELLIPSE) {
+        field.x = signed_distance(sd_ellipse(in.local, in.radii));
+    } else {
+        field.x = signed_distance(sd_path(in.local, in.radii, in.exps, in.rot_misc.z, in.params.xy));
+    }
+    let d = field.x;
+    let rot = in.rot_misc.xy;
+    let outward = vec2f(rot.x*field.y - rot.y*field.z, rot.y*field.y + rot.x*field.z);
     let aa = 1.0 / max(u.scale, 1e-4);
     let mode = in.rot_misc.z;
 
@@ -537,7 +743,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let fade = clamp(in.params.y, 0.0, 1.0);
         let core = reach * (1.0 - fade);
         var outward = select(1.0, 0.0, d < 0.0 || d > reach);
-        if (fade > 1e-6 && d > core) {
+        if (fade * reach > 1e-6 && d > core) {
             let radius = max(reach - core, 1e-6);
             let x = clamp(1.0 - ((d - core) * (d - core)) / (radius * radius), 0.0, 1.0);
             outward *= x * x;
@@ -557,6 +763,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Spill re-samples at its emitting edge below and discards whatever this
     // produced, so it is skipped here — and spill quads, padded out to the
     // light's whole reach, are exactly where fragment counts peak.
+    if (cov <= 0.0) { return vec4f(0); }
     let paint_index = u32(in.params.w);
     var color = in.color;
     if (paint_index != 0u && mode < 2.5) {
@@ -564,7 +771,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (mode >= 2.5) {
-        let out = normalize(grad_d);
+        let out = outward;
         let edge_world = in.world - out * max(d, 0.0);
         // Re-sample authored material at the emitting edge rather than at the
         // outside fragment, which keeps gradients spatially attached to the
@@ -575,35 +782,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let material_rgb = select(vec3<f32>(1.0), color.rgb / max(color.a, 1e-6), color.a > 1e-6);
         let a = in.spill_a;
         let b = in.spill_b;
-        var light_dir = vec3<f32>(0.0, 0.0, 1.0);
-        var flat_response = 0.0;
-        var radial_response = 1.0;
-        if (a.w < 0.5) {
-            let planar = distance(edge_world, a.xy);
-            let h2 = max(a.z * a.z, 0.0);
-            flat_response = select(h2 / max(planar * planar + h2, 1e-6), 1.0, planar < 1e-3 && h2 < 1e-6);
-            radial_response = spill_radial_falloff(planar, b.w);
-            light_dir = normalize(vec3<f32>(a.xy - edge_world, a.z));
-        } else if (a.w < 1.5) {
-            light_dir = b.xyz;
-            flat_response = clamp(b.z + dot(out, b.xy), 0.0, 1.0);
-        } else {
-            let pos = vec3<f32>(a.xy, a.z);
-            light_dir = normalize(pos - vec3<f32>(edge_world, 0.0));
-            let axis = normalize(vec3<f32>(b.xy, 0.0) - pos);
-            let planar = distance(edge_world, a.xy);
-            let h2 = max(a.z * a.z, 0.0);
-            flat_response = h2 / max(planar * planar + h2, 1e-6);
-            flat_response *= spill_spot_attenuation(dot(-light_dir, axis), b.z);
-            radial_response = spill_radial_falloff(planar, b.w);
+        let l = incident(a, b, edge_world, true);
+        let delta = vec3f(a.xy - edge_world, a.z);
+        var response = select(l.z*l.z, 1.0, dot(delta, delta) < 1e-6);
+        if (a.w == 1.0) { response = clamp(l.z + dot(out, l.xy), 0.0, 1.0); }
+        if (in.spill_aux.x != 512.0) {
+            let normal = normalize(vec3f(out * in.spill_aux.x, 1));
+            response = max(response, dot(normal, l.xyz));
         }
-        var response = flat_response;
-        if (in.spill_aux.x > 0.5) {
-            let slope = spill_profile_slope(in.spill_aux.x);
-            let normal = normalize(vec3<f32>(out * slope, 1.0));
-            response = max(response, max(dot(normal, light_dir), 0.0));
-        }
-        response *= radial_response;
+        // The cone and radial response gate both the profile and flat terms.
+        response *= l.w;
         let tint = clamp(in.params.z, 0.0, 1.0);
         let filtered = in.spill_aux.yzw * mix(vec3<f32>(1.0), material_rgb, tint);
         // RGB energy with zero alpha: the normal premultiplied blend adds the
@@ -611,6 +799,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(filtered * response * cov, 0.0);
     }
 
+    if (mode == 0.0 && in.params.x > 0.0) {
+        color = opaque_face(u32(in.params.x), in, d, outward, color, aa);
+    }
     // Color is premultiplied; scaling by coverage keeps it premultiplied.
     return color * cov;
 }

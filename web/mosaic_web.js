@@ -4,10 +4,11 @@
 // the renderer lays over its own. Everything blends premultiplied, encoded sRGB.
 
 import {
-    BOX_FLOATS, CLIP_WORDS, COVER, GLASS, ITEMS, ITEM_WORDS, MAX_BOXES, PAGE_HEIGHT, PAGE_SLOTS, PAGE_WIDTH,
-    PAINT, PAINTED, QUADS, QUAD_FLOATS, SCRATCH_HEIGHT, SCRATCH_WIDTH, SurfacePool, pageSize,
+    BOX_FLOATS, CLIP_WORDS, COVER, GLASS, ITEMS, ITEM_WORDS, LIGHT_WORDS, MAX_BOXES, PAGE_HEIGHT, PAGE_SLOTS,
+    PAGE_WIDTH, PAINT, PAINTED, QUADS, QUAD_FLOATS, SCRATCH_HEIGHT, SCRATCH_WIDTH, SPILL_WORDS, SURFACE,
+    SURFACE_SLOT, SURFACE_WORDS, SurfacePool, packSurface, pageSize,
 } from "./mosaic_gpu_contract.js";
-import { MAX_GROUPS } from "./mosaic_paint.js";
+import { MAX_GROUPS, packPaint } from "./mosaic_paint.js";
 export { BOX_FLOATS, MAX_BOXES };
 
 /** Texels that a blur looks at to each side at most. */
@@ -129,16 +130,111 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 }
 `;
 
-// Port of packages/mosaic_render_wgpu/shaders/backdrop.wgsl without its clip, which the canvas
-// applies, and of the tangent aberration in sampling.wgsl. See the original for the reasoning.
-const GLASS_PARAMS = /* wgsl */ `
+const PI_WGSL = "const PI = 3.14159265;\n";
+// Outlines, refraction and highlights, for the glass of backdrops and for surfaces.
+const OPTICS_WGSL = /* wgsl */ `
 const GLOSS_EXP_MIN = 3.0;
 const GLOSS_EXP_MAX = 10.0;
 const SPOT_PENUMBRA = 0.25;
 const DISPERSION_SPREAD = 0.25;
 const RIM_TAPS = 16.0;
-const PI = 3.14159265;
 
+// Distance to the outline of a box, and its outward normal.
+fn box_field(p: vec2f, half: vec2f, radii: vec4f, exps: vec4f) -> vec3f {
+    let right = p.x >= 0.0;
+    let below = p.y >= 0.0;
+    let corner = select(select(0, 1, right), select(3, 2, right), below);
+    let r = min(radii[corner], min(half.x, half.y));
+    let n = exps[corner];
+    let q = abs(p) - half + vec2f(r);
+    let m = max(q, vec2f(0.0));
+    var raw: f32;
+    var g: vec2f;
+    if (m.x > 0.0 && m.y > 0.0) {
+        if (abs(n - 2.0) < 1e-4) {
+            raw = length(m) - r;
+            g = m / max(length(m), 1e-6);
+        } else {
+            let e = select(0.0, 0.5, n < 1.0);
+            let norm = pnorm(m, n);
+            raw = norm - r;
+            g = pow(max(norm, 1e-6), 1.0 - n) * pow(max(m, vec2f(e)), vec2f(n - 1.0));
+        }
+    } else {
+        raw = (m.x + m.y) - r + min(max(q.x, q.y), 0.0);
+        let sideways = m.x > 0.0 || (m.y <= 0.0 && q.x > q.y);
+        g = select(vec2f(0.0, 1.0), vec2f(1.0, 0.0), sideways);
+    }
+    let len = max(length(g), 1e-6);
+    return vec3f(raw / len, g / len * vec2f(select(-1.0, 1.0, right), select(-1.0, 1.0, below)));
+}
+fn snell_deflection_tan(incident_tan: f32, incident_sin: f32, index: f32) -> f32 {
+    let refracted_sin = incident_sin / max(index, 1.0001);
+    let refracted_tan = refracted_sin / sqrt(max(1.0 - refracted_sin * refracted_sin, 1e-6));
+    return (incident_tan - refracted_tan) / max(1.0 + incident_tan * refracted_tan, 1e-6);
+}
+
+fn light_falloff(dist: f32, reach: f32) -> f32 {
+    let r2 = reach * reach;
+    if (r2 <= 1e-7) { return 0.0; }
+    let x = clamp(1.0 - (dist * dist) / r2, 0.0, 1.0);
+    return x * x;
+}
+
+fn spot_attenuation(cos_angle: f32, cos_cone: f32) -> f32 {
+    let inner = cos_cone + (1.0 - cos_cone) * SPOT_PENUMBRA;
+    let t = clamp((cos_angle - cos_cone) / max(inner - cos_cone, 1e-6), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn spread_lobe(n_dot_l: f32, sin_spread: f32) -> f32 {
+    let cos_spread = sqrt(max(1.0 - sin_spread * sin_spread, 0.0));
+    if (n_dot_l >= cos_spread) { return 1.0; }
+    return n_dot_l * cos_spread + sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0)) * sin_spread;
+}
+
+fn wrap_window(alpha: f32, wrap: f32, falloff: f32) -> f32 {
+    let extent = clamp(wrap, 0.0, 1.0) * PI;
+    let core = extent * (1.0 - clamp(falloff, 0.0, 1.0));
+    if (alpha <= core) { return 1.0; }
+    return light_falloff(alpha - core, extent - core);
+}
+
+struct Incident { dir: vec3f, attenuation: f32 };
+// Where the light of the slots \`a\` and \`b\` comes from at \`world\`, and how much of it arrives.
+fn incident(a: vec4f, b: vec4f, world: vec2f) -> Incident {
+    var light = Incident(b.xyz, 1.0);
+    if (a.w < 0.5 || a.w > 1.5) {
+        light.dir = normalize(a.xyz - vec3f(world, 0.0));
+        if (a.w > 1.5) {
+            light.attenuation = spot_attenuation(dot(-light.dir, normalize(vec3f(b.xy, 0.0) - a.xyz)), b.z);
+        }
+        if (b.w > 0.0) { light.attenuation *= light_falloff(distance(a.xy, world), b.w); }
+    }
+    return light;
+}
+
+// The lobe of a highlight on a rim that rises with \`slope\`. \`shape\` is the spread and falloff of the light.
+fn highlight(light_dir: vec3f, normal: vec2f, slope: f32, plateau: f32, wrap: f32, shape: vec2f, gloss: f32) -> f32 {
+    let cos_tilt = inverseSqrt(slope * slope + 1.0);
+    let sin_tilt = slope * cos_tilt;
+    let cos_elev = length(light_dir.xy);
+    let az = select(1.0, dot(normal, light_dir.xy / max(cos_elev, 1e-5)), cos_elev > 1e-5);
+    var n_dot_l = sin_tilt * cos_elev * az + cos_tilt * light_dir.z;
+    var window = 1.0;
+    if (wrap >= 0.0) {
+        let facing = select(1.0, -1.0, cos_elev > 1e-5 && sin_tilt < 0.0);
+        n_dot_l = abs(sin_tilt) * cos_elev + cos_tilt * light_dir.z;
+        window = mix(wrap_window(acos(clamp(az * facing, -1.0, 1.0)), wrap, shape.y), 1.0, plateau);
+    }
+    n_dot_l = mix(n_dot_l, light_dir.z, plateau);
+    let exponent = exp2(mix(GLOSS_EXP_MIN, GLOSS_EXP_MAX, gloss));
+    return pow(max(spread_lobe(n_dot_l, shape.x), 1e-4), exponent) * window;
+}
+`;
+// Port of packages/mosaic_render_wgpu/shaders/backdrop.wgsl without its clip, which the canvas
+// applies, and of the tangent aberration in sampling.wgsl. See the original for the reasoning.
+const GLASS_PARAMS = /* wgsl */ `
 struct Params {
     bounds: vec4f,       // center, half size
     radii: vec4f,        // top left, top right, bottom right, bottom left
@@ -168,40 +264,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
 }
 
 // Distance to the outline, and its outward normal.
-fn field_grad(p: vec2f, half: vec2f) -> vec3f {
-    let right = p.x >= 0.0;
-    let below = p.y >= 0.0;
-    let corner = select(select(0, 1, right), select(3, 2, right), below);
-    let r = min(params.radii[corner], min(half.x, half.y));
-    let n = params.exps[corner];
-    let q = abs(p) - half + vec2f(r);
-    let m = max(q, vec2f(0.0));
-    var raw: f32;
-    var g: vec2f;
-    if (m.x > 0.0 && m.y > 0.0) {
-        if (abs(n - 2.0) < 1e-4) {
-            raw = length(m) - r;
-            g = m / max(length(m), 1e-6);
-        } else {
-            let e = select(0.0, 0.5, n < 1.0);
-            let norm = pnorm(m, n);
-            raw = norm - r;
-            g = pow(max(norm, 1e-6), 1.0 - n) * pow(max(m, vec2f(e)), vec2f(n - 1.0));
-        }
-    } else {
-        raw = (m.x + m.y) - r + min(max(q.x, q.y), 0.0);
-        let sideways = m.x > 0.0 || (m.y <= 0.0 && q.x > q.y);
-        g = select(vec2f(0.0, 1.0), vec2f(1.0, 0.0), sideways);
-    }
-    let len = max(length(g), 1e-6);
-    return vec3f(raw / len, g / len * vec2f(select(-1.0, 1.0, right), select(-1.0, 1.0, below)));
-}
-
-fn snell_deflection_tan(incident_tan: f32, incident_sin: f32, index: f32) -> f32 {
-    let refracted_sin = incident_sin / max(index, 1.0001);
-    let refracted_tan = refracted_sin / sqrt(max(1.0 - refracted_sin * refracted_sin, 1e-6));
-    return (incident_tan - refracted_tan) / max(1.0 + incident_tan * refracted_tan, 1e-6);
-}
+fn field_grad(p: vec2f, half: vec2f) -> vec3f { return box_field(p, half, params.radii, params.exps); }
 
 fn sample_backdrop(logical: vec2f) -> vec4f {
     let texel = clamp(logical * params.rotation.w / params.rotation.z - region.xy, vec2f(0.5), region.zw - vec2f(0.5));
@@ -284,61 +347,11 @@ fn eased_rim(base: vec2f, normal: vec2f, d: f32, bezel: f32, delta: f32) -> vec4
     return vec4f(color.rgb, clamp(max(color.a, max(color.r, max(color.g, color.b))), 0.0, 1.0));
 }
 
-fn light_falloff(dist: f32, reach: f32) -> f32 {
-    let r2 = reach * reach;
-    if (r2 <= 1e-7) { return 0.0; }
-    let x = clamp(1.0 - (dist * dist) / r2, 0.0, 1.0);
-    return x * x;
-}
-
-fn spot_attenuation(cos_angle: f32, cos_cone: f32) -> f32 {
-    let inner = cos_cone + (1.0 - cos_cone) * SPOT_PENUMBRA;
-    let t = clamp((cos_angle - cos_cone) / max(inner - cos_cone, 1e-6), 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
-
-fn spread_lobe(n_dot_l: f32, sin_spread: f32) -> f32 {
-    let cos_spread = sqrt(max(1.0 - sin_spread * sin_spread, 0.0));
-    if (n_dot_l >= cos_spread) { return 1.0; }
-    return n_dot_l * cos_spread + sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0)) * sin_spread;
-}
-
-fn wrap_window(alpha: f32, wrap: f32, falloff: f32) -> f32 {
-    let extent = clamp(wrap, 0.0, 1.0) * PI;
-    let core = extent * (1.0 - clamp(falloff, 0.0, 1.0));
-    if (alpha <= core) { return 1.0; }
-    return light_falloff(alpha - core, extent - core);
-}
-
 fn lit_by(i: u32, world: vec2f, normal: vec2f, slope: f32, plateau: f32) -> vec3f {
-    let a = params.lights[i * 4u];
-    let b = params.lights[i * 4u + 1u];
+    let light = incident(params.lights[i * 4u], params.lights[i * 4u + 1u], world);
     let energy = params.lights[i * 4u + 2u];
     let shape = params.lights[i * 4u + 3u];
-    var light_dir = b.xyz;
-    var attenuation = 1.0;
-    if (a.w < 0.5 || a.w > 1.5) {
-        light_dir = normalize(a.xyz - vec3f(world, 0.0));
-        if (a.w > 1.5) {
-            attenuation = spot_attenuation(dot(-light_dir, normalize(vec3f(b.xy, 0.0) - a.xyz)), b.z);
-        }
-        if (b.w > 0.0) { attenuation *= light_falloff(distance(a.xy, world), b.w); }
-    }
-    let cos_tilt = inverseSqrt(slope * slope + 1.0);
-    let sin_tilt = slope * cos_tilt;
-    let cos_elev = length(light_dir.xy);
-    let az = select(1.0, dot(normal, light_dir.xy / max(cos_elev, 1e-5)), cos_elev > 1e-5);
-    var n_dot_l = sin_tilt * cos_elev * az + cos_tilt * light_dir.z;
-    var window = 1.0;
-    if (energy.w >= 0.0) {
-        let facing = select(1.0, -1.0, cos_elev > 1e-5 && sin_tilt < 0.0);
-        n_dot_l = abs(sin_tilt) * cos_elev + cos_tilt * light_dir.z;
-        window = mix(wrap_window(acos(clamp(az * facing, -1.0, 1.0)), energy.w, shape.y), 1.0, plateau);
-    }
-    n_dot_l = mix(n_dot_l, light_dir.z, plateau);
-    let exponent = exp2(mix(GLOSS_EXP_MIN, GLOSS_EXP_MAX, params.lighting.y));
-    let spec = pow(max(spread_lobe(n_dot_l, shape.x), 1e-4), exponent) * window;
-    return energy.rgb * spec * attenuation;
+    return energy.rgb * highlight(light.dir, normal, slope, plateau, energy.w, shape.xy, params.lighting.y) * light.attenuation;
 }
 
 @fragment
@@ -427,7 +440,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
 `;
 const UNCLIPPED = "fn clipping(at: vec2f) -> f32 { return 1.0; }";
 
-export const GLASS_WGSL = /* wgsl */ `${QUAD_WGSL}${ENCODE_WGSL}${GLASS_PARAMS}
+export const GLASS_WGSL = /* wgsl */ `${QUAD_WGSL}${ENCODE_WGSL}${PI_WGSL}${OPTICS_WGSL}${GLASS_PARAMS}
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var source: texture_2d<f32>;
 @group(0) @binding(2) var linear_clamp: sampler;
@@ -691,6 +704,20 @@ export function packBackdrop(s, width, height, dpr, out = new Float32Array(GLASS
     return out;
 }
 
+/** First and last texel of the distances of a contour. */
+const extent = ({ x, y, width, height }) => [x, y, x + width - 1, y + height - 1];
+
+/** Writes the words of a clip to the contour whose distances are at `tile`. The last one tells it from a box. */
+export function packContourClip(out, at, { rect: [x, y, w, h], rotation = 0, inverted }, tile, dpr) {
+    const [left, top, width, height] = tile.viewBox, [ox, oy] = tile.origin;
+    out.set([
+        (x + w / 2) * dpr, (y + h / 2) * dpr, w / 2 * dpr, h / 2 * dpr,
+        tile.x + (left + width / 2 - ox) * tile.scale, tile.y + (top + height / 2 - oy) * tile.scale,
+        Math.max(width / w, height / h) * tile.scale / dpr, 0,
+        ...extent(tile), Math.cos(rotation), Math.sin(rotation), +!!inverted, 1,
+    ], at);
+}
+
 /** A device, with the context of `canvas` and the format that it likes, or null without WebGPU. */
 async function findDevice(canvas) {
     const gpu = globalThis.navigator?.gpu, adapter = await gpu?.requestAdapter();
@@ -907,6 +934,29 @@ const COVERED = /* wgsl */ `${QUAD_WGSL}
 struct Globals { extent: vec2f, dpr: f32, items: f32 };
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var<storage, read> words: array<vec4f>;
+@group(0) @binding(2) var contours: texture_2d<f32>;
+
+fn contour_texel(at: vec2i) -> vec3f {
+    let v = round(textureLoad(contours, at, 0) * 255.0);
+    return vec3f((v.r + 256.0 * v.g - 32768.0) / 8.0, v.ba / 127.5 - 1.0);
+}
+// Distance to a contour in texels, and the way out of it. \`tile\` has the first and last texel of
+// its distances. Their two bytes have to be put together before they are mixed.
+fn contour_field(at: vec2f, tile: vec4f) -> vec3f {
+    let place = at - 0.5;
+    let held = clamp(place, tile.xy, tile.zw);
+    let low = min(floor(held), tile.zw - 1.0);
+    let f = held - low;
+    let i = vec2i(low);
+    let field = mix(mix(contour_texel(i), contour_texel(i + vec2i(1, 0)), f.x),
+        mix(contour_texel(i + vec2i(0, 1)), contour_texel(i + vec2i(1, 1)), f.x), f.y);
+    let steep = length(field.yz);
+    let normal = select(vec2f(0.0, 1.0), field.yz / max(steep, 1e-5), steep > 0.01);
+    if (all(held == place)) { return vec3f(field.x, normal); }
+    // Past the tile the outline is where its closest texel says.
+    let way = place - held + normal * field.x;
+    return vec3f(length(way), way / max(length(way), 1e-5));
+}
 
 fn along(at: f32, reach: f32) -> f32 { return clamp(min(at + 0.5, reach) - max(at - 0.5, -reach), 0.0, 1.0); }
 fn outline_distance(p: vec2f, h: vec2f, radii: vec4f, exps: vec4f) -> f32 {
@@ -941,7 +991,12 @@ fn clipped_by(at: vec2f, first: i32, count: i32) -> f32 {
     for (var i = first; i < first + count * ${CLIP_WORDS}; i += ${CLIP_WORDS}) {
         let box = words[i];
         let turn = words[i + 3];
-        let inside = in_box(turned(at - box.xy, turn.xy), box.zw, words[i + 1], words[i + 2], 0.0);
+        let p = turned(at - box.xy, turn.xy);
+        var inside: f32;
+        if (turn.w > 0.5) {
+            let map = words[i + 1];
+            inside = clamp(0.5 - contour_field(map.xy + p * map.z, words[i + 2]).x / map.z, 0.0, 1.0);
+        } else { inside = in_box(p, box.zw, words[i + 1], words[i + 2], 0.0); }
         left *= select(inside, 1.0 - inside, turn.z > 0.5);
     }
     return left;
@@ -1021,7 +1076,8 @@ fn fs_main(in: Item) -> @location(0) vec4f {
     var d = 0.0;
     if (in.how.x == COVER_BOX) { d = box_distance(in.pos.xy - in.a.xy, in.a.zw, in.b); }
     // Derivatives are only defined where all pixels of a quad come by.
-    let aa = max(fwidth(d), 1e-4);
+    // Coverage attenuates layer light too. Use the local derivatives at curved edges.
+    let aa = max(fwidthFine(d), 1e-4);
     if (in.how.x == COVER_BOX) {
         let rim = abs(d + in.b.w * 0.5) - in.b.w * 0.5;
         let stroke = select(0.0, in.more.a * clamp(0.5 - rim / aa, 0.0, 1.0), in.b.w > 0.0);
@@ -1040,10 +1096,22 @@ fn decode(v: vec3f) -> vec3f {
 }
 `;
 
-// Paints of mosaic_paint.js, see `packPaint` for the words.
-const PAINTED_WGSL = /* wgsl */ `${ITEM}${ENCODE_WGSL}${DECODE_WGSL}${constants("PAINT_", PAINT)}
-const PI = 3.14159265;
+// Encoded colors go up to their alpha. What is over that is light by itself, encoded on its own, so
+// that it survives where there is no alpha to divide by.
+const GLOW_WGSL = /* wgsl */ `
+fn linear(c: vec4f) -> vec4f {
+    let dense = min(c.rgb, vec3f(c.a));
+    return vec4f(decode(dense / max(c.a, 1e-5)) * c.a + decode(c.rgb - dense), c.a);
+}
+fn with_light(under: vec4f, light: vec3f) -> vec3f {
+    let sum = linear(under).rgb + max(light, vec3f(0.0));
+    let dense = min(sum, vec3f(under.a));
+    return min(encode(dense / max(under.a, 1e-5)) * under.a + encode(sum - dense), vec3f(1.0));
+}
+`;
 
+// Paints of mosaic_paint.js, see `packPaint` for the words.
+const PAINTS_WGSL = /* wgsl */ `${constants("PAINT_", PAINT)}${PI_WGSL}
 fn from_oklab(c: vec3f) -> vec3f {
     let root = vec3f(c.x + 0.39633778 * c.y + 0.21580376 * c.z, c.x - 0.105561346 * c.y - 0.06385417 * c.z, c.x - 0.08948418 * c.y - 1.2914855 * c.z);
     let v = root * root * root;
@@ -1153,6 +1221,8 @@ fn painted(first: i32, count: i32, p: vec2f) -> vec4f {
     }
     return under;
 }
+`;
+const PAINTED_WGSL = /* wgsl */ `${ITEM}${ENCODE_WGSL}${DECODE_WGSL}${PAINTS_WGSL}
 // The canvas spreads the error of a gradient over 8 by 8 pixels.
 fn dither(pos: vec2f) -> f32 {
     let at = vec2u(pos);
@@ -1190,10 +1260,22 @@ fn fs_main(in: Item) -> @location(0) vec4f {
     if (max(light.r, max(light.g, light.b)) > 1.0 / 512.0) { result = min(result + vec4f(level(encode(light)), 0.0), vec4f(1.0)); }
     return result * cover;
 }
+
+// The light of a layer, which \`picture\` has decoded. A mask only says what it leaves of the element
+// itself, so light around that goes by the closest pixel at its edge.
+@fragment
+fn fs_emit(in: Item) -> @location(0) vec4f {
+    let at = vec2i(in.pos.xy);
+    var cover = clipped(in);
+    if (in.how.x == COVER_MASK) {
+        cover *= texel(in.how.y, vec2i(in.b.xy) + clamp(at - vec2i(in.a.xy), vec2i(0), vec2i(in.a.zw) - 1)).r;
+    }
+    return vec4f(textureLoad(picture, at, 0).rgb * (words[i32(in.more.x)].z * cover), 0.0);
+}
 `;
 
 // Copies of a part of a surface, as if nothing were past its last texel.
-const FILTER_WGSL = /* wgsl */ `${FULLSCREEN_WGSL}${DECODE_WGSL}
+const FILTER_WGSL = /* wgsl */ `${FULLSCREEN_WGSL}${ENCODE_WGSL}${DECODE_WGSL}${GLOW_WGSL}
 struct Filter {
     part: vec4f, // its first texel, and the last one from there
     axis: vec4f, // direction of a blur, then its taps to each side or the size of a block
@@ -1205,7 +1287,6 @@ struct Filter {
 fn fetch(at: vec2i) -> vec4f {
     return textureLoad(source, vec2i(params.part.xy) + clamp(at, vec2i(0), vec2i(params.part.zw)), 0);
 }
-fn linear(c: vec4f) -> vec4f { return vec4f(decode(c.rgb / max(c.a, 1e-5)) * c.a, c.a); }
 
 // What clear glass looks at. The target encodes the colors again, and
 // decodes them when it is sampled, so they mix as light.
@@ -1234,8 +1315,29 @@ fn fs_soften(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     return sum * params.weights[0].x;
 }
 
+// The same for the light of a surface, which it has apart and which is already decoded.
+@fragment
+fn fs_look_light(@builtin(position) pos: vec4f) -> @location(0) vec4f { return fetch(vec2i(pos.xy)); }
+@fragment
+fn fs_shrink_light(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let size = i32(params.axis.z);
+    let at = vec2i(pos.xy) * size;
+    var sum = vec4f(0.0);
+    for (var y = 0; y < size; y++) {
+        for (var x = 0; x < size; x++) { sum += fetch(at + vec2i(x, y)); }
+    }
+    return sum / f32(size * size);
+}
+
 @fragment
 fn fs_copy(@builtin(position) pos: vec4f) -> @location(0) vec4f { return textureLoad(source, vec2i(pos.xy), 0); }
+
+@group(1) @binding(0) var light: texture_2d<f32>;
+@fragment
+fn fs_copy_light(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let color = textureLoad(source, vec2i(pos.xy), 0);
+    return vec4f(with_light(color, textureLoad(light, vec2i(pos.xy), 0).rgb), color.a);
+}
 `;
 
 // Puts sprites from the scratch canvas in a page.
@@ -1257,7 +1359,7 @@ fn fs_cover(in: Sprite) -> @location(0) vec4f { return textureLoad(sheet, vec2i(
 `;
 
 const CLIPPED_WGSL = "fn clipping(at: vec2f) -> f32 { return clipped_by(at, i32(clips.x), i32(clips.y)); }";
-const LENS_WGSL = /* wgsl */ `${COVERED}${ENCODE_WGSL}${GLASS_PARAMS}
+const LENS_WGSL = /* wgsl */ `${COVERED}${ENCODE_WGSL}${PI_WGSL}${OPTICS_WGSL}${GLASS_PARAMS}
 @group(1) @binding(0) var<uniform> params: Params;
 @group(1) @binding(1) var<uniform> region: vec4f;
 @group(1) @binding(2) var<uniform> clips: vec4f;
@@ -1270,13 +1372,438 @@ const WALL_WGSL = /* wgsl */ `${COVERED}${ENCODE_WGSL}${TILES}
 @group(1) @binding(1) var<uniform> clips: vec4f;
 ${CLIPPED_WGSL}
 `;
+/** Floats of `Place`, what a surface needs besides its words. */
+const PLACE_FLOATS = 36;
+// A surface of the contract's `SURFACE` words: light around it, its shadow, its face and its strokes.
+// The math is that of packages/mosaic_render/surface.blood and contour.blood, in logical pixels.
+const SURFACE_WGSL = /* wgsl */ `${COVERED}${ENCODE_WGSL}${DECODE_WGSL}${GLOW_WGSL}${PAINTS_WGSL}${OPTICS_WGSL}${constants("S_", SURFACE_SLOT)}
+struct Place {
+    region: vec4f, // of the picture that glass looks at, in its texels
+    outer: vec4f,  // first and last texel of the outline's distances
+    inner: vec4f,  // the same for the hollow of a medium
+    middle: vec4f, // texel at the middle of the outline, and how far to move the whole mark
+    hollow: vec4f, // texel at the origin of the view box in the inner distances, texels per unit
+    view: vec4f,   // the middle in units of the view box, units and outer texels per logical pixel
+    detail: vec4f, // of a shadow: offset, blur, spread. Of a stroke: width, offset, edges
+    ink: vec4f,    // color of a shadow, or paint of a stroke
+    draw: vec4f,   // first word, room around the outline, reduction of the picture, 1 if the target has holes
+};
+@group(1) @binding(0) var<uniform> place: Place;
+@group(1) @binding(1) var source: texture_2d<f32>;
+@group(1) @binding(2) var linear_clamp: sampler;
+
+fn slot(at: i32) -> vec4f { return words[i32(place.draw.x) + at]; }
+
+@vertex
+fn vs_surface(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+    let rect = slot(S_rect);
+    let angle = slot(S_outline).x;
+    let p = (quad_corner(vi) * 2.0 - 1.0) * (rect.zw * 0.5 + place.draw.y);
+    let world = rect.xy + rect.zw * 0.5 + place.middle.zw + turned(p, vec2f(cos(angle), -sin(angle)));
+    let at = world * globals.dpr / globals.extent * 2.0 - 1.0;
+    return vec4f(at.x, -at.y, 0.0, 1.0);
+}
+
+// The nearest point of an ellipse, by a few steps along the circle that fits its outline there.
+fn ellipse_field(p: vec2f, half: vec2f) -> vec3f {
+    let h = max(half, vec2f(1e-4));
+    let a = abs(p);
+    let squares = (h.x * h.x - h.y * h.y) * vec2f(1.0, -1.0) / h;
+    var t = vec2f(0.70710678);
+    for (var i = 0; i < 5; i++) {
+        let e = squares * t * t * t;
+        let q = a - e;
+        t = clamp((q * (length(h * t - e) / max(length(q), 1e-6)) + e) / h, vec2f(0.0), vec2f(1.0));
+        t = select(vec2f(1.0, 0.0), t / max(length(t), 1e-6), length(t) > 1e-6);
+    }
+    let normal = normalize(t / h);
+    return vec3f(dot(a - h * t, normal), normal * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0)));
+}
+fn surface_field(p: vec2f, half: vec2f) -> vec3f {
+    let geometry = i32(slot(S_outline).y);
+    if (geometry == 2) {
+        let field = contour_field(place.middle.xy + p * place.view.w, place.outer);
+        return vec3f(field.x / place.view.w, field.yz);
+    }
+    if (geometry == 1) { return ellipse_field(p, half); }
+    return box_field(p, half, slot(S_radii), slot(S_exps));
+}
+
+struct Spot {
+    world: vec2f,
+    p: vec2f,       // from the middle, along the sides
+    half: vec2f,
+    turn: vec2f,
+    d: f32,         // to the outline, negative inside
+    normal: vec2f,  // out of it, on the page
+    clip: f32,
+};
+fn spot(at: vec2f) -> Spot {
+    var it: Spot;
+    let rect = slot(S_rect);
+    let angle = slot(S_outline).x;
+    let clips = vec2i(slot(S_paint).zw);
+    it.world = at / globals.dpr;
+    it.half = rect.zw * 0.5;
+    it.turn = vec2f(cos(angle), sin(angle));
+    it.p = turned(it.world - rect.xy - it.half, it.turn);
+    let field = surface_field(it.p, it.half);
+    it.d = field.x;
+    it.normal = turned(field.yz, vec2f(it.turn.x, -it.turn.y));
+    it.clip = clipped_by(at, clips.x, clips.y);
+    return it;
+}
+fn face_cover(d: f32) -> f32 { return clamp(0.5 - d * globals.dpr, 0.0, 1.0); }
+// A target with holes gets what is over the alpha apart, see fs_face_light.
+fn stored(color: vec4f) -> vec4f {
+    let rgb = select(color.rgb, min(color.rgb, color.aaa), place.draw.w > 0.5);
+    return vec4f(with_light(vec4f(0.0, 0.0, 0.0, color.a), rgb), color.a);
+}
+
+// ---- light around the surface ----
+
+// Light that the outline throws on what is \`d\` away from it, like LightSpillDraw.sample.
+fn spilled(i: i32, edge: vec2f, normal: vec2f, d: f32) -> vec3f {
+    let a = words[i];
+    let b = words[i + 1];
+    let energy = words[i + 2];
+    let shape = words[i + 3];
+    let reach = energy.w;
+    if (reach <= 0.0 || d > reach) { return vec3f(0.0); }
+    let fade = reach * shape.x;
+    let tail = d - (reach - fade);
+    var weight = 1.0;
+    if (tail > 0.0 && fade > 1e-6) { weight = light_falloff(tail, fade); }
+    var light = b.xyz;
+    var response = clamp(light.z + dot(normal, light.xy), 0.0, 1.0);
+    if (a.w != 1.0) {
+        let delta = vec3f(a.xy - edge, a.z);
+        let square = dot(delta, delta);
+        light = delta * inverseSqrt(max(square, 1e-6));
+        response = select(light.z * light.z, 1.0, square < 1e-6);
+        weight *= select(0.0, light_falloff(length(delta.xy), b.w), b.w > 0.0);
+        if (a.w == 2.0) {
+            let axis = vec3f(b.xy - a.xy, -a.z);
+            // The cone gates all of the response, or a carved rim would light outside of it.
+            weight *= spot_attenuation(-dot(light, axis) * inverseSqrt(max(dot(axis, axis), 1e-6)), b.z);
+        }
+    }
+    if (shape.w > 0.5) { response = max(response, dot(normalize(vec3f(normal * shape.z, 1.0)), light)); }
+    if (weight * response <= 0.0) { return vec3f(0.0); }
+    var tint = vec3f(1.0);
+    if (shape.y > 0.0) {
+        let paint = vec2i(words[i + 4].xy);
+        let color = painted(paint.x, paint.y, edge);
+        if (color.a > 0.0) { tint = mix(tint, color.rgb / color.a, shape.y); }
+    }
+    return energy.rgb * tint * (weight * response);
+}
+// The target decodes what it has, adds this as light and encodes the sum. It keeps its alpha.
+@fragment
+fn fs_spill(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let it = spot(pos.xy);
+    // The pixels that the face only covers in part see the light of the outline itself.
+    if (it.d * globals.dpr < -1.0 || it.clip <= 0.0) { return vec4f(0.0); }
+    let spans = vec4i(slot(S_lights));
+    let d = max(it.d, 0.0);
+    var light = vec3f(0.0);
+    for (var i = 0; i < spans.w; i++) {
+        light += spilled(spans.z + i * ${SPILL_WORDS}, it.world - it.normal * it.d, it.normal, d);
+    }
+    return vec4f(light * it.clip, 0.0);
+}
+
+@fragment
+fn fs_shadow(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let it = spot(pos.xy);
+    let d = surface_field(it.p - turned(place.detail.xy, it.turn), it.half).x;
+    let dark = 1.0 - smoothstep(0.0, max(place.detail.z, 0.001), d - place.detail.w);
+    return vec4f(encode(place.ink.rgb), 1.0) * (place.ink.a * dark * (1.0 - face_cover(it.d)) * it.clip);
+}
+
+@fragment
+fn fs_stroke(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let it = spot(pos.xy);
+    let cover = clamp(0.5 - (abs(it.d - place.detail.y) - place.detail.x * 0.5) * globals.dpr, 0.0, 1.0);
+    if (cover * it.clip <= 0.0) { return vec4f(0.0); }
+    return stored(painted(i32(place.ink.x), i32(place.ink.y), it.world)) * (cover * it.clip);
+}
+
+// ---- the face ----
+
+// Height of a profile and its slope, from the outline at 0 to the end of the bevel at 1.
+fn height_slope(at: f32, profile: i32) -> vec2f {
+    let x = clamp(at, 0.0, 1.0);
+    let v = 1.0 - x;
+    switch profile {
+        case 0: { return vec2f(0.0); }
+        case 2: { return vec2f(x * x, 2.0 * x); }
+        case 3: { return vec2f(sin(PI * x), PI * cos(PI * x)); }
+        case 4, 5: {
+            let h = sqrt(sqrt(max(1.0 - v * v * v * v, 0.0)));
+            let u = min(v, 0.999);
+            let root = sqrt(1.0 - u * u * u * u);
+            let slope = u * u * u / max(root * sqrt(root), 0.001);
+            return select(vec2f(h, slope), vec2f(1.0 - h, -slope), profile == 5);
+        }
+        case 6: {
+            let t = max(1.0 - x * (44.0 / 12.0), 0.0);
+            return vec2f(1.0 - x * x * (3.0 - 2.0 * x) - (6.0 / 34.0) * t * t * t, -6.0 * x * v + (66.0 / 34.0) * t * t);
+        }
+        case 7: { return vec2f(1.0 - v * v * v * v, 4.0 * v * v * v); }
+        case 9: { return vec2f(v * v - 1.0, -2.0 * v); }
+        default: { return vec2f(1.0 - v * v, 2.0 * v); }
+    }
+}
+fn schlick(f0: f32, cosine: f32) -> f32 {
+    let v = 1.0 - clamp(cosine, 0.0, 1.0);
+    return f0 + (1.0 - f0) * v * v * v * v * v;
+}
+// What is left of light after \`path\` through a material that leaves \`ref.rgb\` after \`ref.a\`.
+fn transmitted(ref_: vec4f, path: f32) -> vec3f {
+    return exp(log(clamp(ref_.rgb, vec3f(1e-6), vec3f(1.0))) * (path / max(ref_.a, 1e-6)));
+}
+// How much of the pixel at \`p\` the liquid fills, and how much of it is its surface.
+fn liquid(p: vec2f, half: vec2f) -> vec2f {
+    let plane = slot(S_medium);
+    let local = place.view.xy + p * place.view.z;
+    var wall = 0.0;
+    if (slot(S_inner).x >= 0.0) {
+        wall = contour_field(place.hollow.xy + local * place.hollow.z, place.inner).x / (place.hollow.z * place.view.z);
+    } else { wall = surface_field(p, half).x + plane.x; }
+    let depth = (dot(local, plane.yz) - plane.w) / (max(length(plane.yz), 1e-6) * place.view.z);
+    let aa = 1.0 / globals.dpr;
+    return vec2f(clamp(0.5 - max(wall, -depth) / aa, 0.0, 1.0),
+        (1.0 - smoothstep(0.0, 1.5 * aa, abs(depth))) * clamp(0.5 - wall / aa, 0.0, 1.0));
+}
+// The surface of the liquid climbs the glass a little, which tilts it to the light.
+fn meniscus(turn: vec2f, light: vec3f) -> f32 {
+    let up = turned(normalize(slot(S_medium).yz), vec2f(turn.x, -turn.y));
+    return 0.12 * max(dot(normalize(vec3f(-up, 1.0)), light), 0.0);
+}
+
+fn opaque_face(it: Spot, albedo: vec4f) -> vec4f {
+    let relief = slot(S_material);
+    let gain = slot(S_material + 1);
+    let shadow = slot(S_material + 2).x;
+    let profile = i32(relief.x);
+    let bevel = relief.y;
+    let inside = max(-it.d, 0.0);
+    let h = height_slope(inside / max(bevel, 1e-6), profile);
+    let z = select(0.0, relief.z * (h.x - height_slope(0.0, profile).x), bevel > 0.0);
+    let slope = select(0.0, clamp(h.y * relief.z / max(bevel, 1e-6), -256.0, 256.0), inside < bevel);
+    let normal = normalize(vec3f(it.normal * slope, 1.0));
+    let cavity = max(-z, 0.0);
+    let open = 1.0 - shadow * cavity / (inside + cavity + 1e-6);
+    let fresnel = mix(1.0, schlick(0.04, normal.z), gain.w);
+    let exponent = exp2(mix(GLOSS_EXP_MIN, GLOSS_EXP_MAX, relief.w));
+    var base = albedo.rgb;
+    var rim = 0.0;
+    if ((i32(slot(S_outline).z) & 4) != 0) {
+        let fill = liquid(it.p, it.half);
+        base *= mix(vec3f(1.0), transmitted(slot(S_medium + 1), max(relief.z, 1.0)), fill.x);
+        rim = fill.y;
+    }
+    var color = base * (gain.x * open);
+    let lights = vec2i(slot(S_lights).xy);
+    for (var i = lights.x; i < lights.x + lights.y * ${LIGHT_WORDS}; i += ${LIGHT_WORDS}) {
+        let light = incident(words[i], words[i + 1], it.world);
+        let spread = words[i + 3].x;
+        let toward = dot(it.normal, light.dir.xy);
+        var visible = 1.0;
+        if (cavity > 0.0 && toward > 0.0) {
+            // The lip next to the light hides it from the floor below, softened by the size of the light.
+            let soft = 1.0 / globals.dpr + inside * spread;
+            visible = mix(1.0, smoothstep(-soft, soft, inside * light.dir.z - cavity * toward), shadow);
+        }
+        let cosine = dot(normal, light.dir);
+        let shine = pow(max(spread_lobe(cosine, spread), 1e-4), exponent) * gain.z * fresnel + rim * meniscus(it.turn, light.dir);
+        color += words[i + 2].rgb * (light.attenuation * visible) * (base * (gain.y * max(cosine, 0.0)) + albedo.a * shine);
+    }
+    return vec4f(color, albedo.a);
+}
+
+fn picture_at(logical: vec2f) -> vec4f {
+    let texel = clamp(logical * globals.dpr / place.draw.z - place.region.xy, vec2f(0.5), place.region.zw - vec2f(0.5));
+    return textureSampleLevel(source, linear_clamp, texel / vec2f(textureDimensions(source)), 0.0);
+}
+struct Lens { profile: i32, bezel: f32, gain: f32, ease: f32, thickness: f32, index: f32, delta: f32, dx: f32 };
+fn lens_depth(lens: Lens, d: f32) -> f32 {
+    return clamp(select(-d, length(vec2f(d, lens.ease)), lens.ease > 0.0) / lens.bezel, lens.dx, 1.0);
+}
+// The slope of a pixel, averaged over its depth in the bezel.
+fn lens_slope(lens: Lens, x: f32) -> f32 {
+    let near = height_slope(clamp(x - 0.5 * lens.dx, lens.dx, 1.0), lens.profile).y;
+    let far = height_slope(clamp(x + 0.5 * lens.dx, lens.dx, 1.0), lens.profile).y;
+    return clamp(0.5 * (near + far) * lens.gain, -256.0, 256.0);
+}
+// How far glass of this slope bends red, green and blue toward the middle.
+fn lens_bend(lens: Lens, slope: f32) -> vec3f {
+    let t = abs(slope);
+    let s = t * inverseSqrt(1.0 + t * t);
+    let green = snell_deflection_tan(t, s, lens.index);
+    if (lens.delta <= 0.0) { return vec3f(green * lens.thickness * sign(slope)); }
+    return lens.thickness * sign(slope) * vec3f(snell_deflection_tan(t, s, max(lens.index - lens.delta, 1.0001)), green,
+        snell_deflection_tan(t, s, lens.index + lens.delta));
+}
+fn split(at: vec2f, inward: vec2f, bend: vec3f, delta: f32) -> vec4f {
+    let green = picture_at(at + inward * bend.y);
+    if (delta <= 0.0) { return green; }
+    let red = picture_at(at + inward * bend.x);
+    let blue = picture_at(at + inward * bend.z);
+    return vec4f(red.r, green.g, blue.b, (red.a + green.a + blue.a) / 3.0);
+}
+
+fn glass_face(it: Spot) -> vec4f {
+    let relief = slot(S_material);
+    let gain = slot(S_material + 1);
+    let first = slot(S_glass);        // behind, sigma, scale, translation
+    let second = slot(S_glass + 1);   // translation, thickness, index, dispersion
+    let push = slot(S_glass + 2);     // displacement: amplitude, width, power, kind
+    let third = slot(S_glass + 3);    // kernel and its strength, programs, transmission
+    let clear = vec4f(third.w, slot(S_glass + 4).xyz);
+    let aa = 1.0 / globals.dpr;
+    var lens: Lens;
+    lens.ease = slot(S_material + 2).y;
+    lens.bezel = select(relief.y, min(relief.y, min(it.half.x, it.half.y)), lens.ease > 0.0);
+    let round = lens.bezel > 0.0 && it.d >= -lens.bezel;
+    let rim = max(lens.bezel, 1e-5);
+    lens.bezel = rim;
+    lens.profile = i32(relief.x);
+    lens.gain = relief.z / rim;
+    lens.thickness = second.y;
+    lens.index = max(second.z, 1.0001);
+    lens.delta = (lens.index - 1.0) * clamp(second.w, 0.0, 1.0) * DISPERSION_SPREAD;
+    lens.dx = min(0.5 * aa / rim, 1.0);
+    let x = lens_depth(lens, it.d);
+    var slope = 0.0;
+    if (round) { slope = lens_slope(lens, x); }
+
+    let scale = max(first.z, 0.05);
+    let rect = slot(S_rect);
+    let center = rect.xy + it.half;
+    var base = center + (it.world - center - vec2f(first.w, second.x)) / scale;
+    if (push.x > 0.0 && push.w > 0.5) {
+        let fade = pow(clamp(1.0 + it.d / max(push.y, 1e-4), 0.0, 1.0), max(push.z, 0.01));
+        base += it.normal * (push.x * fade * select(1.0, -1.0, push.w < 1.5));
+    }
+    let inward = -it.normal;
+    var bend = vec3f(0.0);
+    var color: vec4f;
+    if (round) {
+        // An outline that is not softened stands upright, where the picture would break into steps.
+        let fade = smoothstep(0.0, aa, it.d + rim) * select(smoothstep(0.0, aa, -it.d), 1.0, lens.ease > 0.0);
+        bend = lens_bend(lens, slope) * fade;
+        var taps = 1;
+        if (lens.ease > 0.0) {
+            let near = lens_bend(lens, lens_slope(lens, lens_depth(lens, it.d + 0.5 * aa)));
+            let far = lens_bend(lens, lens_slope(lens, lens_depth(lens, it.d - 0.5 * aa)));
+            let travel = abs(near - far) * fade;
+            let texels = (max(travel.x, max(travel.y, travel.z)) + aa / scale) * globals.dpr / place.draw.z;
+            taps = i32(clamp(ceil(texels), 1.0, RIM_TAPS));
+        }
+        if (taps == 1) { color = split(base, inward, bend, lens.delta); }
+        else {
+            for (var i = 0; i < taps; i++) {
+                let along_ = aa * ((f32(i) + 0.5) / f32(taps) - 0.5);
+                let there = lens_bend(lens, lens_slope(lens, lens_depth(lens, it.d + along_))) * fade;
+                color += split(base + it.normal * (along_ / scale), inward, there, lens.delta);
+            }
+            color /= f32(taps);
+        }
+    } else { color = picture_at(base); }
+    if (third.x == 1.0 && (round || lens.profile == 0)) {
+        let shift = vec2f(-it.normal.y, it.normal.x) * third.y;
+        let at = base + inward * bend.y;
+        let red = picture_at(at + shift);
+        let green = picture_at(at);
+        let blue = picture_at(at - shift);
+        color = vec4f(red.r, green.g, blue.b, max(red.a, max(green.a, blue.a)));
+    }
+
+    // The ray gets longer the more it bends, and loses light all the way.
+    let path = length(vec2f(bend.y, lens.thickness));
+    var left = transmitted(clear, path);
+    var level = 0.0;
+    if ((i32(slot(S_outline).z) & 4) != 0) {
+        let fill = liquid(it.p + turned(inward * bend.y, it.turn), it.half);
+        left *= mix(vec3f(1.0), transmitted(slot(S_medium + 1), path), fill.x);
+        level = fill.y;
+    }
+    var rgb = color.rgb * left;
+    var shine = gain.z;
+    if (gain.w > 0.0) {
+        // What the glass reflects it does not let through. Around it is about what is below it.
+        let f = (lens.index - 1.0) / (lens.index + 1.0);
+        let reflected = gain.w * schlick(f * f, inverseSqrt(1.0 + slope * slope));
+        let around = picture_at(base);
+        rgb = mix(rgb, around.rgb * (color.a / max(around.a, 1e-6)), reflected);
+        shine *= 1.0 - gain.w + reflected;
+    }
+    let lights = vec2i(slot(S_lights).xy);
+    let plateau = smoothstep(0.8, 1.0, x);
+    for (var i = lights.x; i < lights.x + lights.y * ${LIGHT_WORDS}; i += ${LIGHT_WORDS}) {
+        let light = incident(words[i], words[i + 1], it.world);
+        let shape = words[i + 3];
+        let lobe = level * meniscus(it.turn, light.dir)
+            + shine * highlight(light.dir, it.normal, slope, plateau, words[i + 2].w, shape.xy, relief.w);
+        rgb += words[i + 2].rgb * (lobe * light.attenuation);
+    }
+    return vec4f(rgb, color.a);
+}
+
+fn face(it: Spot) -> vec4f {
+    let paint = vec2i(slot(S_paint).xy);
+    let flags = i32(slot(S_outline).z);
+    var color = painted(paint.x, paint.y, it.world);
+    if ((flags & 2) != 0) {
+        let glass = glass_face(it);
+        color = color + glass * (1.0 - color.a);
+    } else if ((flags & 1) != 0) { color = opaque_face(it, color); }
+    return color;
+}
+@fragment
+fn fs_face(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let it = spot(pos.xy);
+    let cover = face_cover(it.d) * it.clip;
+    if (cover <= 0.0) { return vec4f(0.0); }
+    return stored(face(it)) * cover;
+}
+// The highlights that the alpha of the face has no room for.
+@fragment
+fn fs_face_light(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let it = spot(pos.xy);
+    let cover = face_cover(it.d) * it.clip;
+    if (cover <= 0.0) { return vec4f(0.0); }
+    let color = face(it);
+    return vec4f(color.rgb - min(color.rgb, color.aaa), color.a) * cover;
+}
+`;
+
 /** Shaders of the resident engine, by what they draw. */
-export const RESIDENT_WGSL = { plain: PLAIN_WGSL, painted: PAINTED_WGSL, lens: LENS_WGSL, wall: WALL_WGSL, filter: FILTER_WGSL, stamp: STAMP_WGSL };
+export const RESIDENT_WGSL = {
+    plain: PLAIN_WGSL, painted: PAINTED_WGSL, lens: LENS_WGSL, wall: WALL_WGSL, surface: SURFACE_WGSL,
+    filter: FILTER_WGSL, stamp: STAMP_WGSL,
+};
+/**
+ * A kind of `Draw` besides those of the contract, for engines with the `emission` capability: items
+ * like those of PAINTED, that add the light which a layer has besides its colors to what is below.
+ */
+export const EMISSION = 5;
 
 /** Bytes that dynamic offsets of a uniform have to be a multiple of on any device. */
 const ALIGNED = 256;
 const SIZES = { rgba8unorm: 4, "rgba8unorm-srgb": 4, rgba16float: 8, r8unorm: 1 };
-const OVER = { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" }, BLEND = { color: OVER, alpha: OVER };
+function blending(srcFactor, dstFactor) {
+    const sum = { srcFactor, dstFactor, operation: "add" };
+    return { color: sum, alpha: sum };
+}
+const OVER = blending("one", "one-minus-src-alpha"), ADD = blending("one", "one"), HIDE = blending("zero", "one-minus-src-alpha");
+/** Format of what blends as light, and the channels without alpha. */
+const DECODED = "rgba8unorm-srgb", RGB = 7;
+// Repeatedly encoding partially occluded light into eight bits can cross the
+// coverage threshold when presenting a transparent page. Keep it linear.
+const GLOW = "rgba16float";
 const vertices = {
     arrayStride: QUAD_FLOATS * 4, stepMode: "instance",
     attributes: [0, 1, 2, 3].map(i => ({ shaderLocation: i, offset: 16 * i, format: "float32x4" })),
@@ -1289,7 +1816,9 @@ function residentParts(device, format) {
     const moving = (visibility, size) => ({ visibility, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: size } });
     const texture = { visibility: seen, texture: {} }, filtering = { visibility: seen, sampler: {} };
     const layouts = {
-        frame: layout({ visibility: both, buffer: { type: "uniform" } }, { visibility: both, buffer: { type: "read-only-storage" } }),
+        frame: layout({ visibility: both, buffer: { type: "uniform" } }, { visibility: both, buffer: { type: "read-only-storage" } }, texture),
+        surface: layout(moving(both, PLACE_FLOATS * 4), texture, filtering),
+        light: layout(texture),
         pages: layout(...SLOTS.map(() => texture), texture, filtering),
         lens: layout(moving(both, GLASS_FLOATS * 4), moving(seen, 16), moving(seen, 16), texture, filtering),
         wall: layout(moving(both, QUAD_DRAW_FLOATS * 4), moving(seen, 16)),
@@ -1300,19 +1829,42 @@ function residentParts(device, format) {
     const pipeline = (name, groups, vertexEntry, fragmentEntry, target, blend, buffers = []) => device.createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: groups.map(group => layouts[group]) }),
         vertex: { module: modules[name], entryPoint: vertexEntry, buffers },
-        fragment: { module: modules[name], entryPoint: fragmentEntry, targets: [blend ? { format: target, blend } : { format: target }] },
+        fragment: { module: modules[name], entryPoint: fragmentEntry, targets: [{ format: target, ...blend }] },
     });
-    const page = "rgba8unorm", copy = (entry, target) => pipeline("filter", ["filter"], "vs_main", entry, target);
-    const tiles = name => pipeline("wall", ["frame", "wall"], `vs_${name}`, `fs_${name}`, page, BLEND, [vertices]);
+    const page = "rgba8unorm", copy = (entry, target, blend) => pipeline("filter", ["filter"], "vs_main", entry, target, blend);
+    const tiles = name => ["wall", ["frame", "wall"], `vs_${name}`, `fs_${name}`, [vertices]];
+    const surface = name => ["surface", ["frame", "surface"], "vs_surface", `fs_${name}`];
+    /** What draws colors. */
+    const marks = {
+        plain: ["plain", ["frame", "pages"], "vs_item", "fs_main"], painted: ["painted", ["frame", "pages"], "vs_item", "fs_main"],
+        lens: ["lens", ["frame", "lens"], "vs_main", "fs_main"], shadow: tiles("shadow"), relief: tiles("quad"), halo: tiles("halo"),
+        surfaceShadow: surface("shadow"), surfaceFace: surface("face"), surfaceStroke: surface("stroke"),
+    };
+    const veils = new Map();
+    const additive = (target, ...args) => pipeline(...args, target, { blend: ADD, writeMask: RGB });
+    const emit = ["painted", ["frame", "pages"], "vs_item", "fs_emit"];
     return {
         layouts,
         linear: device.createSampler({ magFilter: "linear", minFilter: "linear" }),
-        plain: pipeline("plain", ["frame", "pages"], "vs_item", "fs_main", page, BLEND),
-        painted: pipeline("painted", ["frame", "pages"], "vs_item", "fs_main", page, BLEND),
-        lens: pipeline("lens", ["frame", "lens"], "vs_main", "fs_main", page, BLEND),
-        shadow: tiles("shadow"), relief: tiles("quad"), halo: tiles("halo"),
-        look: copy("fs_look", "rgba8unorm-srgb"), shrink: copy("fs_shrink", "rgba16float"), soften: copy("fs_soften", "rgba16float"),
+        ...Object.fromEntries(Object.entries(marks).map(([name, [module, groups, vertex, fragment, buffers]]) =>
+            [name, pipeline(module, groups, vertex, fragment, page, { blend: OVER }, buffers)])),
+        /** What the mark `name` does to the light below it: it hides it, and a face can add some of its own. */
+        veil(name) {
+            if (!veils.has(name)) {
+                const [module, groups, vertex, fragment, buffers] = marks[name], own = name === "surfaceFace";
+                veils.set(name, pipeline(module, groups, vertex, own ? "fs_face_light" : fragment, GLOW,
+                    { blend: own ? OVER : HIDE, writeMask: RGB }, buffers));
+            }
+            return veils.get(name);
+        },
+        // Light adds up decoded, and leaves alpha alone.
+        spill: additive(DECODED, ...surface("spill")), layerSpill: additive(GLOW, ...surface("spill")),
+        emit: additive(DECODED, ...emit), layerEmit: additive(GLOW, ...emit),
+        faceLight: additive(DECODED, ...surface("face_light")),
+        look: copy("fs_look", DECODED), shrink: copy("fs_shrink", "rgba16float"), soften: copy("fs_soften", "rgba16float"),
+        lookLight: copy("fs_look_light", DECODED, { blend: ADD }), shrinkLight: copy("fs_shrink_light", "rgba16float", { blend: ADD }),
         present: copy("fs_copy", format),
+        presentLight: pipeline("filter", ["filter", "light"], "vs_main", "fs_copy_light", format),
         colors: pipeline("stamp", ["stamp"], "vs_stamp", "fs_color", "rgba8unorm"),
         covers: pipeline("stamp", ["stamp"], "vs_stamp", "fs_cover", "r8unorm"),
     };
@@ -1331,13 +1883,13 @@ function createEngine(device, context, parts) {
     // ---- textures and surfaces ----
 
     let made = 0;
-    function texture(format, width, height, usage) {
-        const t = device.createTexture({ size: [width, height], format, usage: usage | GPUTextureUsage.TEXTURE_BINDING });
+    function texture(format, width, height, usage, viewFormats = []) {
+        const t = device.createTexture({ size: [width, height], format, viewFormats, usage: usage | GPUTextureUsage.TEXTURE_BINDING });
         return { format, width, height, texture: t, view: t.createView(), id: ++made, groups: new Map() };
     }
-    function surface(format, width, height, usage = 0) {
+    function surface(format, width, height, usage = 0, viewFormats = []) {
         stats.surfaceBytes += width * height * SIZES[format];
-        return texture(format, width, height, GPUTextureUsage.RENDER_ATTACHMENT | usage);
+        return texture(format, width, height, GPUTextureUsage.RENDER_ATTACHMENT | usage, viewFormats);
     }
     function drop(old) {
         old.texture.destroy();
@@ -1345,10 +1897,11 @@ function createEngine(device, context, parts) {
         if (old.inPages) pages.clear();
     }
     function discard(old) {
+        if (old.glow) discard(old.glow);
         stats.surfaceBytes -= old.width * old.height * SIZES[old.format];
         drop(old);
     }
-    const pool = new SurfacePool(surface, discard);
+    const pool = new SurfacePool((format, width, height) => surface(format, width, height), discard);
     const pages = new Map(), nothing = texture("rgba8unorm", 1, 1, GPUTextureUsage.COPY_DST);
 
     /** Buffers that every frame fills anew. They grow, and the groups with an older one are made again. */
@@ -1374,6 +1927,8 @@ function createEngine(device, context, parts) {
         return at;
     }
     const uniform = floats => ({ buffer: uniforms.buffer, size: floats * 4 });
+    const surfaceGroup = source => held(source, "surface", () => group("surface", uniform(PLACE_FLOATS), source.view, linear));
+    const lightGroup = source => held(source, "light", () => group("light", source.view));
     /** The group of `of` for `layout`, made by `make` when it has none with the uniforms of today. */
     function held(of, layout, make) {
         const old = of.groups.get(layout);
@@ -1471,9 +2026,70 @@ function createEngine(device, context, parts) {
         batches.set(id, { revision, count, data });
     }
 
+    // ---- contours ----
+
+    /** Distances of the contours by id, all on one page. The bytes stay for when the page is made anew. */
+    const contours = new Map(), shelf = { x: 0, y: 0, height: 0 };
+    let contourPage = nothing;
+    /** Finds a place for `tile` on the page of `width` by `height`, after those that have one. */
+    function placed(tile, width, height) {
+        if (shelf.x + tile.width > width) {
+            shelf.x = 0;
+            shelf.y += shelf.height;
+            shelf.height = 0;
+        }
+        if (shelf.x + tile.width > width || shelf.y + tile.height > height) return false;
+        tile.x = shelf.x;
+        tile.y = shelf.y;
+        shelf.x += tile.width;
+        shelf.height = Math.max(shelf.height, tile.height);
+        return true;
+    }
+    function write(tile) {
+        const { x, y, width, height, scale, origin } = tile, page = contourPage;
+        queue.writeTexture({ texture: page.texture, origin: [x, y] }, tile.rgba, { bytesPerRow: 4 * width }, [width, height]);
+        tile.uv = [scale / page.width, scale / page.height, (x - origin[0] * scale) / page.width, (y - origin[1] * scale) / page.height];
+    }
+    /** Keeps the distances of a contour. What it returns says where, until the next one comes. */
+    function uploadContour(id, revision, rgba, width, height, viewBox, { scale, origin }) {
+        const old = contours.get(id);
+        if (old?.revision === revision && old.rgba === rgba) return old;
+        if (rgba.length !== 4 * width * height) throw new RangeError("Invalid Mosaic contour atlas");
+        const tile = { id, revision, rgba, width, height, viewBox, scale, origin, x: 0, y: 0, uv: null, page: true };
+        contours.set(id, tile);
+        if (contourPage !== nothing && placed(tile, contourPage.width, contourPage.height)) {
+            write(tile);
+            return tile;
+        }
+        // The room of those that went comes back here.
+        const all = [...contours.values()].sort((a, b) => b.height - a.height);
+        for (let size = 256; ; size *= 2) {
+            if (size > device.limits.maxTextureDimension2D) {
+                contours.delete(id);
+                throw new RangeError("Mosaic contours do not fit on one page");
+            }
+            shelf.x = shelf.y = shelf.height = 0;
+            if (!all.every(it => placed(it, size, size))) continue;
+            if (contourPage.width !== size) {
+                if (contourPage !== nothing) discard(contourPage);
+                contourPage = surface("rgba8unorm", size, size, GPUTextureUsage.COPY_DST);
+            }
+            break;
+        }
+        all.forEach(write);
+        return tile;
+    }
+    function releaseContour(id) { contours.delete(id); }
+    const contourOf = reference => {
+        const tile = contours.get(reference?.id);
+        return tile?.revision === reference?.revision ? tile : undefined;
+    };
+
     // ---- frames ----
 
     let main = null, encoder = null;
+    /** The render pass that is open, and whether it sees its target decoded. */
+    let pass = null, decoded = false;
     const on = layer => layer ? layer.surface : main;
     const begin = (view, clear) => encoder.beginRenderPass({
         colorAttachments: [clear ? { view, loadOp: "clear", storeOp: "store", clearValue: clear } : { view, loadOp: "load", storeOp: "store" }],
@@ -1485,25 +2101,24 @@ function createEngine(device, context, parts) {
         const { x, y, reduction, sigma } = snap, blurs = sigma > 0;
         const width = Math.ceil(snap.width / reduction), height = Math.ceil(snap.height / reduction);
         const first = pool.borrow(blurs ? "rgba16float" : "rgba8unorm-srgb", width, height);
-        function copy(target, pipeline, input, part, axis, taps) {
-            const at = room(FILTER_FLOATS), pass = begin(target.view, CLEAR);
+        function copy(target, pipeline, input, part, axis, taps, add) {
+            const at = room(FILTER_FLOATS), step = begin(target.view, add ? null : CLEAR);
             values.set(part, at / 4);
             values.set(axis, at / 4 + 4);
             if (taps) values.set(taps, at / 4 + 8);
-            pass.setScissorRect(0, 0, width, height);
-            pass.setPipeline(pipeline);
-            pass.setBindGroup(0, filterGroup(input), [at]);
-            pass.draw(3);
-            pass.end();
+            step.setScissorRect(0, 0, width, height);
+            step.setPipeline(pipeline);
+            step.setBindGroup(0, filterGroup(input), [at]);
+            step.draw(3);
+            step.end();
         }
         snap.surface = first;
         snap.region = [x / reduction, y / reduction, width, height];
         const part = [x, y, snap.width - 1, snap.height - 1];
-        if (!blurs) {
-            copy(first, parts.look, on(snap.source), part, CLEAR);
-            return;
-        }
-        copy(first, parts.shrink, on(snap.source), part, [0, 0, reduction, 0]);
+        const from = on(snap.source), axis = [0, 0, reduction, 0];
+        copy(first, blurs ? parts.shrink : parts.look, from, part, axis);
+        if (from.lit) copy(first, blurs ? parts.shrinkLight : parts.lookLight, from.glow, part, axis, null, true);
+        if (!blurs) return;
         const second = pool.borrow("rgba16float", width, height), radius = blurWeights(sigma, weights);
         const all = [0, 0, width - 1, height - 1];
         copy(second, parts.soften, first, all, [1, 0, radius, 0], weights);
@@ -1511,10 +2126,105 @@ function createEngine(device, context, parts) {
         pool.give(second);
     }
 
-    function drawOne(pass, draw, { width, height, dpr }) {
-        const { kind, record, area: [left, top, right, bottom] } = draw;
+    /** Goes on in a pass that sees the target like this, after `clear` if that is still to do. */
+    function enter(target, bright, clear = null) {
+        if (pass && decoded === bright) return;
+        pass?.end();
+        pass = begin(bright ? target.decoded : target.view, clear);
+        pass.setBindGroup(0, frameGroup);
+        decoded = bright;
+    }
+
+    /** Writes `Place` of a mark of `draw` that reaches `pad` past the outline. Returns where. */
+    function placeOf({ first, record, snap }, { words: from }, holes, pad, detail = CLEAR, ink = CLEAR, shiftX = 0, shiftY = 0) {
+        const at = room(PLACE_FLOATS), out = values, start = at / 4, rect = 4 * (first + SURFACE_SLOT.rect);
+        const width = from[rect + 2], height = from[rect + 3], outer = contourOf(record.contour), inner = contourOf(record.medium?.inner);
+        out.set(snap?.region ?? CLEAR, start);
+        out.set(outer ? extent(outer) : CLEAR, start + 4);
+        out.set(inner ? extent(inner) : CLEAR, start + 8);
+        // An outline of its own has its view box fit in the middle. Any other counts from its corner.
+        let units = 1, mx = width / 2, my = height / 2, density = 1, x = 0, y = 0;
+        if (outer) {
+            const [left, top, w, h] = outer.viewBox;
+            units = Math.max(w / width, h / height);
+            mx = left + w / 2;
+            my = top + h / 2;
+            density = units * outer.scale;
+            x = outer.x + (mx - outer.origin[0]) * outer.scale;
+            y = outer.y + (my - outer.origin[1]) * outer.scale;
+        }
+        out.set([x, y, shiftX, shiftY], start + 12);
+        out.set(inner ? [inner.x - inner.origin[0] * inner.scale, inner.y - inner.origin[1] * inner.scale, inner.scale, 0] : CLEAR, start + 16);
+        out.set([mx, my, units, density], start + 20);
+        out.set(detail, start + 24);
+        out.set(ink, start + 28);
+        out.set([first, pad, snap?.reduction ?? 1, +holes], start + 32);
+        return at;
+    }
+    const emits = ({ kind, first, record }, { words: from }) => kind === EMISSION ||
+        (kind === SURFACE && (from[4 * (first + SURFACE_SLOT.lights) + 3] > 0 || Boolean(record.glass)));
+    /**
+     * A surface: light around it, shadows, face, strokes. Its picture was taken before any of them.
+     * The light goes into the colors of a target that is `solid`, and else to its `glow` when `veil` is on.
+     */
+    function drawMarks(target, draw, frame, veil) {
+        const { first, record, snap, shadows = [], strokes = [], area: [left, top, right, bottom] } = draw, from = frame.words;
+        const word = (slot, k) => from[4 * (first + SURFACE_SLOT[slot]) + k], flags = word("outline", 2), aa = 1 / frame.dpr;
+        // Another shape would show if the distances of this one are gone.
+        if ((word("outline", 1) === 2 && !contourOf(record.contour)) || (record.medium?.inner && !contourOf(record.medium.inner))) return;
+        // Glass over the content of a layer shows its holes too, and the light in them.
+        const holes = !target.solid, apart = Boolean(snap?.source);
+        const mark = (pipeline, picture, ...place) => {
+            const at = placeOf(draw, frame, holes || apart, ...place);
+            pass.setPipeline(pipeline);
+            pass.setScissorRect(left, top, right - left, bottom - top);
+            pass.setBindGroup(1, surfaceGroup(picture), [at]);
+            pass.draw(6);
+        };
+        const use = name => veil ? parts.veil(name) : parts[name];
+        const start = word("lights", 2), count = word("lights", 3);
+        if (count && (veil || !holes)) {
+            let reach = 0;
+            for (let i = 0; i < count; i++) reach = Math.max(reach, from[4 * (start + i * SPILL_WORDS) + 11]);
+            if (!veil) enter(target, true);
+            mark(veil ? parts.layerSpill : parts.spill, nothing, reach + aa);
+        }
+        const face = (flags || word("paint", 1)) && (snap || !(flags & 2));
+        if (!shadows.length && !face && !strokes.length) return;
+        if (!veil) enter(target, false);
+        for (const { props, color } of shadows)
+            mark(use("surfaceShadow"), nothing, Math.max(0, props[2] + props[3]) + aa, props, color, props[0], props[1]);
+        if (face) mark(use("surfaceFace"), snap?.surface ?? nothing, aa);
+        if (face && apart && !holes) {
+            enter(target, true);
+            mark(parts.faceLight, snap.surface, aa);
+            if (strokes.length) enter(target, false);
+        }
+        for (const { detail, ink } of strokes)
+            mark(use("surfaceStroke"), nothing, Math.max(0, detail[1] + detail[0] / 2) + aa, detail, ink);
+    }
+
+    /** Draws on the colors of `target`, or with `veil` what the same draw does to its light. */
+    function drawOne(target, draw, frame, veil = false) {
+        const { width, height, dpr } = frame, { kind, record, area: [left, top, right, bottom] } = draw;
+        const use = name => pass.setPipeline(veil ? parts.veil(name) : parts[name]);
+        if (kind === SURFACE) {
+            drawMarks(target, draw, frame, veil);
+            pass.setScissorRect(0, 0, width, height);
+            return;
+        }
+        if (kind === EMISSION) {
+            const { glow, lit } = draw.picture.surface;
+            if (!lit || (!veil && !target.solid)) return;
+            if (!veil) enter(target, true);
+            pass.setPipeline(veil ? parts.layerEmit : parts.emit);
+            pass.setBindGroup(1, pageGroup(draw.pages, glow));
+            pass.draw(6, draw.count, 0, draw.first);
+            return;
+        }
+        if (!veil) enter(target, false);
         if (kind === ITEMS || kind === PAINTED) {
-            pass.setPipeline(kind === ITEMS ? parts.plain : parts.painted);
+            use(kind === ITEMS ? "plain" : "painted");
             pass.setBindGroup(1, pageGroup(draw.pages, draw.picture));
             pass.draw(6, draw.count, 0, draw.first);
             return;
@@ -1527,7 +2237,7 @@ function createEngine(device, context, parts) {
             const at = room(GLASS_FLOATS), region = room(4), { snap } = draw;
             packBackdrop(record, width / dpr, height / dpr, dpr, values.subarray(at / 4, at / 4 + GLASS_FLOATS));
             values.set(snap.region, region / 4);
-            pass.setPipeline(parts.lens);
+            use("lens");
             pass.setBindGroup(1, lensGroup(snap.surface), [at, region, clips]);
             pass.draw(6);
         } else {
@@ -1537,29 +2247,45 @@ function createEngine(device, context, parts) {
                 values.set(packQuadDraw(record, width / dpr, height / dpr, dpr), at / 4);
                 pass.setBindGroup(1, wallGroup, [at, clips]);
                 pass.setVertexBuffer(0, batch.data);
-                for (const step of [record.shadowOffset.some(Boolean) && parts.shadow, parts.relief, record.bloom > 0 && parts.halo]) if (step) {
-                    pass.setPipeline(step);
+                for (const step of [record.shadowOffset.some(Boolean) && "shadow", "relief", record.bloom > 0 && "halo"]) if (step) {
+                    use(step);
                     pass.draw(6, batch.count);
                 }
             }
         }
         pass.setScissorRect(0, 0, width, height);
     }
+    /** Brings the light of a target with holes up to date after `draws`. Its colors cannot tell it from themselves. */
+    function shade(target, draws, frame) {
+        const start = target.lit ? 0 : draws.findIndex(draw => emits(draw, frame));
+        if (start < 0) return;
+        target.glow ??= surface(GLOW, target.width, target.height);
+        pass = begin(target.glow.view, target.lit ? null : CLEAR);
+        pass.setBindGroup(0, frameGroup);
+        for (let i = start; i < draws.length; i++) drawOne(target, draws[i], frame, true);
+        pass.end();
+        pass = null;
+        target.lit = true;
+    }
 
     /** Makes room for all that a frame may write, as its groups name the buffers. */
     function prepare({ width, height, dpr, wordCount, itemCount, passes }) {
         let count = 1;
         for (const { snaps, draws } of passes) {
-            count += 3 * snaps.length;
-            for (const { kind } of draws) if (kind === GLASS || kind === QUADS) count += 4;
+            count += 4 * snaps.length;
+            for (const { kind, shadows, strokes } of draws) {
+                // Twice, in case that there is light below.
+                if (kind === GLASS || kind === QUADS) count += 8;
+                else if (kind === SURFACE) count += 5 + 2 * ((shadows?.length ?? 0) + (strokes?.length ?? 0));
+            }
         }
         uniforms.reserve(count * 2 * ALIGNED);
         words.reserve(16 * (wordCount + itemCount * ITEM_WORDS));
         if (values.length < uniforms.size / 4) values = new Float32Array(uniforms.size / 4);
-        const now = `${words.age},${uniforms.age}`;
+        const now = `${words.age},${uniforms.age},${contourPage.id}`;
         if (ages !== now) {
             ages = now;
-            frameGroup = group("frame", { buffer: globals }, { buffer: words.buffer });
+            frameGroup = group("frame", { buffer: globals }, { buffer: words.buffer }, contourPage.view);
             wallGroup = group("wall", uniform(QUAD_DRAW_FLOATS), uniform(4));
         }
         used = 0;
@@ -1574,7 +2300,8 @@ function createEngine(device, context, parts) {
         const { width, height, passes } = frame;
         if (main?.width !== width || main.height !== height) {
             if (main) discard(main);
-            main = surface("rgba8unorm", width, height);
+            main = surface("rgba8unorm", width, height, 0, [DECODED]);
+            main.decoded = main.texture.createView({ format: DECODED });
         }
         prepare(frame);
         encoder = device.createCommandEncoder();
@@ -1582,10 +2309,17 @@ function createEngine(device, context, parts) {
             if (target) target.surface ??= pool.borrow("rgba8unorm", width, height, true);
             for (const snap of snaps) take(snap);
             if (clear || draws.length) {
-                const pass = begin(on(target).view, clear);
-                pass.setBindGroup(0, frameGroup);
-                for (const draw of draws) drawOne(pass, draw, frame);
-                pass.end();
+                const shown = on(target);
+                if (clear) {
+                    // Only what covers every pixel to begin with has no holes later.
+                    shown.solid = clear[3] >= 1;
+                    shown.lit = false;
+                    enter(shown, false, clear);
+                }
+                for (const draw of draws) drawOne(shown, draw, frame);
+                pass?.end();
+                pass = null;
+                if (!shown.solid) shade(shown, draws, frame);
             }
             // A layer is only looked at once, by what puts it on the one below.
             for (const { source } of snaps) if (source && source !== target) release(source);
@@ -1595,11 +2329,12 @@ function createEngine(device, context, parts) {
             pool.give(snap.surface);
             snap.surface = null;
         }
-        const pass = begin(context.getCurrentTexture().createView(), CLEAR);
-        pass.setPipeline(parts.present);
-        pass.setBindGroup(0, filterGroup(main), [room(FILTER_FLOATS)]);
-        pass.draw(3);
-        pass.end();
+        const last = begin(context.getCurrentTexture().createView(), CLEAR);
+        last.setPipeline(main.lit ? parts.presentLight : parts.present);
+        last.setBindGroup(0, filterGroup(main), [room(FILTER_FLOATS)]);
+        if (main.lit) last.setBindGroup(1, lightGroup(main.glow));
+        last.draw(3);
+        last.end();
         // Everything that the passes read goes ahead of them.
         if (frame.wordCount) queue.writeBuffer(words.buffer, 0, frame.words, 0, 4 * frame.wordCount);
         if (frame.itemCount) queue.writeBuffer(words.buffer, 16 * frame.wordCount, frame.items, 0, 4 * frame.itemCount * ITEM_WORDS);
@@ -1613,7 +2348,55 @@ function createEngine(device, context, parts) {
         layer.surface = null;
     }
 
-    return { stats, render, stamp, createPicture, createPage, dropPage: discard, dropPicture: drop, uploadQuadBatch, releaseQuadBatch };
+    // ---- one surface at a time, see `MaterialBackend` ----
+
+    const clipStack = [];
+    /** Draws nothing but this surface, over what the source canvas shows, which has the size of the frame. */
+    function drawSurface(record, source, crop, w, h, dpr) {
+        const width = Math.round(w * dpr), height = Math.round(h * dpr), { lights, spills, glass } = record;
+        const clips = clipStack.map(clip => [clip, contourOf(clip.contour)]);
+        if (clips.some(([, tile]) => !tile)) return;
+        const direct = SURFACE_WORDS + clips.length * CLIP_WORDS, spilt = direct + lights.length * LIGHT_WORDS;
+        let out = new Float32Array(4 * (spilt + spills.length * SPILL_WORDS)), used = out.length;
+        const more = floats => {
+            const at = used, larger = new Float32Array(used += floats);
+            larger.set(out);
+            return { out: out = larger, at };
+        };
+        const span = paint => paint ? [used / 4, packPaint(paint, record.rect, more).ops.length] : [0, 0];
+        const fill = span(record.fill), strokes = record.strokes.map(({ width, offset, edges, paint }) =>
+            ({ detail: [width, offset, edges, 0], ink: [...span(paint), 0, 0] }));
+        spills.forEach(({ slots, paint }, i) => {
+            const tint = span(paint);
+            out.set([...slots, ...tint, 0, 0], 4 * (spilt + i * SPILL_WORDS));
+        });
+        lights.forEach((slots, i) => out.set(slots, 4 * (direct + i * LIGHT_WORDS)));
+        clips.forEach(([clip, tile], i) => packContourClip(out, 4 * (SURFACE_WORDS + i * CLIP_WORDS), clip, tile, dpr));
+        let snap = null;
+        if (glass && source) {
+            const picture = surface("rgba8unorm", width, height, GPUTextureUsage.COPY_DST);
+            queue.copyExternalImageToTexture({ source }, { texture: picture.texture, premultipliedAlpha: true }, [width, height]);
+            const { x, y, width: across, height: down } = crop ?? { x: 0, y: 0, width, height };
+            snap = { source: { surface: picture }, x, y, width: across, height: down, ...blurLevel(glass.sigma * dpr) };
+        }
+        const area = [0, 0, width, height], outer = contourOf(record.contour), inner = contourOf(record.medium?.inner);
+        packSurface(out, 0, record, {
+            write: area, read: snap && [snap.x, snap.y, snap.x + snap.width, snap.y + snap.height], uv: outer?.uv,
+            lights: [direct, lights.length, spilt, spills.length], paint: [...fill, SURFACE_WORDS, clips.length],
+            page: outer ? 0 : -1, innerPage: inner ? 0 : -1, scale: outer?.scale, innerScale: inner?.scale, dpr,
+        });
+        const draw = { kind: SURFACE, first: 0, area, record, snap, shadows: record.shadows, strokes };
+        render({ width, height, dpr, words: out, wordCount: used / 4, items: out, itemCount: 0,
+            passes: [{ target: null, clear: CLEAR, snaps: snap ? [snap] : [], draws: [draw] }] });
+    }
+
+    return {
+        capabilities: { quadBatches: true, easedRim: true, surfaces: true, contours: true, lightSpill: true, resident: true, emission: true },
+        stats, render, stamp, createPicture, createPage, dropPage: discard, dropPicture: drop, uploadQuadBatch, releaseQuadBatch,
+        uploadContour, releaseContour, drawSurface,
+        pushContourClip(record) { clipStack.push(record); },
+        popClip() { clipStack.pop(); },
+    };
 }
 
 /**

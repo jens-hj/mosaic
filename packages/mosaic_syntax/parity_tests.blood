@@ -100,3 +100,44 @@ test "R-DSL-07 a patched view equals a view built from the same state" {
         }
     }
 }
+
+test "R-DSL-07 patched surfaces, lights, liquids, and input frames equal built ones" {
+    provide { std.sys.SystemFs } {
+        let doc = parse(std.sys.Fs.read_text("$CORPUS_DIR/group_relight.mosaic")?)?
+        for level in [0.0f32, 0.9, 1.0] {
+            let before = mosaic_syntax.corpus_group_relight.ViewState.new()
+            let after = mosaic_syntax.corpus_group_relight.ViewState {
+                level,
+                lamp: 40,
+                bevel: 9.0,
+                tint: mosaic_core.Color.from_hex(0x00ff00),
+                round: 30,
+                ring: 4.0,
+                glow: 0.6,
+            }
+            let patched = mosaic_widgets.UiTree.new()
+            let view = mosaic_syntax.corpus_group_relight.build_view_with_state(mut patched, before)
+            assert mosaic_syntax.corpus_group_relight.patch_view(mut patched, view, before, after)
+
+            let fresh = mosaic_widgets.UiTree.new()
+            let built = mosaic_syntax.corpus_group_relight.build_view_with_state(mut fresh, after)
+
+            let env = EvalEnv.new()
+            env.set("level", .Float(level))
+            env.set_i64("lamp", 40)
+            env.set("bevel", .Float(9.0))
+            env.set("tint", .Color(mosaic_core.Color.from_hex(0x00ff00)))
+            env.set_i64("round", 30)
+            env.set("ring", .Float(4.0))
+            env.set("glow", .Float(0.6))
+            let live = mosaic_widgets.UiTree.new()
+            let evaluated = eval_view(mut live, doc, env)
+            assert evaluated.diagnostics.is_empty()
+
+            let expected = dump_at_rest(mut fresh, BuiltView { root: built.root, handlers: [], slots: Map.new(), images: [] })
+            let got = dump_at_rest(mut patched, BuiltView { root: view.root, handlers: [], slots: Map.new(), images: [] })
+            assert first_difference(got, expected) == ""
+            assert first_difference(dump_at_rest(mut live, built_by_eval(evaluated)), expected) == ""
+        }
+    }
+}

@@ -4,6 +4,7 @@
 #include <webgpu/wgpu.h>
 
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,7 +96,7 @@ typedef struct ImageCacheEntry {
 typedef struct Target {
     WGPUTexture tex;
     WGPUTextureView view;
-    WGPUBindGroup bg;
+    WGPUBindGroup bg, sample_bg;
     WGPUColor clear;
     int populated;
 } Target;
@@ -117,7 +118,24 @@ typedef struct QuadBatch {
     uint32_t count;
 } QuadBatch;
 
+_Static_assert(sizeof(MosaicSurfaceGpu) == 24 * 16 && offsetof(MosaicSurfaceGpu, lights) == 8 * 16, "surface storage");
+_Static_assert(sizeof(MosaicBackdropParamsGpu) == 33 * 16 && offsetof(MosaicBackdropParamsGpu, lights) == 17 * 16, "backdrop storage");
+_Static_assert(sizeof(MosaicContourTile) == 24, "contour tile ABI");
+
+#define CONTOUR_DIM 4096u
+typedef struct ContourEntry {
+    uint64_t id, revision, retained, used;
+    MosaicContourTile tile;
+} ContourEntry;
+
 typedef struct MosaicWgpuCtx {
+    WGPUTexture contour_tex;
+    WGPUTextureView contour_view;
+    WGPUBuffer material_buf;
+    size_t material_cap, contour_cap, contour_count;
+    ContourEntry *contours;
+    uint32_t contour_dim, contour_uploads;
+    uint64_t copied_pixels;
     WGPUInstance instance;
     WGPUSurface surface;
     int detached;
@@ -441,11 +459,11 @@ static int ensure_buffer(MosaicWgpuCtx *ctx, WGPUBuffer *buf, size_t *cap,
         wgpuBindGroupRelease(*dependent);
         *dependent = NULL;
     }
-    if (buf == &ctx->clip_buf && ctx->quad_bg) {
+    if ((buf == &ctx->clip_buf || buf == &ctx->material_buf || buf == &ctx->path_points_buf) && ctx->quad_bg) {
         wgpuBindGroupRelease(ctx->quad_bg);
         ctx->quad_bg = NULL;
     }
-    if (buf == &ctx->clip_buf && ctx->backdrop_params_bg) {
+    if ((buf == &ctx->clip_buf || buf == &ctx->material_buf || buf == &ctx->path_points_buf) && ctx->backdrop_params_bg) {
         wgpuBindGroupRelease(ctx->backdrop_params_bg);
         ctx->backdrop_params_bg = NULL;
     }
@@ -672,6 +690,8 @@ void mosaic_wgpu_begin_frame(uint64_t handle, uint64_t *glyphs, uint32_t *glyph_
                              uint64_t *images, uint32_t *image_count) {
     MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
     ctx->frame_token++;
+    ctx->contour_uploads = 0;
+    ctx->copied_pixels = 0;
     ctx->quad_uploads = ctx->quad_draw_count = 0;
     uint32_t ng = 0, ni = 0;
     for (uint32_t i = 0; i < *glyph_count; i++) {
@@ -823,6 +843,121 @@ static void write_texture(MosaicWgpuCtx *ctx, WGPUTexture tex, uint32_t x, uint3
                           (size_t)layout.bytesPerRow * h->height, &layout, &ext);
 }
 
+/* One non-sRGB texture for every pipeline that can walk clips. Keep the
+ * placeholder tiny for renderers that never encounter a contour. */
+static int contour_texture(MosaicWgpuCtx *ctx, uint32_t dim) {
+    if (ctx->contour_dim >= dim) return 1;
+    if (dim > ctx->limits.maxTextureDimension2D || fail_reservation()) return 0;
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.label = sv("mosaic_contours");
+    td.size = (WGPUExtent3D){dim, dim, 1};
+    td.format = WGPUTextureFormat_RGBA8Unorm;
+    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    WGPUTexture tex = wgpuDeviceCreateTexture(ctx->device, &td);
+    if (!tex) return 0;
+    WGPUTextureView view = wgpuTextureCreateView(tex, NULL);
+    if (!view) { wgpuTextureRelease(tex); return 0; }
+    if (ctx->paint_bg) wgpuBindGroupRelease(ctx->paint_bg);
+    if (ctx->quad_bg) wgpuBindGroupRelease(ctx->quad_bg);
+    if (ctx->backdrop_params_bg) wgpuBindGroupRelease(ctx->backdrop_params_bg);
+    ctx->paint_bg = ctx->quad_bg = ctx->backdrop_params_bg = NULL;
+    if (ctx->contour_view) wgpuTextureViewRelease(ctx->contour_view);
+    if (ctx->contour_tex) wgpuTextureRelease(ctx->contour_tex);
+    ctx->contour_view = view;
+    ctx->contour_tex = tex;
+    ctx->contour_dim = dim;
+    return 1;
+}
+
+void mosaic_wgpu_contour_stats(uint64_t handle, uint32_t *uploads, uint32_t *resident, uint64_t *copied) {
+    MosaicWgpuCtx *ctx = (void *)(uintptr_t)handle;
+    *uploads = ctx->contour_uploads;
+    *resident = (uint32_t)ctx->contour_count;
+    *copied = ctx->copied_pixels;
+}
+
+int32_t mosaic_wgpu_retain_contour(uint64_t handle, uint64_t id, uint64_t revision,
+                                   float scale, float padding, MosaicContourTile *tile) {
+    MosaicWgpuCtx *ctx = (void *)(uintptr_t)handle;
+    for (size_t i = 0; i < ctx->contour_count; ++i) {
+        ContourEntry *e = &ctx->contours[i];
+        if (e->id != id || e->revision != revision) continue;
+        e->retained = ctx->frame_token;
+        if (scale == 0) return 1; /* retained by Scene.clear, eligible for LRU */
+        if (scale > e->tile.scale || padding * e->tile.scale > e->tile.gutter - 1) return 0;
+        *tile = e->tile;
+        e->used = ctx->frame_token;
+        return 1;
+    }
+    return 0;
+}
+
+/* First fit at existing bottom and right edges. No repack can move a tile
+ * already referenced in this submission. Evict cold entries only on misses. */
+static int place_contour(MosaicWgpuCtx *ctx, MosaicContourTile *tile) {
+    for (;;) {
+        size_t oldest = SIZE_MAX;
+        for (size_t row = 0; row <= ctx->contour_count; ++row) {
+            uint32_t x = 0, y = 0;
+            if (row) {
+                const ContourEntry *e = &ctx->contours[row - 1];
+                y = (uint32_t)(e->tile.rect[1] + e->tile.rect[3]);
+                if (e->used != ctx->frame_token && (oldest == SIZE_MAX || e->used < ctx->contours[oldest].used))
+                    oldest = row - 1;
+            }
+            if (y + tile->rect[3] > CONTOUR_DIM) continue;
+            while (x + tile->rect[2] <= CONTOUR_DIM) {
+                uint32_t prev = x;
+                for (size_t j = 0; j < ctx->contour_count; ++j) {
+                    const float *r = ctx->contours[j].tile.rect;
+                    if (y < r[1] + r[3] && y + tile->rect[3] > r[1] &&
+                        x < r[0] + r[2] && x + tile->rect[2] > r[0]) x = (uint32_t)(r[0] + r[2]);
+                }
+                if (prev == x) { tile->rect[0] = (float)x; tile->rect[1] = (float)y; return 1; }
+            }
+        }
+        if (oldest == SIZE_MAX) return 0;
+        ctx->contours[oldest] = ctx->contours[--ctx->contour_count];
+    }
+}
+
+int32_t mosaic_wgpu_upload_contour(uint64_t handle, uint64_t id, uint64_t revision,
+                                   MosaicContourTile *tile, const uint8_t *pixels, uint64_t len) {
+    MosaicWgpuCtx *ctx = (void *)(uintptr_t)handle;
+    if (!pixels || !tile || !(tile->scale > 0) || !(tile->gutter >= 1)) return 0;
+    float w = tile->rect[2], h = tile->rect[3];
+    if (!(w >= 2 && h >= 2 && w <= CONTOUR_DIM && h <= CONTOUR_DIM) ||
+        w != floorf(w) || h != floorf(h) || len != (uint64_t)w * (uint64_t)h * 4) return 0;
+    if (!contour_texture(ctx, CONTOUR_DIM)) return 0;
+    RESERVE_OR_RETURN(ctx->contours, ctx->contour_cap, ctx->contour_count + 1);
+    for (size_t i = 0; i < ctx->contour_count; ++i) {
+        if (ctx->contours[i].id == id) {
+            if (ctx->contours[i].used == ctx->frame_token) return 0;
+            ctx->contours[i] = ctx->contours[--ctx->contour_count];
+            break;
+        }
+    }
+    if (!place_contour(ctx, tile)) return -1; /* pinned atlas full, evaluate segments */
+    MosaicTextureUploadHeaderGpu header = {.width=(uint32_t)w, .height=(uint32_t)h};
+    write_texture(ctx, ctx->contour_tex, (uint32_t)tile->rect[0], (uint32_t)tile->rect[1], &header, pixels, 4);
+    ctx->contours[ctx->contour_count++] = (ContourEntry){id, revision, ctx->frame_token, ctx->frame_token, *tile};
+    ctx->contour_uploads++;
+    return 1;
+}
+
+int32_t mosaic_wgpu_finish_materials(uint64_t handle, const MosaicSurfaceGpu *data, uint64_t count) {
+    MosaicWgpuCtx *ctx = (void *)(uintptr_t)handle;
+    for (size_t i = 0; i < ctx->contour_count;) {
+        if (ctx->contours[i].retained == ctx->frame_token) { ++i; continue; }
+        ctx->contours[i] = ctx->contours[--ctx->contour_count];
+    }
+    if (!data || !count || count > 16777216 ||
+        !ensure_buffer(ctx, &ctx->material_buf, &ctx->material_cap, (size_t)count, sizeof(*data),
+                       WGPUBufferUsage_Storage, "mosaic_materials", &ctx->paint_bg)) return 0;
+    if (count > 1) wgpuQueueWriteBuffer(ctx->queue, ctx->material_buf, 0, data, (size_t)count * sizeof(*data));
+    return 1;
+}
+
 static int upload_textures(MosaicWgpuCtx *ctx, const MosaicFrameDesc *f) {
     if (!valid_uploads(f->glyph_uploads, f->glyph_upload_count, f->glyph_upload_pixels, f->glyph_upload_pixel_len, 1) ||
         !valid_uploads(f->image_uploads, f->image_upload_count, f->image_upload_pixels, f->image_upload_pixel_len, 4) ||
@@ -866,6 +1001,7 @@ static void release_offscreen(MosaicWgpuCtx *ctx) {
     for (size_t d = 0; d < ctx->group_cap; d++) {
         Target *t = &ctx->groups[d].target;
         if (t->bg) wgpuBindGroupRelease(t->bg);
+        if (t->sample_bg) wgpuBindGroupRelease(t->sample_bg);
         if (t->view) wgpuTextureViewRelease(t->view);
         if (t->tex) wgpuTextureRelease(t->tex);
         *t = (Target){0};
@@ -924,7 +1060,7 @@ static int ensure_offscreen(MosaicWgpuCtx *ctx, uint32_t w, uint32_t h) {
     if (!ctx->canvas_bg) return 0;
 
     td.label = sv("mosaic_snapshot");
-    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_RenderAttachment;
     ctx->snapshot_tex = wgpuDeviceCreateTexture(ctx->device, &td);
     if (!ctx->snapshot_tex) return 0;
     ctx->snapshot_view = wgpuTextureCreateView(ctx->snapshot_tex, NULL);
@@ -948,7 +1084,7 @@ static int ensure_behind_snapshot(MosaicWgpuCtx *ctx) {
     td.mipLevelCount = 1;
     td.sampleCount = 1;
     td.format = ctx->format;
-    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_RenderAttachment;
     ctx->behind_tex = wgpuDeviceCreateTexture(ctx->device, &td);
     if (!ctx->behind_tex) return 0;
     ctx->behind_view = wgpuTextureCreateView(ctx->behind_tex, NULL);
@@ -967,8 +1103,11 @@ static int ensure_layer_target(MosaicWgpuCtx *ctx, Target *t) {
     td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc;
     t->tex = wgpuDeviceCreateTexture(ctx->device, &td);
     if (t->tex) t->view = wgpuTextureCreateView(t->tex, NULL);
-    if (t->view) t->bg = make_layer_tex_bg(ctx, t->view);
-    return t->bg != NULL;
+    if (t->view) {
+        t->bg = make_layer_tex_bg(ctx, t->view);
+        t->sample_bg = make_tex_bg(ctx, t->view);
+    }
+    return t->bg && t->sample_bg;
 }
 
 static int ensure_mask_targets(MosaicWgpuCtx *ctx) {
@@ -1099,9 +1238,22 @@ static int init_pipelines(
         ctx->uniform_bg = wgpuDeviceCreateBindGroup(ctx->device, &gd);
     }
 
+    if (!contour_texture(ctx, 1) ||
+        !ensure_buffer(ctx, &ctx->material_buf, &ctx->material_cap, 1, sizeof(MosaicSurfaceGpu),
+                       WGPUBufferUsage_Storage, "mosaic_materials", &ctx->paint_bg)) return 0;
+    WGPUBindGroupLayoutEntry fields = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    fields.binding = 4;
+    fields.visibility = WGPUShaderStage_Fragment;
+    fields.texture.sampleType = WGPUTextureSampleType_Float;
+    fields.texture.viewDimension = WGPUTextureViewDimension_2D;
+    WGPUBindGroupLayoutEntry materials = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    materials.binding = 5;
+    materials.visibility = WGPUShaderStage_Fragment;
+    materials.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+
     /* Paint Group: paint_layers (0), paint_stops (1), path_points (2), clips (3). */
     {
-        WGPUBindGroupLayoutEntry entries[4];
+        WGPUBindGroupLayoutEntry entries[6];
         for (int i = 0; i < 4; i++) {
             entries[i] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
             entries[i].binding = (uint32_t)i;
@@ -1110,7 +1262,9 @@ static int init_pipelines(
         }
         WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
         d.label = sv("mosaic_paint_bgl");
-        d.entryCount = 4;
+        entries[4] = fields;
+        entries[5] = materials;
+        d.entryCount = 6;
         d.entries = entries;
         ctx->paint_bgl = wgpuDeviceCreateBindGroupLayout(ctx->device, &d);
     }
@@ -1150,9 +1304,9 @@ static int init_pipelines(
         ctx->layer_tex_bgl = wgpuDeviceCreateBindGroupLayout(ctx->device, &d);
     }
 
-    /* Backdrop params (0) and the shared fragment clip chain (3). */
+    /* Backdrop or quad params (0) and shared field/clip bindings (2..5). */
     {
-        WGPUBindGroupLayoutEntry entries[2];
+        WGPUBindGroupLayoutEntry entries[5];
         entries[0] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         entries[0].binding = 0;
         entries[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
@@ -1163,7 +1317,11 @@ static int init_pipelines(
         entries[1].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
         WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
         d.label = sv("mosaic_backdrop_params_bgl");
-        d.entryCount = 2;
+        entries[2] = fields;
+        entries[3] = materials;
+        entries[4] = entries[1];
+        entries[4].binding = 2;
+        d.entryCount = 5;
         d.entries = entries;
         ctx->backdrop_params_bgl = wgpuDeviceCreateBindGroupLayout(ctx->device, &d);
     }
@@ -2245,6 +2403,10 @@ void mosaic_wgpu_destroy(uint64_t handle) {
     if (ctx->headless_tex) wgpuTextureRelease(ctx->headless_tex);
     release_offscreen(ctx);
     free(ctx->groups);
+    free(ctx->contours);
+    if (ctx->contour_view) wgpuTextureViewRelease(ctx->contour_view);
+    if (ctx->contour_tex) wgpuTextureRelease(ctx->contour_tex);
+    if (ctx->material_buf) wgpuBufferRelease(ctx->material_buf);
     for (size_t i = 0; i < ctx->image_count; i++) release_image(&ctx->images[i]);
     free(ctx->images);
     free(ctx->staged_images);
@@ -2534,8 +2696,19 @@ static int ensure_bindings(MosaicWgpuCtx *ctx, int has_backdrops) {
     clip.binding = 3;
     clip.buffer = ctx->clip_buf;
     clip.size = ctx->clip_cap;
+    WGPUBindGroupEntry fields = WGPU_BIND_GROUP_ENTRY_INIT;
+    fields.binding = 4;
+    fields.textureView = ctx->contour_view;
+    WGPUBindGroupEntry materials = WGPU_BIND_GROUP_ENTRY_INIT;
+    materials.binding = 5;
+    materials.buffer = ctx->material_buf;
+    materials.size = ctx->material_cap;
+    WGPUBindGroupEntry paths = WGPU_BIND_GROUP_ENTRY_INIT;
+    paths.binding = 2;
+    paths.buffer = ctx->path_points_buf;
+    paths.size = ctx->path_points_cap;
     if (!ctx->paint_bg) {
-        WGPUBindGroupEntry paint_entries[4];
+        WGPUBindGroupEntry paint_entries[6];
         paint_entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
         paint_entries[0].binding = 0;
         paint_entries[0].buffer = ctx->paint_layer_buf;
@@ -2544,14 +2717,13 @@ static int ensure_bindings(MosaicWgpuCtx *ctx, int has_backdrops) {
         paint_entries[1].binding = 1;
         paint_entries[1].buffer = ctx->paint_stop_buf;
         paint_entries[1].size = ctx->paint_stop_cap;
-        paint_entries[2] = WGPU_BIND_GROUP_ENTRY_INIT;
-        paint_entries[2].binding = 2;
-        paint_entries[2].buffer = ctx->path_points_buf;
-        paint_entries[2].size = ctx->path_points_cap;
+        paint_entries[2] = paths;
         paint_entries[3] = clip;
         WGPUBindGroupDescriptor pgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
         pgd.layout = ctx->paint_bgl;
-        pgd.entryCount = 4;
+        paint_entries[4] = fields;
+        paint_entries[5] = materials;
+        pgd.entryCount = 6;
         pgd.entries = paint_entries;
         ctx->paint_bg = wgpuDeviceCreateBindGroup(ctx->device, &pgd);
     }
@@ -2564,9 +2736,9 @@ static int ensure_bindings(MosaicWgpuCtx *ctx, int has_backdrops) {
         be.buffer = quad ? ctx->quad_draw_buf : ctx->backdrop_buf;
         be.size = quad ? ctx->quad_draw_cap : ctx->backdrop_cap;
         WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-        WGPUBindGroupEntry entries[2] = { be, clip };
+        WGPUBindGroupEntry entries[5] = { be, clip, fields, materials, paths };
         bgd.layout = ctx->backdrop_params_bgl;
-        bgd.entryCount = 2;
+        bgd.entryCount = 5;
         bgd.entries = entries;
         *bg = wgpuDeviceCreateBindGroup(ctx->device, &bgd);
         if (!*bg) return 0;
@@ -2590,6 +2762,9 @@ static int prepare_targets(MosaicWgpuCtx *ctx, const MosaicFrameDesc *f,
         if (b->kind == 1 || b->kind == 7) {
             if (b->start >= f->backdrop_count ||
                 !select_backdrop_pipeline(ctx, f->backdrops[b->start].displacement[2], b->key_hash)) return 0;
+            const uint32_t *marks = f->backdrops[b->start].marks;
+            for (int j = 0; j < 4; j += 2)
+                if (marks[j] > f->shape_count || marks[j + 1] > f->shape_count - marks[j]) return 0;
             if (b->pad & MOSAIC_BACKDROP_BEHIND) behind = 1;
         }
     }
@@ -2649,6 +2824,77 @@ static void populate_target(WGPUCommandEncoder enc, Target *t) {
     WGPURenderPassEncoder rp = begin_target_pass(enc, t);
     wgpuRenderPassEncoderEnd(rp);
     wgpuRenderPassEncoderRelease(rp);
+}
+
+typedef struct Crop { uint32_t x, y, w, h; } Crop;
+
+/* Bound the actual shader lookup, not just the face. The most oblique
+ * transmitted ray is the blue channel at grazing incidence. A lookup
+ * entirely offscreen still needs the clamped boundary texel. */
+static Crop source_crop(const MosaicBackdropParamsGpu *p, float scale, uint32_t w, uint32_t h,
+                        uint32_t reduction, float halo) {
+    float cs = fabsf(p->rotation[0]), sn = fabsf(p->rotation[1]);
+    float inv = 1.0f / p->transform[0];
+    float n = p->refraction[2] + (p->refraction[2] - 1) * 0.25f * p->lighting[2];
+    float reach = p->refraction[1] * sqrtf(fmaxf(0, n*n - 1)) + p->displacement[0];
+    if (p->displacement[2] > 0) {
+        float limit = p->displacement[2] >= 10 ? p->rotation[3] : (p->displacement[2] == 1 ? 48 : 96);
+        reach += fmaxf(fabsf(p->displacement[1]), limit);
+    }
+    float ratio = scale / reduction;
+    float pad = reach * ratio + inv / reduction + 2;
+    float x = (p->bounds[0] - p->transform[1] * inv) * ratio;
+    float y = (p->bounds[1] - p->transform[2] * inv) * ratio;
+    float dx = (cs * p->bounds[2] + sn * p->bounds[3]) * inv * ratio + pad;
+    float dy = (sn * p->bounds[2] + cs * p->bounds[3]) * inv * ratio + pad;
+    if (!isfinite(x + y + dx + dy)) return (Crop){0, 0, w, h};
+    /* Clamp the lookup first. Even a translation completely beyond an
+     * edge samples a blurred edge pixel, which needs its inward halo. */
+    uint32_t x0 = (uint32_t)fmaxf(0, clampf(floorf(x - dx), 0, (float)(w - 1)) - halo);
+    uint32_t y0 = (uint32_t)fmaxf(0, clampf(floorf(y - dy), 0, (float)(h - 1)) - halo);
+    uint32_t x1 = (uint32_t)fminf((float)w, clampf(ceilf(x + dx), 1, (float)w) + halo);
+    uint32_t y1 = (uint32_t)fminf((float)h, clampf(ceilf(y + dy), 1, (float)h) + halo);
+    return (Crop){x0, y0, x1 - x0, y1 - y0};
+}
+
+static void capture_crop(MosaicWgpuCtx *ctx, WGPUCommandEncoder enc, Target *root,
+                         size_t depth, int behind, Crop crop) {
+    /* Transparent opacity/mask groups write to an isolated texture, but
+     * need the parent and earlier content as optical input. Never walk
+     * through the bottom of a foreground group. */
+    size_t base = depth;
+    while (base && ctx->groups[base - 1].kind == GROUP_LAYER) --base;
+    Target *source = base ? &ctx->groups[base - 1].target : root;
+    populate_target(enc, source);
+    WGPUTexelCopyTextureInfo src = {.texture=source->tex, .aspect=WGPUTextureAspect_All,
+                                    .origin={crop.x, crop.y, 0}};
+    WGPUTexelCopyTextureInfo dst = src;
+    dst.texture = behind ? ctx->behind_tex : ctx->snapshot_tex;
+    WGPUExtent3D extent = {crop.w, crop.h, 1};
+    wgpuCommandEncoderCopyTextureToTexture(enc, &src, &dst, &extent);
+    ctx->copied_pixels += (uint64_t)crop.w * crop.h;
+    Target snapshot = {.view=behind ? ctx->behind_view : ctx->snapshot_view, .populated=1};
+    for (size_t j = base; j < depth; ++j) {
+        Target *layer = &ctx->groups[j].target;
+        if (!layer->populated) continue;
+        WGPURenderPassEncoder rp = begin_target_pass(enc, &snapshot);
+        wgpuRenderPassEncoderSetScissorRect(rp, crop.x, crop.y, crop.w, crop.h);
+        wgpuRenderPassEncoderSetPipeline(rp, ctx->blit_blend_pipeline);
+        wgpuRenderPassEncoderSetBindGroup(rp, 0, layer->sample_bg, 0, NULL);
+        wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+        wgpuRenderPassEncoderEnd(rp);
+        wgpuRenderPassEncoderRelease(rp);
+    }
+}
+
+static void draw_marks(MosaicWgpuCtx *ctx, WGPURenderPassEncoder rp, const uint32_t *range) {
+    if (!range[1]) return;
+    wgpuRenderPassEncoderSetPipeline(rp, ctx->shape_pipeline);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, ctx->uniform_bg, 0, NULL);
+    wgpuRenderPassEncoderSetBindGroup(rp, 1, ctx->paint_bg, 0, NULL);
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, ctx->shape_buf,
+        (uint64_t)range[0] * sizeof(MosaicShapeInstanceGpu), (uint64_t)range[1] * sizeof(MosaicShapeInstanceGpu));
+    wgpuRenderPassEncoderDraw(rp, 6, range[1], 0, 0);
 }
 
 static int32_t encode_frame_impl(
@@ -2845,20 +3091,11 @@ static int32_t encode_frame_impl(
             bp->rotation[2] = (float)red_u;
             bd_levels[i] = lvl;
 
-            float c = fabsf(bp->rotation[0]);
-            float s = fabsf(bp->rotation[1]);
-            float ex = c * bp->bounds[2] + s * bp->bounds[3];
-            float ey = s * bp->bounds[2] + c * bp->bounds[3];
-            float refract_pad = bp->refraction[1] * 2.0f + bp->refraction[0]
-                              + bp->displacement[0] * 1.5f + bp->displacement[1] * 1.5f + 12.0f;
-            float px_scale = u.scale / (float)red_u;
             float sigma_lvl = sigma_phys / (float)red_u;
             float v_halo = ceilf(3.0f * sigma_lvl) + 2.0f;
-
-            float x0 = clampf(floorf((bp->bounds[0] - ex - refract_pad) * px_scale) - 2.0f, 0.0f, (float)sw);
-            float y0 = clampf(floorf((bp->bounds[1] - ey - refract_pad) * px_scale) - 2.0f, 0.0f, (float)sh);
-            float x1 = clampf(ceilf((bp->bounds[0] + ex + refract_pad) * px_scale) + 2.0f, 0.0f, (float)sw);
-            float y1 = clampf(ceilf((bp->bounds[1] + ey + refract_pad) * px_scale) + 2.0f, 0.0f, (float)sh);
+            Crop crop = source_crop(bp, u.scale, sw, sh, red_u, 0);
+            float x0 = (float)crop.x, x1 = (float)(crop.x + crop.w);
+            float y0 = (float)crop.y, y1 = (float)(crop.y + crop.h);
 
             /* Slot 0: optional pre-downsample pass (`fs_downsample`) for lvl >= 2. */
             if (lvl >= 2) {
@@ -3110,32 +3347,36 @@ static int32_t encode_frame_impl(
             }
             bi++;
         } else if (b.kind == 1 || b.kind == 7) {
-            Target *source = current;
+            size_t source_depth = depth;
             if (b.kind == 7) {
+                populate_target(enc, current);
                 depth--;
                 current = depth ? &ctx->groups[depth - 1].target : &root;
-                if (!source->populated) {
-                    bi++;
-                    continue;
-                }
-            } else {
-                populate_target(enc, source);
             }
-
-            /* A `.Behind` run keeps its own snapshot, so `.Parent` passes between siblings
-               cannot overwrite it, and later siblings never see earlier ones. */
             int behind = (b.pad & MOSAIC_BACKDROP_BEHIND) != 0;
             int reuse = behind && behind_ready && (b.pad & MOSAIC_BACKDROP_REUSE) != 0;
-            WGPUTexture snap_tex = behind ? ctx->behind_tex : ctx->snapshot_tex;
             WGPUBindGroup snap_bg = behind ? ctx->behind_bg : ctx->snapshot_bg;
-
-            WGPUTexelCopyTextureInfo src_tex = {0};
-            src_tex.texture = source->tex;
-            WGPUTexelCopyTextureInfo dst_tex = {0};
-            dst_tex.texture = snap_tex;
-            WGPUExtent3D copy_ext = { phys_w, phys_h, 1 };
             if (!reuse) {
-                wgpuCommandEncoderCopyTextureToTexture(enc, &src_tex, &dst_tex, &copy_ext);
+                /* A Behind run owns one source instant. Collect disjoint crops
+                 * now, before any sibling can write over a later read. */
+                Crop first = {0};
+                for (uint32_t j = bi; j < frame->batch_count; ++j) {
+                    const MosaicDrawBatchGpu *next = &frame->batches[j];
+                    if (j != bi) {
+                        if (!behind) break;
+                        if (next->kind != 1 || !(next->pad & MOSAIC_BACKDROP_BEHIND)) continue;
+                        if (!(next->pad & MOSAIC_BACKDROP_REUSE)) break;
+                    }
+                    const MosaicBackdropParamsGpu *p = &patched_backdrops[next->start];
+                    float red = p->rotation[2];
+                    float halo = bd_levels[next->start] < 0 ? 0 :
+                        (ceilf(3 * p->displacement[3] * u.scale / red) + 6) * red;
+                    Crop crop = source_crop(p, u.scale, phys_w, phys_h, 1, halo);
+                    if (j != bi && crop.x >= first.x && crop.y >= first.y &&
+                        crop.x + crop.w <= first.x + first.w && crop.y + crop.h <= first.y + first.h) continue;
+                    if (j == bi) first = crop;
+                    capture_crop(ctx, enc, &root, source_depth, behind, crop);
+                }
                 if (behind) behind_ready = 1;
             }
 
@@ -3191,11 +3432,14 @@ static int32_t encode_frame_impl(
             WGPURenderPipeline bd_pipe = select_backdrop_pipeline(ctx, patched_backdrops[b.start].displacement[2], b.key_hash);
             {
                 WGPURenderPassEncoder rp = begin_target_pass(enc, current);
+                const uint32_t *marks = patched_backdrops[b.start].marks;
+                draw_marks(ctx, rp, marks);
                 wgpuRenderPassEncoderSetPipeline(rp, bd_pipe);
                 wgpuRenderPassEncoderSetBindGroup(rp, 0, ctx->uniform_bg, 0, NULL);
                 wgpuRenderPassEncoderSetBindGroup(rp, 1, source_bg, 0, NULL);
                 wgpuRenderPassEncoderSetBindGroup(rp, 2, ctx->backdrop_params_bg, 0, NULL);
                 wgpuRenderPassEncoderDraw(rp, 6, 1, 0, b.start);
+                draw_marks(ctx, rp, marks + 2);
                 wgpuRenderPassEncoderEnd(rp);
                 wgpuRenderPassEncoderRelease(rp);
             }
