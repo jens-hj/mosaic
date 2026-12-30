@@ -330,3 +330,19 @@ test "v6 contours commit atomically, replay after device loss and release once" 
     e.commit(scene)
     assert opcodes(e.encode(scene)) == [1.0]
 }
+
+test "v6 optical controls use existing material and spill words" {
+    let scene = mosaic_render.Scene.overlay()
+    scene.draw_surface(mosaic_render.SurfaceDraw {
+        outline: mosaic_render.Outline { rect: mosaic_core.Rect.new(0.0, 0.0, 80.0, 80.0) },
+        glass: .Some(mosaic_render.GlassOptics { caustic: 0.75 }),
+        lights: [mosaic_render.Light { kind: .Directional { angle: 0.2, elevation: 0.5 },
+            spill: .Some(mosaic_render.LightSpill { transmit: 0.5 }) }],
+    })
+    let frame = WebSceneEncoder.new().encode(scene)
+    assert opcodes(frame) == [23.0]
+    // Header, outline, geometry, empty paint/strokes/shadows, flags, material, glass, lights, spills.
+    assert frame.words.len() == 24 + 12 + 19 + 18 + 23
+    assert frame.words[34] == 0.75 && frame.words[35] == 0.0
+    assert frame.words[90] == 1.5
+}

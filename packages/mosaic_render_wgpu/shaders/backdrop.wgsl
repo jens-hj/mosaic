@@ -162,6 +162,17 @@ fn surface_program(x: f32, uniforms: mat4x4<f32>) -> f32 {
     return 0.0; // SURFACE_EXPRESSION
 }
 
+// Project the central refracted ray into the bowl. Snell scales its
+// planar component by 1/index. A finite emitter broadens the focus.
+fn focus_lobe(p: vec2f, half_size: vec2f, ray: vec2f, index: f32, spread: f32) -> f32 {
+    let radius = min(half_size.x, half_size.y);
+    let extent = length(ray) / max(length(ray / half_size), 1e-6);
+    let offset = p + ray * (extent * min(1.08 / index, 0.82));
+    let width = 0.21 + 0.24 * abs(spread);
+    let q = offset / max(width * radius, 1e-5);
+    return exp(-0.5 * dot(q, q)) * (0.21 / width) * (0.21 / width);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let params = params_buffer[in.params_index];
@@ -309,6 +320,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // SAMPLING_FIELD
     var specular = 1.0;
     var rim = 0.0;
+    var through = vec3f(0.0);
+    var caustic = 0.0;
     if (id > 0u) {
         let index = params.refraction.z;
         let f = (index - 1.0) / (index + 1.0);
@@ -324,6 +337,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
         // The undistorted source is the local environment proxy. A neutral
         // uniform field therefore conserves energy at every view angle.
+        let profile = materials[id].profile;
+        if ((profile.x == 1.0 || profile.x == 4.0 || profile.x == 7.0) && profile.y > 0.0 && profile.z > 0.0 && params.refraction.y > 0.0) {
+            caustic = params.lights[3].z * clamp(2.0 * (index - 1.0), 0.0, 1.0);
+            through = transmission * (1.0 - reflection);
+        }
         var rgb = color.rgb * transmission;
         if (strength > 0.0) {
             let environment = sample_backdrop(base_logical, u.scale, downsample, dims);
@@ -349,6 +367,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Past the inner edge `x` holds at 1, so the plateau is all plateau.
         let plateau = smoothstep(0.8, 1.0, x);
 
+        var focus = vec3f(0.0);
         var lit = vec3<f32>(0.0);
         let count = u32(params.lighting.x);
         for (var i = 0u; i < 4u; i = i + 1u) {
@@ -357,6 +376,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let b = params_buffer[in.params_index].lights[i * 4u + 1u];
             let energy = params_buffer[in.params_index].lights[i * 4u + 2u];
             let shape = params_buffer[in.params_index].lights[i * 4u + 3u];
+            if (caustic > 0.0) {
+                let ray = incident(a, b, center, false);
+                let axis = vec2f(c*ray.x + s*ray.y, c*ray.y - s*ray.x);
+                focus += energy.rgb * (ray.w * focus_lobe(local, half_size, axis, params.refraction.z, shape.x));
+            }
             let light = incident(a, b, in.world, false);
             let light_dir = light.xyz;
             let attenuation = light.w;
@@ -424,6 +448,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Added energy, coverage untouched; the single mask multiply below
         // applies coverage once to the lit result.
         color = vec4<f32>(color.rgb + lit, color.a);
+        if (caustic > 0.0) {
+            // Spend only the remaining premultiplied headroom, once for all lights.
+            let room = max(color.aaa - color.rgb, vec3f(0.0));
+            color = vec4f(color.rgb + room * through * (1.0 - exp(-caustic * focus)), color.a);
+        }
     }
     return color * mask;
 }

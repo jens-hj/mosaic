@@ -1479,6 +1479,21 @@ fn stored(color: vec4f) -> vec4f {
 
 // ---- light around the surface ----
 
+// A point light can pass directly through the optical axis at zero height.
+// Match the native and WebGL guards against normalizing a zero ray or spot axis.
+fn center_ray(a: vec4f, b: vec4f, center: vec2f) -> Incident {
+    if (a.w == 1.0) { return Incident(b.xyz, 1.0); }
+    let delta = a.xyz - vec3f(center, 0.0);
+    let ray = delta * inverseSqrt(max(dot(delta, delta), 1e-6));
+    var gate = 1.0;
+    if (b.w > 0.0) { gate = light_falloff(length(delta.xy), b.w); }
+    if (a.w == 2.0) {
+        let axis = vec3f(b.xy, 0.0) - a.xyz;
+        gate *= spot_attenuation(-dot(ray, axis) * inverseSqrt(max(dot(axis, axis), 1e-6)), b.z);
+    }
+    return Incident(ray, gate);
+}
+
 // Light that the outline throws on what is \`d\` away from it, like LightSpillDraw.sample.
 fn spilled(i: i32, edge: vec2f, normal: vec2f, d: f32) -> vec3f {
     let a = words[i];
@@ -1506,6 +1521,17 @@ fn spilled(i: i32, edge: vec2f, normal: vec2f, d: f32) -> vec3f {
         }
     }
     if (shape.w > 0.5) { response = max(response, dot(normalize(vec3f(normal * shape.z, 1.0)), light)); }
+    let transmit = max(-shape.w, shape.w - 1.0);
+    if (transmit > 0.0) {
+        let rect = slot(S_rect);
+        let ray = center_ray(a, b, rect.xy + 0.5 * rect.zw);
+        let planar = length(ray.dir.xy);
+        let facing = max(-dot(normal, ray.dir.xy) / max(planar, 1e-6), 0.0);
+        let lobe = facing * facing * (1.0 - d / reach);
+        let gate = select(0.0, ray.attenuation, a.w == 1.0 || b.w > 0.0);
+        response = mix(weight * response, gate * planar * lobe * lobe * lobe, transmit);
+        weight = 1.0;
+    }
     if (weight * response <= 0.0) { return vec3f(0.0); }
     var tint = vec3f(1.0);
     if (shape.y > 0.0) {
@@ -1689,6 +1715,17 @@ fn split(at: vec2f, inward: vec2f, bend: vec3f, delta: f32) -> vec4f {
     return vec4f(red.r, green.g, blue.b, (red.a + green.a + blue.a) / 3.0);
 }
 
+// Project the central refracted ray into the bowl. Snell scales its
+// planar component by 1/index. A finite emitter broadens the focus.
+fn focus_lobe(p: vec2f, half_size: vec2f, ray: vec2f, index: f32, spread: f32) -> f32 {
+    let radius = min(half_size.x, half_size.y);
+    let extent = length(ray) / max(length(ray / half_size), 1e-6);
+    let offset = p + ray * (extent * min(1.08 / index, 0.82));
+    let width = 0.21 + 0.24 * abs(spread);
+    let q = offset / max(width * radius, 1e-5);
+    return exp(-0.5 * dot(q, q)) * (0.21 / width) * (0.21 / width);
+}
+
 fn glass_face(it: Spot) -> vec4f {
     let relief = slot(S_material);
     let gain = slot(S_material + 1);
@@ -1769,6 +1806,12 @@ fn glass_face(it: Spot) -> vec4f {
     }
     var rgb = color.rgb * left;
     var shine = gain.z;
+    var through = left;
+    var focus = vec3f(0.0);
+    var caustic = 0.0;
+    if ((lens.profile == 1 || lens.profile == 4 || lens.profile == 7) && relief.y > 0.0 && relief.z > 0.0 && lens.thickness > 0.0) {
+        caustic = slot(S_material + 2).z * clamp(2.0 * (lens.index - 1.0), 0.0, 1.0);
+    }
     if (gain.w > 0.0) {
         // What the glass reflects it does not let through. Around it is about what is below it.
         let f = (lens.index - 1.0) / (lens.index + 1.0);
@@ -1776,15 +1819,24 @@ fn glass_face(it: Spot) -> vec4f {
         let around = picture_at(base);
         rgb = mix(rgb, around.rgb * (color.a / max(around.a, 1e-6)), reflected);
         shine *= 1.0 - gain.w + reflected;
+        through *= 1.0 - reflected;
     }
     let lights = vec2i(slot(S_lights).xy);
     let plateau = smoothstep(0.8, 1.0, x);
     for (var i = lights.x; i < lights.x + lights.y * ${LIGHT_WORDS}; i += ${LIGHT_WORDS}) {
         let light = incident(words[i], words[i + 1], it.world);
         let shape = words[i + 3];
+        if (caustic > 0.0) {
+            let ray = center_ray(words[i], words[i + 1], center);
+            let axis = turned(ray.dir.xy, it.turn);
+            focus += words[i + 2].rgb * (ray.attenuation * focus_lobe(it.p, it.half, axis, lens.index, shape.x));
+        }
         let lobe = level * meniscus(it.turn, light.dir)
             + shine * highlight(light.dir, it.normal, slope, plateau, words[i + 2].w, shape.xy, relief.w);
         rgb += words[i + 2].rgb * (lobe * light.attenuation);
+    }
+    if (caustic > 0.0) {
+        rgb += max(color.aaa - rgb, vec3f(0.0)) * through * (1.0 - exp(-caustic * focus));
     }
     return vec4f(rgb, color.a);
 }

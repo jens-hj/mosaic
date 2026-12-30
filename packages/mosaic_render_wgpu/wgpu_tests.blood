@@ -1330,3 +1330,59 @@ test "material atlas AA agrees with exact rotated contour within a tenth of a ph
         }
     }
 }
+
+priv fn focused_lens(mut r: WgpuRenderer, x: f32, caustic: f32, transmit: f32,
+    drop: bool) -> Vec<u8> needs { WgpuSys } fails { RenderError } {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    let rect = mosaic_core.Rect.new(24.0, 24.0, 80.0, 80.0)
+    let outline = mosaic_render.Outline { rect, radii: mosaic_render.CornerRadii.all(40.0) }
+    if drop {
+        let c = test_drop()
+        outline.geometry = .Contour(c.handle())
+        assert scene.upload_contour(move c)
+    }
+    // Suppress specular to isolate the internal focus. The emitter is inside the silhouette.
+    scene.draw_surface(mosaic_render.SurfaceDraw {
+        outline,
+        surface: .Some(mosaic_render.Surface { profile: .Dome, bevel: 40.0, depth: 20.0, specular: 0.0 }),
+        glass: .Some(mosaic_render.GlassOptics { caustic,
+            transmittance: mosaic_core.Color.rgb(1.0, 0.4, 0.1), reference_thickness: 20.0 }),
+        backdrop: .Some(mosaic_render.BackdropFilter { rect, blur_sigma: 0.0,
+            refraction: .Some(mosaic_render.Refraction { thickness: 20.0, index: 1.5, dispersion: 0.0 }) }),
+        lights: [mosaic_render.Light { kind: .Point { pos: mosaic_core.Point.new(x, 64.0), height: 24.0 },
+            spill: .Some(mosaic_render.LightSpill { transmit, reach: 20.0 }) }],
+    })
+    draw_pixels(mut r, scene, 128, 128)?
+}
+
+test "glass caustic and transmitted spill follow the far side as the light turns" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(128, 128)?
+        defer WgpuRenderer.close(move r)
+        let off = focused_lens(mut r, 96.0, 0.0, 0.0, false)?
+        let (dark, _, _, _) = rgba_at(off, 128, 41, 64)
+        let (legacy, _, _, _) = rgba_at(off, 128, 108, 64)
+        assert dark <= 1 && legacy > 60
+        for reverse in [false, true] {
+            let pixels = focused_lens(mut r, if reverse { 32.0 } else { 96.0 }, 0.8, 1.0, false)?
+            let (peak, green, blue, alpha) = rgba_at(pixels, 128, if reverse { 86 } else { 41 }, 64)
+            let (side, _, _, _) = rgba_at(pixels, 128, if reverse { 86 } else { 41 }, 76)
+            let (near, _, _, _) = rgba_at(pixels, 128, if reverse { 41 } else { 86 }, 64)
+            assert peak > 140 && peak < 235 && peak > green && green > blue && alpha == 255
+            assert peak > side && side > 35 && near < 5
+            let (exit, _, _, a) = rgba_at(pixels, 128, if reverse { 107 } else { 20 }, 64)
+            let (entry, _, _, _) = rgba_at(pixels, 128, if reverse { 20 } else { 107 }, 64)
+            let (fade, _, _, _) = rgba_at(pixels, 128, if reverse { 115 } else { 12 }, 64)
+            assert exit > 60 && exit.to_u32() > 3 * entry.to_u32() && a == 255
+            assert fade > 0 && fade < exit
+        }
+        let overhead = focused_lens(mut r, 64.0, 0.8, 1.0, false)?
+        let (middle, _, _, _) = rgba_at(overhead, 128, 64, 64)
+        let (wall, _, _, _) = rgba_at(overhead, 128, 41, 64)
+        let (halo, _, _, _) = rgba_at(overhead, 128, 107, 64)
+        assert middle > 140 && wall < 60 && halo == 0
+        let drop = focused_lens(mut r, 96.0, 0.8, 1.0, true)?
+        let (inside, _, _, _) = rgba_at(drop, 128, 44, 64)
+        assert inside > 100
+    }
+}

@@ -585,3 +585,38 @@ test "dependent foreground and behind filters defer exterior spill until the fin
     assert scene.commands[1] is .PushForegroundSurface(inner) && inner.spills.is_empty()
     assert scene.commands.len() == 4 && scene.commands[3] is .PopForegroundBackdrop
 }
+
+test "glass focus and spill defaults preserve legacy draws and clamp authored strengths" {
+    assert GlassOptics {} == GlassOptics { caustic: 0.0 }
+    assert LightSpill {} == LightSpill { transmit: 0.0 }
+    let rect = mosaic_core.Rect.new(20.0, 20.0, 40.0, 40.0)
+    let draw = SurfaceDraw { outline: Outline { rect }, glass: .Some(GlassOptics { caustic: -1.0 }),
+        lights: [Light { kind: .Point { pos: mosaic_core.Point.new(55.0, 40.0), height: 20.0 },
+            spill: .Some(LightSpill { transmit: 1.5 }) }] }.resolve()
+    assert draw.glass is .Some(g) && g.caustic == 0.0
+    let sp = draw.spills[0]
+    assert sp.settings.transmit == 1.0 && sp.slots()[3][3] == 2.0
+    let n = mosaic_core.Vec2.new(1.0, 0.0)
+    let far = sp.sample(mosaic_core.Point.new(16.0, 40.0), n.scale(-1.0), 4.0, mosaic_core.COLOR_WHITE, 1.0)
+    let near = sp.sample(mosaic_core.Point.new(64.0, 40.0), n, 4.0, mosaic_core.COLOR_WHITE, 1.0)
+    assert far.r > 0.08 && far.a == 0.0 && near == mosaic_core.COLOR_TRANSPARENT
+}
+
+test "transmitted spill vanishes overhead and obeys the spot cone at the optical axis" {
+    let center = mosaic_core.POINT_ZERO
+    let pos = mosaic_core.Point.new(-10.0, 0.0)
+    let n = mosaic_core.Vec2.new(1.0, 0.0)
+    let edge = center.add(n.scale(20.0))
+    let white = mosaic_core.COLOR_WHITE
+    let sp = LightSpillDraw { light: Light { kind: .Point { pos: center, height: 10.0 } },
+        settings: LightSpill { transmit: 1.0 } }
+    assert sp.slots()[3][3] == -1.0
+    assert sp.sample(edge, n, 0.0, white, 1.0) == mosaic_core.COLOR_TRANSPARENT
+    sp.light.kind = .Spot { pos, height: 10.0, aim: edge, cone: 0.2 }
+    assert sp.sample(edge, n, 0.0, white, 1.0) == mosaic_core.COLOR_TRANSPARENT
+    sp.light.kind = .Spot { pos, height: 10.0, aim: center, cone: 0.2 }
+    assert sp.sample(edge, n, 0.0, white, 1.0).r > 0.15
+    sp.light.kind = .Directional { angle: 0.0, elevation: 0.4 }
+    assert sp.sample(edge, n, 0.0, white, 1.0).r > 0.2
+    assert sp.sample(edge, n.scale(-1.0), 0.0, white, 1.0).r == 0.0
+}

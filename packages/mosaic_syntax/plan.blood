@@ -109,6 +109,7 @@ priv struct SpillPlan {
     radius: Option<Expr> = .None
     falloff: Option<Expr> = .None
     tint: Option<Expr> = .None
+    transmit: Option<Expr> = .None
 }
 
 @derive(Eq)
@@ -211,6 +212,7 @@ priv struct VisualPlan {
     strokes: Vec<StrokePlan> = []
     shadow: Option<ShadowPlan> = .None
     glass: Option<GlassPlan> = .None
+    caustic: Option<Expr> = .None
     text_pad: TextPad = .None
     icon: Option<IconPlan> = .None
     surface: Option<SurfacePlan> = .None
@@ -744,6 +746,7 @@ priv fn light_plan(light: Expr) -> LightPlan {
             radius: record_field(s, "radius", ""),
             falloff: maybe_fraction(record_field(s, "falloff", "")),
             tint: maybe_fraction(record_field(s, "tint", "")),
+            transmit: maybe_fraction(record_field(s, "transmit", "")),
         }),
         .None => .None,
     }
@@ -828,6 +831,11 @@ priv fn glass_plan(attrs: PaintAttrs) -> Option<GlassPlan> {
 priv fn finish_visual(move visual: VisualPlan, paint: PaintAttrs) -> VisualPlan {
     let out = visual
     out.glass = glass_plan(paint)
+    // Explicit surface optics override the refraction shorthand.
+    if paint.refract is .Some(r) { out.caustic = record_field(r, "caustic", "") }
+    if paint.surface is .Some(s) && record_field(s, "caustic", "") is .Some(c) {
+        out.caustic = .Some(c.clone())
+    }
     let glass = out.glass is .Some(_)
     if !glass && paint.light is .Some(light) { out.light = .Some(light_plan(light)) }
     if paint.surface is .Some(surface) { out.surface = .Some(surface_plan(surface)) }
@@ -1311,8 +1319,8 @@ priv fn push_light_values(mut out: Vec<Expr>, light: LightPlan) {
     }
     push_all(mut out, [.Some(color), .Some(intensity), .Some(wrap), spread, falloff, reach])
     if spill is .Some(s) {
-        let SpillPlan { intensity: strength, reach: out_to, radius, falloff: fade, tint } = s.clone()
-        push_all(mut out, [strength, out_to, radius, fade, tint])
+        let SpillPlan { intensity: strength, reach: out_to, radius, falloff: fade, tint, transmit } = s.clone()
+        push_all(mut out, [strength, out_to, radius, fade, tint, transmit])
     }
 }
 
@@ -1329,11 +1337,11 @@ priv fn frame_values(w: WidgetPlan) -> Vec<Expr> {
 
 priv fn paint_values(v: VisualPlan) -> Vec<Expr> {
     let VisualPlan {
-        fill: _, hover, press, focus, radius, rotation, opacity, clip, strokes, shadow, glass, text_pad, icon,
+        fill: _, hover, press, focus, radius, rotation, opacity, clip, strokes, shadow, glass, caustic, text_pad, icon,
         surface, medium, light: own_light,
     } = v.clone()
     let out: Vec<Expr> = []
-    push_all(mut out, [hover, press, focus, radius, rotation, opacity, clip])
+    push_all(mut out, [hover, press, focus, radius, rotation, opacity, clip, caustic])
     for s in strokes { push_all(mut out, [.Some(s.color.clone()), .Some(s.width.clone())]) }
     if shadow is .Some(s) {
         push_all(mut out, [s.when, .Some(s.color), .Some(s.x), .Some(s.y), .Some(s.blur), .Some(s.spread)])

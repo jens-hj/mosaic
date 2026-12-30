@@ -306,6 +306,21 @@ test("plain clear glass stays with the cheaper program, below the same order", t
     }
 });
 
+test("clear caustic glass uses the material shader and preserves transmitted spill across updates", t => {
+    const { engine, draw } = compose(t);
+    for (const [caustic, tag] of [[0.75, 2], [0.75, 1.5], [0.5, -1], [0, 1]]) {
+        const { passes } = draw(new Frame().clear().surface(lens(100, 100, {
+            material: mat().with(10, caustic), glass: { transmission: [1, 1, 1, 8] },
+            lights: [LIGHT], spills: [spill().with(15, tag)],
+        })));
+        const [light, face] = passes.at(-1).draws;
+        assert.equal(face.kind, caustic ? SURFACE : GLASS);
+        if (caustic) assert.equal(engine.word(face.first + SURFACE_SLOT.material + 2)[2], caustic);
+        const start = engine.slot(light, "lights")[2];
+        assert.equal(engine.word(start + 3)[3], tag);
+    }
+});
+
 test("a shadow stays out of clear glass where the page or a layer has holes", t => {
     const { engine, draw } = compose(t), dark = lens(100, 100, { shadows: [SHADOW] });
     const clips = () => engine.items(engine.frame.passes.at(-1).draws[0]).map(item => item[7]);

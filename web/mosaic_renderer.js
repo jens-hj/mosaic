@@ -1534,7 +1534,7 @@ export class Compositor {
             return;
         }
         // Clear glass that only bends and shines is that of backdrops, whose shader does less.
-        if (snap && !geometry && !medium && !glow && !layered && m[6] === 1 && !m[7] && m[0] < 8 && m[2] === glass.thickness &&
+        if (snap && !geometry && !medium && !glow && !layered && m[6] === 1 && !m[7] && !m[10] && m[0] < 8 && m[2] === glass.thickness &&
             (m[1] > 0 || !s.lights.length) && glass.transmission[0] === 1 && glass.transmission[1] === 1 && glass.transmission[2] === 1) {
             const draw = this.#marks(GLASS, lens, face);
             if (draw) draw.snap = snap;
@@ -2158,7 +2158,7 @@ function plainMaterial(s, media, reduce, paths) {
         return [{ ...outline, op: PUSH_CLIP, inverted: s.inverted }];
     }
     const { glass, material: m, shadows, fill, strokes } = s, out = [];
-    if ((s.contour && !path) || s.medium || s.spills.length || (m && (!glass || m[0] >= 8 || m[7])) ||
+    if ((s.contour && !path) || s.medium || s.spills.length || (m && (!glass || m[0] >= 8 || m[7] || m[10])) ||
         glass?.transmission.slice(0, 3).some(x => x !== 1))
         reduce("Surface lighting, transmission, contours and spill are unavailable on this backend.");
     if (!glass) return [{ ...outline, fill, strokes, shadows }];

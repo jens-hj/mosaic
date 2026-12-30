@@ -75,6 +75,8 @@ pub struct Medium {
 pub struct GlassOptics {
     pub transmittance: mosaic_core.Color = mosaic_core.COLOR_WHITE
     pub reference_thickness: f32 = 1.0
+    /// Strength of the internal focus of a convex lens, in linear light.
+    pub caustic: f32 = 0.0
     pub fresnel_strength: f32 = 0.0
     pub medium: Option<Medium> = .None
 }
@@ -86,6 +88,8 @@ pub struct LightSpill {
     pub radius: f32 = 160.0
     pub falloff: f32 = 1.0
     pub tint: f32 = 0.0
+    /// Share of the spill refracted onto the far side instead of scattered by the edge.
+    pub transmit: f32 = 0.0
 }
 
 @derive(Eq)
@@ -95,6 +99,8 @@ pub struct LightSpillDraw {
     pub paint: Paint = .Solid(mosaic_core.COLOR_WHITE)
     pub edge_slope: f32 = 0.0
     pub has_profile: bool = false
+    /// Optical axis for the CPU sampler, set by SurfaceDraw.resolve.
+    pub center: mosaic_core.Point = mosaic_core.POINT_ZERO
 }
 
 @derive(Eq)
@@ -117,7 +123,10 @@ pub fn LightSpillDraw.slots(draw: LightSpillDraw) -> [[f32; 4]; 4] {
     let slots = light.slots()
     slots[1][3] = draw.settings.radius
     slots[2][3] = draw.settings.reach
-    slots[3] = [draw.settings.falloff, draw.settings.tint, draw.edge_slope, if draw.has_profile { 1.0 } else { 0.0 }]
+    // ABI 6 keeps the original profile tags 0 and 1 at zero transmission.
+    let t = std.f32.clamp(draw.settings.transmit, 0.0, 1.0)
+    let profile = if draw.has_profile { 1.0 + t } else if t > 0.0 { -t } else { 0.0 }
+    slots[3] = [draw.settings.falloff, draw.settings.tint, draw.edge_slope, profile]
     slots
 }
 
@@ -162,6 +171,7 @@ priv fn select_spill(mut selected: Vec<LightSpillDraw>, move draw: LightSpillDra
     if !(draw.light.kind is .Directional { .. }) && !(draw.settings.radius > 0.0) { return }
     draw.settings.radius = std.f32.max(draw.settings.radius, 0.0)
     draw.settings.falloff = std.f32.clamp(draw.settings.falloff, 0.0, 1.0)
+    draw.settings.transmit = std.f32.clamp(draw.settings.transmit, 0.0, 1.0)
     draw.settings.tint = std.f32.clamp(draw.settings.tint, 0.0, 1.0)
     for i in 0..selected.len() {
         if energy > spill_energy(selected[i]) {
@@ -177,28 +187,22 @@ priv fn quadratic(s: f32, radius: f32) -> f32 {
     q * q
 }
 
-/// Additive, zero-alpha reference. Supply the straight sample of draw.paint at world - normal*d.
-pub fn LightSpillDraw.sample(draw: LightSpillDraw, world: mosaic_core.Point, normal: mosaic_core.Vec2,
-    distance: f32, paint: mosaic_core.Color, coverage: f32) -> mosaic_core.Color {
-    let s = draw.settings
-    if distance < 0.0 || distance > s.reach || s.reach <= 0.0 { return mosaic_core.COLOR_TRANSPARENT }
-    let fade = s.reach * s.falloff
-    let tail = distance - (s.reach - fade)
-    let weight: f32 = if tail > 0.0 && fade > 0.000001 { quadratic(tail, fade) } else { 1.0 }
-    let slots = draw.slots()
+priv fn spill_ray(slots: [[f32; 4]; 4], at: mosaic_core.Point, normal: mosaic_core.Vec2,
+    fade: f32) -> (mosaic_core.Vec2, f32, f32, f32) {
+    let weight = fade
     let xy = mosaic_core.Vec2.new(slots[1][0], slots[1][1])
     let z = slots[1][2]
     let flat = std.f32.clamp(z + normal.dot(xy), 0.0, 1.0)
     if slots[0][3] != 1.0 {
         let emitter = mosaic_core.Point.new(slots[0][0], slots[0][1])
-        let delta = emitter.sub(world.add(normal.scale(-distance)))
+        let delta = emitter.sub(at)
         let h = slots[0][2]
         let len2 = delta.dot(delta) + h * h
         let len = std.f32.sqrt(std.f32.max(len2, 0.000001))
         xy = delta.scale(1.0 / len)
         z = h / len
         flat = if len2 < 0.000001 { 1.0 } else { z * z }
-        weight *= quadratic(delta.length(), s.radius)
+        weight *= quadratic(delta.length(), slots[1][3])
         if slots[0][3] == 2.0 {
             let axis = mosaic_core.Point.new(slots[1][0], slots[1][1]).sub(emitter)
             let cos = (z * h - axis.dot(xy)) / std.f32.sqrt(std.f32.max(axis.dot(axis) + h * h, 0.000001))
@@ -208,11 +212,33 @@ pub fn LightSpillDraw.sample(draw: LightSpillDraw, world: mosaic_core.Point, nor
             weight *= t * t * (3.0 - 2.0 * t)
         }
     }
+    (xy, z, flat, weight)
+}
+
+/// Additive, zero-alpha reference. Supply the straight sample of draw.paint at world - normal*d.
+pub fn LightSpillDraw.sample(draw: LightSpillDraw, world: mosaic_core.Point, normal: mosaic_core.Vec2,
+    distance: f32, paint: mosaic_core.Color, coverage: f32) -> mosaic_core.Color {
+    let s = draw.settings
+    if distance < 0.0 || distance > s.reach || s.reach <= 0.0 { return mosaic_core.COLOR_TRANSPARENT }
+    let fade = s.reach * s.falloff
+    let tail = distance - (s.reach - fade)
+    let fade_weight: f32 = if tail > 0.0 && fade > 0.000001 { quadratic(tail, fade) } else { 1.0 }
+    let slots = draw.slots()
+    let (xy, z, flat, weight) = spill_ray(slots, world.add(normal.scale(-distance)), normal, fade_weight)
     if draw.has_profile {
         let k = draw.edge_slope
         flat = std.f32.max(flat, (z + k * normal.dot(xy)) / std.f32.sqrt(1.0 + k * k))
     }
     let gain = weight * flat * coverage
+    if s.transmit > 0.0 {
+        // Sample the incident ray at the lens center, even for an emitter inside its outline.
+        let (ray, _, _, gate) = spill_ray(slots, draw.center, normal, 1.0)
+        let planar = ray.length()
+        let facing = std.f32.max(-normal.dot(ray) / std.f32.max(planar, 0.000001), 0.0)
+        let tail = 1.0 - distance / s.reach
+        let lobe = facing * facing * tail
+        gain = std.f32.lerp(gain, gate * planar * lobe * lobe * lobe * coverage, std.f32.min(s.transmit, 1.0))
+    }
     let tint = if paint.a > 0.0 { s.tint } else { 0.0 }
     mosaic_core.Color.rgba(slots[2][0] * gain * std.f32.lerp(1.0, paint.r, tint),
         slots[2][1] * gain * std.f32.lerp(1.0, paint.g, tint),
@@ -264,6 +290,7 @@ pub fn SurfaceDraw.resolve(move d: SurfaceDraw) -> SurfaceDraw {
         let g = authored.clone()
         if d.medium.is_none() { d.medium = g.medium }
         g.medium = .None
+        g.caustic = std.f32.max(g.caustic, 0.0)
         g.transmittance = transmission_color(g.transmittance)
         if !(g.reference_thickness > 0.0) { g.reference_thickness = 1.0 }
         if d.surface is .Some(mat) && g.fresnel_strength > 0.0 {
@@ -312,6 +339,9 @@ pub fn SurfaceDraw.resolve(move d: SurfaceDraw) -> SurfaceDraw {
         }
     }
     d.lights = move direct
+    for sp in mut selected {
+        if sp.settings.transmit > 0.0 { sp.center = d.outline.rect.center() }
+    }
     d.spills = move selected
     move d
 }

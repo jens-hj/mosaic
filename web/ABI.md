@@ -63,7 +63,8 @@ paint (0 absent), counted strokes and counted shadows use opcode 2 encoding. Bit
 require material. A spill-only record can omit all three. Fields follow in this order.
 
 * Material is 12 scalars in three vec4s. The first is (profile, bevel, depth, gloss),
-  the second (ambient, diffuse, specular, Fresnel), the last (recessShadow, easePx, 0, 0).
+  the second (ambient, diffuse, specular, Fresnel), the last (recessShadow, easePx, caustic, 0).
+  Caustic is nonnegative, zero without glass, and enables internal focus on convex lenses.
   Profiles 0–9 are Flat, Convex, Concave, Lip, Dome, Cove, CoveLens, SmoothDome, Program
   and Carved. Program requires a native shader. In legacy glass only, 0 means no refraction.
 * Glass is 19 scalars in order behind, sigma, scale, tx, ty, thickness, index, dispersion,
@@ -80,7 +81,10 @@ require material. A spill-only record can omit all three. Fields follow in this 
   aim use world logical pixels. Directional lights ignore reach.
 * Up to four spills in descending intensity × alpha with stable ties use the same
   first two vec4s with independent radius replacing reach. The last two vec4s are
-  (RGB × alpha × spill intensity,outward reach), (falloff,tint,edgeSlope,hasProfile).
+  (RGB × alpha × spill intensity,outward reach), (falloff,tint,edgeSlope,profileTag).
+  For transmission fraction t in [0,1], profileTag is 1+t with a profile and -t without.
+  Zero transmission retains the original 1/0 tags. The transmitted share uses the incident
+  light at the outline center and a cubic distance decay on the opposite edge.
   One unlit edge paint follows each spill. The spot cone gates the complete response.
   Add RGB with zero alpha.
 

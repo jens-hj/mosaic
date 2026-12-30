@@ -115,6 +115,9 @@ test "an input's focus stroke follows its policy" {
 
 test "frames and lights that cannot be drawn are diagnosed" {
     for (src, wanted) in [
+        ("el refract: (caustic: -1)", "a number of 0 or more"),
+        ("el surface: (caustic: -1)", "a number of 0 or more"),
+        ("el light: (spill: (transmit: 1.1))", "a number from 0 to 1"),
         ("el surface: (profile: bowl)", "field 'profile' takes one of"),
         ("el surface: (profile: carved, bevel: -6)", "a number of 0 or more"),
         ("el surface: (profile: carved, depth: -1)", "a number of 0 or more"),
@@ -157,5 +160,14 @@ test "formatting keeps nested material records" {
             assert format_document(again) == once
             assert codegen_blood(again, "formatted") == codegen_blood(doc, "formatted")
         }
+    }
+}
+
+test "both glass spellings lower focus and the spilling light into a single surface" {
+    for source in ["refract: (profile: dome, caustic: 0.75)", "surface: (profile: convex, depth: 5, bevel: 12, caustic: 0.75)"] {
+        let (_, _, scene) = painted("el w: 80px h: 80px $source light: (angle: 1, spill: (reach: 20, transmit: 85%))")?
+        let draws = surface_draws(scene)
+        assert draws.len() == 1 && draws[0].glass is .Some(g) && g.caustic == 0.75
+        assert draws[0].spills[0].settings.transmit == 0.85
     }
 }

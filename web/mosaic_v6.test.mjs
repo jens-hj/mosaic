@@ -255,7 +255,7 @@ test("v6 malformed contour, flags, finite words, lengths and cached data are rej
         change(contour, 15, 2), change(clip, -1, 2), face(DRAW_SURFACE, 8), face(DRAW_SURFACE, 2),
         face(PUSH_FOREGROUND_SURFACE, 1), change(face(DRAW_SURFACE), 32, 99),
         change(face(DRAW_SURFACE), -spill.length - 2, 5), change(face(DRAW_SURFACE), -spill.length, NaN),
-        change(face(DRAW_SURFACE), -spill.length + 15, 2), [...contour, 0], contour.slice(0, -1)])
+        change(face(DRAW_SURFACE), -spill.length + 15, 2.1), change(face(DRAW_SURFACE), 42, -1), [...contour, 0], contour.slice(0, -1)])
         assert.throws(() => read(bad), RangeError);
     assert.throws(() => read(clip), /Stale/);
     read(contour);

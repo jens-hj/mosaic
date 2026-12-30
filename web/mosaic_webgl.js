@@ -988,7 +988,16 @@ vec3 outlineField(vec2 p, vec2 h, int geometry) {
     return fieldGrad(p, h, header(S_radii), header(S_exps));
 }
 
-vec3 spill(int i, vec2 edge, vec2 o, float d) {
+// Both transmitted spill and internal focus gather light at the optical axis.
+vec4 centerRay(vec4 a, vec4 b, vec2 center, bool spilling) {
+    if (a.w == 1.) return vec4(b.xyz, 1);
+    vec3 delta = a.xyz - vec3(center, 0);
+    vec3 ray = delta * inversesqrt(max(dot(delta, delta), 1e-6));
+    float gate = spilling || b.w > 0. ? falloff(length(delta.xy), b.w) : 1.;
+    if (a.w == 2.) gate *= cone(a, b, ray);
+    return vec4(ray, gate);
+}
+vec3 spill(int i, vec2 edge, vec2 o, float d, vec2 center) {
     vec4 a = word(i), b = word(i + 1), energy = word(i + 2), shape = word(i + 3);
     if (energy.w <= 0. || d > energy.w) return vec3(0);
     float fade = energy.w * shape.x, tail = d - (energy.w - fade);
@@ -1004,6 +1013,15 @@ vec3 spill(int i, vec2 edge, vec2 o, float d) {
         if (a.w == 2.) weight *= cone(a, b, L);
     }
     if (shape.w > .5) response = max(response, dot(normalize(vec3(o * shape.z, 1)), L));
+    float transmit = max(-shape.w, shape.w - 1.);
+    if (transmit > 0.) {
+        vec4 ray = centerRay(a, b, center, true);
+        float planar = length(ray.xy);
+        float facing = max(-dot(o, ray.xy) / max(planar, 1e-6), 0.);
+        float lobe = facing * facing * (1. - d / energy.w);
+        response = mix(weight * response, ray.w * planar * lobe * lobe * lobe, transmit);
+        weight = 1.;
+    }
     if (weight * response <= 0.) return vec3(0);
     vec3 tint = vec3(1);
     if (shape.y > 0.) {
@@ -1050,7 +1068,7 @@ void main() {
         if (d < -aa) discard;
         vec3 light = vec3(0);
         for (int j = 0; j < spans.w; ++j)
-            light += spill(spans.z + j * ${SPILL_WORDS}, world - o * d, o, max(d, 0.));
+            light += spill(spans.z + j * ${SPILL_WORDS}, world - o * d, o, max(d, 0.), center);
         if (light == vec3(0)) discard;
         result = overDestination(vec4(light * clip, 0));
         return;
@@ -1090,6 +1108,10 @@ void main() {
     vec3 N = normalize(vec3(o * slope, 1));
     float r = max(-d, 0.), recess = max(-z, 0.);
     float ao = 1. - aux.x * recess / (r + recess + 1e-6);
+    float caustic = 0.;
+    if (glass && (mat.x == 1. || mat.x == 4. || mat.x == 7.) && mat.y > 0. && mat.z > 0. && ray.y > 0.)
+        caustic = aux.z * clamp(2. * (ray.z - 1.), 0., 1.);
+    vec3 focus = vec3(0), through = vec3(1);
     vec3 diffuse = vec3(0), shine = vec3(0), meniscus = vec3(0);
     vec4 plane = header(S_medium);
     vec2 up = -turn * unit2(plane.yz);
@@ -1108,6 +1130,16 @@ void main() {
         if (!glass && recess > 0. && edge > 0.) {
             float soft = aa + shape.x * r;
             att *= mix(1., smoothstep(-soft, soft, r * L.z - recess * edge), aux.x);
+        }
+        if (caustic > 0.) {
+            vec4 sourceRay = centerRay(a, b, center, false);
+            vec2 axis = sourceRay.xy * turn;
+            float extent = length(axis) / max(length(axis / h), 1e-6);
+            vec2 offset = p + axis * (extent * min(1.08 / ray.z, .82));
+            float width = .21 + .24 * abs(shape.x);
+            vec2 q = offset / max(width * min(h.x, h.y), 1e-5);
+            float lobe = exp(-.5 * dot(q, q)) * (.21 / width) * (.21 / width);
+            focus += energy.rgb * (sourceRay.w * lobe);
         }
         vec3 E = energy.rgb * att;
         diffuse += E * max(dot(N, L), 0.);
@@ -1143,7 +1175,8 @@ void main() {
             color = vec4(red.r, green.g, blue.b, max(red.a, max(green.a, blue.a)));
         }
         path = length(vec3(bend, ray.y));
-        color.rgb *= transmission(vec4(kernel.w, absorption.xyz), path);
+        through = transmission(vec4(kernel.w, absorption.xyz), path);
+        color.rgb *= through;
     }
     if ((flags & 4) != 0) {
         vec2 at = p + bend * turn, local = localAt(at);
@@ -1155,7 +1188,9 @@ void main() {
         vec2 width = max(vec2(.75 * aa), sqrt(dx * dx + dy * dy));
         vec2 cover = smoothstep(-width, width, -dist);
         float liquid = cover.x * cover.y;
-        color.rgb *= mix(vec3(1), transmission(header(S_medium + 1), path), liquid);
+        vec3 liquidT = mix(vec3(1), transmission(header(S_medium + 1), path), liquid);
+        color.rgb *= liquidT;
+        through *= liquidT;
         meniscus *= .12 * (1. - smoothstep(0., 1.5 * width.y, abs(level))) * cover.x;
     } else meniscus = vec3(0);
     if (clip * face <= 0.) discard;
@@ -1168,6 +1203,8 @@ void main() {
             color.rgb = mix(color.rgb, environment.rgb * color.a / max(environment.a, 1e-6), F);
         }
         color.rgb += gains.z * shine * (1. - gains.w + F) + meniscus;
+        if (caustic > 0.)
+            color.rgb += max(color.aaa - color.rgb, 0.) * through * (1. - F) * (1. - exp(-caustic * focus));
         color = pigment + color * (1. - pigment.a);
     } else if ((flags & 1) != 0) {
         color.rgb *= gains.x * ao + gains.y * diffuse;

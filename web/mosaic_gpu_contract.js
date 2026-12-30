@@ -178,7 +178,7 @@ export const SURFACE_SLOT = Object.freeze({
     write: 0, read: 1, rect: 2, radii: 3, exps: 4,
     // rotation, geometry, flags, atlas page (-1 absent)
     outline: 5, uv: 6, // local xy scale and bias
-    material: 7, // 3 vec4, wire order
+    material: 7, // 3 vec4, last is recess shadow, ease, caustic, reserved
     glass: 10, // 19 scalars in wire order and one zero
     medium: 15, // plane and transmission, 2 vec4
     inner: 17, // inner atlas page (-1 absent), outer and inner physical px/local unit, DPR

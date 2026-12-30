@@ -694,6 +694,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let face = u32(select(0.0, in.params.x, mode == 0.0));
     let liquid = liquid_mask(face, in.local, in.half_size, in.radii, in.exps, aa);
 
+    var scatter = 1.0;
     var cov: f32;
     if (mode < 0.5) {
         // Fill.
@@ -769,6 +770,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             outward *= x * x;
         }
         cov = outward;
+        if (mode > 3.0 && d >= limit && d <= reach && reach > 0.0) {
+            scatter = outward;
+            cov = 1.0;
+        }
     }
 
     if (in.clip_rot.z > 0.5) {
@@ -812,6 +817,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
         // The cone and radial response gate both the profile and flat terms.
         response *= l.w;
+        if (mode > 3.0) {
+            // Trace through the optical axis. Evaluating at the edge would make
+            // an emitter inside the silhouette face away from every normal.
+            let center = in.world - vec2f(rot.x*in.local.x - rot.y*in.local.y, rot.y*in.local.x + rot.x*in.local.y);
+            let ray = incident(a, b, center, true);
+            let planar = length(ray.xy);
+            let facing = max(-dot(out, ray.xy) / max(planar, 1e-6), 0.0);
+            let lobe = facing * facing * (1.0 - max(d, 0.0) / in.params.x);
+            response = mix(response * scatter, ray.w * planar * lobe * lobe * lobe, mode - 3.0);
+        }
         let tint = clamp(in.params.z, 0.0, 1.0);
         let filtered = in.spill_aux.yzw * mix(vec3<f32>(1.0), material_rgb, tint);
         // RGB energy with zero alpha: the normal premultiplied blend adds the

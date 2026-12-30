@@ -185,8 +185,9 @@ class Reader {
             throw new RangeError("Invalid Mosaic material flags");
         s.material = flags & 1 ? [...this.quad(), ...this.quad(), ...this.quad()] : null;
         if (s.material) {
-            const [p, bevel, depth, gloss, ambient, diffuse, specular, fresnel, shadow, ease, a, b] = s.material;
-            if (!Number.isInteger(p) || p < 0 || p > 9 || a || b || Math.min(bevel, depth, ambient, diffuse, specular, ease) < 0 ||
+            const [p, bevel, depth, gloss, ambient, diffuse, specular, fresnel, shadow, ease, caustic, reserved] = s.material;
+            if (!Number.isInteger(p) || p < 0 || p > 9 || reserved || caustic < 0 || (caustic && !(flags & 2)) ||
+                Math.min(bevel, depth, ambient, diffuse, specular, ease) < 0 ||
                 ![gloss, fresnel, shadow].every(unit)) throw new RangeError("Invalid Mosaic surface");
         }
         s.glass = flags & 2 ? {
@@ -272,7 +273,7 @@ function validateDynamic(s) {
     const kind = l => [0, 1, 2].includes(l[3]);
     for (const l of s.lights) if (!kind(l) || l[14] || l[15]) throw new RangeError("Invalid Mosaic light");
     for (const { slots: l, paint } of s.spills) {
-        if (!kind(l) || !paint || l[7] < 0 || l[11] < 0 || !unit(l[12]) || !unit(l[13]) || ![0, 1].includes(l[15]))
+        if (!kind(l) || !paint || l[7] < 0 || l[11] < 0 || !unit(l[12]) || !unit(l[13]) || !(unit(-l[15]) || unit(l[15] - 1)))
             throw new RangeError("Invalid Mosaic spill");
     }
 }
