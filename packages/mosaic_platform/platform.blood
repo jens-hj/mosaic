@@ -294,6 +294,7 @@ pub extern service PlatformSys {
     fn clipboard_set(utf8: std.ffi.CStr) = "mosaic_clipboard_set"
     fn clipboard_get(@ptr mut buf: [u8], cap: u32) -> u32 = "mosaic_clipboard_get"
     fn event_text(serial: u32, @ptr mut buf: [u8], cap: u64) -> u64 = "mosaic_platform_event_text"
+    fn host_event(event: std.ffi.Ptr<u8>, mut out: RawEvent) -> i32 = "mosaic_platform_host_event"
     fn poll_event_for(
         @ptr ids: [u32], n: u64, mut quit_seen: u64, mut out: RawEvent,
     ) -> i32 = "mosaic_platform_poll_event_for"
@@ -559,6 +560,13 @@ priv fn decode_event(raw: RawEvent) -> Option<Event> {
 priv fn decode_window_event(raw: RawEvent) -> Option<WindowEvent> {
     let .Some(event) = decode_event(raw) else { return .None }
     .Some(WindowEvent { window_id: raw.window_id, event })
+}
+
+/// Decode a borrowed SDL callback event synchronously, including any text payload.
+pub fn host_event(event: std.ffi.Ptr<u8>) -> Option<WindowEvent> needs { PlatformSys } {
+    let raw = RawEvent {}
+    if PlatformSys.host_event(event, mut raw) == 0 { return .None }
+    decode_window_event(raw)
 }
 
 /// Poll the listed windows and global events. Keep one zero-initialized quit

@@ -1,0 +1,80 @@
+/// Nonblocking SDL host for the same generated view and actions as main.blood.
+namespace counter_mosaic
+
+priv linear struct MobileCounter {
+    runtime: mosaic_runtime.StoredRuntime
+    view: ViewBindings
+    state: ViewState
+}
+
+@export("mosaic_mobile_init")
+pub fn mobile_init() -> u64 {
+    provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let .Ok(rt) = try mosaic_runtime.AppConfig.new("Mosaic Counter").size(640, 520).open() else { return 0 }
+        let state = ViewState.new()
+        let view = build_view_with_state(mut rt.ui, state)
+        let runtime = mosaic_runtime.Runtime.store(move rt)
+        match std.hot.try_box_new(MobileCounter { runtime, view, state }) {
+            .Ok(handle) => handle,
+            .Err(app) => {
+                let MobileCounter { runtime, view: _, state: _ } = app
+                mosaic_runtime.Runtime.close(mosaic_runtime.StoredRuntime.resume(move runtime))
+                0
+            }
+        }
+    }
+}
+
+@export("mosaic_mobile_event")
+pub fn mobile_event(handle: u64, event: std.ffi.Ptr<u8>) -> bool {
+    provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let .Some(input) = mosaic_platform.host_event(event) else { return true }
+        let MobileCounter { runtime, view, state } = std.hot.box_take<MobileCounter>(handle)
+        let rt = mosaic_runtime.StoredRuntime.resume(move runtime)
+        if input.window_id == 0 || input.window_id == rt.window_id {
+            if rt.handle_host_event(input.event) is .Some(ev) {
+                let prev = state
+                for action in rt.dispatch_ui_event(view.root, ev) {
+                    if action is .Click(id) && view.handler(id, "click") is .Some(name) {
+                        state.count = count_after(state.count, name)
+                    }
+                }
+                if ev is .KeyDown { keycode, mods, .. } {
+                    if keycode == 27 { rt.running = false }
+                    state.count = count_after(state.count, key_action(keycode, mods))
+                }
+                if prev != state { refresh(mut rt.ui, mut view, prev, state) }
+            }
+        }
+        let running = rt.running
+        let runtime = mosaic_runtime.Runtime.store(move rt)
+        std.hot.box_put(handle, MobileCounter { runtime, view, state })
+        running
+    }
+}
+
+@export("mosaic_mobile_iterate")
+pub fn mobile_iterate(handle: u64) -> bool {
+    provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let MobileCounter { runtime, view, state } = std.hot.box_take<MobileCounter>(handle)
+        let rt = mosaic_runtime.StoredRuntime.resume(move runtime)
+        if rt.running && !rt.is_suspended() {
+            let _ = rt.tick_frame()
+            let scene = mosaic_render.Scene.new(MochaScheme.default().base)
+            rt.layout_and_paint(view.root, mut scene)
+            rt.present(mut scene)
+        }
+        let running = rt.running
+        let runtime = mosaic_runtime.Runtime.store(move rt)
+        std.hot.box_put(handle, MobileCounter { runtime, view, state })
+        running
+    }
+}
+
+@export("mosaic_mobile_quit")
+pub fn mobile_quit(handle: u64) {
+    provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let MobileCounter { runtime, view: _, state: _ } = std.hot.box_into_inner<MobileCounter>(handle)
+        mosaic_runtime.Runtime.close(mosaic_runtime.StoredRuntime.resume(move runtime))
+    }
+}

@@ -3,7 +3,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 c_packages := "packages/mosaic_text packages/mosaic_render_wgpu packages/mosaic_platform packages/mosaic_hot"
 
 # Full deterministic gate. Keep the timing-sensitive Xvfb scenarios separate.
-gate: check check-generated test test-asan test-ubsan build test-headless test-web
+gate: check check-generated test test-asan test-ubsan build test-headless test-mobile test-web
 
 # Run uncached workspace tests, using llvmpipe on Linux
 test:
@@ -139,3 +139,26 @@ smoke-window:
 # Show what Linux can about the other targets. Compiling proves neither linking nor running.
 check-portability:
     scripts/check-portability.sh
+
+# Drive the mobile callbacks through a real Blood shared library on llvmpipe
+test-mobile:
+    python3 scripts/test-mobile-packaging.py
+    mkdir -p build
+    blood build examples/counter_mosaic --emit cdylib --emit-header build/mobile.h -o build/libmosaic.so
+    "$BLOOD_CC" -Wall -Werror -DSDL_MAIN_NOIMPL -include build/mobile.h scripts/test-mobile.c packages/mosaic_platform/c/mosaic_mobile_entry.c -Lbuild -lmosaic -lSDL3 -o build/test-mobile
+    MOSAIC_HEADLESS=1 MOSAIC_MAX_FRAMES=2 VK_DRIVER_FILES="$MOSAIC_LVP_ICD" LD_LIBRARY_PATH="$PWD/build:$LD_LIBRARY_PATH" build/test-mobile
+
+# Build the arm64-v8a debug APK. Pass --run to install via adb
+[positional-arguments]
+build-android *args:
+    python3 scripts/build-mobile.py android "$@"
+
+# Build the unsigned arm64 iPhoneOS .app and .ipa
+[positional-arguments]
+build-ios *args:
+    python3 scripts/build-mobile.py ios "$@"
+
+# Build an arm64 Simulator .app. Pass --run to install via simctl
+[positional-arguments]
+build-ios-sim *args:
+    python3 scripts/build-mobile.py ios-sim "$@"

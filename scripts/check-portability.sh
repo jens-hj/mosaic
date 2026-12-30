@@ -26,7 +26,8 @@ MOSAIC_WORK=$(mktemp -d)
 trap 'rm -rf "$MOSAIC_WORK"' EXIT
 export MOSAIC_ZIG MOSAIC_WORK ZIG_GLOBAL_CACHE_DIR=$MOSAIC_WORK/cache ZIG_LOCAL_CACHE_DIR=$MOSAIC_WORK/cache
 
-sources=()
+# SDL_main.h supplies an entry point, so only mobile packagers link this source.
+sources=(packages/mosaic_platform/c/mosaic_mobile_entry.c)
 for manifest in packages/*/package.blood; do
     while read -r source; do sources+=("$(dirname "$manifest")/$source"); done \
         < <(sed -n 's/.*c_sources: \[\(.*\)\].*/\1/p' "$manifest" | grep -o 'c/[^"]*')

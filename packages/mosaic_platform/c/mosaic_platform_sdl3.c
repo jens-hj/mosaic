@@ -51,6 +51,20 @@ int32_t mosaic_platform_is_mobile(void) {
     return MOSAIC_MOBILE;
 }
 
+static uint32_t lifecycle_kind(Uint32 type) {
+    switch (type) {
+        case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        case SDL_EVENT_DID_ENTER_BACKGROUND:
+            return MOSAIC_EV_APP_SUSPENDED;
+        case SDL_EVENT_WILL_ENTER_FOREGROUND:
+        case SDL_EVENT_DID_ENTER_FOREGROUND:
+            return MOSAIC_EV_APP_RESUMED;
+        case SDL_EVENT_LOW_MEMORY:
+            return MOSAIC_EV_LOW_MEMORY;
+        default: return 0;
+    }
+}
+
 /* SDL_SendAppEvent calls watchers directly without queueing the event. Forward
  * it in FIFO order without touching UI state on the notifying thread. Peeping
  * bypasses watchers, so the forwarded event cannot recursively trigger us. */
@@ -58,20 +72,8 @@ static bool SDLCALL watch_lifecycle(void *userdata, SDL_Event *event) {
     (void)userdata;
     SDL_Event queued = {0};
     queued.type = g_lifecycle_event;
-    switch (event->type) {
-        case SDL_EVENT_WILL_ENTER_BACKGROUND:
-        case SDL_EVENT_DID_ENTER_BACKGROUND:
-            queued.user.code = MOSAIC_EV_APP_SUSPENDED;
-            break;
-        case SDL_EVENT_WILL_ENTER_FOREGROUND:
-        case SDL_EVENT_DID_ENTER_FOREGROUND:
-            queued.user.code = MOSAIC_EV_APP_RESUMED;
-            break;
-        case SDL_EVENT_LOW_MEMORY:
-            queued.user.code = MOSAIC_EV_LOW_MEMORY;
-            break;
-        default: return true;
-    }
+    queued.user.code = (Sint32)lifecycle_kind(event->type);
+    if (!queued.user.code) return true;
     if (SDL_PeepEvents(&queued, 1, SDL_ADDEVENT, 0, 0) != 1)
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Mosaic lifecycle event lost: %s", SDL_GetError());
     return true;
@@ -1097,6 +1099,22 @@ static int32_t deliver(PendingEvent p, MosaicEvent *out) {
         out->u2 = g_serial;
     }
     return 1;
+}
+
+int32_t mosaic_platform_host_event(const uint8_t *event, MosaicEvent *out) {
+    const SDL_Event *ev = (const SDL_Event *)event;
+    if (!ev || !out || ev->type == g_lifecycle_event) return 0;
+    /* SDL_AppEvent gets the original notification. Ignore the polling copy
+     * from watch_lifecycle, especially for non-idempotent low-memory events. */
+    SDL_Event transition = {0};
+    transition.user.code = (Sint32)lifecycle_kind(ev->type);
+    if (transition.user.code) {
+        transition.type = g_lifecycle_event;
+        ev = &transition;
+    }
+    PendingEvent p = {0};
+    if (!translate_sdl_event(ev, &p.event, &p.text)) return 0;
+    return deliver(p, out);
 }
 
 static bool accepts(const uint32_t *ids, uint64_t n, uint32_t id) {

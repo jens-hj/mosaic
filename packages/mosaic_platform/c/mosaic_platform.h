@@ -188,6 +188,9 @@ uint32_t mosaic_clipboard_get(uint8_t *buf, uint32_t cap);
  * invalid or expired serial, otherwise byte length (zero is a valid preedit). */
 uint64_t mosaic_platform_event_text(uint32_t payload, uint8_t *buf, uint64_t cap);
 
+/* Borrowed SDL event. Only call on the SDL main thread. */
+int32_t mosaic_platform_host_event(const uint8_t *event, MosaicEvent *out);
+
 /* UI thread only. Initialize *quit_seen to zero and keep it per consumer. */
 int32_t mosaic_platform_poll_event_for(const uint32_t *ids, uint64_t n, uint64_t *quit_seen, MosaicEvent *out);
 int32_t mosaic_platform_wait_event_for(const uint32_t *ids, uint64_t n, uint64_t *quit_seen,

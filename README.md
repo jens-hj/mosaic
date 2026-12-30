@@ -26,7 +26,7 @@ These have no C code and are tested without a window.
 Each has a small C seam behind a Mosaic-owned header.
 
 - **`packages/mosaic_platform`**: windows, input, IME, clipboard, cursors and themes over SDL3, and the AccessKit adapter.
-- **`packages/mosaic_text`**: shaping, bidirectional text, line breaking, font fallback and glyph rasterization with HarfBuzz, FreeType, Fontconfig, FriBidi and libunibreak.
+- **`packages/mosaic_text`**: shaping, bidirectional text, line breaking, font fallback and glyph rasterization with HarfBuzz, FreeType, FriBidi and libunibreak. Font lookup uses Fontconfig on Linux, CoreText on Apple, system font files on Android and Windows, and an embedded DejaVu Sans fallback.
 - **`packages/mosaic_render_wgpu`**: the GPU renderer. See [Shaders](#shaders).
 - **`packages/mosaic_hot`**: file watching and hot reload. See [Hot reload](#hot-reload).
 - **`packages/mosaic_runtime`**: `AppConfig` and `Runtime`, which connect a window, the renderer, text and a `UiTree`. The event loop sleeps while nothing changes. `Ctrl+Shift+I` or `F12` opens the inspector, and `Ctrl+Shift+P` shows frame timings.
@@ -55,20 +55,46 @@ The examples show user interfaces, not finished products, and all their data is 
 ## Platform support
 
 - **Tested** means that the tests and programs ran there.
-- **Builds** means that all programs build there. No target is at this level yet.
-- **Compiles only** means that the C sources compile for it on Linux. Nothing was linked or run.
-- **Not supported** means that parts are missing.
+- **Builds** means that all desktop programs build there.
+- **Compiles only** means that the indicated sources produced objects on Linux. The application has yet to link or run.
+- **APK built** covers only the counter example. Device behavior remains untested.
 
 | Target | Level | Evidence |
 | --- | --- | --- |
 | Linux x86_64 | Tested | `just gate` and `just smoke-window` on llvmpipe. The five larger apps also ran on a Radeon RX 9070 XT without Vulkan validation messages. |
 | Linux aarch64 | Compiles only | The development shell evaluates too. |
-| macOS arm64 | Compiles only | The development shell evaluates too. Building is unverified: the job for it in `.github/workflows/gate.yml` has not run yet. |
+| macOS arm64 | Builds | [CI built all desktop programs with native CoreText lookup](https://github.com/jens-hj/mosaic/actions/runs/52651192872). No runtime test yet. |
 | Windows x86_64 | Compiles only | This includes the hot-reload shim. There is no development shell, and no accessibility adapter. |
 | Web | Tested in Node | See [Web](#web). |
-| iOS, Android | Not supported | The code that finds the drawing surface compiles. The input and display integration of Rust Mosaic has no counterpart here. |
+| Android arm64 | APK built | Cross-linked the counter with the Android NDK, verified the APK signature and alignment, and checked the SDLActivity DEX and native exports. No device or emulator run yet. |
+| iOS arm64 | Compiles only | Blood and Clang produced arm64 iOS 17.4 Mach-O objects with substitute Darwin headers. The app layout was tested with a fixture. The Xcode link and Simulator and device runs remain unverified. |
 
-`just check-portability` repeats the compile and evaluation checks. The iOS and Android branches are compiled against macOS and musl headers, because their own are not available there.
+`just check-portability` repeats the compile and evaluation checks. It uses Zig’s Darwin and musl headers for iOS and Android respectively. It skips CoreText when Apple framework headers are absent. The Android APK build uses the actual NDK separately.
+
+### Mobile builds
+
+The mobile recipes use `examples/counter_mosaic/mobile.blood`. The desktop runner stays in `examples/counter_mosaic/main.blood`. SDL owns the application loop. The mobile hook keeps the runtime and generated view between callbacks, forwards input through `Runtime.handle_host_event`, and skips presentation while suspended. `just test-mobile` exercises this boundary on Linux with a headless window and llvmpipe.
+
+**Android** needs a JDK, Android SDK Platform 35, Build Tools 35 and an arm64-capable NDK (tested with r27d on Linux x86_64). Set `ANDROID_HOME` to the SDK root. Set `ANDROID_NDK_HOME` for a standalone NDK, or install it under `$ANDROID_HOME/ndk`.
+
+```sh
+nix develop -c just build-android
+nix develop -c just build-android --run   # also install and launch with adb
+```
+
+The Gradle-free build produces `build/android/counter_mosaic.apk` for arm64-v8a, minimum API 28 and target API 35. D8 converts the SDLActivity classes from the matching SDL3 AAR into DEX bytecode. `libmain.so` exports SDL’s entrypoint and calls the Blood exports in `libmosaic.so`. SDL3 and wgpu-native ship alongside them. The debug signing key persists under `$XDG_DATA_HOME/mosaic` or `~/.local/share/mosaic`.
+
+**iOS** needs an Apple Silicon Mac with full Xcode. The minimum deployment target matches Blood’s iOS 17.4 slices.
+
+```sh
+nix develop -c just build-ios
+nix develop -c just build-ios-sim
+nix develop -c just build-ios-sim --run   # boot if necessary, install and launch
+```
+
+The device recipe links a Blood static library and packages `build/ios/Payload/Mosaic.app` as `build/ios/counter_mosaic.ipa`. Sign the unsigned IPA before device installation. The Simulator recipe targets a separate arm64 slice under `build/ios-sim`. The launcher prefers a running iOS Simulator. Set `SIMULATOR_UDID` to target a particular one.
+
+The first build fetches pinned mobile dependencies and compiles the text stack. Later builds reuse a per-target prefix under `build/`. To add another example, implement the four `mosaic_mobile_*` exports, declare them in its manifest and pass `--app NAME`. The stored runtime can retain reactive state and scopes. Function pointers for derived computations and effects cannot cross this callback boundary.
 
 ### Accessibility
 
@@ -144,6 +170,7 @@ nix develop -c just test-asan           # packages with C code under AddressSani
 nix develop -c just test-ubsan          # the same under UndefinedBehaviorSanitizer
 nix develop -c just build               # all 15 native binaries
 nix develop -c just test-headless       # scripted capture with a fake display socket on Linux
+nix develop -c just test-mobile         # SDL callback lifecycle with the counter shared library
 nix develop -c just test-web            # the WebAssembly module and its Node tests
 nix develop -c just smoke-window        # windows, preview, AT-SPI and Vulkan validation under Xvfb
 nix develop -c just check-portability   # what Linux can show about other targets

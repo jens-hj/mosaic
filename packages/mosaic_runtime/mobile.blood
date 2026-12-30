@@ -1,0 +1,94 @@
+namespace mosaic_runtime
+
+/// Owns all native resources between callbacks on SDL's main thread. The two
+/// graphs retain state and scopes, like the browser host. std.hot cannot
+/// retain function pointers, so finish batches and keep derived computations
+/// and effects out of these graphs. Runtime.close still consumes the owner.
+pub linear struct StoredRuntime {
+    priv window: mosaic_platform.Window
+    priv window_id: u32
+    priv renderer: mosaic_render_wgpu.WgpuRenderer
+    priv text: mosaic_text.TextEngine
+    priv ui: mosaic_widgets.StoredTree
+    priv design: mosaic_core.DesignSystem
+    priv ticks: mosaic_core.TickScheduler
+    priv router: mosaic_core.Router
+    priv reactive: mosaic_core.StoredScopes
+    priv themes: mosaic_widgets.ThemeRegistry
+    priv tooltip: mosaic_widgets.TooltipState
+    priv metrics: mosaic_platform.WindowMetrics
+    priv ui_scale: f32
+    priv zoom_shortcuts: bool
+    priv clock: FrameClock
+    priv running: bool
+    priv suspended: bool
+    priv resume_pending: bool
+    priv dark_mode: bool
+    priv theme_blend: mosaic_core.AnimatedF32
+    priv needs_redraw: bool
+    priv hud: PerfHudState
+    priv inspector: InspectorState
+    priv title: str
+    priv tool_windows: Vec<InspectorWindow>
+    priv tool_text: Vec<mosaic_text.TextEngine>
+    priv tool_text_stale: bool
+    priv window_ids: Vec<u32>
+    priv prev_a11y: mosaic_widgets.AccessibilityTree
+    priv a11y_root: Option<mosaic_widgets.ElementId>
+    priv a11y_sent_scale: Option<f32>
+    priv design_blend: f32
+    priv current_cursor: mosaic_platform.CursorKind
+    priv text_input_active: bool
+    priv text_input_area: Option<(mosaic_core.Rect, f32)>
+    priv composition: Option<Composition>
+    priv touch: TouchState
+    priv input_root: Option<mosaic_widgets.ElementId>
+    priv cancelled_input: Vec<mosaic_widgets.UiEvent>
+    priv retry_ms: i32
+    priv missing_images: Vec<u64>
+    priv quit_seen: u64
+    priv start_ns: u64
+    priv prev_ns: u64
+}
+
+pub fn Runtime.store(move value: Runtime) -> StoredRuntime {
+    let Runtime {
+        window, window_id, renderer, text, ui, design, ticks, router, reactive, themes, tooltip, metrics,
+        ui_scale, zoom_shortcuts, clock, running, suspended, resume_pending, dark_mode, theme_blend,
+        needs_redraw, hud, inspector, title, tool_windows, tool_text, tool_text_stale, window_ids,
+        prev_a11y, a11y_root, a11y_sent_scale, design_blend, current_cursor, text_input_active,
+        text_input_area, composition, touch, input_root, cancelled_input, retry_ms, missing_images,
+        quit_seen, start_ns, prev_ns,
+    } = value
+    let ui = mosaic_widgets.UiTree.suspend(move ui)
+    let reactive = mosaic_core.ReactiveGraph.into_scopes(move reactive)
+    StoredRuntime {
+        window, window_id, renderer, text, ui, design, ticks, router, reactive, themes, tooltip, metrics,
+        ui_scale, zoom_shortcuts, clock, running, suspended, resume_pending, dark_mode, theme_blend,
+        needs_redraw, hud, inspector, title, tool_windows, tool_text, tool_text_stale, window_ids,
+        prev_a11y, a11y_root, a11y_sent_scale, design_blend, current_cursor, text_input_active,
+        text_input_area, composition, touch, input_root, cancelled_input, retry_ms, missing_images,
+        quit_seen, start_ns, prev_ns,
+    }
+}
+
+pub fn StoredRuntime.resume(move value: StoredRuntime) -> Runtime {
+    let StoredRuntime {
+        window, window_id, renderer, text, ui, design, ticks, router, reactive, themes, tooltip, metrics,
+        ui_scale, zoom_shortcuts, clock, running, suspended, resume_pending, dark_mode, theme_blend,
+        needs_redraw, hud, inspector, title, tool_windows, tool_text, tool_text_stale, window_ids,
+        prev_a11y, a11y_root, a11y_sent_scale, design_blend, current_cursor, text_input_active,
+        text_input_area, composition, touch, input_root, cancelled_input, retry_ms, missing_images,
+        quit_seen, start_ns, prev_ns,
+    } = value
+    let ui = mosaic_widgets.StoredTree.resume(move ui)
+    let reactive = mosaic_core.StoredScopes.resume(move reactive)
+    Runtime {
+        window, window_id, renderer, text, ui, design, ticks, router, reactive, themes, tooltip, metrics,
+        ui_scale, zoom_shortcuts, clock, running, suspended, resume_pending, dark_mode, theme_blend,
+        needs_redraw, hud, inspector, title, tool_windows, tool_text, tool_text_stale, window_ids,
+        prev_a11y, a11y_root, a11y_sent_scale, design_blend, current_cursor, text_input_active,
+        text_input_area, composition, touch, input_root, cancelled_input, retry_ms, missing_images,
+        quit_seen, start_ns, prev_ns,
+    }
+}
