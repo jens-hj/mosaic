@@ -104,13 +104,6 @@ pub fn Lamp.through(l: Lamp, center: mosaic_core.Point, radius: f32, power: f32)
     }
 }
 
-/// The same light, thrown on by the edge of what it falls on. Edges further than `radius` from the
-/// lamp throw nothing.
-priv fn spilling(move light: mosaic_render.Light, intensity: f32, reach: f32, radius: f32, tint: f32) -> mosaic_render.Light {
-    light.spill = .Some(mosaic_render.LightSpill { intensity, reach, radius, falloff: 1.0, tint })
-    move light
-}
-
 /// The light as one box on the page sees it.
 @derive(Copy, Eq)
 pub struct Facing {
@@ -169,7 +162,7 @@ priv fn raised(f: Facing, radius: f32, gain: f32, move light: mosaic_render.Ligh
         surface: .Some(mosaic_render.Surface {
             profile: .Dome, bevel: 8.0, depth: 3.4, gloss: 0.5, ambient: 0.42, diffuse: 0.72, specular: 0.34, fresnel: 0.5,
         }),
-        lights: [spilling(move light, 0.08 * std.f32.min(gain, 1.6), 12.0, 520.0, 0.6)],
+        lights: [move light],
         radii: mosaic_render.CornerRadii.all(radius),
         shadows: [f.shadow(4.0, 13.0, 0.42 * std.f32.min(gain, 1.0))],
         focus_stroke: focus_ring(),
@@ -203,10 +196,9 @@ pub struct Pane {
     pub power: f32 = 0.4
     pub dispersion: f32 = 0.36
     pub gloss: f32 = 0.56
-    pub spill: f32 = 0.16
 }
 
-/// Its edge has no paint of its own: the lamp shines on the bezel and spills onto the tiles around it.
+/// Its edge has no paint of its own: the lamp shines on the bezel.
 priv fn glass(p: Pane, f: Facing, heat: f32, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
     light.intensity = p.power * (1.0 + 0.6 * heat)
     mosaic_widgets.Visual {
@@ -214,7 +206,7 @@ priv fn glass(p: Pane, f: Facing, heat: f32, move light: mosaic_render.Light) ->
         shadows: [f.shadow(9.0, 30.0, 0.5)],
         focus_stroke: focus_ring(),
         fill: .Some(.Solid(p.tint)),
-        lights: [spilling(move light, p.spill * (1.0 + 0.5 * heat), 20.0, 460.0, 0.0)],
+        lights: [move light],
         backdrop: .Some(mosaic_render.BackdropFilter {
             rect: mosaic_core.RECT_ZERO, blur_sigma: p.blur, gloss: p.gloss,
             refraction: .Some(mosaic_render.Refraction {

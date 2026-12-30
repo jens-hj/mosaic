@@ -1016,7 +1016,7 @@ test "every thumb and gauge is one glass drop with blood in it, and paints no sh
         last_bed = i
         assert d.surface is .Some(s) && s.profile is .Carved && s.specular == 0.0
         assert d.fill is .Some(.Solid(_)) && d.strokes.is_empty() && d.lights.len() == 2
-        assert d.spills.len() == 1 && d.spills[0].settings.intensity >= 0.14 && d.spills[0].settings.intensity <= 0.22
+        assert d.spills.is_empty()
     }
     assert beds == drops.len() && last_bed < drops[4].0
     for i in 0..drops.len() {
@@ -1066,14 +1066,21 @@ test "the jewels are balls of colored glass that share one picture" {
         assert ball.lights.len() == 2 && ball.fill is .None && ball.strokes.is_empty() && ball.shadows.is_empty()
         // The bowl holds the shadow, the ring of the chosen one and the light that spills over the edge.
         assert bowl.fill is .Some(.Solid(_)) && bowl.surface is .Some(s) && s.profile is .Carved
-        assert bowl.spills.len() == 1 && bowl.shadows.len() == 1
+        assert bowl.shadows.len() == 1 && ball.spills.is_empty()
+        assert bowl.spills.len() == bowl.strokes.len()
         assert bowl.strokes.len() == (if i == b.app.lab.optics.light_color { 1u64 } else { 0 })
     }
 }
 
-test "panes and lens throw light on the tiles around them" {
+test "only the lens, both lab panes and the selected jewel spill light" {
     let b = still_bench(1440.0, 900.0)
     b.paint()
+    b.ui.paint_overlays(b.app.root, b.app.size, mut b.scene)
+    let spills: u64 = 0
+    for (_, d) in b.surfaces() { spills += d.spills.len() }
+    let .Some(lens) = b.surface_of(b.app.lens.id) else { assert false }
+    assert lens.spills.len() == 1
+    assert spills == 4
     for id in [b.app.lab.card, b.app.lab.orb] {
         let .Some(d) = b.surface_of(id) else { assert false }
         assert d.backdrop is .Some(g) && g.refraction.is_some() && d.lights.len() == 1

@@ -447,7 +447,7 @@ priv fn pane_visual(o: Optics, radius: f32, f: Facing) -> mosaic_widgets.Visual 
 }
 
 /// The bulb that lights the stage. `center` is its place on the screen. It shines on itself from
-/// just above, and that light spills onto the tiles.
+/// just above.
 priv fn puck_visual(color: mosaic_core.Color, center: mosaic_core.Point) -> mosaic_widgets.Visual {
     let own = mosaic_render.Light { kind: .Point { pos: center, height: 16.0 }, color, intensity: 0.55 }
     mosaic_widgets.Visual {
@@ -456,7 +456,7 @@ priv fn puck_visual(color: mosaic_core.Color, center: mosaic_core.Point) -> mosa
             rect: mosaic_core.Rect.from_center_half(at(PUCK * 0.5, PUCK * 0.5), 11.0, 11.0), geometry: .Ellipse {},
             fill: .Some(.Solid(color)),
             surface: .Some(mosaic_render.Surface { profile: .Dome, bevel: 11.0, depth: 7.0, gloss: 0.3, ambient: 0.6, diffuse: 0.6, specular: 0.5 }),
-            lights: [spilling(move own, 0.75, 22.0, 160.0, 0.0)],
+            lights: [move own],
         }],
     }
 }
@@ -523,7 +523,7 @@ priv fn Lab.light_jewels(mut l: Lab, mut ui: mosaic_widgets.UiTree, lights: Ligh
     true
 }
 
-/// What a jewel lies on: its color, lit where the jewel gathers the light, which spills over the edge.
+/// Only the selected jewel casts its color beyond the bowl.
 /// `rect` is its place in the row, and `r` on the screen. The chosen jewel has a ring around it.
 priv fn bowl(rect: mosaic_core.Rect, color: mosaic_core.Color, on: bool, power: f32, r: mosaic_core.Rect, lamp: Lamp) -> mosaic_render.Shape {
     let direct = lamp.over(r, 0.24 * power)
@@ -531,10 +531,10 @@ priv fn bowl(rect: mosaic_core.Rect, color: mosaic_core.Color, on: bool, power: 
         rect, geometry: .Ellipse {}, fill: .Some(.Solid(mosaic_core.Color.mix_oklab(color, mosaic_core.COLOR_WHITE, 0.45))),
         surface: .Some(mosaic_render.Surface { profile: .Carved, bevel: 3.0, depth: 1.6, ambient: 0.13, diffuse: 1.0, specular: 0.0 }),
         lights: [direct.clone(), lamp.through(r.center(), JEWEL * 0.5, 1.15 * power)],
-        spills: [mosaic_render.LightSpillDraw {
-            light: move direct, settings: mosaic_render.LightSpill { intensity: if on { 0.26 } else { 0.1 * power }, reach: 11.0, radius: 1600.0, tint: 1.0 },
+        spills: if on { [mosaic_render.LightSpillDraw {
+            light: move direct, settings: mosaic_render.LightSpill { intensity: 0.26, reach: 11.0, radius: 1600.0, tint: 1.0 },
             paint: .Solid(color), edge_slope: 1.0, has_profile: true,
-        }],
+        }] } else { [] },
         strokes: if on { [mosaic_render.Stroke { paint: .Solid(color), width: 1.5, offset: 3.25 }] } else { [] },
         shadows: [lamp.facing(r).shadow(3.0, 7.0, 0.5)],
     }
