@@ -6,12 +6,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct Style {
+typedef struct SpanStyle {
     MosaicTextSpan span;
     Face *primary;
     uint32_t px;
     float ascent, descent, step;
-} Style;
+} SpanStyle;
 
 typedef struct Glyph {
     uint32_t id;
@@ -39,7 +39,7 @@ typedef struct Paragraph {
     MosaicTextCtx *ctx;
     MosaicParagraphOpts opts;
     MosaicParagraphMetrics metrics;
-    Style *styles;
+    SpanStyle *styles;
     uint32_t length;
     FriBidiChar *chars;
     FriBidiCharType *types;
@@ -57,7 +57,7 @@ typedef struct Paragraph {
     uint32_t glyph_cap, fragment_cap;
 } Paragraph;
 
-static int init_style(Paragraph *p, Style *s, MosaicTextSpan span) {
+static int init_style(Paragraph *p, SpanStyle *s, MosaicTextSpan span) {
     if (!span.font_id || span.font_id > p->ctx->count) return 0;
     s->primary = p->ctx->faces[span.font_id - 1];
     if (!(span.size > 0)) span.size = 14;
@@ -135,7 +135,7 @@ static int reserve_glyphs(Paragraph *p, uint32_t count) {
 static int shape_run(Paragraph *p, uint32_t start, uint32_t end, uint32_t lo, uint32_t hi) {
     Cluster *c = p->clusters;
     Face *face = c[start].face;
-    Style *s = &p->styles[c[start].span];
+    SpanStyle *s = &p->styles[c[start].span];
     if (!mosaic_text_set_size(face, s->px)) return 0;
     hb_buffer_t *b = p->ctx->buffer;
     hb_buffer_reset(b);
@@ -313,18 +313,18 @@ static int finalize_line(Paragraph *p, Line *line, uint32_t hi) {
     return 1;
 }
 
-static float baseline(Paragraph *p, Style *s) {
+static float baseline(Paragraph *p, SpanStyle *s) {
     return roundf(s->ascent * p->opts.scale) / p->opts.scale;
 }
 
-static void include_style(Paragraph *p, Line *line, Style *s) {
+static void include_style(Paragraph *p, Line *line, SpanStyle *s) {
     float base = baseline(p, s);
     line->above = fmaxf(line->above, base + s->span.pad_y);
     line->below = fmaxf(line->below, s->step - base + s->span.pad_y);
 }
 
 static void emit_glyphs(Paragraph *p, Cluster *cl, float x, float y) {
-    Style *s = &p->styles[cl->span];
+    SpanStyle *s = &p->styles[cl->span];
     Face *f = cl->face;
     if (!mosaic_text_set_size(f, s->px)) return;
     float unit = s->span.size * 64.f / f->px;
@@ -384,7 +384,7 @@ static int emit_line(Paragraph *p, Line line, uint32_t hi, uint32_t next) {
     if (!count) include_style(p, &line, &p->styles[c[start].span]);
     for (uint32_t j = 0; j < count; ++j) {
         Cluster *cl = &c[order[j]];
-        Style *s = &p->styles[cl->span];
+        SpanStyle *s = &p->styles[cl->span];
         int first = !j || c[order[j - 1]].span != cl->span;
         if (first) include_style(p, &line, s);
         line.width += cl->advance + (first ? 2 * s->span.pad_x : s->span.spacing);
@@ -398,7 +398,7 @@ static int emit_line(Paragraph *p, Line line, uint32_t hi, uint32_t next) {
     uint32_t direction = rtl ? 2 : 0;
     for (uint32_t j = 0; j < count;) {
         uint32_t span = c[order[j]].span;
-        Style *s = &p->styles[span];
+        SpanStyle *s = &p->styles[span];
         x += s->span.pad_x;
         MosaicLineFragment frag = {row, span, p->metrics.glyph_count, 0, x,
                                    y - baseline(p, s), 0, s->step, baseline(p, s)};

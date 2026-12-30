@@ -38,9 +38,11 @@ typedef struct MosaicGlyphBitmapInfo {
 } MosaicGlyphBitmapInfo;
 
 uint64_t mosaic_text_create(void);
+/* Disable system font discovery. Registered fonts and the built-in sans remain available. */
+uint64_t mosaic_text_create_embedded(void);
 void mosaic_text_destroy(uint64_t handle);
 
-/* Resolves and caches a system font face via Fontconfig + FreeType; returns 1-based font_id or 0. */
+/* Resolves and caches a registered, system or built-in face; returns 1-based font_id or 0. */
 uint32_t mosaic_text_resolve_font(uint64_t handle, const char *family, uint32_t weight);
 uint32_t mosaic_text_resolve_font_ex(uint64_t handle, const char *family, uint32_t weight, uint32_t italic);
 

@@ -1,4 +1,5 @@
 #include "text_internal.h"
+#include "fallback_font.h"
 #include <freetype/ftmm.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -41,16 +42,22 @@ static uint32_t quantize(uint32_t weight) {
     return weight > 1000 ? 1000 : ((weight + 5) / 10) * 10;
 }
 
-uint64_t mosaic_text_create(void) {
+static uint64_t create_context(int system_fonts) {
     MosaicTextCtx *ctx = calloc(1, sizeof(*ctx));
     if (!ctx || FT_Init_FreeType(&ctx->ft)) {
         free(ctx);
         return 0;
     }
-    ctx->fc = FcInitLoadConfigAndFonts();
+    ctx->system_fonts = system_fonts;
+#ifdef MOSAIC_USE_FONTCONFIG
+    if (system_fonts) ctx->fc = FcInitLoadConfigAndFonts();
+#endif
     ctx->buffer = hb_buffer_create();
     return (uintptr_t)ctx;
 }
+
+uint64_t mosaic_text_create(void) { return create_context(1); }
+uint64_t mosaic_text_create_embedded(void) { return create_context(0); }
 
 void mosaic_text_destroy(uint64_t handle) {
     MosaicTextCtx *ctx = (void *)(uintptr_t)handle;
@@ -60,7 +67,11 @@ void mosaic_text_destroy(uint64_t handle) {
     // Variable instances borrow the embedded bytes until their FT_Face is gone.
     for (uint32_t i = 0; i < ctx->count; ++i) {
         Face *f = ctx->faces[i];
+#ifdef MOSAIC_USE_FONTCONFIG
         if (f->fallbacks) FcFontSetDestroy(f->fallbacks);
+#elif defined(MOSAIC_USE_CORETEXT)
+        if (f->cascade_base) CFRelease(f->cascade_base);
+#endif
         hb_font_destroy(f->hb);
         FT_Done_Face(f->ft);
     }
@@ -73,7 +84,9 @@ void mosaic_text_destroy(uint64_t handle) {
     }
     free(ctx->faces);
     hb_buffer_destroy(ctx->buffer);
+#ifdef MOSAIC_USE_FONTCONFIG
     if (ctx->fc) FcConfigDestroy(ctx->fc);
+#endif
     FT_Done_FreeType(ctx->ft);
     free(ctx);
 }
@@ -113,26 +126,9 @@ fail:
     return NULL;
 }
 
-static FcPattern *font_query(MosaicTextCtx *ctx, const char *family, uint32_t weight, uint32_t italic) {
-    if (!ctx->fc) return NULL;
-    FcPattern *p = FcPatternCreate();
-    if (!p) return NULL;
-    FcPatternAddString(p, FC_FAMILY, (const FcChar8 *)family);
-    FcPatternAddInteger(p, FC_WEIGHT, FcWeightFromOpenType(weight));
-    FcPatternAddInteger(p, FC_SLANT, italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
-    FcConfigSubstitute(ctx->fc, p, FcMatchPattern);
-    FcDefaultSubstitute(p);
-    return p;
-}
-
-// FC_FILE and FC_INDEX belong to the pattern. Copy the path only on insertion.
-static Face *system_face(MosaicTextCtx *ctx, FcPattern *p, const char *family,
-                         uint32_t weight, uint32_t italic) {
-    FcChar8 *file;
-    int index = 0;
-    if (FcPatternGetString(p, FC_FILE, 0, &file) != FcResultMatch) return NULL;
-    FcPatternGetInteger(p, FC_INDEX, 0, &index);
-    const char *path = (const char *)file;
+// One face per file, collection index and variable-font instance.
+Face *mosaic_text_file_face(MosaicTextCtx *ctx, const char *path, int index, const char *family,
+                            uint32_t weight, uint32_t italic) {
     for (uint32_t i = 0; i < ctx->count; ++i) {
         Face *f = ctx->faces[i];
         if (f->path && f->index == index && f->italic == italic &&
@@ -163,6 +159,17 @@ uint32_t mosaic_text_load_font_bytes(uint64_t handle, const char *family, uint32
     return f->id;
 }
 
+// The bytes are static. Only the FreeType/HarfBuzz objects belong to the context.
+// Load lazily so applications can still use the entire face table for registered fonts.
+static Face *embedded_face(MosaicTextCtx *ctx) {
+    if (!ctx->embedded) {
+        FT_Face ft;
+        if (FT_New_Memory_Face(ctx->ft, fallback_font, sizeof(fallback_font), 0, &ft)) return NULL;
+        ctx->embedded = add_face(ctx, ft, "sans-serif", NULL, 0, 400, 0);
+    }
+    return ctx->embedded;
+}
+
 uint32_t mosaic_text_resolve_font(uint64_t handle, const char *family, uint32_t weight) {
     return mosaic_text_resolve_font_ex(handle, family, weight, 0);
 }
@@ -178,7 +185,7 @@ uint32_t mosaic_text_resolve_font_ex(uint64_t handle, const char *family, uint32
     int distance = INT_MAX;
     for (uint32_t i = 0; i < ctx->count; ++i) {
         Face *f = ctx->faces[i];
-        if (f->path || strcmp(f->family, family)) continue;
+        if (f->path || f == ctx->embedded || strcmp(f->family, family)) continue;
         int d = abs((int)weight - (int)f->weight) + (italic != f->italic ? 1001 : 0);
         if (!d) return f->id;
         if (d < distance) { closest = f->id; distance = d; }
@@ -200,22 +207,13 @@ uint32_t mosaic_text_resolve_font_ex(uint64_t handle, const char *family, uint32
         if (!d) return r->id;
         if (d < distance) { closest = r->id; distance = d; }
     }
-    Face *f = NULL;
-    FcPattern *query = font_query(ctx, family, weight, italic);
-    if (query) {
-        FcResult result;
-        FcPattern *match = FcFontMatch(ctx->fc, query, &result);
-        if (match) {
-            f = system_face(ctx, match, family, weight, italic);
-            FcPatternDestroy(match);
-        }
-        FcPatternDestroy(query);
-    }
-    if (!f) {
-        if (ctx->count == MAX_FACE_ID) return 0;
-        if (closest || !strcmp(family, "sans-serif")) return closest;
-        return mosaic_text_resolve_font(handle, "sans-serif", 400);
-    }
+    Face *f = ctx->system_fonts ? mosaic_text_system_face(ctx, family, weight, italic) : NULL;
+    if (!f && ctx->count == MAX_FACE_ID) return 0;
+    if (!f && closest) return closest;
+    if (!f && ctx->system_fonts && strcmp(family, "sans-serif"))
+        f = mosaic_text_system_face(ctx, "sans-serif", weight, italic);
+    if (!f) f = embedded_face(ctx);
+    if (!f) return 0;
     if (ctx->request_count == ctx->request_capacity) {
         uint32_t cap = ctx->request_capacity ? ctx->request_capacity * 2 : 16;
         Request *requests = realloc(ctx->requests, cap * sizeof(*requests));
@@ -228,36 +226,14 @@ uint32_t mosaic_text_resolve_font_ex(uint64_t handle, const char *family, uint32
     return f->id;
 }
 
-static int covers(FT_Face ft, const FcCharSet *set, const uint32_t *chars, uint32_t count) {
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t c = chars[i];
-        if (c == 0x200c || c == 0x200d || (c >= 0xfe00 && c <= 0xfe0f) ||
-            (c >= 0xe0100 && c <= 0xe01ef)) continue;
-        if (set ? !FcCharSetHasChar(set, c) : !FT_Get_Char_Index(ft, c)) return 0;
-    }
-    return 1;
-}
-
 Face *mosaic_text_cluster_face(MosaicTextCtx *ctx, Face *primary, const uint32_t *chars, uint32_t count) {
-    if (covers(primary->ft, NULL, chars, count)) return primary;
-    if (!primary->fallbacks) {
-        FcPattern *query = font_query(ctx, primary->family, primary->weight, primary->italic);
-        if (!query) return primary;
-        FcResult result;
-        // Trimming can discard the only font covering a whole grapheme.
-        primary->fallbacks = FcFontSort(ctx->fc, query, FcFalse, NULL, &result);
-        FcPatternDestroy(query);
+    if (mosaic_text_covers(primary->ft, chars, count)) return primary;
+    if (ctx->system_fonts) {
+        Face *f = mosaic_text_system_fallback(ctx, primary, chars, count);
+        if (f) return f;
     }
-    FcFontSet *set = primary->fallbacks;
-    for (int i = 0; set && i < set->nfont; ++i) {
-        FcPattern *p = set->fonts[i];
-        FcCharSet *charset; // Borrowed from the font set, never destroyed individually.
-        if (FcPatternGetCharSet(p, FC_CHARSET, 0, &charset) != FcResultMatch ||
-            !covers(NULL, charset, chars, count)) continue;
-        Face *f = system_face(ctx, p, primary->family, primary->weight, primary->italic);
-        if (f && covers(f->ft, NULL, chars, count)) return f;
-    }
-    return primary;
+    Face *f = embedded_face(ctx);
+    return f && mosaic_text_covers(f->ft, chars, count) ? f : primary;
 }
 
 // All internal sizes are physical pixels in 26.6 fixed point.
