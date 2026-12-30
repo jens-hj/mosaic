@@ -591,3 +591,61 @@ ENDFONT
         TextEngine.close(move eng)
     }
 }
+
+test "text mask fits and centers shaped ink with tight nonzero bounds" {
+    provide { TextSys } {
+        let eng = TextEngine.new_embedded()?
+        defer TextEngine.close(move eng)
+        for size in [24.0f32, 96.0f32] {
+            let mask = eng.raster_text_mask(mosaic_render.TextMaskRequest {
+                key: 42, text: "Mosaic", font_family: "sans-serif", font_weight: 700,
+                font_size: size, width: 140, height: 72,
+            })
+            assert mask.key == 42 && mask.width == 140 && mask.height == 72 && mask.alpha.len() == 10080
+            let x0 = 140u64
+            let y0 = 72u64
+            let x1 = 0u64
+            let y1 = 0u64
+            for i in 0..mask.alpha.len() {
+                if mask.alpha[i] == 0 { continue }
+                x0 = std.num.min(x0, i % 140)
+                x1 = std.num.max(x1, i % 140 + 1)
+                y0 = std.num.min(y0, i / 140)
+                y1 = std.num.max(y1, i / 140 + 1)
+            }
+            assert x1 > x0 && y1 > y0
+            assert mask.ink_x == x0.to_f32() && mask.ink_y == y0.to_f32()
+            assert mask.ink_w == (x1 - x0).to_f32() && mask.ink_h == (y1 - y0).to_f32()
+            assert x0 + x1 >= 138 && x0 + x1 <= 142 && y0 + y1 >= 70 && y0 + y1 <= 74
+        }
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        eng.flush_uploads(mut scene)
+        assert scene.glyph_uploads.is_empty()
+    }
+}
+
+test "empty text mask keeps requested A8 extent and zero ink" {
+    provide { TextSys } {
+        let eng = TextEngine.new_embedded()?
+        defer TextEngine.close(move eng)
+        let mask = eng.raster_text_mask(mosaic_render.TextMaskRequest {
+            key: 7, text: "", font_family: "sans-serif", font_weight: 400,
+            font_size: 20.0, width: 19, height: 9,
+        })
+        assert mask.alpha == Vec.filled<u8>(171, 0)
+        assert mask.ink_x == 0.0 && mask.ink_y == 0.0 && mask.ink_w == 0.0 && mask.ink_h == 0.0
+    }
+}
+
+test "reducing hollow text to one pixel retains fractional coverage" {
+    provide { TextSys } {
+        let eng = TextEngine.new_embedded()?
+        defer TextEngine.close(move eng)
+        let mask = eng.raster_text_mask(mosaic_render.TextMaskRequest {
+            key: 8, text: "O", font_family: "sans-serif", font_weight: 400,
+            font_size: 48.0, width: 1, height: 1,
+        })
+        assert mask.ink_w == 1.0 && mask.ink_h == 1.0
+        assert mask.alpha[0] > 0 && mask.alpha[0] < 255
+    }
+}

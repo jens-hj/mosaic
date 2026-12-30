@@ -243,6 +243,10 @@ pub extern service TextSys {
         fragment_cap: u32,
         mut metrics: RawTextMetrics,
     ) = "mosaic_text_shape_paragraph"
+    fn raster_mask(
+        handle: u64, @ptr glyphs: [RawShapedGlyph], count: u32,
+        width: u32, height: u32, @ptr mut alpha: [u8], @ptr mut ink: [u32],
+    ) = "mosaic_text_raster_mask"
     fn rasterize_key(
         handle: u64,
         key: u64,
@@ -465,6 +469,30 @@ priv fn TextEngine.plain(
         overflow: spec.overflow.code(), emit_glyphs: if emit { 1 } else { 0 },
     }
     t.paragraph(bytes, spans, opts, editing, false)
+}
+
+/// Center a shaped run by its ink, shrinking oversized runs to fit the mask.
+/// Invalid extents use an empty result. No glyph uploads enter the scene atlas.
+pub fn TextEngine.raster_text_mask(
+    mut t: TextEngine, req: mosaic_render.TextMaskRequest,
+) -> mosaic_render.TextMaskResult needs { TextSys } {
+    let area = req.width.to_u64() * req.height.to_u64()
+    let valid = req.width <= 16384 && req.height <= 16384 && area > 0 && area <= 16777216
+    let alpha = Vec.filled<u8>(if valid { area } else { 0 }, 0)
+    let ink = Vec.filled<u32>(4, 0)
+    if valid && !req.text.is_empty() && req.font_size > 0.0 && std.f32.is_finite(req.font_size) {
+        let spec = FontSpec { family: req.font_family.clone(), weight: req.font_weight, size: req.font_size }
+        let metrics = t.plain(display_bytes(req.text, spec), spec, 1.0, 0.0, true, false)
+        if metrics.glyph_count > 0 {
+            TextSys.raster_mask(t.raw, t.scratch.view_of(), metrics.glyph_count, req.width, req.height,
+                mut alpha.items.slice_mut(0, area), mut ink.items.slice_mut(0, 4))
+        }
+    }
+    mosaic_render.TextMaskResult {
+        key: req.key, width: if valid { req.width } else { 0 }, height: if valid { req.height } else { 0 },
+        ink_x: ink[0].to_f32(), ink_y: ink[1].to_f32(), ink_w: ink[2].to_f32(), ink_h: ink[3].to_f32(),
+        alpha: move alpha,
+    }
 }
 
 /// Shapes UTF-8 text (with optional word wrap when `max_width > 0`) and queues any new glyph bitmaps.

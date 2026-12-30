@@ -155,6 +155,7 @@ uint32_t mosaic_platform_a11y_event_type(void);
 #define MOSAIC_WINDOW_BORDERLESS  (1u << 2)
 
 int32_t mosaic_platform_is_headless(void);
+int32_t mosaic_platform_open_url(const char *url);
 int32_t mosaic_platform_is_mobile(void);
 int32_t mosaic_platform_headless_inspect(void);
 int32_t mosaic_window_headless_event(uint64_t win, const char *directive);

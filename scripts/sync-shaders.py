@@ -17,6 +17,7 @@ OUT_PATH = ROOT / "packages" / "mosaic_render_wgpu" / "shaders_raw.blood"
 SHADER_MAP = [
     ("RAW_GRADIENT_WGSL", "gradient.wgsl"),
     ("RAW_SHAPE_WGSL", "shape.wgsl"),
+    ("RAW_QUAD_BATCH_WGSL", "quad_batch.wgsl"),
     ("RAW_SOLID_BOX_WGSL", "solid_box.wgsl"),
     ("RAW_GLYPH_WGSL", "glyph.wgsl"),
     ("RAW_IMAGE_WGSL", "image.wgsl"),

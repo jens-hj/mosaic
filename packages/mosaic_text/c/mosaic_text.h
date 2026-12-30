@@ -135,6 +135,10 @@ void mosaic_text_shape_paragraph(
     MosaicParagraphMetrics *out
 );
 
+/* Composite into a zeroed width * height A8 mask and return tight x/y/w/h. */
+void mosaic_text_raster_mask(uint64_t handle, const MosaicShapedGlyph *glyphs, uint32_t count,
+                             uint32_t width, uint32_t height, uint8_t *alpha, uint32_t ink[4]);
+
 void mosaic_text_rasterize_key(uint64_t handle, uint64_t key, uint8_t *buf,
                                uint32_t cap, MosaicGlyphBitmapInfo *out);
 

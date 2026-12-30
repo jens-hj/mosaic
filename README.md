@@ -158,7 +158,7 @@ The first build fetches pinned mobile dependencies and compiles the text stack. 
 
 ## Shaders
 
-`packages/mosaic_render_wgpu/shaders` holds 15 WGSL shaders. `scripts/sync-shaders.py` embeds them in Blood, and the gate checks that the copy is current.
+`packages/mosaic_render_wgpu/shaders` holds 16 WGSL shaders. `scripts/sync-shaders.py` embeds them in Blood, and the gate checks that the copy is current.
 
 They started from Rust Mosaic's shaders and 14 share a name with one of them, but the contents have diverged. Only `sampling.wgsl` is still the same. Do not copy a shader from one project to the other without comparing them. The browser host has its own WGSL.
 

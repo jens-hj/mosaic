@@ -79,11 +79,15 @@ static bool SDLCALL watch_lifecycle(void *userdata, SDL_Event *event) {
     return true;
 }
 
+static int headless_requested(void) {
+    const char *value = getenv("MOSAIC_HEADLESS");
+    return value && (!strcmp(value, "1") || !SDL_strcasecmp(value, "true"));
+}
+
 int32_t mosaic_platform_is_headless(void) {
     if (g_virtual_count) return 1;
     if (g_sdl_refcount) return 0;
-    const char *value = getenv("MOSAIC_HEADLESS");
-    return value && (!strcmp(value, "1") || !SDL_strcasecmp(value, "true"));
+    return headless_requested();
 }
 
 int32_t mosaic_platform_headless_inspect(void) {
@@ -560,6 +564,20 @@ void mosaic_window_toggle_maximize(uint64_t handle) {
             SDL_MaximizeWindow(slot->window);
         }
     }
+}
+
+int32_t mosaic_platform_open_url(const char *url) {
+    if (!url) return 0;
+    size_t prefix = !strncmp(url, "https://", 8) ? 8 :
+                    !strncmp(url, "http://", 7) || !strncmp(url, "mailto:", 7) ? 7 : 0;
+    if (!prefix || !url[prefix]) return 0;
+    for (const unsigned char *p = (const unsigned char *)url; *p; ++p)
+        if (*p <= 32 || *p == 127) return 0;
+    if (g_virtual_count || headless_requested()) {
+        SDL_Log("Mosaic headless: open_url (%.*s)", (int)prefix, url);
+        return 1;
+    }
+    return SDL_OpenURL(url);
 }
 
 void mosaic_clipboard_set(const char *utf8) {

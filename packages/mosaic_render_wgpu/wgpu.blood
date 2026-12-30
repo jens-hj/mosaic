@@ -32,7 +32,20 @@ pub struct FrameTimings {
     pub culled_count: u64 = 0
 }
 
+@repr(C)
+@derive(Copy)
+priv struct QuadInstanceGpu {
+    a: [f32; 4]
+    b: [f32; 4]
+    surface: [f32; 4]
+    color: [f32; 4]
+}
+
 pub extern service WgpuSys {
+    fn quad_stats(handle: u64, mut uploads: u32, mut resident: u32) = "mosaic_wgpu_quad_stats"
+    fn retain_quads(handle: u64, id: u64, revision: u64) -> i32 = "mosaic_wgpu_retain_quads"
+    fn upload_quads(handle: u64, id: u64, revision: u64, @ptr data: [QuadInstanceGpu], count: u64) -> i32 = "mosaic_wgpu_upload_quads"
+    fn finish_quads(handle: u64, @ptr draws: [QuadDrawGpu], count: u64) -> i32 = "mosaic_wgpu_finish_quads"
     fn begin_frame(
         handle: u64, @ptr mut glyphs: [u64], mut glyph_count: u32,
         @ptr mut images: [u64], mut image_count: u32,
@@ -58,6 +71,7 @@ pub extern service WgpuSys {
         mask_combine_wgsl: std.ffi.CStr,
         masked_layer_wgsl: std.ffi.CStr,
         blit_wgsl: std.ffi.CStr,
+        quad_wgsl: std.ffi.CStr,
     ) -> u64 = "mosaic_wgpu_create_for_surface"
 
     fn create_headless(
@@ -78,6 +92,7 @@ pub extern service WgpuSys {
         mask_combine_wgsl: std.ffi.CStr,
         masked_layer_wgsl: std.ffi.CStr,
         blit_wgsl: std.ffi.CStr,
+        quad_wgsl: std.ffi.CStr,
     ) -> u64 = "mosaic_wgpu_create_headless"
 
     fn headless_size(handle: u64, mut w: u32, mut h: u32) = "mosaic_wgpu_headless_size"
@@ -105,6 +120,7 @@ pub extern service WgpuSys {
         mask_combine_wgsl: std.ffi.CStr,
         masked_layer_wgsl: std.ffi.CStr,
         blit_wgsl: std.ffi.CStr,
+        quad_wgsl: std.ffi.CStr,
     ) -> u64 = "mosaic_wgpu_create_from_device"
 
     fn destroy(handle: u64) = "mosaic_wgpu_destroy"
@@ -354,6 +370,10 @@ priv fn open_renderer(
         let s_blit = try { std.ffi.CStr.from_str(blit_shader_source())? } catch {
             std.Malformed { .. } => fail .InvalidShaderSource
         }
+        let quad = with_clip_module(RAW_QUAD_BATCH_WGSL).replace("@group(2)", "@group(1)")
+        let s_quad = try { std.ffi.CStr.from_str(quad)? } catch {
+            std.Malformed { .. } => fail .InvalidShaderSource
+        }
         match target {
             .Surface(surface) => WgpuSys.create_for_surface(
                 surface,
@@ -374,6 +394,7 @@ priv fn open_renderer(
                 s_mask_combine,
                 s_masked_layer,
                 s_blit,
+                s_quad,
             ),
             .Headless => WgpuSys.create_headless(
                 phys_w,
@@ -393,6 +414,7 @@ priv fn open_renderer(
                 s_mask_combine,
                 s_masked_layer,
                 s_blit,
+                s_quad,
             ),
             .Device { device, queue, format } => WgpuSys.create_from_device(
                 device,
@@ -413,6 +435,7 @@ priv fn open_renderer(
                 s_mask_combine,
                 s_masked_layer,
                 s_blit,
+                s_quad,
             ),
         }
     }
@@ -454,6 +477,14 @@ pub fn WgpuRenderer.last_timings(r: WgpuRenderer) -> FrameTimings needs { WgpuSy
     out
 }
 
+/// Instance uploads during the latest preparation and total resident batch count.
+pub fn WgpuRenderer.quad_stats(r: WgpuRenderer) -> (u32, u32) needs { WgpuSys } {
+    let uploads = 0u32
+    let resident = 0u32
+    WgpuSys.quad_stats(r.raw, mut uploads, mut resident)
+    (uploads, resident)
+}
+
 /// CPU time spent flattening the most recent scene into GPU buffers, before `encode_us` begins.
 pub fn WgpuRenderer.last_flatten_us(r: WgpuRenderer) -> u64 needs { WgpuSys } {
     WgpuSys.last_flatten_us(r.raw)
@@ -486,6 +517,25 @@ pub fn WgpuRenderer.prepare(
     mut r: WgpuRenderer, scene: mosaic_render.Scene, logical: mosaic_core.Size, scale: f32,
 ) -> FrameNeeds needs { WgpuSys } {
     r.prepare_viewport(scene, logical, scale, logical)
+}
+
+// Only materialize the C layout on misses. Scene instances have no C layout guarantee.
+priv fn WgpuRenderer.prepare_quads(r: WgpuRenderer, scene: mosaic_render.Scene) -> bool needs { WgpuSys } {
+    for batch in scene.quad_batches {
+        let id = batch.id.raw
+        if WgpuSys.retain_quads(r.raw, id, batch.revision) != 0 { continue }
+        let data = Vec.with_capacity<QuadInstanceGpu>(batch.instances.len())
+        for q in batch.instances {
+            data.push(QuadInstanceGpu {
+                a: [q.p0.x, q.p0.y, q.p1.x, q.p1.y],
+                b: [q.p2.x, q.p2.y, q.p3.x, q.p3.y],
+                surface: [q.tilt_x, q.tilt_y, q.phase, q.mix_factor],
+                color: [q.color.r, q.color.g, q.color.b, q.color.a],
+            })
+        }
+        if WgpuSys.upload_quads(r.raw, id, batch.revision, data.view_of(), data.len()) == 0 { return false }
+    }
+    WgpuSys.finish_quads(r.raw, r.scratch.quad_draws.view_of(), r.scratch.quad_draws.len()) != 0
 }
 
 priv fn WgpuRenderer.prepare_viewport(
@@ -524,6 +574,7 @@ priv fn WgpuRenderer.prepare_viewport(
         r.raw, mut r.draw_keys.glyphs.items.slice_mut(0, ng.to_u64()), mut ng,
         mut r.draw_keys.images.items.slice_mut(0, ni.to_u64()), mut ni,
     )
+    if !r.prepare_quads(scene) { r.prepared = .None }
     let missing = FrameNeeds { glyphs: [], images: [] }
     let seen = Set.new<u64>()
     for i in 0..ng.to_u64() {

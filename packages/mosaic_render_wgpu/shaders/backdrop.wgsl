@@ -47,7 +47,7 @@ struct Params {
     uniform1: vec4<f32>,
     uniform2: vec4<f32>,
     uniform3: vec4<f32>,
-    // (light count, gloss, dispersion, _). Outside diffuse energy is a shape spill.
+    // (light count, gloss, dispersion, ease_px). Outside diffuse energy is a shape spill.
     lighting: vec4<f32>,
     // Four slots per light, up to four lights:
     //   a = (pos.xy, height, kind: 0 point / 1 directional / 2 spot)
@@ -301,13 +301,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let factor = max(params.transform.x, 1e-5);
     // Positive translation moves the visible sampled image in the same
     // direction as normal translation, hence subtracting it from the lookup.
-    let in_bezel = !DISPLACEMENT_ONLY && params.refraction.x > 0.0 && d <= max(0.0 /* RIM_LIMIT */, aa) && d >= -params.refraction.x;
+    let ease_px = params.lighting.w;
+    let eased = ease_px > 0.0;
+    let band_width = select(params.refraction.x, min(params.refraction.x, min(half_size.x, half_size.y)), eased);
+    let in_bezel = !DISPLACEMENT_ONLY && band_width > 0.0 && (!eased || params.refraction.y > 0.0)
+        && d <= max(0.0 /* RIM_LIMIT */, aa) && d >= -band_width;
     // Average the profile slope across one physical pixel footprint `[d - 0.5*aa, d + 0.5*aa]`
     // so the quartic dome's near-vertical tangent at `x = 0` never aliases into bright 1px dots
     // around curved corners!
-    let bz = max(params.refraction.x, 1e-5);
-    let dx_px = 0.5 * aa / bz;
-    let bezel_x = clamp(-d / bz, dx_px, 1.0);
+    let bz = max(band_width, 1e-5);
+    let dx_px = select(0.5 * aa / bz, min(0.5 * aa / bz, 1.0), eased);
+    // Ease only the profile coordinate. Coverage still follows the signed silhouette.
+    let depth = select(-d, length(vec2<f32>(d, ease_px)), eased);
+    let bezel_x = clamp(depth / bz, dx_px, 1.0);
     var surface_slope = 0.0;
     if (in_bezel) {
         var slope = 0.0;
@@ -344,8 +350,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // inside an undisplaced pixel. Fade both bezel boundaries over the
         // SDF antialias width so that jump cannot expose a one-pixel strip of
         // distant backdrop (often mistaken for transparent/clear sampling).
-        let outer_edge_fade = smoothstep(0.0, aa, -d);
-        let inner_edge_distance = d + params.refraction.x;
+        // An eased dome already holds its angle at the lip. Fading it would
+        // sweep through the entire deflection again in the last pixel.
+        let outer_edge_fade = select(smoothstep(0.0, aa, -d), 1.0, eased);
+        let inner_edge_distance = d + band_width;
         let inner_edge_fade = smoothstep(0.0, aa, inner_edge_distance);
         // A downward view ray entering glass (n > 1) through an outward-tilted
         // surface normal (+screen_normal * sin(i), cos(i)) refracts inward

@@ -233,10 +233,22 @@ pub struct BackdropParamsGpu {
     ]
 }
 
+/// Dynamic parameters only. The geometry lives in a retained vertex buffer.
+@repr(C)
+pub struct QuadDrawGpu {
+    bounds: [f32; 4]
+    origin_time: [f32; 4]
+    light: [f32; 4]
+    color: [f32; 4]
+    material: [f32; 4]
+    shadow: [f32; 4]
+    clip: ClipGpu
+}
+
 /// Ordered draw batch in painter order:
 /// `0` = shapes, `1` = backdrop, `2` = glyphs, `3` = image, `4` = push layer, `5` = pop layer,
-/// `6` = push foreground backdrop layer, `7` = pop & filter foreground backdrop layer.
-/// `pad` is the pipeline variant for shapes and the `BACKDROP_*` bits for backdrops.
+/// `6` = push foreground backdrop layer, `7` = pop & filter foreground backdrop layer, 8 = lit quads.
+/// `pad` selects shape variants, backdrop flags, or optional quad passes (shadow 1, bloom 2).
 @repr(C)
 @derive(Copy, Eq)
 pub struct DrawBatchGpu {
@@ -244,7 +256,7 @@ pub struct DrawBatchGpu {
     pub start: u32 = 0
     pub count: u32 = 0
     pub pad: u32 = 0
-    /// CPU-only identity check for the dynamic pipeline slot in displacement.z.
+    /// CPU-only dynamic pipeline identity or retained quad batch id.
     pub key_hash: u64 = 0
 }
 
@@ -284,6 +296,7 @@ pub struct FlattenedScene {
     pub paint_layers: Vec<PaintLayerGpu>
     pub paint_stops: Vec<PaintStopGpu>
     pub backdrops: Vec<BackdropParamsGpu>
+    pub quad_draws: Vec<QuadDrawGpu>
     pub dynamic_backdrops: Vec<DynamicBackdropReq>
     pub batches: Vec<DrawBatchGpu>
     pub diagnostics: Vec<FlattenDiagnostic>
@@ -313,6 +326,7 @@ pub fn FlattenedScene.new() -> FlattenedScene {
         paint_layers: [],
         paint_stops: [],
         backdrops: [],
+        quad_draws: [],
         dynamic_backdrops: [],
         batches: [],
         diagnostics: [],
@@ -785,6 +799,7 @@ priv fn FlattenedScene.flatten_with_scale(
     f.paint_layers.clear()
     f.paint_stops.clear()
     f.backdrops.clear()
+    f.quad_draws.clear()
     f.dynamic_backdrops.clear()
     f.batches.clear()
     f.diagnostics.clear()
@@ -904,7 +919,14 @@ priv fn FlattenedScene.flatten_with_scale(
             .PushForegroundBackdrop(bd) => {
                 f.flatten_backdrop(bd, true, viewport)
             }
-            .DrawQuadBatch(_) => {} // Reserved for the native instanced pass.
+            .DrawQuadBatch(draw) => {
+                for batch in scene.quad_batches {
+                    if batch.id == draw.batch_id && batch.revision == draw.revision {
+                        f.flatten_quads(draw, viewport)
+                        break
+                    }
+                }
+            }
             .PopForegroundBackdrop => {
                 match f.groups.pop() ?? .Invalid {
                     .Foreground { index, key_hash } => {
@@ -974,6 +996,34 @@ priv fn FlattenedScene.flatten_text(
         }
         f.push_glyph_draw(move g)
     }
+}
+
+priv fn FlattenedScene.flatten_quads(
+    mut f: FlattenedScene, d: mosaic_render.QuadBatchDraw, viewport: Option<mosaic_core.Rect>,
+) {
+    if d.bounds.is_empty() || f.is_clipped_out() || f.is_culled(d.bounds, viewport) {
+        f.note_culled()
+        return
+    }
+    if d.grout_color.a > 0.0 {
+        f.flatten_shape(mosaic_render.Shape.rect_solid(d.bounds, d.grout_color), viewport)
+    }
+    let clear: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let clip = f.inline_clip() ?? ClipGpu { bounds: clear, radii: clear, exps: clear, rot: clear }
+    let c = d.light_color
+    let idx = f.quad_draws.len().to_u32()
+    f.quad_draws.push(QuadDrawGpu {
+        bounds: [d.bounds.x, d.bounds.y, d.bounds.max_x(), d.bounds.max_y()],
+        origin_time: [d.origin.x, d.origin.y, d.time, d.progress],
+        light: [d.light_pos.x, d.light_pos.y, std.f32.max(d.light_height, 1.0), d.ambient],
+        color: [c.r, c.g, c.b, c.a],
+        material: [d.bevel, std.f32.clamp(d.gloss, 0.0, 1.0), std.f32.clamp(d.bloom, 0.0, 1.0), 0.0],
+        shadow: [d.shadow_offset.x, d.shadow_offset.y, 0.0, 0.0],
+        clip,
+    })
+    let passes = if d.shadow_offset == mosaic_core.VEC2_ZERO { 0u32 } else { 1u32 }
+    if d.bloom > 0.0 { passes += 2 }
+    f.batches.push(DrawBatchGpu { kind: 8, start: idx, count: 1, pad: passes, key_hash: d.batch_id.raw })
 }
 
 priv fn FlattenedScene.flatten_image(
@@ -1334,6 +1384,7 @@ priv fn FlattenedScene.flatten_backdrop(
     }
 
     let dispersion = 0.0
+    let ease_px = 0.0
     if bd.refraction is .Some(ref_cfg) {
         p.refraction = [
             std.f32.max(ref_cfg.bezel, 0.0),
@@ -1341,11 +1392,12 @@ priv fn FlattenedScene.flatten_backdrop(
             std.f32.max(ref_cfg.index, 1.0001),
             ref_cfg.profile.code(),
         ]
+        ease_px = std.f32.max(ref_cfg.ease_px, 0.0)
         dispersion = std.f32.clamp(ref_cfg.dispersion, 0.0, 1.0)
     }
 
     let light_count = if bd.lights.len() > 4 { 4u64 } else { bd.lights.len() }
-    p.lighting = [light_count.to_f32(), std.f32.clamp(bd.gloss, 0.0, 1.0), dispersion, 0.0]
+    p.lighting = [light_count.to_f32(), std.f32.clamp(bd.gloss, 0.0, 1.0), dispersion, ease_px]
     for i in 0..light_count {
         let slots = pack_light_slots(bd.lights[i])
         p.lights[i * 4] = slots[0]

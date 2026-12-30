@@ -291,6 +291,7 @@ pub extern service PlatformSys {
     fn window_toggle_maximize(win: u64) = "mosaic_window_toggle_maximize"
     fn window_surface(win: u64, mut out: SurfaceHandle) -> i32 = "mosaic_window_surface"
     fn window_metrics(win: u64, mut out: WindowMetrics) = "mosaic_window_metrics"
+    fn open_url(url: std.ffi.CStr) -> i32 = "mosaic_platform_open_url"
     fn clipboard_set(utf8: std.ffi.CStr) = "mosaic_clipboard_set"
     fn clipboard_get(@ptr mut buf: [u8], cap: u32) -> u32 = "mosaic_clipboard_get"
     fn event_text(serial: u32, @ptr mut buf: [u8], cap: u64) -> u64 = "mosaic_platform_event_text"
@@ -459,6 +460,29 @@ pub fn Window.surface(w: Window) -> SurfaceHandle needs { PlatformSys } fails { 
         fail .SurfaceUnavailable
     }
     out
+}
+
+/// Request a web or mail link from the OS. Headless runs only log the request.
+pub fn open_url(url: str) -> bool needs { PlatformSys } {
+    provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(url) {
+            .Ok(cstr) => PlatformSys.open_url(cstr) != 0,
+            .Err(_) => false,
+        }
+    }
+}
+
+test "open_url accepts only web and mail links without launching in headless mode" {
+    provide { PlatformSys, SdlTest } {
+        SdlTest.headless(c"")
+        assert open_url("https://example.org")
+        assert open_url("http://localhost:8000/")
+        assert open_url("mailto:test@example.org")
+        assert !open_url("file:///tmp/test") && !open_url("javascript:alert(1)")
+        assert !open_url("https://") && !open_url("mailto:") && !open_url("//example.org")
+        assert !open_url("https://example.org\nfile:///tmp")
+        assert SdlTest.video_initialized() == 0
+    }
 }
 
 /// Writes UTF-8 text into the system clipboard.
