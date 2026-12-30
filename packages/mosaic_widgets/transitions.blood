@@ -903,6 +903,7 @@ priv fn apply_translate(mut ui: UiTree, id: ElementId) {
     let shift = display_translate(ui, idx)
     let node = ui.elements[idx].layout_node
     ui.layout.set_translate(node, shift)
+    if ui.elements[idx].has_prev_layout_rect { record_resized(mut ui, id, false) }
 }
 
 /// Whether a slide effect currently overrides the element's extent and clips its content.
@@ -981,7 +982,18 @@ priv fn sync_layout_lanes(mut ui: UiTree, id: ElementId, move style: mosaic_layo
     stage_slide(ui, idx, mut staged)
     staged.translate = display_translate(ui, idx)
     let node = ui.elements[idx].layout_node
-    ui.layout.set_style(node, move staged)
+    let previous = ui.layout.style_of(node)
+    let moved = previous.translate != staged.translate
+    previous.translate = staged.translate
+    if previous != staged {
+        ui.layout_revision += 1
+        ui.layout.set_style(node, move staged)
+    } else if moved {
+        // Rebase before applying an absolute position. Accumulating tiny
+        // deltas across a drag can change the last bit of a refracting edge.
+        ui.layout.set_translate(node, mosaic_core.VEC2_ZERO)
+        apply_translate(mut ui, id)
+    }
     refresh_animating(mut ui, id)
 }
 
@@ -1019,6 +1031,7 @@ priv fn restage_layout(mut ui: UiTree, id: ElementId, which: LaneStep) {
     }
     stage_lanes(ui.elements[idx].anim, touched, mut staged)
     stage_slide(ui, idx, mut staged)
+    ui.layout_revision += 1
     ui.layout.set_style(node, move staged)
 }
 
@@ -1187,6 +1200,7 @@ priv fn tick_lanes(mut ui: UiTree, dt: f32) -> bool {
         if anim_any_active(ui.elements[i].anim) { continue }
         // A released drag stays above its siblings until it has come to rest.
         if ui.elements[i].lifted && !gesture_owns(ui, id) {
+            ui.layout_revision += 1
             ui.elements[i].lifted = false
             active = true
             ui.dirty = true

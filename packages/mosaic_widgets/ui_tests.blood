@@ -853,3 +853,81 @@ test "select and input keep inherited size when refreshing the displayed text" {
     assert ui.resolved_text_style(field).font_size == 22.0
     assert ui.resolved_text_style(menu).font_size == 22.0
 }
+
+test "viewport culls before balanced groups and preserves overflow, shadows and promoted descendants" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let far = mosaic_layout.Style { translate: mosaic_core.Vec2.new(0.0, 800.0), ..mosaic_layout.Style.fixed(80.0, 40.0) }
+    let off = ui.add_element(far.clone(), Visual {
+        opacity: 0.5, clip_children: true, fill: .Some(.Solid(mosaic_core.COLOR_BLACK)),
+    }, INTERACTION_NONE)
+    let group = ui.container(far.clone())
+    let child = ui.add_element(mosaic_layout.Style {
+        translate: mosaic_core.Vec2.new(0.0, -780.0), ..mosaic_layout.Style.fixed(20.0, 20.0)
+    }, Visual.card(.Solid(mosaic_core.COLOR_WHITE), 1.0), INTERACTION_NONE)
+    ui.set_children(group, [child])
+    ui.set_children(root, [off, group])
+    let view = mosaic_core.Rect.new(0.0, 0.0, 100.0, 100.0)
+    ui.compute_layout(root, view.size())
+    let scene = mosaic_render.Scene.overlay()
+    let scratch = ViewportPaint {}
+    ui.paint_in_viewport(root, mut scene, view, mut scratch)
+    assert scene.commands.len() == 1 && scene.commands[0] is .Shape(sh) && sh.rect.y == 20.0
+    scene.commands.clear()
+    ui.paint(root, mut scene)
+    assert scene.commands.len() == 6
+    ui.set_overlay(child, true)
+    scene.commands.clear()
+    ui.paint_in_viewport(root, mut scene, view, mut scratch)
+    assert scene.commands.is_empty()
+    ui.paint_overlays(root, view.size(), mut scene)
+    assert scene.commands.len() == 1
+    scene.commands.clear()
+    ui.set_visual(off, Visual { shadows: [mosaic_render.Shadow {
+        color: mosaic_core.COLOR_BLACK, offset: mosaic_core.Vec2.new(0.0, -750.0),
+    }] })
+    ui.paint_in_viewport(root, mut scene, view, mut scratch)
+    assert scene.commands.len() == 1
+}
+
+test "viewport preserves rotated sources and the padded neighborhood of a lens" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let source = ui.add_element(mosaic_layout.Style {
+        translate: mosaic_core.Vec2.new(0.0, 107.0), ..mosaic_layout.Style.fixed(20.0, 20.0)
+    }, Visual.card(.Solid(mosaic_core.COLOR_WHITE), 2.0), INTERACTION_NONE)
+    let rotated = ui.add_element(mosaic_layout.Style {
+        translate: mosaic_core.Vec2.new(-140.0, 210.0), ..mosaic_layout.Style.fixed(340.0, 24.0)
+    }, Visual { rotation: 1.57, fill: .Some(.Solid(mosaic_core.COLOR_BLACK)) }, INTERACTION_NONE)
+    let glass = ui.add_element(mosaic_layout.Style.fixed(100.0, 100.0), Visual {
+        backdrop: .Some(mosaic_render.BackdropFilter { rect: mosaic_core.RECT_ZERO, blur_sigma: 10.0,
+            refraction: .Some(mosaic_render.Refraction { bezel: 12.0, thickness: 20.0 }) }),
+    }, INTERACTION_NONE)
+    ui.set_children(root, [source, rotated, glass])
+    let view = mosaic_core.Rect.new(0.0, 0.0, 100.0, 100.0)
+    ui.compute_layout(root, view.size())
+    let scene = mosaic_render.Scene.overlay()
+    let scratch = ViewportPaint {}
+    ui.paint_in_viewport(root, mut scene, view, mut scratch)
+    assert scene.commands.len() == 3 && scene.commands[2] is .Backdrop(_)
+}
+
+test "overlay markers do not accumulate in the viewport glyph pool" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let view = mosaic_core.Rect.new(0.0, 0.0, 120.0, 60.0)
+    let marker = mosaic_render.TextRun {
+        origin: mosaic_core.POINT_ZERO, paint: .Solid(mosaic_core.COLOR_BLACK),
+        glyphs: [mosaic_render.PositionedGlyph { key: 1, rect: mosaic_core.Rect.new(0.0, 0.0, -1.0, 0.0) }],
+    }
+    ui.set_shaped_text(root, marker.clone(), view.size())
+    ui.compute_layout(root, view.size())
+    let scene = mosaic_render.Scene.overlay()
+    let scratch = ViewportPaint.new()
+    for _ in 0..8 {
+        ui.paint_in_viewport(root, mut scene, view, mut scratch)
+        scene.push_text(marker.clone())
+        scratch.clear_scene(mut scene, mosaic_core.COLOR_WHITE)
+        assert scratch.markers.len() == 1
+    }
+}

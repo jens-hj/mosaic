@@ -172,6 +172,10 @@ priv struct ElementNode {
     layout_node: mosaic_layout.LayoutNodeId
     parent: Option<ElementId>
     children: Vec<ElementId>
+    ordered: Vec<ElementId> = []
+    text_ink: Option<mosaic_core.Rect> = .None
+    subtree_ink: Option<mosaic_core.Rect> = .None
+    ink_revision: u64 = 0
     visual: Visual
     text_style: InheritedTextStyle
     text_content: Option<str>
@@ -263,6 +267,10 @@ pub struct UiTree {
     priv pointer: mosaic_core.Point
     priv resized: Vec<(ElementId, mosaic_core.Rect)>
     priv dirty: bool
+    /// Changes to layout inputs, independent of paint and scrolling.
+    priv layout_revision: u64 = 1
+    /// Changes to actual box geometry, for consumers of layout results.
+    priv geometry_revision: u64 = 0
     /// Number of layout passes so far.
     priv frame: u64
     priv gesture: Option<Gesture>
@@ -314,6 +322,10 @@ pub fn UiTree.alive(ui: UiTree, id: ElementId) -> bool {
     let idx = id.index.to_u64()
     idx < ui.elements.len() && ui.elements[idx].alive && ui.elements[idx].gen == id.gen
 }
+
+pub fn UiTree.layout_revision(ui: UiTree) -> u64 { ui.layout_revision }
+
+pub fn UiTree.geometry_revision(ui: UiTree) -> u64 { ui.geometry_revision }
 
 pub fn UiTree.is_dirty(ui: UiTree) -> bool {
     ui.dirty || ui.reactive.is_dirty()
@@ -372,6 +384,7 @@ pub fn UiTree.add_element(
     let scope = ui.reactive.create_scope()
     let z = style.z_index
     let anim = initial_anim_state(style, visual)
+    ui.layout_revision += 1
     let layout_node = ui.layout.add_node(move style)
     ui.dirty = true
     let reused: Option<u32> = if ui.free_list.len() > 0 { .Some(ui.free_list.pop() ?? 0) } else { .None }
@@ -493,6 +506,7 @@ pub fn UiTree.remove_element(mut ui: UiTree, id: ElementId) {
                 }
             }
             ui.elements[pidx].children = move kept
+            rebuild_order(mut ui, pidx)
             ui.layout.set_children(ui.elements[pidx].layout_node, move kept_layout)
         }
     }
@@ -521,6 +535,7 @@ priv fn UiTree.dispose_subtree(mut ui: UiTree, id: ElementId) {
     if ui.modal_return_focus is .Some(r) && r == id { ui.modal_return_focus = .None }
     if ui.gesture is .Some(g) && g.id == id { ui.gesture = .None }
     ui.reactive.dispose_scope(ui.elements[idx].scope)
+    ui.layout_revision += 1
     ui.layout.remove_node(ui.elements[idx].layout_node)
     ui.elements[idx].alive = false
     ui.elements[idx].gen = ui.elements[idx].gen + 1
@@ -568,6 +583,7 @@ priv fn adopt_child(mut ui: UiTree, parent: ElementId, child: ElementId) -> bool
     if previous == .Some(parent) || in_subtree(ui, parent, child) { return false }
     if previous is .Some(old) {
         ui.elements[old.index.to_u64()].children.retain { c => c != child }
+        rebuild_order(mut ui, old.index.to_u64())
     }
     ui.elements[cidx].parent = .Some(parent)
     ui.elements[parent.index.to_u64()].children.push(child)
@@ -589,6 +605,8 @@ priv fn adopt_children(mut ui: UiTree, parent: ElementId, children: Vec<ElementI
     for c in ui.elements[pidx].children {
         nodes.push(ui.elements[c.index.to_u64()].layout_node)
     }
+    rebuild_order(mut ui, pidx)
+    ui.layout_revision += 1
     ui.layout.set_children(ui.elements[pidx].layout_node, move nodes)
     ui.dirty = true
     old.retain { c => ui.elements[c.index.to_u64()].parent is .None }
@@ -610,6 +628,8 @@ pub fn UiTree.clear_children(mut ui: UiTree, parent: ElementId) {
     }
     let pidx = parent.index.to_u64()
     let old_children = std.mem.take(mut ui.elements[pidx].children)
+    ui.elements[pidx].ordered.clear()
+    ui.layout_revision += 1
     ui.layout.set_children(ui.elements[pidx].layout_node, [])
     for old_c in old_children {
         ui.dispose_subtree(old_c)
@@ -628,6 +648,8 @@ pub fn UiTree.replace_children(mut ui: UiTree, parent: ElementId, move children:
 /// Appends `child`, taking it from its previous parent. Follows the rules of `set_children`.
 pub fn UiTree.append_child(mut ui: UiTree, parent: ElementId, child: ElementId) {
     if !ui.alive(parent) || !adopt_child(mut ui, parent, child) { return }
+    rebuild_order(mut ui, parent.index.to_u64())
+    ui.layout_revision += 1
     ui.layout.append_child(
         ui.elements[parent.index.to_u64()].layout_node,
         ui.elements[child.index.to_u64()].layout_node,
@@ -640,7 +662,10 @@ pub fn UiTree.set_style(mut ui: UiTree, id: ElementId, move style: mosaic_layout
         return
     }
     let idx = id.index.to_u64()
-    ui.elements[idx].z_index = style.z_index
+    if ui.elements[idx].z_index != style.z_index {
+        ui.elements[idx].z_index = style.z_index
+        if ui.elements[idx].parent is .Some(parent) { rebuild_order(mut ui, parent.index.to_u64()) }
+    }
     sync_layout_lanes(mut ui, id, move style)
     ui.dirty = true
 }
@@ -649,6 +674,9 @@ pub fn UiTree.set_style(mut ui: UiTree, id: ElementId, move style: mosaic_layout
 /// the retained Scene. Zero bounds use the element's full layout rectangle.
 pub fn UiTree.set_quad_batch(mut ui: UiTree, id: ElementId, move draw: Option<mosaic_render.QuadBatchDraw>) {
     if !ui.alive(id) { return }
+    if ui.elements[id.index.to_u64()].quad_batch.is_some() != draw.is_some() {
+        invalidate_ink(mut ui, id.index.to_u64())
+    }
     ui.elements[id.index.to_u64()].quad_batch = move draw
     ui.dirty = true
 }
@@ -656,6 +684,10 @@ pub fn UiTree.set_quad_batch(mut ui: UiTree, id: ElementId, move draw: Option<mo
 pub fn UiTree.set_visual(mut ui: UiTree, id: ElementId, move visual: Visual) {
     if !ui.alive(id) {
         return
+    }
+    if ui.elements[id.index.to_u64()].visual.text_padding != visual.text_padding {
+        mark_text_dirty(mut ui, id)
+        ui.layout_revision += 1
     }
     ui.elements[id.index.to_u64()].visual = move visual
     sync_visual_lanes(mut ui, id)
@@ -700,6 +732,7 @@ pub fn UiTree.set_icon(
         return
     }
     let idx = id.index.to_u64()
+    invalidate_ink(mut ui, idx)
     ui.elements[idx].visual.icon = .Some(move icon)
     ui.elements[idx].visual.icon_color = color
     ui.dirty = true
@@ -824,6 +857,7 @@ priv fn mark_text_dirty(mut ui: UiTree, id: ElementId) {
     if !ui.alive(id) { return }
     let idx = id.index.to_u64()
     if ui.elements[idx].text_content is .Some(_) {
+        ui.layout_revision += 1
         ui.elements[idx].text_dirty = true
     }
     let kids = ui.elements[idx].children.clone()
@@ -843,6 +877,7 @@ pub fn UiTree.set_text(mut ui: UiTree, id: ElementId, text: str) {
     ui.elements[idx].rich_spans.clear()
     ui.elements[idx].shaped_rich = .None
     ui.elements[idx].text_content = .Some(text.clone())
+    ui.layout_revision += 1
     ui.elements[idx].text_dirty = true
     ui.dirty = true
 }
@@ -871,6 +906,7 @@ pub fn UiTree.set_text_options(mut ui: UiTree, id: ElementId, opts: TextOptions)
     ui.elements[idx].text_max_lines = opts.max_lines
     ui.elements[idx].text_ellipsis = opts.ellipsis
     ui.elements[idx].text_decoration = opts.decoration
+    ui.layout_revision += 1
     ui.elements[idx].text_dirty = true
     ui.dirty = true
 }
@@ -968,6 +1004,7 @@ pub fn UiTree.set_visible(mut ui: UiTree, id: ElementId, visible: bool) {
     }
     let idx = id.index.to_u64()
     if ui.elements[idx].visible != visible {
+        ui.layout_revision += 1
         ui.elements[idx].visible = visible
         if !visible { release_subtree_input(mut ui, id) }
         ui.dirty = true
@@ -1049,6 +1086,7 @@ pub fn UiTree.set_shaped_text_decorated(
         return
     }
     let idx = id.index.to_u64()
+    ui.elements[idx].text_ink = .None
     ui.elements[idx].text_run = .Some(move run)
     ui.elements[idx].decoration_rects = move decorations
     ui.elements[idx].text_dirty = false
@@ -1057,6 +1095,7 @@ pub fn UiTree.set_shaped_text_decorated(
     ui.elements[idx].last_text_width = intrinsic_size.width
     ui.elements[idx].last_shape_scale = scale
     let pad = ui.elements[idx].visual.text_padding
+    ui.layout_revision += 1
     ui.layout.set_intrinsic_size(
         ui.elements[idx].layout_node,
         mosaic_core.Size.new(
@@ -1077,19 +1116,21 @@ pub fn UiTree.set_shaped_text(
     ui.set_shaped_text_decorated(id, move run, [], intrinsic_size, 0.0, 1.0)
 }
 
-priv fn UiTree.record_resized(mut ui: UiTree, id: ElementId) {
+priv fn record_resized(mut ui: UiTree, id: ElementId, geometry: bool) {
     if !ui.alive(id) { return }
     let idx = id.index.to_u64()
     // Scrolling only moves the painted rect, so compare the unscrolled one.
     let rect = ui.layout.layout_rect(ui.elements[idx].layout_node)
     if !ui.elements[idx].has_prev_layout_rect || ui.elements[idx].prev_layout_rect != rect {
+        if geometry { ui.geometry_revision += 1 }
+        invalidate_ink(mut ui, idx)
         ui.elements[idx].prev_layout_rect = rect
         ui.elements[idx].has_prev_layout_rect = true
         ui.resized.push((id, rect))
     }
-    let kids = ui.elements[idx].children.clone()
-    for c in kids {
-        ui.record_resized(c)
+    for i in 0..ui.elements[idx].children.len() {
+        let c = ui.elements[idx].children[i]
+        record_resized(mut ui, c, geometry)
     }
 }
 
@@ -1108,7 +1149,7 @@ pub fn UiTree.compute_layout(mut ui: UiTree, root: ElementId, viewport: mosaic_c
         ui.layout.compute_layout(node, viewport)
     }
     ui.frame = ui.frame + 1
-    ui.record_resized(root)
+    record_resized(mut ui, root, true)
 }
 
 pub fn UiTree.compute_layout_with_safe_area(
@@ -1121,12 +1162,13 @@ pub fn UiTree.compute_layout_with_safe_area(
         return
     }
     let node = ui.elements[root.index.to_u64()].layout_node
+    ui.layout_revision += 1
     ui.layout.compute_layout_with_safe_area(node, viewport, safe_area)
     if measure_slides(mut ui) {
         ui.layout.compute_layout_with_safe_area(node, viewport, safe_area)
     }
     ui.frame = ui.frame + 1
-    ui.record_resized(root)
+    record_resized(mut ui, root, true)
 }
 
 /// On-screen rect of `id`: its layout rect moved by every enclosing `ScrollView`'s scroll offset.
@@ -1151,6 +1193,7 @@ pub fn UiTree.clear_widget_text_runs(mut ui: UiTree, root: ElementId) {
 /// Attaches a pre-shaped composite widget text run onto element `id` for painter-order emission.
 pub fn UiTree.push_widget_text_run(mut ui: UiTree, id: ElementId, move ctr: ClippedTextRun) {
     if !ui.alive(id) { return }
+    invalidate_ink(mut ui, id.index.to_u64())
     ui.elements[id.index.to_u64()].widget_text_runs.push(move ctr)
 }
 
@@ -1351,20 +1394,23 @@ pub fn UiTree.dispatch_key_activate(mut ui: UiTree) -> InputOutcome {
     InputOutcome { consumed: true, clicked: .Some(id), dirty: true }
 }
 
-priv fn UiTree.ordered_children(ui: UiTree, idx: u64) -> Vec<ElementId> {
-    let kids = ui.elements[idx].children.clone()
-    let has_z = for c in kids {
-        if ui.alive(c) && ui.elements[c.index.to_u64()].z_index != 0 {
-            break true
-        }
-    } else {
-        false
+/// Keep the common case in tree order without a second vector. Only structural
+/// changes and changes to a child's stacking order invalidate this list.
+priv fn rebuild_order(mut ui: UiTree, idx: u64) {
+    ui.elements[idx].ordered.clear()
+    if ui.elements[idx].children.len() < 2 { return }
+    for c in ui.elements[idx].children {
+        if ui.elements[c.index.to_u64()].z_index == 0 { continue }
+        let kids = ui.elements[idx].children.clone()
+        sort_by_z(ui, mut kids)
+        ui.elements[idx].ordered = move kids
+        return
     }
-    if !has_z || kids.len() <= 1 {
-        return kids
-    }
-    sort_by_z(ui, mut kids)
-    kids
+}
+
+priv fn UiTree.ordered_children(ui: UiTree, idx: u64) -> [ElementId] {
+    if ui.elements[idx].ordered.is_empty() { return ui.elements[idx].children.view_of() }
+    ui.elements[idx].ordered.view_of()
 }
 
 /// Paint for a shaped run. Declarative text follows the animated font color without reshaping.
@@ -1377,6 +1423,7 @@ priv fn displayed_text_paint(ui: UiTree, id: ElementId, run: mosaic_render.TextR
 
 /// Marks the element's resolved surface shape as stale.
 priv fn touch_surface(mut ui: UiTree, idx: u64) {
+    invalidate_ink(mut ui, idx)
     ui.elements[idx].visual_epoch = ui.elements[idx].visual_epoch + 1
 }
 
@@ -1461,9 +1508,196 @@ pub fn UiTree.refresh_shape_cache(mut ui: UiTree) -> u64 {
     resolved
 }
 
+/// Conservative bounds in unscrolled layout coordinates. Unbounded elements
+/// still allow their individually bounded children to be tested.
+priv fn stroke_reach(stroke: mosaic_render.Stroke) -> f32 {
+    std.f32.abs(stroke.offset) + 5.0 * std.f32.abs(stroke.width)
+}
+
+priv fn shadow_reach(shadow: mosaic_render.Shadow) -> f32 {
+    std.f32.abs(shadow.spread) + 4.0 * std.f32.max(shadow.blur, 0.0)
+        + std.f32.abs(shadow.offset.x) + std.f32.abs(shadow.offset.y)
+}
+
+priv fn element_ink(n: ElementNode, rect: mosaic_core.Rect) -> Option<mosaic_core.Rect> {
+    // Arbitrary paths, SVGs and widget renderers may paint outside their declared box.
+    // Unclipped batches have no per-instance bounds here (lift, shadow and bloom).
+    if !(n.widget is .None) || n.visual.icon.is_some() || n.visual.mask.is_some()
+        || n.visual.filter_chain.is_some() || !n.widget_text_runs.is_empty()
+        || !n.text_highlights.is_empty() || n.shaped_rich.is_some()
+        || (n.quad_batch.is_some() && !n.visual.clip_children) { return .None }
+    let reach: f32 = 0.0
+    for s in n.anim.anim_strokes.current { reach = std.f32.max(reach, stroke_reach(s)) }
+    if n.visual.focus_stroke is .Some(s) { reach = std.f32.max(reach, stroke_reach(s)) }
+    for s in n.anim.anim_shadow.current { reach = std.f32.max(reach, shadow_reach(s)) }
+    if n.anim.anim_backdrop.current is .Some(b) {
+        if !(b.sample is .Parent) { return .None }
+        if b.border is .Some(s) { reach = std.f32.max(reach, stroke_reach(s)) }
+        reach += 4.0 * std.f32.max(b.blur_sigma, 0.0)
+    }
+    let bounds = mosaic_render.ClipShape { rect, rotation: n.anim.anim_rot.current }.paint_bounds().expand(reach + 3.0)
+    if n.visual.image is .Some(img) && img.rotation != 0.0 {
+        bounds = bounds.union(mosaic_render.ClipShape { rect, rotation: img.rotation }.paint_bounds().expand(3.0))
+    }
+    for shape in n.visual.custom_shapes {
+        let pad: f32 = 3.0
+        if shape.geometry is .Path { points, miter_limit, .. } {
+            // Path points are relative to the center, not necessarily
+            // contained by the authored rect. Include the longest miter.
+            let half = shape.rect.half_size()
+            for p in points {
+                if std.f32.abs(p.x) > half.x + 1.0 || std.f32.abs(p.y) > half.y + 1.0 { return .None }
+            }
+            for s in shape.strokes {
+                pad = std.f32.max(pad, stroke_reach(s) * std.f32.max(miter_limit, 1.0))
+            }
+        }
+        for s in shape.strokes { pad = std.f32.max(pad, stroke_reach(s)) }
+        for s in shape.shadows { pad = std.f32.max(pad, shadow_reach(s)) }
+        let box = shape.paint_bounds().expand(pad)
+        box.x += rect.x
+        box.y += rect.y
+        bounds = bounds.union(box)
+    }
+    if n.text_run.is_some() && n.text_ink.is_none() { return .None }
+    .Some(bounds)
+}
+
+/// The shaping host can bound a marker run that has no glyph rectangles.
+/// The supplied rectangle includes font overhang and decorations, relative to the text origin.
+pub fn UiTree.set_text_ink(mut ui: UiTree, id: ElementId, ink: mosaic_core.Rect) {
+    if !ui.alive(id) { return }
+    invalidate_ink(mut ui, id.index.to_u64())
+    ui.elements[id.index.to_u64()].text_ink = .Some(ink)
+}
+
+/// Only the affected chain needs a new union. Structural and shaping
+/// changes are covered by layout_revision, scrolling leaves both intact.
+priv fn invalidate_ink(mut ui: UiTree, idx: u64) {
+    loop (i: u64 = idx) {
+        if ui.elements[i].ink_revision == 0 { return }
+        ui.elements[i].ink_revision = 0
+        let .Some(parent) = ui.elements[i].parent else { return }
+        continue(parent.index.to_u64())
+    }
+}
+
+/// Refresh the subtree union without resolving paints or copying any visuals.
+/// Scroll containers are unbounded, so each bounded branch has one common scroll transform.
+priv fn prepare_ink(mut ui: UiTree, id: ElementId) -> Option<mosaic_core.Rect> {
+    let i = id.index.to_u64()
+    if ui.elements[i].ink_revision == ui.layout_revision { return ui.elements[i].subtree_ink }
+    let rect = ui.layout.layout_rect(ui.elements[i].layout_node)
+    let bounds = element_ink(ui.elements[i], rect)
+    if bounds is .Some(b) && ui.elements[i].text_ink.is_some() {
+        let origin = ui.text_origin(id)
+        let r = ui.layout_rect(id)
+        let ink = ui.elements[i].text_ink ?? mosaic_core.RECT_ZERO
+        ink.x += rect.x + (origin.x - r.x)
+        ink.y += rect.y + (origin.y - r.y)
+        bounds = .Some(b.union(ink))
+    }
+    for k in 0..ui.elements[i].children.len() {
+        let child = ui.elements[i].children[k]
+        let j = child.index.to_u64()
+        if !ui.elements[j].visible || is_promoted(ui, j) { continue }
+        let next = prepare_ink(mut ui, child)
+        if bounds is .Some(b) && next is .Some(c) {
+            bounds = .Some(b.union(c))
+        } else {
+            bounds = .None
+        }
+    }
+    ui.elements[i].ink_revision = ui.layout_revision
+    ui.elements[i].subtree_ink = bounds
+    bounds
+}
+
+/// A marker skipped by rasterization, in logical reading order. Hosts can
+/// preserve its accessible text without cloning or drawing the original run.
+@derive(Copy)
+pub struct SkippedText {
+    pub before: u64
+    pub key: u64
+}
+
+priv fn skip_text(ui: UiTree, i: u64, before: u64, mut out: Vec<SkippedText>) {
+    if ui.elements[i].text_run is .Some(run) && run.glyphs.len() == 1 {
+        out.push(SkippedText { before, key: run.glyphs[0].key })
+    }
+    for child in ui.ordered_children(i) {
+        let j = child.index.to_u64()
+        if ui.elements[j].visible && !is_promoted(ui, j) { skip_text(ui, j, before, mut out) }
+    }
+}
+
+/// Per-viewport scratch. Retain the single-glyph vectors used for text
+/// markers across frame clears. Arbitrary glyph runs keep their normal ownership.
+pub struct ViewportPaint {
+    pub skipped: Vec<SkippedText> = []
+    priv markers: Vec<Vec<mosaic_render.PositionedGlyph>> = []
+    priv issued: u64 = 0
+}
+
+pub fn ViewportPaint.new() -> ViewportPaint { ViewportPaint {} }
+
+pub fn ViewportPaint.clear_scene(mut p: ViewportPaint, mut scene: mosaic_render.Scene, color: mosaic_core.Color) {
+    // Overlays and composite labels can append their own markers every
+    // frame. Recover at most what this pool issued, even on a full traversal.
+    let remaining = std.mem.replace(mut p.issued, 0)
+    for i in 0..scene.commands.len() {
+        if remaining == 0 { break }
+        if scene.commands[i] is .Text(run) && run.glyphs.len() == 1 && run.glyphs[0].rect.width < 0.0 {
+            let cmd = std.mem.replace(mut scene.commands[i], .PopClip)
+            if move cmd is .Text(previous) { p.markers.push(move previous.glyphs) }
+            remaining -= 1
+        }
+    }
+    scene.clear(color)
+}
+
+priv fn ViewportPaint.copy_glyphs(mut p: ViewportPaint, run: mosaic_render.TextRun) -> Vec<mosaic_render.PositionedGlyph> {
+    if run.glyphs.len() == 1 && run.glyphs[0].rect.width < 0.0 {
+        p.issued += 1
+        if p.markers.is_empty() { return run.glyphs.clone() }
+        let glyphs = p.markers.pop() ?? []
+        glyphs[0] = run.glyphs[0]
+        return move glyphs
+    }
+    run.glyphs.clone()
+}
+
+/// Crops are clamped to the parent canvas. Keep its entire extent plus
+/// sampling and alignment slack, never just the visible outline of a lens.
+/// Behind snapshots depend on even invisible backdrop boundaries.
+pub fn UiTree.paint_in_viewport(
+    mut ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene,
+    viewport: mosaic_core.Rect, mut scratch: ViewportPaint,
+) {
+    scratch.skipped.clear()
+    if !ui.alive(root) { return }
+    for n in ui.elements {
+        if n.alive && (n.visual.filter_chain.is_some()
+            || (n.anim.anim_backdrop.current is .Some(b) && b.sample is .Behind)) {
+            paint_branch(ui, root, mut scene, .None, mut scratch)
+            return
+        }
+    }
+    let _ = prepare_ink(mut ui, root)
+    paint_branch(ui, root, mut scene, .Some(viewport.expand(96.0)), mut scratch)
+}
+
 /// Emits shapes, Liquid Glass backdrops, SVG icons, shaped text runs, masks, and clips in exact painter order.
 /// Promoted overlay descendants are left to `UiTree.paint_overlays`.
 pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene) {
+    let scratch = ViewportPaint {}
+    paint_branch(ui, root, mut scene, .None, mut scratch)
+}
+
+priv fn paint_branch(
+    ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene,
+    viewport: Option<mosaic_core.Rect>, mut scratch: ViewportPaint,
+) {
     if !ui.alive(root) {
         return
     }
@@ -1472,13 +1706,22 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
         return
     }
     let rect = ui.layout_rect(root)
-    let vis = ui.elements[idx].visual.clone()
-    // Everything animatable is painted from its lane, which holds the authored value when at rest.
-    vis.radii = quad_radii(ui.elements[idx].anim.anim_radii.current)
-    vis.exps = quad_exps(ui.elements[idx].anim.anim_exps.current)
-    vis.rotation = ui.elements[idx].anim.anim_rot.current
-    vis.shadows = ui.elements[idx].anim.anim_shadow.current.clone()
-    vis.backdrop = ui.elements[idx].anim.anim_backdrop.current.clone()
+    if viewport is .Some(view) && ui.elements[idx].subtree_ink is .Some(ink) {
+        let local = ui.layout.layout_rect(ui.elements[idx].layout_node)
+        let box = ink
+        box.x += rect.x - local.x
+        box.y += rect.y - local.y
+        if box.intersect(view).is_none() {
+            skip_text(ui, idx, scene.commands.len(), mut scratch.skipped)
+            return
+        }
+    }
+    let vis = ui.elements[idx].visual
+    let radii = quad_radii(ui.elements[idx].anim.anim_radii.current)
+    let exps = quad_exps(ui.elements[idx].anim.anim_exps.current)
+    let rotation = ui.elements[idx].anim.anim_rot.current
+    let shadows = ui.elements[idx].anim.anim_shadow.current
+    let backdrop = ui.elements[idx].anim.anim_backdrop.current
     let eff_opacity = std.f32.clamp(ui.elements[idx].anim.anim_opacity.current, 0.0, 1.0)
     if ui.elements[idx].fx is .Some(fx) && fx.fade {
         eff_opacity = eff_opacity * std.f32.clamp(ui.elements[idx].anim.fx_progress.current, 0.0, 1.0)
@@ -1498,23 +1741,23 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     // 1. Optional Liquid Glass backdrop and filter chain (shadows first if any, then the passes).
     // A `.Foreground` filter opens a group here that closes after the element's content.
     let foreground_backdrop = false
-    if vis.backdrop is .Some(_) || vis.filter_chain is .Some(_) {
-        if !vis.shadows.is_empty() {
+    if backdrop is .Some(_) || vis.filter_chain is .Some(_) {
+        if !shadows.is_empty() {
             scene.push_shape(mosaic_render.Shape {
                 rect,
-                radii: vis.radii,
-                exps: vis.exps,
-                rotation: vis.rotation,
-                shadows: vis.shadows.clone(),
+                radii: radii,
+                exps: exps,
+                rotation: rotation,
+                shadows: shadows.clone(),
             })
         }
     }
-    if vis.backdrop is .Some(bd) {
+    if backdrop is .Some(bd) {
         let positioned = mosaic_render.BackdropFilter {
             rect,
-            radii: vis.radii,
-            exps: vis.exps,
-            rotation: vis.rotation,
+            radii: radii,
+            exps: exps,
+            rotation: rotation,
             scale: bd.scale,
             translate: bd.translate,
             blur_sigma: bd.blur_sigma,
@@ -1538,9 +1781,9 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     if vis.filter_chain is .Some(chain) {
         scene.push_filter_chain(
             rect,
-            vis.radii,
-            vis.exps,
-            vis.rotation,
+            radii,
+            exps,
+            rotation,
             chain,
             .None,
             .None,
@@ -1561,7 +1804,7 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
             key: img.key,
             rect,
             uv: img.uv,
-            rotation: if img.rotation != 0.0 { img.rotation } else { vis.rotation },
+            rotation: if img.rotation != 0.0 { img.rotation } else { rotation },
         })
     }
 
@@ -1569,7 +1812,7 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
     if vis.icon is .Some(svg) {
         let icon_rect = rect.inset(mosaic_core.Edges.all(vis.icon_padding))
         let col = vis.icon_color ?? displayed_font_color(ui, root)
-        svg.paint_rotated(icon_rect, col, vis.rotation, mut scene)
+        svg.paint_rotated(icon_rect, col, rotation, mut scene)
     }
 
     // 2d. Optional element-local custom SDF shapes (charts, gauges, sparklines).
@@ -1667,7 +1910,7 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
                 paint: ink.clone(),
                 rotation: tr.rotation,
                 ascent: tr.ascent,
-                glyphs: tr.glyphs.clone(),
+                glyphs: scratch.copy_glyphs(tr),
             }
             scene.push_text(move positioned_run)
         }
@@ -1701,7 +1944,7 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
             paint: ink.clone(),
             rotation: tr.rotation,
             ascent: tr.ascent,
-            glyphs: tr.glyphs.clone(),
+            glyphs: scratch.copy_glyphs(tr),
         }
         scene.push_text(move positioned_run)
     }
@@ -1721,10 +1964,18 @@ pub fn UiTree.paint(ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene)
         }
         scene.draw_quad_batch(move draw)
     }
+    let child_view = viewport
+    if foreground_backdrop || vis.mask.is_some() {
+        child_view = .None
+    } else if viewport is .Some(view) && clip is .Some(shape) {
+        child_view = if shape.inverted { .None } else {
+            .Some(view.intersect(shape.paint_bounds().expand(3.0)) ?? mosaic_core.RECT_ZERO)
+        }
+    }
     let ordered = ui.ordered_children(idx)
     for c in ordered {
         if ui.alive(c) && !is_promoted(ui, c.index.to_u64()) {
-            ui.paint(c, mut scene)
+            paint_branch(ui, c, mut scene, child_view, mut scratch)
         }
     }
     if clip is .Some(_) { scene.pop_clip() }

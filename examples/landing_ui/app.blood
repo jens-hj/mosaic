@@ -77,6 +77,10 @@ pub struct LandingApp {
     still: bool
     now: f64
     settle: u32
+    fitted: Option<u64> = .None
+    readouts: Option<Optics> = .None
+    scratch: TileScratch = TileScratch {}
+    lighting_active: bool = true
 
     /// The lamp in page coordinates, and where it is going.
     pub lamp: Lamp
@@ -104,6 +108,7 @@ pub struct LandingApp {
     pub lens: Lens
     /// Pointer on the screen while the lens is held.
     lens_pointer: Option<mosaic_core.Point>
+    placed_lens: Option<(mosaic_core.Point, f32, bool, f32)> = .None
     lens_lit: Option<(Facing, mosaic_core.Point, f32, bool)>
     show_lens: bool
     pub back: mosaic_widgets.ElementId
@@ -255,6 +260,7 @@ pub fn LandingApp.resize(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, w: f3
     if !wider { return }
     let old = a.breaks
     a.breaks = Breaks.of(w)
+    a.fitted = .None
     a.flows = arrange(mut ui, a.view, a.breaks)
     if old.stage_height() != a.breaks.stage_height() {
         let dialect = a.source.dialect
@@ -281,6 +287,7 @@ pub fn LandingApp.supply_text_mask(mut a: LandingApp, move res: mosaic_render.Te
     let bytes = res.width.to_u64() * res.height.to_u64()
     if bytes == 0 || res.alpha.len() < bytes { return }
     if res.key == LETTERS_MASK {
+        a.fitted = .None
         a.letters = .Some(move res)
         return
     }
@@ -600,6 +607,7 @@ priv fn LandingApp.set_word(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, wo
         "A gold disc on blood red tiles"
     } else { "The word $word, laid in gold tiles on blood red" })
     a.wall.leave(a.still)
+    a.next_home = .None
     a.mask_timer.stop()
     if word.is_empty() || a.mask_index() is .Some(_) {
         a.relay = .Some(true)
@@ -622,7 +630,7 @@ priv fn LandingApp.lay_wall(mut a: LandingApp, glide: bool, now: bool) {
     } else {
         letter_wall(a.word, .None, w, h, a.breaks)
     }
-    a.wall.lay(plan, l.figure, a.breaks.tile_pitch(), .Below(h), now)
+    a.wall.lay(plan, move l.figure, a.breaks.tile_pitch(), .Below(h), now)
     let s = a.lens.size
     a.next_home = .Some((at(l.perch.x - s * 0.47, std.f32.max(l.perch.y - s * 0.48, 4.0)), glide))
 }
@@ -638,19 +646,34 @@ pub fn LandingApp.tick(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, now_ms:
     // A page that slept does not jump ahead.
     let step = std.f32.clamp(dt, 0.0, 0.1)
     let page = ui.layout_rect(slot(a.view, "page"))
-    if page != a.page_rect {
+    let scrolled = page != a.page_rect
+    if scrolled {
         a.page_rect = page
         a.settle = SETTLE
     }
-    if a.fit_text(mut ui) { a.settle = SETTLE }
+    let fit = a.fitted != .Some(ui.geometry_revision())
+    if fit {
+        a.fitted = .Some(ui.geometry_revision())
+        if a.fit_text(mut ui) { a.settle = SETTLE }
+    }
     a.run_timers(mut ui)
     a.run_route(mut ui)
+    let before = a.lens.at
     let moving = a.move_lens(mut ui, step)
     if a.move_lamp(mut ui, step) { moving = true }
-    a.fit_floors(ui)
-    if a.step_floors(step) { moving = true }
-    if a.sync_lab(mut ui) { moving = true }
-    if a.relight(mut ui, step) { moving = true }
+    if fit { a.fit_floors(ui) }
+    let revealing = !(a.wall.reveal is .Rest)
+    let floors = a.step_floors(ui, step)
+    let lab = a.sync_lab(mut ui)
+    // A cut in progress does not change the light. Publication and reveal
+    // change the draw, even when the pointer and all boxes stayed put.
+    let published = a.wall.upload.is_some() || a.ripple.upload.is_some()
+    for p in a.pieces { published = published || p.floor.upload.is_some() }
+    if fit || scrolled || moving || lab || published || revealing
+        || before != a.lens.at || a.lighting_active || ui.is_dirty() {
+        a.lighting_active = a.relight(mut ui, step)
+    }
+    moving = moving || floors || lab || a.lighting_active
     a.sync_text(mut ui)
     if moving { a.settle = SETTLE } else if a.settle > 0 { a.settle -= 1 }
     moving || a.settle > 0
@@ -792,23 +815,37 @@ priv fn LandingApp.fit_floors(mut a: LandingApp, ui: mosaic_widgets.UiTree) {
     if a.ripple.follows(plan) { return }
     let figure = ripple_figure(w, h, at(x + t.width - 40.0, y + t.height + 30.0))
     let trim: Trim = if a.breaks.desktop { .LeftOf { x: x - 4.0, reach: 64.0 } } else { .Above { y: y - 2.0, reach: 34.0 } }
-    a.ripple.lay(plan, figure, 10.5, trim, false)
+    a.ripple.lay(plan, move figure, 10.5, trim, false)
 }
 
-/// Steps every floor. One is cut at a time, the wall first.
-priv fn LandingApp.step_floors(mut a: LandingApp, dt: f32) -> bool {
+/// Spend the shared budget on visible work first, breaking ties in page
+/// order. A preempted job retains its seed and cursors. Every reveal advances.
+priv fn LandingApp.step_floors(mut a: LandingApp, ui: mosaic_widgets.UiTree, dt: f32) -> bool {
+    let screen = mosaic_core.Rect.from_origin_size(mosaic_core.POINT_ZERO, a.size)
+    let first: Option<mosaic_widgets.ElementId> = .None
+    if a.wall.cutting() && near(screen, ui.layout_rect(a.wall.id)) { first = .Some(a.wall.id) }
+    if first.is_none() && a.lab.floor.cutting() && near(screen, ui.layout_rect(a.lab.floor.id)) {
+        first = .Some(a.lab.floor.id)
+    }
+    for p in a.pieces {
+        if first.is_none() && p.floor.cutting() && near(screen, ui.layout_rect(p.floor.id)) { first = .Some(p.floor.id) }
+    }
+    if first.is_none() && a.ripple.cutting() && near(screen, ui.layout_rect(a.ripple.id)) { first = .Some(a.ripple.id) }
     let work = CUT_WORK
-    let moving = false
-    moving = step_floor(mut a.wall, dt, mut work) || moving
-    moving = step_floor(mut a.lab.floor, dt, mut work) || moving
-    for p in mut a.pieces { moving = step_floor(mut p.floor, dt, mut work) || moving }
-    step_floor(mut a.ripple, dt, mut work) || moving
+    let moving = step_floor(mut a.wall, dt, first, mut work, mut a.scratch)
+    moving = step_floor(mut a.lab.floor, dt, first, mut work, mut a.scratch) || moving
+    for p in mut a.pieces { moving = step_floor(mut p.floor, dt, first, mut work, mut a.scratch) || moving }
+    step_floor(mut a.ripple, dt, first, mut work, mut a.scratch) || moving
 }
 
-priv fn step_floor(mut f: Floor, dt: f32, mut work: u64) -> bool {
-    let spend = if f.cutting() { work } else { 0 }
+priv fn step_floor(
+    mut f: Floor, dt: f32, first: Option<mosaic_widgets.ElementId>, mut work: u64, mut scratch: TileScratch,
+) -> bool {
+    let spend = if f.cutting() && (first.is_none() || first == .Some(f.id)) { work } else { 0 }
     work -= spend
-    f.step(dt, spend)
+    let active = advance_floor(mut f, dt, mut spend, mut scratch)
+    work += spend
+    active
 }
 
 /// Keeps the sliders, the readouts and the source on the values of the lab.
@@ -819,11 +856,14 @@ priv fn LandingApp.sync_lab(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) ->
         if ui.is_hovered(d.slider) || ui.is_pressed(d.slider) || ui.focus_visible(d.slider) { hot = .Some(d.knob) }
         if ui.slider_value(d.slider) != o.get(d.knob) { ui.set_slider_value(d.slider, o.get(d.knob)) }
     }
-    a.state.bezel_text = readout(o, .Bezel)
-    a.state.thickness_text = readout(o, .Thickness)
-    a.state.dispersion_text = readout(o, .Dispersion)
-    a.state.gloss_text = readout(o, .Gloss)
-    a.state.hue_text = JEWELS[o.light_color].text.clone()
+    if a.readouts != .Some(o) {
+        a.readouts = .Some(o)
+        a.state.bezel_text = readout(o, .Bezel)
+        a.state.thickness_text = readout(o, .Thickness)
+        a.state.dispersion_text = readout(o, .Dispersion)
+        a.state.gloss_text = readout(o, .Gloss)
+        a.state.hue_text = JEWELS[o.light_color].text.clone()
+    }
     let changed = a.lab.relight(mut ui, a.drop)
     a.source.sync(mut ui, o, hot) || changed
 }
@@ -900,14 +940,17 @@ priv fn LandingApp.place_lens(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) 
     // The way back goes above the glass where the page or the viewport ends below it.
     let above = y + 48.0 > std.f32.min(a.page_rect.height, a.size.height - a.page_rect.y)
     let look = (f, l.at, l.size, above)
+    if a.placed_lens != .Some((l.at, l.size, above, a.page_rect.width)) {
+        a.placed_lens = .Some((l.at, l.size, above, a.page_rect.width))
+        ui.set_style(l.id, mosaic_layout.Style { z_index: 20, ..placed(l.at, l.size, l.size) })
+        ui.set_style(a.back, back_style(at(
+            std.f32.clamp(l.at.x + (l.size - BACK_W) * 0.5, 12.0, std.f32.max(a.page_rect.width - BACK_W - 12.0, 12.0)),
+            if above { l.at.y - 48.0 } else { y },
+        )))
+    }
     if a.lens_lit is .Some(old) && old == look { return }
     a.lens_lit = .Some(look)
-    ui.set_style(l.id, mosaic_layout.Style { z_index: 20, ..placed(l.at, l.size, l.size) })
     ui.set_visual(l.id, lens_visual(l.size, f))
-    ui.set_style(a.back, back_style(at(
-        std.f32.clamp(l.at.x + (l.size - BACK_W) * 0.5, 12.0, std.f32.max(a.page_rect.width - BACK_W - 12.0, 12.0)),
-        if above { l.at.y - 48.0 } else { y },
-    )))
 }
 
 /// The mortar of the wall, which the tiles thin out into.

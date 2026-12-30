@@ -25,6 +25,7 @@ pub struct StoredHost {
     priv calls: Vec<HandlerCall>
     priv problems: str
     priv problems_changed: bool
+    priv cache: FrameCache
     priv encoder: WebSceneEncoder
     priv pointer: mosaic_core.Point
     priv touch: TouchState
@@ -36,24 +37,24 @@ pub struct StoredHost {
 pub fn WebAppHost.suspend(move value: WebAppHost) -> StoredHost {
     let WebAppHost {
         scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, encoder, pointer, touch, proof, demo, live,
+        problems_changed, cache, encoder, pointer, touch, proof, demo, live,
     } = value
     let ui = mosaic_widgets.UiTree.suspend(move ui)
     StoredHost {
         scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, encoder, pointer, touch, proof, demo, live,
+        problems_changed, cache, encoder, pointer, touch, proof, demo, live,
     }
 }
 
 pub fn StoredHost.resume(move value: StoredHost) -> WebAppHost {
     let StoredHost {
         scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, encoder, pointer, touch, proof, demo, live,
+        problems_changed, cache, encoder, pointer, touch, proof, demo, live,
     } = value
     let ui = mosaic_widgets.StoredTree.resume(move ui)
     WebAppHost {
         scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, encoder, pointer, touch, proof, demo, live,
+        problems_changed, cache, encoder, pointer, touch, proof, demo, live,
     }
 }
 
@@ -303,6 +304,7 @@ priv fn flag_word(on: bool) -> f32 {
 pub fn mosaic_web_tick_and_encode(handle: u64, dt: f32, mut meta: [f32]) -> bool {
     if meta.len() < META_WORDS { return false }
     let b = take_browser(handle)
+    b.host.recycle(std.mem.replace(mut b.frame, WebCommandStream {}))
     let frame = b.host.tick_and_encode(dt)
     b.frame = b.host.write_meta(move frame, mut meta)
     put_browser(handle, move b)

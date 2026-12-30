@@ -18,16 +18,26 @@ pub enum Reveal {
 /// Seconds that the old tiles need to leave and the new ones to land.
 priv const LEAVE_S: f32 = 0.28
 priv const LAND_S: f32 = 1.3
-/// Work that one frame may spend on cutting: about 8 ms of a desktop core.
-pub const CUT_WORK: u64 = 800000
+/// Cost in transformed pixels or footprint samples. Jobs share this budget per tick.
+pub const CUT_WORK: u64 = 195000
+
+priv struct Packing {
+    tiles: Vec<Tile> = []
+    last: f32 = 0.001
+    next: u64 = 0
+    ground: mosaic_core.Color
+    quads: Vec<mosaic_render.QuadInstance> = []
+}
 
 pub struct Floor {
     pub id: mosaic_widgets.ElementId
     batch: mosaic_render.QuadBatchId
     revision: u64
+    pending: Option<(Figure, f32)> = .None
     cutter: Option<Tiler>
+    packing: Option<Packing> = .None
     /// A finished floor that waits for the old tiles to leave.
-    ready: Option<Vec<Tile>>
+    ready: Option<Packing>
     /// Tiles on the floor, kept to color them again when the ground changes.
     pub tiles: Vec<Tile>
     pub ground: mosaic_core.Color
@@ -83,37 +93,72 @@ pub fn Floor.new(id: mosaic_widgets.ElementId, index: u64, ground: mosaic_core.C
 pub fn Floor.follows(f: Floor, plan: str) -> bool { f.plan == plan }
 
 /// Whether a floor is being cut.
-pub fn Floor.cutting(f: Floor) -> bool { f.cutter is .Some(_) }
+pub fn Floor.cutting(f: Floor) -> bool { f.pending.is_some() || f.cutter.is_some() || f.packing.is_some() }
 
-/// Starts to cut a floor. With `now`, it is finished before this returns.
-pub fn Floor.lay(mut f: Floor, plan: str, figure: Figure, pitch: f32, trim: Trim, now: bool) {
+/// Queue only the mask. A distant floor borrows scratch when its turn arrives.
+pub fn Floor.lay(mut f: Floor, plan: str, move figure: Figure, pitch: f32, trim: Trim, now: bool) {
     f.plan = plan.clone()
     f.trim = trim
     f.ready = .None
-    f.cutter = .Some(Tiler.new(figure, pitch))
+    f.packing = .None
+    f.cutter = .None
+    f.pending = .Some((move figure, pitch))
     if now {
-        while f.cutting() { f.cut_some(1 << 24) }
+        let scratch = TileScratch {}
+        while f.cutting() {
+            let slice = CUT_WORK
+            f.cut_some(mut slice, mut scratch)
+        }
         f.publish()
     }
 }
 
-/// Continues cutting.
-priv fn Floor.cut_some(mut f: Floor, work: u64) {
-    let taken = std.mem.replace(mut f.cutter, .None)
-    let .Some(t) = move taken else { return }
-    if t.step(work) {
-        f.ready = .Some([tile for tile in t.tiles if f.trim.keeps(tile)])
-    } else {
-        f.cutter = .Some(move t)
+priv fn Floor.cut_some(mut f: Floor, mut remaining: u64, mut scratch: TileScratch) {
+    if move std.mem.replace(mut f.pending, .None) is .Some((figure, pitch)) {
+        f.cutter = .Some(start_tiler(move figure, pitch, std.mem.replace(mut scratch, TileScratch {})))
     }
+    if move std.mem.replace(mut f.cutter, .None) is .Some(t) {
+        if !t.step(remaining) {
+            remaining = 0
+            f.cutter = .Some(move t)
+            return
+        }
+        remaining -= std.num.min(remaining, t.spent)
+        scratch = move t.scratch
+        let tiles = std.mem.take(mut t.tiles)
+        let trim = f.trim
+        tiles.retain { tile => trim.keeps(tile) }
+        let last: f32 = 0.001
+        for tile in tiles { last = std.f32.max(last, landing_time(tile)) }
+        let quads = Vec.with_capacity<mosaic_render.QuadInstance>(tiles.len())
+        f.packing = .Some(Packing { tiles: move tiles, ground: f.ground, last, quads: move quads })
+        if remaining == 0 { return }
+    }
+    let taken = std.mem.replace(mut f.packing, .None)
+    let .Some(pack) = move taken else { return }
+    if pack.ground != f.ground {
+        pack.ground = f.ground
+        pack.next = 0
+        pack.quads.clear()
+    }
+    let end = std.num.min(pack.tiles.len(), pack.next + std.num.max(1, remaining / 16))
+    for i in pack.next..end { pack.quads.push(tile_quad(pack.tiles[i], pack.ground, pack.last)) }
+    remaining -= std.num.min(remaining, (end - pack.next) * 16)
+    pack.next = end
+    if end == pack.tiles.len() { f.ready = .Some(move pack) } else { f.packing = .Some(move pack) }
 }
 
-/// Puts the finished floor down.
+/// Publish a whole revision. A ground change while waiting for the old
+/// floor to leave invalidates color only.
 priv fn Floor.publish(mut f: Floor) {
     let taken = std.mem.replace(mut f.ready, .None)
-    let .Some(tiles) = move taken else { return }
-    f.tiles = move tiles
-    f.dye()
+    let .Some(pack) = move taken else { return }
+    f.tiles = move pack.tiles
+    if pack.ground == f.ground {
+        f.upload = .Some(move pack.quads)
+        f.revision += 1
+        f.painted = .None
+    } else { f.dye() }
     if f.show_landing {
         f.show_landing = false
         f.reveal = .Landing
@@ -136,7 +181,13 @@ pub fn Floor.set_ground(mut f: Floor, ground: mosaic_core.Color) {
 
 /// Takes the old tiles out. The next floor lands once it is cut and the ground is bare.
 pub fn Floor.leave(mut f: Floor, still: bool) {
+    // A newer word can still be waiting for its font mask. Do not let a
+    // superseded job publish (or restart its reveal) during that wait.
     f.plan = ""
+    f.pending = .None
+    f.cutter = .None
+    f.packing = .None
+    f.ready = .None
     if still { return }
     f.show_landing = true
     if f.reveal is .Rest || f.reveal is .Landing { f.reveal = .Leaving }
@@ -144,7 +195,13 @@ pub fn Floor.leave(mut f: Floor, still: bool) {
 
 /// Spends up to `work` on cutting and advances the reveal. Returns whether another frame is needed.
 pub fn Floor.step(mut f: Floor, dt: f32, work: u64) -> bool {
-    if work > 0 { f.cut_some(work) }
+    let scratch = TileScratch {}
+    let left = work
+    advance_floor(mut f, dt, mut left, mut scratch)
+}
+
+priv fn advance_floor(mut f: Floor, dt: f32, mut work: u64, mut scratch: TileScratch) -> bool {
+    if work > 0 && f.cutting() { f.cut_some(mut work, mut scratch) }
     // The old tiles are still in the batch, so the new ones wait until those are gone.
     if f.reveal is .Rest || f.reveal is .Bare { f.publish() }
     match f.reveal {

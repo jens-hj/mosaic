@@ -846,3 +846,61 @@ test "controls have names for assistive technology" {
     // Everything that takes focus can be told apart.
     for n in tree.nodes { if n.role is .Button | .Tab | .Slider | .TextInput { assert !n.label.is_empty() } }
 }
+
+test "binary EDT, reused scratch and sliced packing preserve every tile and upload attribute" {
+    let scratch = TileScratch {}
+    let floor = Floor.new(mosaic_widgets.ElementId { index: 1, gen: 1 }, 0, hex(CRIMSON))
+    for (w, h) in [(174.0f32, 99.0f32), (61.0, 157.0), (89.0, 44.0)] {
+        let f = Figure.blank(w, h)
+        f.disc(at(w * 0.4, h * 0.5), 18.0)
+        let outside = [if v != 0 { 0.0f32 } else { FAR } for v in f.on]
+        let inside = [if v != 0 { FAR } else { 0.0f32 } for v in f.on]
+        distance_transform(mut outside, f.w, f.h)
+        distance_transform(mut inside, f.w, f.h)
+        let ref = Tiler.new(f, 8.5)
+        while !ref.step(1 << 20) {}
+        for i in 0..outside.len() {
+            assert ref.scratch.field[i] == std.f32.sqrt(outside[i]) - std.f32.sqrt(inside[i])
+        }
+        floor.lay("test $w", move f, 8.5, .None, false)
+        while floor.cutting() {
+            let work: u64 = 231
+            let _ = advance_floor(mut floor, 0.0, mut work, mut scratch)
+        }
+        assert floor.tiles == ref.tiles
+        let .Some(packed) = floor.upload else {
+            assert false
+            return
+        }
+        assert packed == tile_quads(ref.tiles, floor.ground)
+    }
+}
+
+test "a visible stage preempts an offscreen wall without changing either revision" {
+    let b = bench(393.0, 852.0)
+    let _ = b.answer_masks()
+    b.app.set_reduced_motion(true)
+    b.app.set_route("/optics")
+    let _ = b.frame()
+    assert b.app.wall.cutting() && b.app.lab.floor.cutting()
+    while b.app.lab.floor.cutting() { let _ = b.frame() }
+    assert b.app.wall.cutting() && b.app.lab.floor.revision == 1
+    let _ = b.settle()
+    assert b.app.wall.revision == 2 && b.scene.quad_batches.len() == 7
+    assert b.app.next_wake_ms().is_none()
+}
+
+test "replacing a word mid-cut discards the obsolete revision and perch while waiting for a mask" {
+    let b = bench(393.0, 852.0)
+    let _ = b.answer_masks()
+    let _ = b.frame()
+    assert b.app.wall.cutting()
+    b.type_word("new")
+    b.enter()
+    assert !b.app.wall.cutting() && b.app.next_home.is_none()
+    for _ in 0..20 { let _ = b.frame() }
+    assert b.app.wall.revision == 1
+    let _ = b.answer_masks()
+    let _ = b.settle()
+    assert b.app.wall.revision == 2 && b.app.word == "new"
+}
