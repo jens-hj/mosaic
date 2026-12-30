@@ -12,13 +12,13 @@
       nixpkgs,
       flake-utils,
     }:
-    flake-utils.lib.eachSystem
-      [
+    let
+      systems = [
         "x86_64-linux"
         "aarch64-linux"
         "aarch64-darwin"
-      ]
-      (
+      ];
+      perSystem =
         system:
         let
           pkgs = import nixpkgs { inherit system; };
@@ -183,80 +183,59 @@
             dbus
           ];
 
-          nativeLibs =
-            [
-              wgpuNative
-              accesskitC
-              pkgs.sdl3
-            ]
-            ++ textLibs
-            ++ pkgs.lib.optionals isLinux linuxGuiLibs;
+          nativeLibs = [
+            wgpuNative
+            accesskitC
+            pkgs.sdl3
+          ]
+          ++ textLibs
+          ++ pkgs.lib.optionals isLinux linuxGuiLibs;
 
-          includePaths =
-            [
-              "${wgpuNative}/include"
-              "${accesskitC}/include"
-              "${pkgs.sdl3.dev}/include"
-              "${pkgs.freetype.dev}/include/freetype2"
-              "${pkgs.harfbuzz.dev}/include/harfbuzz"
-              "${pkgs.fontconfig.dev}/include"
-              "${pkgs.fribidi.dev}/include/fribidi"
-              "${pkgs.libunibreak}/include"
-            ]
-            ++ pkgs.lib.optionals isLinux [
-              "${pkgs.wayland.dev}/include"
-              "${pkgs.libxcb.dev}/include"
-              "${pkgs.libxkbcommon.dev}/include"
-              "${pkgs.dbus.dev}/include/dbus-1.0"
-              "${pkgs.dbus.lib}/lib/dbus-1.0/include"
-            ];
+          includePaths = [
+            "${wgpuNative}/include"
+            "${accesskitC}/include"
+            "${pkgs.sdl3.dev}/include"
+            "${pkgs.freetype.dev}/include/freetype2"
+            "${pkgs.harfbuzz.dev}/include/harfbuzz"
+            "${pkgs.fontconfig.dev}/include"
+            "${pkgs.fribidi.dev}/include/fribidi"
+            "${pkgs.libunibreak}/include"
+          ]
+          ++ pkgs.lib.optionals isLinux [
+            "${pkgs.wayland.dev}/include"
+            "${pkgs.libxcb.dev}/include"
+            "${pkgs.libxkbcommon.dev}/include"
+            "${pkgs.dbus.dev}/include/dbus-1.0"
+            "${pkgs.dbus.lib}/lib/dbus-1.0/include"
+          ];
         in
-        {
-          packages = {
-            inherit blood;
-            wgpu-native = wgpuNative;
-            accesskit-c = accesskitC;
-          };
-
-          devShells.default = pkgs.mkShell {
-            packages =
-              [
-                blood
-                pkgs.clang
-                pkgs.lld
-                pkgs.pkg-config
-                pkgs.just
-                pkgs.git
-                pkgs.nodejs
-                pkgs.python3
-              ]
-              ++ pkgs.lib.optionals isLinux [
-                pkgs.xvfb-run
-                pkgs.xdotool
-                pkgs.at-spi2-core
-                pkgs.vulkan-validation-layers
-              ]
-              ++ nativeLibs;
-
-            shellHook = ''
-              export BLOOD_CC="${pkgs.clang}/bin/clang"
-              export MOSAIC_WASM_CC="${pkgs.clang.cc}/bin/clang"
-              export BLOOD_WASM_LD="${pkgs.lld}/bin/wasm-ld"
-              export WGPU_NATIVE_DIR="${wgpuNative}"
-              export SDL3_DIR="${pkgs.sdl3}"
-              export CPATH="${pkgs.lib.concatStringsSep ":" includePaths}''${CPATH:+:$CPATH}"
-              export LIBRARY_PATH="${pkgs.lib.makeLibraryPath nativeLibs}''${LIBRARY_PATH:+:$LIBRARY_PATH}"
-              ${pkgs.lib.optionalString isLinux ''
-                # Blood checks COMPILER_PATH before versioned ld.lld-* on PATH.
-                # A host linker may lack the glibc required by ASan's Mesa preload.
-                export COMPILER_PATH="${pkgs.lld}/bin"
-                export MOSAIC_LVP_ICD="${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.parsed.cpu.name}.json"
-                export MOSAIC_VVL_DIR="${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d"
-                export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath nativeLibs}"
-                export NIX_LDFLAGS="${pkgs.lib.concatMapStringsSep " " (p: "-rpath ${pkgs.lib.getLib p}/lib") nativeLibs}''${NIX_LDFLAGS:+ $NIX_LDFLAGS}"
-              ''}
-            '';
-          };
-        }
-      );
+        import ./nix/lib.nix {
+          inherit
+            pkgs
+            isLinux
+            blood
+            wgpuNative
+            accesskitC
+            nativeLibs
+            includePaths
+            ;
+        };
+    in
+    flake-utils.lib.eachSystem systems (
+      system:
+      let
+        env = perSystem system;
+      in
+      {
+        inherit (env) packages apps;
+        devShells.default = env.contributorShell;
+      }
+    )
+    // {
+      lib.appDevShells =
+        targets:
+        nixpkgs.lib.genAttrs systems (system: {
+          default = (perSystem system).appShell targets;
+        });
+    };
 }

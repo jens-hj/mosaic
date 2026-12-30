@@ -4,9 +4,59 @@
 
 It is a port of Rust Mosaic and is developed and tested on Linux x86_64. See [Platform support](#platform-support) for what has been shown to work elsewhere.
 
+## Quick start
+
+With Git and Nix flakes enabled, create and run an app without cloning this repository. For a private repository, Nix needs GitHub read access for both the command and the generated flake.
+
+```sh
+nix run github:jens-hj/mosaic -- init hello && cd hello && nix develop -c mosaic run
+```
+
+If you use Git over SSH for private access, use the same URL for the CLI and the new project.
+
+```sh
+repo=ssh://git@github.com/jens-hj/mosaic.git
+nix run "git+$repo" -- init hello --mosaic-url "$repo"
+```
+
+For a persistent command, run `nix profile install github:jens-hj/mosaic`. Each generated project also has its own `flake.nix` and `.envrc`. Run `nix develop` there or use direnv. The shell supplies Blood, Clang, LLD, the native libraries and all three tools.
+
+```sh
+mosaic doctor
+mosaic preview                         # reload app.mosaic as you edit
+mosaic fmt --check
+mosaic compile app.mosaic --namespace hello -o view_gen.blood
+mosaic build desktop --release -o build/hello
+mosaic run web --port 8080             # http://127.0.0.1:8080/
+mosaic build web                       # build/web/hello/
+```
+
+`mosaic init` (alias `new`) takes an empty directory or defaults to the current one. Choose a package name with `--name`, a reverse DNS ID with `--bundle-id` and platforms with `--targets desktop,web,android,ios`. Desktop and web are the defaults. Selecting mobile also generates the SDL callbacks. See [Mobile builds](#mobile-builds) for SDK requirements. Use `--no-git` to skip Git initialization and staging, or `--no-nix` to skip the flake and direnv files.
+
+Build and run refresh `view_gen.blood` from `app.mosaic` when the generated code changes. Edit `main.blood` for native event handling and `app.js` for browser handlers. The browser runs the view through Mosaic's WASM evaluator. Native-only examples require a desktop build. From this workspace, try `nix run . -- build web counter_mosaic` or `nix run . -- run desktop music_app`.
+
+Blood requires local workspace members for path dependencies, and fetched packages cannot reference external Nix headers. The CLI copies its bundled sources into the ignored `.mosaic/packages` directory and restores them on the next build or run if missing. Use `--mosaic-path /absolute/path/to/checkout` to take an offline snapshot of a checkout. For a fork or release, specify `--mosaic-url https://github.com/owner/repository.git` or `--mosaic-ref REF` to fetch its packages and set the flake input. The default upstream is `https://github.com/jens-hj/mosaic.git` on `main`.
+
+### Install without Nix
+
+Once a tagged release is published, the installer downloads its Linux x86_64 or macOS arm64 archive, verifies SHA-256 and installs the tools under `~/.mosaic/bin`. Choose one installer command below.
+
+```sh
+# For private access with an authenticated GitHub CLI
+gh api repos/jens-hj/mosaic/contents/tools/install/install.sh -H "Accept: application/vnd.github.raw+json" | sh
+
+# For public access
+curl -fsSL https://raw.githubusercontent.com/jens-hj/mosaic/main/tools/install/install.sh | sh
+export PATH="$HOME/.mosaic/bin:$HOME/.blood/bin:$PATH"
+mosaic doctor
+mosaic init hello --no-nix
+```
+
+Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Clang and LLD separately. Native builds and preview need SDL3, wgpu-native, AccessKit C, HarfBuzz, FreeType, FriBidi, libunibreak and (on Linux) Fontconfig and Vulkan. Make their libraries available to the system loader. For nonstandard headers or libraries, point `BLOOD_CC` at a Clang wrapper with the appropriate include and link flags. The release workflow is in `.github/workflows/release.yml`.
+
 ## Packages
 
-The workspace has 28 members: 13 packages, 2 tools and 13 examples.
+The workspace has 29 members: 13 packages, 3 tools and 13 examples.
 
 ### Pure Blood
 
@@ -32,6 +82,8 @@ Each has a small C seam behind a Mosaic-owned header.
 - **`packages/mosaic_runtime`**: `AppConfig` and `Runtime`, which connect a window, the renderer, text and a `UiTree`. The event loop sleeps while nothing changes. `Ctrl+Shift+I` or `F12` opens the inspector, and `Ctrl+Shift+P` shows frame timings.
 
 ### Tools
+
+- **`tools/mosaic_cli`** provides `mosaic` for scaffolding, preview, formatting, diagnostics and builds. The release installer lives in `tools/install/install.sh`.
 
 - **`tools/mosaic_compile`**: formats `.mosaic` files and generates Blood code from them.
 - **`tools/mosaic_preview`**: shows a `.mosaic` file and reloads it when it changes. A file with errors keeps the last good view and shows the first problem.
@@ -168,7 +220,8 @@ nix develop -c just check               # shader copy, documented facts, types a
 nix develop -c just test                # all Blood tests, uncached, on llvmpipe
 nix develop -c just test-asan           # packages with C code under AddressSanitizer
 nix develop -c just test-ubsan          # the same under UndefinedBehaviorSanitizer
-nix develop -c just build               # all 15 native binaries
+nix develop -c just build               # all 16 native binaries
+nix develop -c just test-cli            # scaffold, build, render and serve a standalone app
 nix develop -c just test-headless       # scripted capture with a fake display socket on Linux
 nix develop -c just test-mobile         # SDL callback lifecycle with the counter shared library
 nix develop -c just test-web            # the WebAssembly module and its Node tests

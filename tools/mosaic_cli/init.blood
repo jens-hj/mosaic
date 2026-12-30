@@ -1,0 +1,157 @@
+namespace mosaic_cli
+
+priv const REPOSITORY: str = "https://github.com/jens-hj/mosaic.git"
+priv fn is_target(s: str) -> bool { s == "desktop" || s == "web" || s == "android" || s == "ios" }
+
+@derive(std.Json)
+priv struct App {
+    name: str
+    bundle_id: str
+    targets: Vec<str>
+    mosaic_url: str = REPOSITORY
+    mosaic_ref: str = "main"
+    mosaic_path: str = ""
+}
+
+priv fn identifier(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || !std.text.is_ascii_lower(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != '_' { return false }
+    }
+    true
+}
+
+priv fn validate(app: App) fails { Problem } {
+    if !identifier(app.name) {
+        fail problem("use --name with a lowercase letter followed by letters, digits or underscores")
+    }
+    let parts = app.bundle_id.split(".")
+    if parts.len() < 2 { fail problem("expected a reverse DNS bundle ID, e.g. com.example.hello") }
+    for part in parts {
+        if !identifier(std.text.ascii_lower_str(part)) || part.contains("_") {
+            fail problem("bundle ID components must start with a letter and contain only letters and digits")
+        }
+    }
+    let seen: Set<str> = []
+    if app.targets.is_empty() { fail problem("select at least one target") }
+    for target in app.targets {
+        if !is_target(target) || !seen.insert(target.clone()) {
+            fail problem("expected distinct targets from desktop,web,android,ios")
+        }
+    }
+    for value in [app.mosaic_url.clone(), app.mosaic_ref.clone()] {
+        if value.is_empty() || value.starts_with("-") || value.contains("\n") || value.contains("?") {
+            fail problem("invalid Mosaic URL or ref")
+        }
+    }
+}
+
+priv fn flake(app: App) -> str {
+    let url = if !app.mosaic_path.is_empty() {
+        "path:${app.mosaic_path}"
+    } else if app.mosaic_url == REPOSITORY {
+        "github:jens-hj/mosaic/${app.mosaic_ref}"
+    } else {
+        let key = if app.mosaic_ref.len() == 40 { "rev" } else { "ref" }
+        "git+${app.mosaic_url}?$key=${app.mosaic_ref}"
+    }
+    let quoted = std.json.encode(url).replace("$${", "\\$${")
+    let targets = std.text.join([std.json.encode(t) for t in app.targets], " ")
+    "{\n  inputs.mosaic.url = $quoted;\n  outputs = { self, mosaic }: { devShells = mosaic.lib.appDevShells [ $targets ]; };\n}\n"
+}
+
+/// Blood requires real workspace members for .Path. Fetched Git packages cannot
+/// follow nested .Path deps or use the external C headers in the native shell.
+priv fn materialize(dir: str, app: App) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let cache = "$dir/.mosaic"
+    if std.sys.Fs.exists("$cache/packages/mosaic_runtime/package.blood")? { return }
+    std.sys.Fs.make_dir_all(cache)?
+    if app.mosaic_path.is_empty() && (app.mosaic_url != REPOSITORY || app.mosaic_ref != "main") {
+        execute("git", ["init", "-q"], cache)?
+        execute("git", ["fetch", "--depth=1", "--", app.mosaic_url.clone(), app.mosaic_ref.clone()], cache)?
+        execute("git", ["restore", "--source=FETCH_HEAD", "--", "packages"], cache)?
+    } else {
+        let root = if app.mosaic_path.is_empty() { sdk_root()? } else { app.mosaic_path.clone() }
+        execute("cp", ["-R", "$root/packages", cache.clone()], ".")?
+        // The Nix store has read-only directories. The project owns this copy.
+        execute("chmod", ["-R", "u+w", "$cache/packages"], ".")?
+    }
+}
+
+priv fn init(o: InitOptions) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let dir = o.dir ?? "."
+    if std.sys.Fs.exists(dir)? {
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.name != ".git" { fail problem("$dir is not empty") }
+        }
+    }
+    if o.mosaic_path.is_some() && (o.mosaic_url.is_some() || o.mosaic_ref.is_some()) {
+        fail problem("--mosaic-path cannot be combined with --mosaic-url or --mosaic-ref")
+    }
+    let local = if o.mosaic_path is .Some(path) { std.sys.Fs.resolve(path)? } else { "" }
+    if !local.is_empty() && !std.sys.Fs.exists("$local/packages/mosaic_runtime/package.blood")? {
+        fail problem("$local is not a Mosaic checkout")
+    }
+    let leaf = std.path.file_name(dir) ?? (std.path.file_name(std.sys.Fs.resolve(".")?) ?? "hello")
+    let name = std.text.ascii_lower_str(o.name ?? leaf).replace("-", "_").replace(" ", "_")
+    let bundle = "com.example.${name.replace("_", "")}"
+    let app = App {
+        name: name.clone(), bundle_id: o.bundle_id.clone() ?? bundle,
+        targets: o.targets.split(","), mosaic_url: o.mosaic_url.clone() ?? REPOSITORY,
+        mosaic_ref: o.mosaic_ref.clone() ?? "main", mosaic_path: local,
+    }
+    validate(app)?
+    let sdk = sdk_root()?
+    if std.sys.Fs.exists("$sdk/packages/$name/package.blood")? {
+        fail problem("$name conflicts with a framework package, use --name to choose another name")
+    }
+    let starter = "$sdk/examples/counter_mosaic"
+    let source = read("$sdk/tools/mosaic_cli/app.mosaic")?.replace("Hello, Mosaic", "Hello, $name")
+    let formatted = mosaic_syntax.format_document(document("app.mosaic", source)?)
+    let generated = mosaic_syntax.codegen_blood(document("app.mosaic", formatted)?, name)
+    let template = read("$starter/package.blood")?
+    let manifest = template[template.find("Package {") ?? 0..template.len()].clone().replace("../../packages/", ".mosaic/packages/")
+        .replace("counter_mosaic", name)
+    let files: Vec<str> = ["package.blood", "workspace.blood", "mosaic.json", ".gitignore", "README.md", "main.blood", "app.mosaic", "view_gen.blood"]
+    std.sys.Fs.make_dir_all(dir)?
+    materialize(dir, app)?
+    std.sys.write_text("$dir/.gitignore", ".blood/\n.mosaic/\n.direnv/\nbuild/\nresult\n")?
+    let config = std.json.encode(app)
+    std.sys.write_text("$dir/mosaic.json", "${std.json.format_pretty(config) ?? config}\n")?
+    std.sys.write_text("$dir/workspace.blood", "Workspace {\n    toolchain: \"0.0.25\"\n    members: [\".\", \".mosaic/packages/*\"]\n}\n")?
+    std.sys.write_text("$dir/package.blood", manifest)?
+    std.sys.write_text("$dir/app.mosaic", formatted)?
+    std.sys.write_text("$dir/view_gen.blood", generated)?
+    for file in ["main.blood", "mobile.blood"] {
+        if file == "mobile.blood" {
+            if !app.targets.contains("android") && !app.targets.contains("ios") { continue }
+            files.push(file.clone())
+        }
+        let runner = read("$starter/$file")?.replace("counter_mosaic", name).replace("counter.mosaic", "app.mosaic")
+            .replace("Mosaic — Counter (.mosaic)", name).replace("Mosaic Counter", name)
+        std.sys.write_text("$dir/$file", runner)?
+    }
+    if app.targets.contains("web") {
+        std.sys.Fs.write("$dir/app.js", std.sys.Fs.read("$sdk/tools/mosaic_cli/app.js")?)?
+        files.push("app.js")
+    }
+    if !o.no_nix {
+        std.sys.write_text("$dir/flake.nix", flake(app))?
+        std.sys.write_text("$dir/.envrc", "use flake\n")?
+        files.push("flake.nix")
+        files.push(".envrc")
+    }
+    let prefix = if o.no_nix { "" } else { "nix develop -c " }
+    let first = app.targets[0]
+    let action = if first == "desktop" { "run" } else if first == "web" { "run web" } else { "build $first" }
+    let start = "${prefix}mosaic $action"
+    std.sys.write_text("$dir/README.md", "# $name\n\nRun `$start` here. Edit `app.mosaic` and try `mosaic preview`.\nBuild and run regenerate `view_gen.blood`. Native event handlers live in `main.blood`.\n")?
+    if !o.no_git {
+        execute("git", ["init", "-q"], dir)?
+        let args: Vec<str> = ["add", "--"]
+        for file in files { args.push(file.clone()) }
+        execute("git", args, dir)?
+    }
+    std.sys.Stdio.write_out("Created $name in $dir\n  $start\n")?
+}

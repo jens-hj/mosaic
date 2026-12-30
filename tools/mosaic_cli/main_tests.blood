@@ -1,0 +1,76 @@
+namespace mosaic_cli
+
+test "new accepts each init flag and preserves the choices" {
+    let cmd = cli.parse<Command>(["new", "demo", "--name", "hello", "--targets", "web,android,ios",
+        "--bundle-id", "org.example.hello", "--mosaic-path", "/sdk", "--no-git", "--no-nix"])?
+    assert cmd is .Init(options) && options.name == .Some("hello") && options.dir == .Some("demo")
+        && options.targets == "web,android,ios" && options.mosaic_path == .Some("/sdk")
+        && options.bundle_id == .Some("org.example.hello") && options.no_git && options.no_nix
+}
+
+test "init rejects traversal, invalid identifiers and repeated targets" {
+    let app = App { name: "hello_2", bundle_id: "org.example.app", targets: ["desktop", "ios"] }
+    validate(app)?
+    for name in ["", "../hello", "5app", "a.b", "a/b"] {
+        app.name = name.clone()
+        assert (try validate(app)).is_err()
+    }
+    app.name = "hello"
+    for targets in ["web,web", "desktop,unknown", "ios,"] {
+        app.targets = targets.split(",")
+        assert (try validate(app)).is_err()
+    }
+    app.targets = ["desktop"]
+    app.bundle_id = "com.<>"
+    assert (try validate(app)).is_err()
+}
+
+test "generated flake uses the chosen source and targets" {
+    let app = App { name: "demo", bundle_id: "org.example.demo", targets: ["desktop", "web"] }
+    assert flake(app).contains("github:jens-hj/mosaic/main")
+    assert flake(app).contains("mosaic.lib.appDevShells [ \"desktop\" \"web\" ]")
+    app.mosaic_url = "https://example.org/repo.git"
+    app.mosaic_ref = "next"
+    assert flake(app).contains("git+https://example.org/repo.git?ref=next")
+    app.mosaic_path = "/local/sdk"
+    assert flake(app).contains("path:/local/sdk")
+}
+
+test "run and build options are distinct" {
+    let cmd = cli.parse<Command>(["run", "web", "counter_mosaic", "--port", "4000", "--release"])?
+    assert cmd is .Run(o) && o.port == 4000 && o.args == ["web", "counter_mosaic"] && o.release
+    assert (try cli.parse<Command>(["run", "--port", "65536"])).is_err()
+    assert (try cli.parse<Command>(["build", "--port", "80"])).is_err()
+    assert (try cli.parse<Command>(["fmt", "--unknown"])).is_err()
+}
+
+test "compile and fmt check preserve source on invalid input" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("app.mosaic", "text   \"Hello\"")?
+        let options = FormatOptions { files: ["app.mosaic"], check: true }
+        let result: Option<()> = try fmt(options)
+        assert result.is_none()
+        assert std.sys.Fs.read_text("app.mosaic")? == "text   \"Hello\""
+        options.check = false
+        fmt(options)?
+        options.check = true
+        fmt(options)?
+        let command = CompileOptions { input: "app.mosaic", ns: "demo", out: .Some("out.blood") }
+        compile(command)?
+        let generated = std.sys.Fs.read_text("out.blood")?
+        assert generated.contains("namespace demo")
+        std.sys.write_text("app.mosaic", "col {")?
+        let bad: Option<()> = try compile(command)
+        assert bad.is_none()
+        assert std.sys.Fs.read_text("out.blood")? == generated
+    }
+}
+
+test "web exposes only bundle files" {
+    assert asset("/mosaic_web.wasm?x=1") == .Some(("mosaic_web.wasm", "application/wasm"))
+    assert asset("/mosaic_host.js").is_some()
+    assert asset("/").is_some()
+    for path in ["/../package.blood", "/%2e%2e/.env", "/private.js", "//app.mosaic"] {
+        assert asset(path).is_none()
+    }
+}

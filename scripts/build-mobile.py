@@ -59,12 +59,12 @@ def dependencies(platform, out):
     if not prefix.exists():
         with tempfile.TemporaryDirectory(dir=out) as tmp:
             stage = Path(tmp) / "prefix"
-            run(DEPS, platform, stage, tmp)
+            subprocess.run([DEPS, platform, stage, tmp], cwd=ROOT, check=True)
             stage.rename(prefix)
     return prefix
 
 
-def blood_build(app, out, platform, target, prefix, library):
+def blood_build(project, out, platform, target, prefix, library, release):
     # Blood launches Clang with a filtered environment. Use the same include
     # directories for Blood's C sources and the separately linked SDL host.
     includes = [f"-I{prefix}/include{suffix}" for suffix in ("", "/freetype2", "/fribidi")]
@@ -80,13 +80,14 @@ def blood_build(app, out, platform, target, prefix, library):
     driver.chmod(0o755)
     header = out / "mobile.h"
     kind = "cdylib" if platform == "android" else "staticlib"
-    subprocess.run(["blood", "build", f"examples/{app}", "--target", target, "--emit", kind,
+    subprocess.run(["blood", "build", os.path.relpath(project), "--release" if release else "--dev",
+                    "--target", target, "--emit", kind,
                     "--emit-header", header, "-o", library], check=True, env=dict(os.environ, BLOOD_CC=str(driver)))
     return [os.environ["CC"], f'--target={os.environ["MOBILE_TARGET"]}', *includes,
             "-Wall", "-Werror", "-include", header, ENTRY, f"-L{prefix}/lib"]
 
 
-def android(app, out, launch):
+def android(app, out, launch, project, bundle_id, release):
     default = "~/Library/Android/sdk" if sys.platform == "darwin" else "~/Android/Sdk"
     sdk = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or default).expanduser().resolve()
     jar = require(sdk / "platforms/android-35/android.jar")
@@ -101,7 +102,7 @@ def android(app, out, launch):
     os.environ.update(ANDROID_NDK_HOME=str(ndk), MOBILE_TARGET="aarch64-linux-android28",
                       CC=str(require(bin_dir / "clang")), CXX=str(require(bin_dir / "clang++")))
     prefix = dependencies("android", out)
-    package = f"com.mosaic.{app}"
+    package = bundle_id or f"com.mosaic.{app}"
     activity = "org.libsdl.app.SDLActivity"
     apk = out / f"{app}.apk"
     with tempfile.TemporaryDirectory(dir=out) as tmp:
@@ -110,7 +111,7 @@ def android(app, out, launch):
         libs.mkdir(parents=True)
         for name in ("libSDL3.so", "libwgpu_native.so"):
             shutil.copyfile(prefix / "lib" / name, libs / name)
-        cc = blood_build(app, out, "android", "aarch64-linux-android", prefix, libs / "libmosaic.so")
+        cc = blood_build(project, out, "android", "aarch64-linux-android", prefix, libs / "libmosaic.so", release)
         run(*cc, "-fPIC", "-shared", "-Wl,--no-undefined,-soname,libmain.so,-z,max-page-size=16384",
             f"-L{libs}", "-lmosaic", "-lSDL3", "-o", libs / "libmain.so")
         manifest = stage / "AndroidManifest.xml"
@@ -140,7 +141,8 @@ def android(app, out, launch):
             z.write(stage / "classes.dex", "classes.dex")
             for lib in sorted(libs.glob("*.so")):
                 z.write(lib, lib.relative_to(stage))
-            z.write(LICENSE, "assets/" + LICENSE.name)
+            # Nix store timestamps predate the ZIP epoch.
+            z.writestr("assets/" + LICENSE.name, LICENSE.read_bytes())
         run(tools / "zipalign", "-f", "4", unsigned, aligned)
         data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
         key = data / "mosaic/debug.keystore"
@@ -161,7 +163,7 @@ def android(app, out, launch):
         run(adb, "shell", "am", "start", "-n", f"{package}/{activity}")
 
 
-def ios(app, out, simulator, launch):
+def ios(app, out, simulator, launch, project, bundle_id, release):
     if sys.platform != "darwin":
         sys.exit("iOS requires macOS and full Xcode with the iPhoneOS SDK")
     developer = Path(os.environ.get("DEVELOPER_DIR", ""))
@@ -176,10 +178,10 @@ def ios(app, out, simulator, launch):
     os.environ["BLOOD_IOS_SIMULATOR_SDK" if simulator else "BLOOD_IOS_SDK"] = sdkroot
     prefix = dependencies(sdk, out)
     archive = out / "libmosaic.a"
-    cc = blood_build(app, out, "ios", "ios-sim-arm64" if simulator else "ios-arm64", prefix, archive)
+    cc = blood_build(project, out, "ios", "ios-sim-arm64" if simulator else "ios-arm64", prefix, archive, release)
     executable = out / "Mosaic"
     run(*cc, "-isysroot", sdkroot, archive, *response_files("ios"), "-o", executable)
-    bundle = ios_bundle(app, out, executable, simulator)
+    bundle = ios_bundle(app, out, executable, simulator, bundle_id)
     if launch:
         simctl = ["/usr/bin/xcrun", "simctl"]
         device = os.environ.get("SIMULATOR_UDID")
@@ -188,7 +190,7 @@ def ios(app, out, simulator, launch):
             device = simulator_id(listing["devices"])
         run(*simctl, "bootstatus", device, "-b")
         run(*simctl, "install", device, bundle)
-        run(*simctl, "launch", device, BUNDLE)
+        run(*simctl, "launch", device, bundle_id or BUNDLE)
 
 
 def simulator_id(devices):
@@ -203,12 +205,12 @@ def simulator_id(devices):
     return next((d for d in candidates if d["state"] == "Booted"), candidates[0])["udid"]
 
 
-def ios_bundle(app, out, executable, simulator):
+def ios_bundle(app, out, executable, simulator, bundle_id=None):
     bundle = out / "Payload/Mosaic.app"
     bundle.mkdir(parents=True, exist_ok=True)
     shutil.copy2(executable, bundle / "Mosaic")
     shutil.copyfile(LICENSE, bundle / LICENSE.name)
-    info = dict(CFBundleExecutable="Mosaic", CFBundleIdentifier=BUNDLE, CFBundleName="Mosaic",
+    info = dict(CFBundleExecutable="Mosaic", CFBundleIdentifier=bundle_id or BUNDLE, CFBundleName="Mosaic",
                 CFBundlePackageType="APPL", CFBundleVersion="1", CFBundleShortVersionString="1.0",
                 LSRequiresIPhoneOS=True, MinimumOSVersion=IOS_MIN, UIDeviceFamily=[1, 2],
                 UIRequiredDeviceCapabilities=["arm64"], UILaunchScreen={},
@@ -231,22 +233,30 @@ def main():
     parser.add_argument("target", choices=["android", "ios", "ios-sim"])
     parser.add_argument("--app", default="counter_mosaic", help="example with the mosaic_mobile_* exports")
     parser.add_argument("--run", action="store_true", help="install and launch with adb or simctl")
+    parser.add_argument("--project", type=Path, help="Blood package in the current workspace")
+    parser.add_argument("--bundle-id")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--release", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z][a-z0-9_]*", args.app):
         parser.error("expected a Blood example name")
-    require(ROOT / "examples" / args.app / "package.blood")
+    if args.bundle_id and not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9]*(?:[.][a-zA-Z][a-zA-Z0-9]*)+", args.bundle_id):
+        parser.error("invalid bundle ID")
+    project = args.project.resolve() if args.project else ROOT / "examples" / args.app
+    require(project / "package.blood")
     if args.run and args.target == "ios":
         parser.error("use ios-sim --run for the Simulator")
-    os.chdir(ROOT)
-    out = ROOT / "build" / args.target
+    out = args.output.resolve() if args.output else ROOT / "build" / args.target
+    if not args.project:
+        os.chdir(ROOT)
     out.mkdir(parents=True, exist_ok=True)
     for name in ("CPATH", "LIBRARY_PATH", "LD_LIBRARY_PATH", "COMPILER_PATH", "NIX_CFLAGS_COMPILE",
                  "NIX_LDFLAGS", "PKG_CONFIG_PATH", "CFLAGS", "LDFLAGS", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"):
         os.environ.pop(name, None)
     if args.target == "android":
-        android(args.app, out, args.run)
+        android(args.app, out, args.run, project, args.bundle_id, args.release)
     else:
-        ios(args.app, out, args.target == "ios-sim", args.run)
+        ios(args.app, out, args.target == "ios-sim", args.run, project, args.bundle_id, args.release)
 
 
 if __name__ == "__main__":

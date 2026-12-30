@@ -3,7 +3,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 c_packages := "packages/mosaic_text packages/mosaic_render_wgpu packages/mosaic_platform packages/mosaic_hot"
 
 # Full deterministic gate. Keep the timing-sensitive Xvfb scenarios separate.
-gate: check check-generated test test-asan test-ubsan build test-headless test-mobile test-web
+gate: check check-generated test test-asan test-ubsan build test-cli test-headless test-mobile test-web
 
 # Run uncached workspace tests, using llvmpipe on Linux
 test:
@@ -100,7 +100,7 @@ run-counter *ARGS:
 run-glass-mosaic *ARGS:
     blood run glass_mosaic.main -- {{ARGS}}
 
-# Build all native binaries (demos + all 5 full .mosaic apps + compiler + previewer)
+# Build all native programs, including the three command line tools
 build: check-generated
     blood build glass_demo.main -o build/glass_demo
     blood build liquid_glass.main -o build/liquid_glass
@@ -110,6 +110,11 @@ build: check-generated
     blood build a2ui_demo.main -o build/a2ui_demo
     while read -r app _; do blood build "$app.main" -o "build/$app"; done < scripts/views.txt
     blood build mosaic_preview.main -o build/mosaic_preview
+    blood build mosaic_cli.main -o build/mosaic
+
+# Exercise the packaged CLI and a standalone downstream project
+test-cli: build
+    python3 tools/mosaic_cli/integration.py
 
 # Build WebAssembly (`wasm32-unknown-unknown`) module for browser host
 build-wasm:

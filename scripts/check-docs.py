@@ -45,6 +45,7 @@ def binaries() -> int:
 members = re.findall(r'^\s*"((?:packages|tools|examples)/\w+)",', read("workspace.blood"), re.M)
 kinds = {kind: sum(m.startswith(kind) for m in members) for kind in ("packages", "tools", "examples")}
 blood = same("Blood version", ("flake.nix", r'bloodVersion = "([^"]+)"'), ("workspace.blood", r'toolchain: "([^"]+)"'))
+same("CLI version", ("nix/lib.nix", r'version = "([^"]+)"'), ("tools/mosaic_cli/main.blood", r'version: "mosaic ([^"]+)"'))
 web_abi = same(
     "web ABI",
     ("packages/mosaic_web/stream.blood", r"\bWEB_ABI_VERSION: \w+ = (\d+)"),
@@ -76,9 +77,14 @@ for doc in ("README.md", "AGENTS.md"):
         errors += [f"{doc}: {pattern!r} says {value}, but it is {expected}" for value in stated if value != str(expected)]
     for recipe in sorted(set(re.findall(r"(?:`|-c |-c 3 )just ([\w-]+)", text)) - recipes):
         errors.append(f"{doc}: there is no recipe `just {recipe}`")
-    for path in sorted(set(re.findall(r"`((?:packages|tools|examples|scripts|web|\.github|\.agents)/[^`\s*]+)`", text))):
+    for path in sorted(set(re.findall(r"`((?:packages|tools|examples|scripts|nix|web|\.github|\.agents)/[^`\s*]+)`", text))):
         if not (ROOT / path).exists():
             errors.append(f"{doc}: {path} does not exist")
+
+for name in ("mosaic", "mosaic_compile", "mosaic_preview"):
+    for path in ("justfile", "nix/lib.nix", "tools/install/stage.sh", ".github/workflows/release.yml"):
+        if not re.search(rf"build/{name}\b", read(path)):
+            errors.append(f"{path}: missing build/{name}")
 
 errors += [f"README.md: does not mention `{member}`" for member in members if f"`{member}`" not in read("README.md")]
 

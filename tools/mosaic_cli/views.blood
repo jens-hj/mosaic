@@ -1,0 +1,53 @@
+namespace mosaic_cli
+
+priv fn document(path: str, source: str) -> mosaic_syntax.Document needs { std.sys.Stdio } fails { Problem } {
+    let doc = try { mosaic_syntax.parse(source)? } catch {
+        mosaic_syntax.ParseError { message, line, col } => fail problem("$path:$line:$col: $message")
+    }
+    let errors = mosaic_syntax.validate_document(doc)
+    for e in errors { std.sys.Stdio.eprintln("$path:${e.line}:${e.col}: ${e.message}") }
+    if !errors.is_empty() { fail problem("invalid view in $path") }
+    doc
+}
+
+priv fn compile(o: CompileOptions) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let doc = document(o.input, read(o.input)?)?
+    let generated = mosaic_syntax.codegen_blood(doc, o.ns)
+    if o.out is .Some(path) {
+        if !std.sys.Fs.exists(path)? || read(path)? != generated {
+            std.sys.write_text(path, generated)?
+        }
+    } else {
+        std.sys.Stdio.write_out(generated)?
+    }
+}
+
+priv fn fmt(o: FormatOptions) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let files = o.files.clone()
+    if files.is_empty() {
+        if std.sys.Fs.exists("scripts/views.txt")? {
+            for line in read("scripts/views.txt")?.lines() {
+                files.push("examples/${line.replace(" ", "/")}")
+            }
+        } else {
+            for item in std.sys.Fs.list(".")? {
+                if item.kind is .File && item.name.ends_with(".mosaic") { files.push(item.name.clone()) }
+            }
+        }
+        if files.is_empty() { fail problem("no .mosaic files found") }
+    }
+    let dirty = false
+    for path in files {
+        let src = read(path)?
+        let formatted = mosaic_syntax.format_document(document(path, src)?)
+        if src != formatted {
+            if o.check {
+                std.sys.Stdio.eprintln("would format $path")
+                dirty = true
+            } else {
+                std.sys.write_text(path, formatted)?
+            }
+        }
+    }
+    if dirty { fail problem("run mosaic fmt to format these views") }
+}

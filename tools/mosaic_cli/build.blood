@@ -1,0 +1,75 @@
+namespace mosaic_cli
+
+priv struct Project {
+    name: str
+    dir: str
+    view: str
+    bundle_id: str = ""
+}
+
+priv fn project(target: str, example: Option<str>) -> Project needs { std.sys.Process, std.sys.Fs }
+    fails { Problem, std.sys.IoError } {
+    if std.sys.Fs.exists("mosaic.json")? && std.sys.Fs.exists("package.blood")? {
+        if example.is_some() { fail problem("examples are only available in the Mosaic workspace") }
+        let .Ok(app) = try std.json.decode<App>(read("mosaic.json")?) else { fail problem("invalid mosaic.json") }
+        validate(app)?
+        if !app.targets.contains(target) { fail problem("enable $target in mosaic.json first") }
+        materialize(".", app)?
+        return Project { name: app.name, dir: ".", view: "app.mosaic", bundle_id: app.bundle_id }
+    }
+    let here = std.sys.Fs.resolve(".")?
+    let inside = std.sys.Fs.exists("../../scripts/views.txt")? && std.sys.Fs.exists("package.blood")?
+    let root = if inside { "../.." } else { "." }
+    if !std.sys.Fs.exists("$root/scripts/views.txt")? { fail problem("run from a Mosaic project or use mosaic init") }
+    let current = if inside { std.path.file_name(here) ?? "" } else { "counter_mosaic" }
+    let name = example.clone() ?? current
+    let dir = "$root/examples/$name"
+    if !identifier(name) || !std.sys.Fs.exists("$dir/package.blood")? { fail problem("unknown example $name") }
+    let view = ""
+    for line in read("$root/scripts/views.txt")?.lines() {
+        let pair = line.split(" ")
+        if pair.len() == 2 && pair[0] == name { view = "$dir/${pair[1]}" }
+    }
+    Project { name, dir, view }
+}
+
+priv fn build(args: Vec<str>, release: bool, out: Option<str>, port: Option<u16>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Net } fails { Problem, std.sys.IoError } {
+    let first = args.get_cloned(0) ?? "desktop"
+    let explicit = is_target(first)
+    let target = if explicit { first } else { "desktop" }
+    let index: u64 = if explicit { 1 } else { 0 }
+    if args.len() > index + 1 { fail problem("expected [target] [example]") }
+    if port.is_some() && target != "desktop" && target != "web" { fail problem("run supports desktop or web") }
+    let app = project(target, args.get_cloned(index))?
+    if !app.view.is_empty() {
+        compile(CompileOptions { input: app.view.clone(), ns: app.name.clone(), out: .Some("${app.dir}/view_gen.blood") })?
+    }
+    let mode = if release { "--release" } else { "--dev" }
+    if target == "desktop" {
+        let entry = "${app.name}.main"
+        if port.is_some() {
+            execute("blood", ["run", mode, entry], ".")?
+        } else {
+            let path = out.clone() ?? "build/${app.name}"
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+            execute("blood", ["build", mode, entry, "-o", path], ".")?
+        }
+    } else if target == "web" {
+        let dir = out.clone() ?? "build/web/${app.name}"
+        bundle(app, mode, dir)?
+        if port is .Some(p) { serve(dir, p)? }
+    } else {
+        if !std.sys.Fs.exists("${app.dir}/mobile.blood")? {
+            fail problem("mobile builds require mobile.blood with the four mosaic_mobile_* exports")
+        }
+        let script = "${sdk_root()?}/scripts/build-mobile.py"
+        let options: Vec<str> = [script, target.clone(), "--app", app.name, "--project", app.dir, "--output", out.clone() ?? "build/$target"]
+        if !app.bundle_id.is_empty() {
+            options.push("--bundle-id")
+            options.push(app.bundle_id)
+        }
+        options.push(if release { "--release" } else { "--no-release" })
+        execute("python3", options, ".")?
+    }
+}

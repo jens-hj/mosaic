@@ -1,0 +1,166 @@
+namespace mosaic_cli
+
+/// Create, build and run Mosaic applications.
+@derive(cli.Command)
+@cli.Command(name: "mosaic", version: "mosaic 0.1.0")
+priv enum Command {
+    /// Create an app in an empty directory.
+    @cli.Command(alias: "new")
+    Init { options: InitOptions }
+    /// Run a desktop app or serve its web bundle on localhost.
+    Run { options: RunOptions }
+    /// Build a desktop executable, web bundle, APK or IPA.
+    Build { options: BuildOptions }
+    /// Open a live preview of a .mosaic file.
+    Preview { options: PreviewOptions }
+    /// Generate Blood source from a .mosaic file.
+    Compile { options: CompileOptions }
+    /// Format views in place or check their formatting.
+    Fmt { options: FormatOptions }
+    /// Check the toolchain and native build environment.
+    Doctor
+}
+
+@derive(cli.Command)
+priv struct InitOptions {
+    @cli.Command(positional: true)
+    dir: Option<str>
+    name: Option<str>
+    bundle_id: Option<str>
+    /// Comma-separated desktop, web, android or ios targets.
+    @cli.Command(default: "desktop,web")
+    targets: str
+    /// Git repository for the framework. Defaults to github.com/jens-hj/mosaic.
+    mosaic_url: Option<str>
+    /// Use a local SDK checkout offline.
+    mosaic_path: Option<str>
+    /// Branch, tag or commit to fetch (default main).
+    mosaic_ref: Option<str>
+    no_git: bool
+    no_nix: bool
+}
+
+@derive(cli.Command)
+priv struct RunOptions {
+    /// Optional target followed by a workspace example name.
+    @cli.Command(positional: true, value_name: "TARGET|EXAMPLE")
+    args: Vec<str>
+    release: bool
+    @cli.Command(default: "8080")
+    port: u16
+}
+
+@derive(cli.Command)
+priv struct BuildOptions {
+    /// Optional target followed by a workspace example name.
+    @cli.Command(positional: true, value_name: "TARGET|EXAMPLE")
+    args: Vec<str>
+    release: bool
+    @cli.Command(short: "o")
+    out: Option<str>
+}
+
+@derive(cli.Command)
+priv struct PreviewOptions {
+    @cli.Command(positional: true)
+    file: Option<str>
+}
+
+@derive(cli.Command)
+priv struct CompileOptions {
+    @cli.Command(positional: true)
+    input: str
+    @cli.Command(long: "namespace", default: "generated_view")
+    ns: str
+    @cli.Command(short: "o")
+    out: Option<str>
+}
+
+@derive(cli.Command)
+priv struct FormatOptions {
+    @cli.Command(positional: true)
+    files: Vec<str>
+    check: bool
+}
+
+priv struct Problem {
+    message: str
+    code: u8 = 1
+}
+
+priv fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => fail problem("$path is not UTF-8")
+        _ => ?
+    }
+}
+
+/// Preserve child output as it happens, including programs waiting for input or window events.
+priv fn execute(program: str, args: Vec<str>, cwd: str) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let output = std.sys.Process.run_status(cmd)?
+    match output.status {
+        .Code(0) => {}
+        .Code(code) => fail Problem { message: "$program exited with status $code", code }
+        _ => fail problem("$program interrupted")
+    }
+}
+
+priv fn bin_dir() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    std.path.parent(std.sys.Process.self_path()?) ?? "."
+}
+
+/// Installed tree, local build/ binary, or a contributor running through blood run.
+priv fn sdk_root() -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let bin = bin_dir()?
+    for path in ["$bin/../share/mosaic", "$bin/..", "."] {
+        if std.sys.Fs.exists("$path/packages/mosaic_runtime/package.blood")? {
+            return std.sys.Fs.resolve(path)?
+        }
+    }
+    fail problem("could not find the Mosaic SDK beside $bin")
+}
+
+priv fn dispatch(cmd: Command) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net }
+    fails { Problem, std.sys.IoError } {
+    match cmd {
+        .Init(o) => init(o)?
+        .Run(o) => build(o.args, o.release, .None, .Some(o.port))?
+        .Build(o) => build(o.args, o.release, o.out, .None)?
+        .Preview(o) => {
+            let args: Vec<str> = []
+            if o.file is .Some(path) { args.push(path.clone()) }
+            else if std.sys.Fs.exists("app.mosaic")? { args.push("app.mosaic") }
+            execute("${bin_dir()?}/mosaic_preview", args, ".")?
+        }
+        .Compile(o) => compile(o)?
+        .Fmt(o) => fmt(o)?
+        .Doctor => doctor()?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
+    let args = std.os.args()
+    if args.is_empty() { args.push("--help") }
+    if args[0] == "-v" { args[0] = "--version" }
+    let cmd = try { cli.parse<Command>(args)? } catch { e => return cli.report(e) }
+    try {
+        dispatch(cmd)?
+        0
+    } catch {
+        Problem { message, code } => {
+            std.sys.Stdio.eprintln("mosaic: $message")
+            code
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("mosaic: $path: $kind")
+            1
+        }
+    }
+}

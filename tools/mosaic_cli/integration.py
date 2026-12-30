@@ -1,0 +1,124 @@
+"""Install a local release, then exercise the CLI as a downstream Linux app."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def run(*args, cwd=ROOT, env=None, ok=True):
+    result = subprocess.run(args, cwd=cwd, env=env, text=True, capture_output=True, timeout=300)
+    if (result.returncode == 0) != ok:
+        raise AssertionError(f"{args} returned {result.returncode}\n{result.stdout}{result.stderr}")
+    return result.stdout + result.stderr
+
+
+def install(tmp):
+    stage = tmp / "stage"
+    run("sh", "tools/install/stage.sh", stage)
+    if os.uname().machine != "x86_64":
+        return stage / "bin/mosaic"
+    archive = tmp / "mosaic-0.1.0-linux-x86_64.tar.gz"
+    run("tar", "-czf", archive, "-C", stage, "bin", "share")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    (tmp / "SHA256SUMS.txt").write_text(f"{digest}  {archive.name}\n")
+    env = dict(os.environ, HOME=str(tmp), MOSAIC_RELEASE_URL=tmp.as_uri())
+    run("sh", "tools/install/install.sh", env=env)
+    cli = tmp / ".mosaic/bin/mosaic"
+    installed = cli.resolve(strict=True)
+    archive.write_bytes(b"corrupt")
+    run("sh", "tools/install/install.sh", env=env, ok=False)
+    assert cli.resolve(strict=True) == installed
+    return cli
+
+
+def test_server(cli, project, env):
+    with subprocess.Popen([cli, "run", "web", "--port", "0"], cwd=project, env=env,
+                          stdout=subprocess.PIPE, text=True) as server:
+        try:
+            while True:
+                assert select.select([server.stdout], [], [], 180)[0], "no server address"
+                line = server.stdout.readline()
+                assert line, "web server exited"
+                address = re.search(r"http://127\.0\.0\.1:[0-9]+/", line)
+                if address:
+                    break
+            url = address.group()
+            for item in ("", "app.mosaic", "app.js", "mosaic_host.js", "mosaic_web.wasm?v=1"):
+                with urllib.request.urlopen(url + item, timeout=10) as response:
+                    assert response.headers["Cache-Control"] == "no-cache"
+                    data = response.read()
+                    if item.startswith("mosaic_web.wasm"):
+                        assert response.headers["Content-Type"] == "application/wasm"
+                        assert data[:4] == b"\x00asm"
+                    if item == "app.mosaic":
+                        assert data == (project / item).read_bytes()
+            try:
+                urllib.request.urlopen(url + "private.js", timeout=10)
+            except urllib.error.HTTPError as error:
+                assert error.code == 404
+            else:
+                raise AssertionError("served a file outside the bundle")
+        finally:
+            server.terminate()
+
+
+def test(tmp):
+    cli = install(tmp)
+    assert "mosaic " in run(cli, "-v")
+    assert "--mosaic-path" in run(cli, "init", "--help")
+    assert "0.0.25" in run(cli, "doctor")
+    assert "fail" in run(cli, "doctor", env=dict(os.environ, PATH="/missing"), ok=False)
+    run(cli, "init", tmp / "bad", "--targets", "unknown", ok=False)
+    app = tmp / "hello"
+    run(cli, "init", app, "--mosaic-path", ROOT, "--targets", "desktop,web,android,ios",
+        "--bundle-id", "dev.test.hello")
+    run(cli, "init", app, ok=False)
+    assert json.loads((app / "mosaic.json").read_text())["bundle_id"] == "dev.test.hello"
+    assert (app / "mobile.blood").is_file()
+    assert "flake.nix" in run("git", "ls-files", cwd=app)
+    assert "ok    flake.nix" in run(cli, "doctor", cwd=app)
+    sample = tmp / "sample"
+    run(cli, "new", sample, "--no-nix", "--no-git", "--name", "my-app")
+    assert not any((sample / file).exists() for file in ("flake.nix", ".git", ".envrc"))
+    assert "namespace my_app" in (sample / "view_gen.blood").read_text()
+    assert (sample / ".mosaic/packages/mosaic_core/package.blood").exists()
+
+    view = app / "app.mosaic"
+    generated = app / "view_gen.blood"
+    run(cli, "fmt", "--check", cwd=app)
+    original = view.read_text()
+    view.write_text(original + "\n\n")
+    run(cli, "fmt", "--check", cwd=app, ok=False)
+    assert view.read_text() == original + "\n\n"
+    run(cli, "fmt", view)
+    assert view.read_text() == original
+    assert run(cli, "compile", view, "--namespace", "hello") == generated.read_text()
+    env = dict(os.environ, BLOOD_DB=str(tmp / "db"), MOSAIC_HEADLESS="1", MOSAIC_MAX_FRAMES="3",
+               VK_DRIVER_FILES=os.environ["MOSAIC_LVP_ICD"], MOSAIC_DUMP_PPM=str(tmp / "frame.ppm"))
+    run("blood", "check", cwd=app, env=env)
+    view.write_text(original.replace("Hello, hello", "Hello, test"))
+    run(cli, "build", "desktop", "-o", "build/hello", cwd=app, env=env)
+    assert "Hello, test" in generated.read_text()
+    run(app / "build/hello", cwd=app, env=env)
+    print(run(sys.executable, "scripts/assert-ppm.py", tmp / "frame.ppm").strip())
+    (tmp / "frame.ppm").unlink()
+    stamp = generated.stat().st_mtime_ns
+    run(cli, "run", cwd=app, env=env)
+    assert stamp == generated.stat().st_mtime_ns
+    assert (tmp / "frame.ppm").exists()
+    test_server(cli, app, env)
+    print("Mosaic CLI installation, scaffolding, view generation, native rendering and web serving passed")
+
+
+if __name__ == "__main__" and sys.platform == "linux":
+    with tempfile.TemporaryDirectory() as directory:
+        test(Path(directory))
