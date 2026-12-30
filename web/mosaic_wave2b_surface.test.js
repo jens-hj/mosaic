@@ -162,13 +162,16 @@ function fakeGpu(t) {
                             let entry;
                             log("pass", { entries, loadOp, screen: Boolean(view.screen) });
                             return { setPipeline(p) { entry = p.fragment.entryPoint; }, draw() { entries.push(entry); },
-                                setBindGroup() {}, setVertexBuffer() {}, setScissorRect() {}, end() {} };
+                                setBindGroup(index, group, offsets) {
+                                    if (entry === "fs_face" && index === 1) log("face", { offset: offsets[0] / 4 });
+                                },
+                                setVertexBuffer() {}, setScissorRect() {}, end() {} };
                         },
                         finish() {},
                     };
                 },
                 queue: {
-                    writeBuffer: () => log("writeBuffer"), submit: () => log("submit"),
+                    writeBuffer: (buffer, offset, data) => log("writeBuffer", { buffer, data }), submit: () => log("submit"),
                     writeTexture: ({ origin }, bytes, layout, size) => log("writeTexture", { origin, size, bytes }),
                     copyExternalImageToTexture: ({ source }) => log("copy", { source }),
                 },
@@ -655,6 +658,25 @@ function proof(x) {
     f.contourClip({ rect: [500, 40, 48, 60] }).shape({ rect: [500, 40, 48, 60], fill: WHITE }).pop();
     return f.layer({ opacity: 0.5 }).surface({ rect: [40, 200, 90, 40], fill: WHITE, spills: [spill(30, 1).with(0, x)] }).popLayer();
 }
+
+test("WebGPU passes the liquid branch flags uniformly to every fragment of each face", async t => {
+    const gpu = fakeGpu(t), renderer = await createRenderer(browser(t, gpu)), [device] = gpu.devices;
+    const medium = { plane: [2, 0, 1, 15] };
+    for (const wet of [true, false]) {
+        const start = device.calls.length;
+        const frame = new Frame().clear().contour()
+            .surface(lens(40, 40, { contour: {}, medium: wet ? medium : null }))
+            .surface(lens(200, 40, { contour: {}, medium: wet ? null : medium })).done();
+        renderer.prepareContours(frame, NOTHING, 1, atlas);
+        renderer.draw(frame, NOTHING, NOTHING, 1);
+        const calls = device.calls.slice(start);
+        const uniforms = calls.findLast(c => c.op === "writeBuffer" && (c.buffer.usage & GPUBufferUsage.UNIFORM));
+        // Place.hollow.w controls whether the shader evaluates quad derivatives.
+        const flags = calls.filter(c => c.op === "face").map(c => uniforms.data[c.offset + 19]);
+        assert.deepEqual(flags, wet ? [7, 3] : [3, 7]);
+    }
+    renderer.destroy();
+});
 
 test("WebGPU draws warm surfaces with one submit, and makes and copies nothing for them", async t => {
     const gpu = fakeGpu(t), renderer = await createRenderer(browser(t, gpu)), [device] = gpu.devices;

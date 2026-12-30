@@ -177,16 +177,27 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (id > 0u) { fg = material_field(id, local, half_size, params.radii, params.exps); }
     else { fg = field_grad(local, half_size, params.radii, params.exps); }
     let d = fg.x + inset;
+    let has_liquid = id > 0u && materials[id].liquid.w >= 0.0;
+    let contour = id > 0u && materials[id].local.z == 3.0;
+    if (contour && has_liquid && abs(d) < 6.0) {
+        // A long ray magnifies the jump in normal at a shallow polygon join.
+        // Estimate the tangent slope across a four-logical-pixel chord.
+        // Keep the original normal at sharp corners and away from the lip.
+        let t = vec2f(-fg.z, fg.y);
+        let a = contour_field(id, local - 2.0 * t).x - fg.x;
+        let b = contour_field(id, local + 2.0 * t).x - fg.x;
+        let weight = (1.0 - smoothstep(0.25, 0.5, max(abs(a), abs(b)))) * (1.0 - smoothstep(3.0, 6.0, abs(d)));
+        fg = vec3f(fg.x, normalize(fg.yz + t * (0.25 * (b - a) * weight)));
+    }
     // Rotate analytic local unit outward normal back into screen space:
     // smooth per-pixel normal with zero 2x2-quad `dpdx/dpdy` stair-stepping!
     let grad_d = vec2<f32>(c * fg.y - s * fg.z, s * fg.y + c * fg.z);
     let aa = 1.0 / max(u.scale, 1e-4);
-    if (d > aa) { return vec4<f32>(0.0); }
     var mask = clamp(0.5 - d / aa, 0.0, 1.0);
+    if (contour) { mask = smoothstep(-aa, aa, -d); }
     if (!DISPLACEMENT_ONLY && params.clip_rotation.z > 0.5) {
         mask *= clip_coverage(in.world, params.clip_bounds, params.clip_radii, params.clip_exps,
                               params.clip_rotation, i32(params.clip_rotation.w));
-        if (mask <= 0.0) { return vec4<f32>(0.0); }
     }
 
     let factor = max(params.transform.x, 1e-5);
@@ -196,7 +207,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let eased = ease_px > 0.0;
     let band_width = select(params.refraction.x, min(params.refraction.x, min(half_size.x, half_size.y)), eased);
     let in_bezel = !DISPLACEMENT_ONLY && band_width > 0.0 && (!eased || params.refraction.y > 0.0)
-        && d <= max(0.0 /* RIM_LIMIT */, aa) && d >= -band_width;
+        && (has_liquid || d <= max(0.0 /* RIM_LIMIT */, aa)) && d >= -band_width;
     // Average the profile slope across one physical pixel footprint `[d - 0.5*aa, d + 0.5*aa]`
     // so the quartic dome's near-vertical tangent at `x = 0` never aliases into bright 1px dots
     // around curved corners!
@@ -243,9 +254,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // inside an undisplaced pixel. Fade both bezel boundaries over the
         // SDF antialias width so that jump cannot expose a one-pixel strip of
         // distant backdrop (often mistaken for transparent/clear sampling).
-        // An eased dome already holds its angle at the lip. Fading it would
-        // sweep through the entire deflection again in the last pixel.
-        let outer_edge_fade = select(smoothstep(0.0, aa, -d), 1.0, eased);
+        // Keep the physical ray through the covered part of a liquid edge.
+        // Fading its offset to zero sweeps the entire inset wall through
+        // one pixel, switching off absorption before coverage can fade it.
+        let outer_edge_fade = select(smoothstep(0.0, aa, -d), 1.0, eased || has_liquid);
         let inner_edge_distance = d + band_width;
         let inner_edge_fade = smoothstep(0.0, aa, inner_edge_distance);
         // A downward view ray entering glass (n > 1) through an outward-tilted
@@ -266,6 +278,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             refract_offset_b = signed_dir * snell_deflection_tan(incident_tan, incident_sin, index_b);
         }
     }
+    let offset = vec2f(c*refract_offset.x + s*refract_offset.y, c*refract_offset.y - s*refract_offset.x);
+    let liquid = liquid_mask(id, local + offset, half_size, params.radii, params.exps, aa);
+    if (mask <= 0.0) { return vec4f(0); }
     var field_offset = vec2<f32>(0.0);
     if (params.displacement.x > 0.0) {
         let normal = normalize(grad_d);
@@ -303,9 +318,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let reflection = strength * schlick(f*f, cosine);
         let path = length(vec3f(refract_offset, params.refraction.y));
         var transmission = exp(materials[id].optics.rgb * path);
-        if (materials[id].liquid.w >= 0.0) {
-            let offset = vec2f(c*refract_offset.x + s*refract_offset.y, c*refract_offset.y - s*refract_offset.x);
-            let liquid = liquid_mask(id, local + offset, half_size, params.radii, params.exps, aa);
+        if (has_liquid) {
             transmission *= mix(vec3f(1), exp(materials[id].liquid.rgb * path), liquid.x);
             rim = liquid.y * color.a;
         }

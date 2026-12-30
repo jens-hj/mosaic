@@ -1044,6 +1044,68 @@ priv fn liquid_drop(mut scene: mosaic_render.Scene, level: f32) {
     })
 }
 
+test "material refracted drop edge has a monotone subpixel coverage ramp at every density" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(240, 240)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_WHITE)
+        assert scene.upload_contour(test_drop())
+        liquid_drop(mut scene, 1.0)
+        for density in [1u32, 2, 3] {
+            let scale = density.to_f32()
+            let size = mosaic_core.Size.new(240.0 / scale, 240.0 / scale)
+            assert r.encode_into(r.headless_view(), 240, 240, scene, size, scale)
+            let pixels = r.read_pixels(240, 240)?
+            // The left segment runs from (20,36) to (16,48). Along a column
+            // each row advances 1/sqrt(10) physical pixels into the blue.
+            let x = 18 * density
+            let center = 42 * density - 2
+            let previous: u8 = 255
+            let partial: u32 = 0
+            for row in 0..7 {
+                let (red, _, blue, alpha) = rgba_at(pixels, 240, x, center + row.to_u32() - 3)
+                assert blue == 255 && alpha == 255
+                assert red <= previous && previous - red < 85
+                if red > 90 && red < 245 { partial += 1 }
+                previous = red
+            }
+            assert partial >= 3 && previous < 90
+        }
+    }
+}
+
+test "material dome filters the inset wall and the fill plane across a steep refracted footprint" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(96, 96)?
+        defer WgpuRenderer.close(move r)
+        let rect = mosaic_core.Rect.new(0.0, 0.0, 96.0, 96.0)
+        for ease in [0.0f32, 1.5] {
+            // Rays at x=2.5 and 3.5 straddle this boundary about four logical
+            // pixels apart. A fixed one-pixel filter gives two solid colors.
+            let boundary: f32 = if ease == 0.0 { 25.0 } else { 23.0 }
+            for wall in [false, true] {
+                let scene = mosaic_render.Scene.new(mosaic_core.COLOR_WHITE)
+                let medium = mosaic_render.Medium {
+                    inset: if wall { boundary } else { 0.0 },
+                    plane_normal: mosaic_core.Vec2.new(1.0, 0.0),
+                    plane_offset: if wall { 0.0 } else { boundary },
+                    transmittance: mosaic_core.Color.rgb(0.01, 0.5, 1.0), reference_thickness: 42.0,
+                }
+                scene.draw_surface(mosaic_render.SurfaceDraw {
+                    outline: mosaic_render.Outline { rect },
+                    backdrop: .Some(mosaic_render.BackdropFilter { rect, blur_sigma: 0.0,
+                        refraction: .Some(mosaic_render.Refraction { bezel: 16.0, thickness: 42.0, ease_px: ease }) }),
+                    glass: .Some(mosaic_render.GlassOptics { medium: .Some(medium) }),
+                })
+                let pixels = draw_pixels(mut r, scene, 96, 96)?
+                let (wet, _, _, _) = rgba_at(pixels, 96, 2, 48)
+                let (dry, _, _, _) = rgba_at(pixels, 96, 3, 48)
+                assert wet > 35 && wet < 150 && dry > 190 && dry < 250
+            }
+        }
+    }
+}
+
 test "material moving grid refracts inside both clear and liquid teardrop regions and full fill has no seam" {
     provide { WgpuSys } {
         let r = WgpuRenderer.headless(80, 80)?

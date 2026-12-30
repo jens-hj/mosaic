@@ -1382,7 +1382,7 @@ struct Place {
     outer: vec4f,  // first and last texel of the outline's distances
     inner: vec4f,  // the same for the hollow of a medium
     middle: vec4f, // texel at the middle of the outline, and how far to move the whole mark
-    hollow: vec4f, // texel at the origin of the view box in the inner distances, texels per unit
+    hollow: vec4f, // texel at the origin of the view box in the inner distances, texels per unit, face flags
     view: vec4f,   // the middle in units of the view box, units and outer texels per logical pixel
     detail: vec4f, // of a shadow: offset, blur, spread. Of a stroke: width, offset, edges
     ink: vec4f,    // color of a shadow, or paint of a stroke
@@ -1438,7 +1438,8 @@ struct Spot {
     normal: vec2f,  // out of it, on the page
     clip: f32,
 };
-fn spot(at: vec2f) -> Spot {
+fn has_liquid() -> bool { return (i32(place.hollow.w) & 4) != 0; }
+fn spot(at: vec2f, face_mark: bool) -> Spot {
     var it: Spot;
     let rect = slot(S_rect);
     let angle = slot(S_outline).x;
@@ -1449,11 +1450,27 @@ fn spot(at: vec2f) -> Spot {
     it.p = turned(it.world - rect.xy - it.half, it.turn);
     let field = surface_field(it.p, it.half);
     it.d = field.x;
-    it.normal = turned(field.yz, vec2f(it.turn.x, -it.turn.y));
+    var n = field.yz;
+    if (face_mark && (i32(place.hollow.w) & 6) == 6 && slot(S_outline).y == 2.0 && abs(it.d) < 6.0) {
+        // The ray amplifies very small changes in the normal at polygon joins.
+        // Estimate its tangent component over a short chord, preserving sharp corners.
+        let t = vec2f(-n.y, n.x);
+        let a = surface_field(it.p - 2.0 * t, it.half).x - it.d;
+        let b = surface_field(it.p + 2.0 * t, it.half).x - it.d;
+        let weight = (1.0 - smoothstep(0.25, 0.5, max(abs(a), abs(b)))) * (1.0 - smoothstep(3.0, 6.0, abs(it.d)));
+        n = normalize(n + t * (0.25 * (b - a) * weight));
+    }
+    it.normal = turned(n, vec2f(it.turn.x, -it.turn.y));
     it.clip = clipped_by(at, clips.x, clips.y);
     return it;
 }
-fn face_cover(d: f32) -> f32 { return clamp(0.5 - d * globals.dpr, 0.0, 1.0); }
+fn face_cover(d: f32) -> f32 {
+    if (slot(S_outline).y == 2.0) {
+        let width = select(0.75, 1.0, (i32(place.hollow.w) & 2) != 0);
+        return smoothstep(-width, width, -d * globals.dpr);
+    }
+    return clamp(0.5 - d * globals.dpr, 0.0, 1.0);
+}
 // A target with holes gets what is over the alpha apart, see fs_face_light.
 fn stored(color: vec4f) -> vec4f {
     let rgb = select(color.rgb, min(color.rgb, color.aaa), place.draw.w > 0.5);
@@ -1501,7 +1518,7 @@ fn spilled(i: i32, edge: vec2f, normal: vec2f, d: f32) -> vec3f {
 // The target decodes what it has, adds this as light and encodes the sum. It keeps its alpha.
 @fragment
 fn fs_spill(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    let it = spot(pos.xy);
+    let it = spot(pos.xy, false);
     // The pixels that the face only covers in part see the light of the outline itself.
     if (it.d * globals.dpr < -1.0 || it.clip <= 0.0) { return vec4f(0.0); }
     let spans = vec4i(slot(S_lights));
@@ -1515,7 +1532,7 @@ fn fs_spill(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 
 @fragment
 fn fs_shadow(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    let it = spot(pos.xy);
+    let it = spot(pos.xy, false);
     let d = surface_field(it.p - turned(place.detail.xy, it.turn), it.half).x;
     let dark = 1.0 - smoothstep(0.0, max(place.detail.z, 0.001), d - place.detail.w);
     return vec4f(encode(place.ink.rgb), 1.0) * (place.ink.a * dark * (1.0 - face_cover(it.d)) * it.clip);
@@ -1523,7 +1540,7 @@ fn fs_shadow(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 
 @fragment
 fn fs_stroke(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    let it = spot(pos.xy);
+    let it = spot(pos.xy, false);
     let cover = clamp(0.5 - (abs(it.d - place.detail.y) - place.detail.x * 0.5) * globals.dpr, 0.0, 1.0);
     if (cover * it.clip <= 0.0) { return vec4f(0.0); }
     return stored(painted(i32(place.ink.x), i32(place.ink.y), it.world)) * (cover * it.clip);
@@ -1573,8 +1590,14 @@ fn liquid(p: vec2f, half: vec2f) -> vec2f {
     } else { wall = surface_field(p, half).x + plane.x; }
     let depth = (dot(local, plane.yz) - plane.w) / (max(length(plane.yz), 1e-6) * place.view.z);
     let aa = 1.0 / globals.dpr;
-    return vec2f(clamp(0.5 - max(wall, -depth) / aa, 0.0, 1.0),
-        (1.0 - smoothstep(0.0, 1.5 * aa, abs(depth))) * clamp(0.5 - wall / aa, 0.0, 1.0));
+    // The refracted wall and plane can cross very different distances per screen pixel.
+    let dist = vec2f(wall, -depth);
+    let dx = dpdxFine(dist);
+    let dy = dpdyFine(dist);
+    let width = max(vec2f(0.75 * aa), sqrt(dx * dx + dy * dy));
+    let cover = smoothstep(-width, width, -dist);
+    return vec2f(cover.x * cover.y,
+        (1.0 - smoothstep(0.0, 1.5 * width.y, abs(depth))) * cover.x);
 }
 // The surface of the liquid climbs the glass a little, which tilts it to the light.
 fn meniscus(turn: vec2f, light: vec3f) -> f32 {
@@ -1599,7 +1622,7 @@ fn opaque_face(it: Spot, albedo: vec4f) -> vec4f {
     let exponent = exp2(mix(GLOSS_EXP_MIN, GLOSS_EXP_MAX, relief.w));
     var base = albedo.rgb;
     var rim = 0.0;
-    if ((i32(slot(S_outline).z) & 4) != 0) {
+    if (has_liquid()) {
         let fill = liquid(it.p, it.half);
         base *= mix(vec3f(1.0), transmitted(slot(S_medium + 1), max(relief.z, 1.0)), fill.x);
         rim = fill.y;
@@ -1691,8 +1714,10 @@ fn glass_face(it: Spot) -> vec4f {
     var bend = vec3f(0.0);
     var color: vec4f;
     if (round) {
-        // An outline that is not softened stands upright, where the picture would break into steps.
-        let fade = smoothstep(0.0, aa, it.d + rim) * select(smoothstep(0.0, aa, -it.d), 1.0, lens.ease > 0.0);
+        // Let coverage fade liquid at the lip. Fading the ray too would sweep
+        // the entire inset wall through the last pixel.
+        let outer = select(smoothstep(0.0, aa, -it.d), 1.0, lens.ease > 0.0 || has_liquid());
+        let fade = smoothstep(0.0, aa, it.d + rim) * outer;
         bend = lens_bend(lens, slope) * fade;
         var taps = 1;
         if (lens.ease > 0.0) {
@@ -1725,7 +1750,7 @@ fn glass_face(it: Spot) -> vec4f {
     let path = length(vec2f(bend.y, lens.thickness));
     var left = transmitted(clear, path);
     var level = 0.0;
-    if ((i32(slot(S_outline).z) & 4) != 0) {
+    if (has_liquid()) {
         let fill = liquid(it.p + turned(inward * bend.y, it.turn), it.half);
         left *= mix(vec3f(1.0), transmitted(slot(S_medium + 1), path), fill.x);
         level = fill.y;
@@ -1754,7 +1779,7 @@ fn glass_face(it: Spot) -> vec4f {
 
 fn face(it: Spot) -> vec4f {
     let paint = vec2i(slot(S_paint).xy);
-    let flags = i32(slot(S_outline).z);
+    let flags = i32(place.hollow.w);
     var color = painted(paint.x, paint.y, it.world);
     if ((flags & 2) != 0) {
         let glass = glass_face(it);
@@ -1764,17 +1789,15 @@ fn face(it: Spot) -> vec4f {
 }
 @fragment
 fn fs_face(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    let it = spot(pos.xy);
+    let it = spot(pos.xy, true);
     let cover = face_cover(it.d) * it.clip;
-    if (cover <= 0.0) { return vec4f(0.0); }
     return stored(face(it)) * cover;
 }
 // The highlights that the alpha of the face has no room for.
 @fragment
 fn fs_face_light(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    let it = spot(pos.xy);
+    let it = spot(pos.xy, true);
     let cover = face_cover(it.d) * it.clip;
-    if (cover <= 0.0) { return vec4f(0.0); }
     let color = face(it);
     return vec4f(color.rgb - min(color.rgb, color.aaa), color.a) * cover;
 }
@@ -2155,6 +2178,8 @@ function createEngine(device, context, parts) {
         }
         out.set([x, y, shiftX, shiftY], start + 12);
         out.set(inner ? [inner.x - inner.origin[0] * inner.scale, inner.y - inner.origin[1] * inner.scale, inner.scale, 0] : CLEAR, start + 16);
+        // Uniform across the draw so both sides of a pixel quad evaluate liquid derivatives.
+        out[start + 19] = from[4 * (first + SURFACE_SLOT.outline) + 2];
         out.set([mx, my, units, density], start + 20);
         out.set(detail, start + 24);
         out.set(ink, start + 28);
