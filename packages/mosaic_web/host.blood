@@ -287,6 +287,12 @@ const MAX_STEP_S: f32 = 0.05
 
 /// Advances the view by `dt` seconds since the last frame, however long ago that was, and paints it.
 pub fn WebAppHost.tick_and_encode(mut h: WebAppHost, dt: f32) -> WebFrameOutput {
+    let (_, active) = h.begin_frame(dt)
+    h.finish_frame(active)
+}
+
+/// Tick the widgets before updating a compiled application. The returned step is in seconds.
+pub fn WebAppHost.begin_frame(mut h: WebAppHost, dt: f32) -> (f32, bool) {
     let step = std.f32.clamp(dt, 0.0, MAX_STEP_S)
     h.ui.advance_idle(dt - step)
     let active = h.ui.tick(step)
@@ -294,11 +300,14 @@ pub fn WebAppHost.tick_and_encode(mut h: WebAppHost, dt: f32) -> WebFrameOutput 
         proof.update(mut h.ui, if h.services.reduced_motion { 0.0 } else { h.services.time.to_f32() })
         if !h.services.reduced_motion { active = true }
     }
+    (step, active)
+}
+
+/// Paint the retained scene after the application has synchronized its resources.
+pub fn WebAppHost.finish_frame(mut h: WebAppHost, active: bool) -> WebFrameOutput {
     let base = h.design.color_token("base")
-    let scene = std.mem.replace(mut h.scene, mosaic_render.Scene.overlay())
-    scene.clear(h.design.resolve_color(base))
-    layout_and_paint(mut h, mut scene)
-    h.scene = move scene
+    h.scene.clear(h.design.resolve_color(base))
+    layout_and_paint(mut h)
     let area = h.ui.focused_text_input_area()
     let caret = match area {
         .Some((r, dx)) => mosaic_core.Rect.new(r.x + dx, r.y, 1.5, r.height),

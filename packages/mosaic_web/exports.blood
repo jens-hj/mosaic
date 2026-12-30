@@ -10,7 +10,7 @@ priv struct Browser {
     frame: WebCommandStream
 }
 
-priv struct StoredHost {
+pub struct StoredHost {
     priv scene: mosaic_render.Scene
     priv services: WebServices
     priv ui: mosaic_widgets.StoredTree
@@ -33,7 +33,7 @@ priv struct StoredHost {
     priv live: Option<LiveView>
 }
 
-priv fn WebAppHost.suspend(move value: WebAppHost) -> StoredHost {
+pub fn WebAppHost.suspend(move value: WebAppHost) -> StoredHost {
     let WebAppHost {
         scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
         problems_changed, encoder, pointer, touch, proof, demo, live,
@@ -45,7 +45,7 @@ priv fn WebAppHost.suspend(move value: WebAppHost) -> StoredHost {
     }
 }
 
-priv fn StoredHost.resume(move value: StoredHost) -> WebAppHost {
+pub fn StoredHost.resume(move value: StoredHost) -> WebAppHost {
     let StoredHost {
         scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
         problems_changed, encoder, pointer, touch, proof, demo, live,
@@ -233,7 +233,7 @@ pub fn mosaic_web_blur(handle: u64) {
     put_browser(handle, move b)
 }
 
-priv fn copy_text(text: str, mut out: [u8]) -> u32 {
+pub fn copy_text(text: str, mut out: [u8]) -> u32 {
     if out.len() >= text.len() {
         for i in 0..text.len() { out[i] = text.byte(i) }
     }
@@ -286,7 +286,7 @@ pub fn mosaic_web_cut_selection(handle: u64, mut out: [u8]) -> u32 {
 /// | 17 to 20 | caret x, y, width, height |
 /// | 21 | 1 when `mosaic_web_diagnostics` changed |
 /// | 22 | 1 when `mosaic_web_take_calls` has something |
-const META_WORDS: u64 = 23
+pub const META_WORDS: u64 = 23
 
 priv fn put_size(mut meta: [f32], at: u64, n: u64) {
     meta[at] = limb_low(n)
@@ -304,6 +304,12 @@ pub fn mosaic_web_tick_and_encode(handle: u64, dt: f32, mut meta: [f32]) -> bool
     if meta.len() < META_WORDS { return false }
     let b = take_browser(handle)
     let frame = b.host.tick_and_encode(dt)
+    b.frame = b.host.write_meta(move frame, mut meta)
+    put_browser(handle, move b)
+    true
+}
+
+pub fn WebAppHost.write_meta(h: WebAppHost, move frame: WebFrameOutput, mut meta: [f32]) -> WebCommandStream {
     put_size(mut meta, 0, frame.stream.words.len())
     put_size(mut meta, 4, frame.stream.pixels.len())
     put_size(mut meta, 6, frame.stream.text_pool.len())
@@ -320,11 +326,9 @@ pub fn mosaic_web_tick_and_encode(handle: u64, dt: f32, mut meta: [f32]) -> bool
     meta[18] = frame.ime_caret.y
     meta[19] = frame.ime_caret.width
     meta[20] = frame.ime_caret.height
-    meta[21] = flag_word(b.host.problems_changed)
-    meta[22] = flag_word(!b.host.calls.is_empty())
-    b.frame = move frame.stream
-    put_browser(handle, move b)
-    true
+    meta[21] = flag_word(h.problems_changed)
+    meta[22] = flag_word(!h.calls.is_empty())
+    move frame.stream
 }
 
 /// Encodes estimated runs (OP_MEASURE) and pending masks (OP_TEXT_MASK) in place of the frame
@@ -334,12 +338,17 @@ pub fn mosaic_web_tick_and_encode(handle: u64, dt: f32, mut meta: [f32]) -> bool
 pub fn mosaic_web_measure_requests(handle: u64, mut sizes: [f32]) -> bool {
     if sizes.len() < 4 { return false }
     let b = take_browser(handle)
-    b.frame = WebCommandStream.measures(b.host.measures.requests())
-    for req in b.host.services.requests.values_view() { b.frame.text_mask(req) }
-    put_size(mut sizes, 0, b.frame.words.len())
-    put_size(mut sizes, 2, b.frame.text_pool.len())
+    b.frame = b.host.measurement_stream(mut sizes)
     put_browser(handle, move b)
     true
+}
+
+pub fn WebAppHost.measurement_stream(h: WebAppHost, mut sizes: [f32]) -> WebCommandStream {
+    let frame = WebCommandStream.measures(h.measures.requests())
+    for req in h.services.requests.values_view() { frame.text_mask(req) }
+    put_size(mut sizes, 0, frame.words.len())
+    put_size(mut sizes, 2, frame.text_pool.len())
+    move frame
 }
 
 /// Answers `mosaic_web_measure_requests`, for the next frame to use. See `TextMeasures.supply`.
@@ -362,14 +371,19 @@ pub fn mosaic_web_reset_measures(handle: u64) {
 @export("mosaic_web_copy_frame")
 pub fn mosaic_web_copy_frame(handle: u64, mut words: [f32], mut pool: [u8], mut pixels: [u8]) -> bool {
     let b = take_browser(handle)
-    let fits = words.len() >= b.frame.words.len() && pool.len() >= b.frame.text_pool.len()
-        && pixels.len() >= b.frame.pixels.len()
-    if fits {
-        let _ = std.slice.copy_from(mut words, b.frame.words.view_of())
-        let _ = std.slice.copy_from(mut pool, b.frame.text_pool.view_of())
-        let _ = std.slice.copy_from(mut pixels, b.frame.pixels.view_of())
-    }
+    let fits = b.frame.copy_frame(mut words, mut pool, mut pixels)
     put_browser(handle, move b)
+    fits
+}
+
+pub fn WebCommandStream.copy_frame(frame: WebCommandStream, mut words: [f32], mut pool: [u8], mut pixels: [u8]) -> bool {
+    let fits = words.len() >= frame.words.len() && pool.len() >= frame.text_pool.len()
+        && pixels.len() >= frame.pixels.len()
+    if fits {
+        let _ = std.slice.copy_from(mut words, frame.words.view_of())
+        let _ = std.slice.copy_from(mut pool, frame.text_pool.view_of())
+        let _ = std.slice.copy_from(mut pixels, frame.pixels.view_of())
+    }
     fits
 }
 
@@ -441,11 +455,16 @@ pub fn mosaic_web_supply_text_mask(
 pub fn mosaic_web_take_effects(handle: u64, mut sizes: [f32]) -> bool {
     if sizes.len() < 4 { return false }
     let b = take_browser(handle)
-    b.frame = std.mem.replace(mut b.host.services.effects, WebCommandStream {})
-    put_size(mut sizes, 0, b.frame.words.len())
-    put_size(mut sizes, 2, b.frame.text_pool.len())
+    b.frame = b.host.effect_stream(mut sizes)
     put_browser(handle, move b)
     true
+}
+
+pub fn WebAppHost.effect_stream(mut h: WebAppHost, mut sizes: [f32]) -> WebCommandStream {
+    let frame = std.mem.replace(mut h.services.effects, WebCommandStream {})
+    put_size(mut sizes, 0, frame.words.len())
+    put_size(mut sizes, 2, frame.text_pool.len())
+    move frame
 }
 
 @export("mosaic_web_effect_result")

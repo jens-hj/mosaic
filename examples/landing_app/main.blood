@@ -1,0 +1,84 @@
+/// Desktop window for the same retained page served by landing_web.
+namespace landing_app
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
+    provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        run()
+    }
+}
+
+priv fn frame_limit() -> u64 needs { std.sys.Env } {
+    let args = std.os.args()
+    for i in 0..args.len() {
+        if args[i] == "--frames" && i + 1 < args.len() { return std.num.parse_u64(args[i + 1]) ?? 0 }
+    }
+    0
+}
+
+/// FreeType in the development shell supports WOFF2. Other builds can use system fonts.
+priv fn load_fonts(mut text: mosaic_text.TextEngine) needs { std.sys.Fs, mosaic_text.TextSys } {
+    for (name, family) in [
+        ("young-serif", landing_ui.SERIF), ("hanken-grotesk", landing_ui.SANS), ("dm-mono", landing_ui.MONO),
+    ] {
+        if (try std.sys.Fs.read("site/fonts/$name.woff2")) is .Ok(bytes) {
+            let _ = text.load_font_bytes(family, 400, false, bytes.view_of())
+        }
+    }
+}
+
+priv fn run() -> u8 needs {
+    std.sys.Env, std.sys.Fs, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys,
+} {
+    let limit = frame_limit()
+    let rt = match try mosaic_runtime.AppConfig.new("Mosaic").size(1440, 900).open() {
+        .Ok(r) => move r,
+        .Err(_) => return 1,
+    }
+    load_fonts(mut rt.text)
+    let size = rt.viewport_size()
+    let app = landing_ui.LandingApp.mount(mut rt.ui, size.width, size.height)
+    let scene = mosaic_render.Scene.overlay()
+    let active = true
+    while rt.running && (limit == 0 || rt.clock.frame_count < limit) {
+        let delay = match app.next_wake_ms() {
+            .Some(ms) => std.f64.ceil(ms).to_i32(),
+            .None => -1,
+        }
+        let next = rt.wait_event_if_idle_timeout(active || limit > 0, delay)
+        loop () {
+            let .Some(ev) = next else { break }
+            let viewport = rt.viewport_size()
+            app.resize(mut rt.ui, viewport.width, viewport.height)
+            for event in rt.dispatch_ui_event(app.root, ev) { app.on_event(mut rt.ui, event) }
+            if ev is .KeyDown { keycode, mods, .. } {
+                let shortcut: u32 = if (mods & 0x0cc0) != 0 { 2 } else { 0 }
+                let _ = app.on_key(mut rt.ui, keycode, shortcut)
+            }
+            next = rt.poll_event()
+            continue()
+        }
+        if !rt.running { break }
+        let (dt, animating) = rt.tick_frame()
+        active = app.tick(mut rt.ui, rt.monotonic_secs() * 1000.0, dt) || animating
+        scene.clear(mosaic_core.COLOR_BLACK)
+        app.sync_scene(mut scene)
+        rt.layout_and_paint(app.root, mut scene)
+        for mask in app.take_text_mask_requests() {
+            app.supply_text_mask(rt.text.raster_text_mask(mask))
+        }
+        for effect in app.take_effects() {
+            match effect {
+                .OpenUrl { url, .. } => { let _ = mosaic_platform.open_url(url) }
+                .CopyText { id, text } => {
+                    mosaic_platform.set_clipboard(text)
+                    app.on_effect_result(id, mosaic_platform.get_clipboard() == .Some(text.clone()))
+                }
+                // LandingApp.follow_link already called set_route for the internal scroll.
+                .Navigate { .. } => {}
+            }
+        }
+        rt.present(mut scene)
+    }
+    mosaic_runtime.Runtime.close(move rt)
+    0
+}

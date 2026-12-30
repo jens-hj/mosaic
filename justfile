@@ -56,6 +56,10 @@ run-a2ui *ARGS:
 preview *ARGS:
     blood run mosaic_preview.main -- {{ARGS}}
 
+# Run the landing page in a native window
+run-landing *ARGS:
+    blood run landing_app.main -- {{ARGS}}
+
 # Run the flagship Relay Cloud Operations Dashboard (.mosaic)
 run-dashboard *ARGS:
     blood run dashboard_app.main -- {{ARGS}}
@@ -102,6 +106,7 @@ run-glass-mosaic *ARGS:
 
 # Build all native programs, including the three command line tools
 build: check-generated
+    blood build landing_app.main -o build/landing_app
     blood build glass_demo.main -o build/glass_demo
     blood build liquid_glass.main -o build/liquid_glass
     blood build chat_demo.main -o build/chat_demo
@@ -121,9 +126,19 @@ build-wasm:
     mkdir -p build
     BLOOD_CC="${MOSAIC_WASM_CC:-clang}" blood build packages/mosaic_web --target wasm32-unknown-unknown --emit cdylib -o build/mosaic_web.wasm
 
+# Compile the landing application and stage a standalone static site
+build-site:
+    mkdir -p build
+    BLOOD_CC="${MOSAIC_WASM_CC:-clang}" blood build examples/landing_web --target wasm32-unknown-unknown --emit cdylib -o build/landing.wasm
+    rm -rf build/site
+    mkdir -p build/site/{fonts,web}
+    cp site/{index.html,style.css,boot.js,favicon.svg} tools/install/install.sh build/landing.wasm build/site/
+    cp site/fonts/{*.woff2,LICENSES.txt} build/site/fonts/
+    cp web/mosaic_{host,stream,text,paint,renderer,gpu_contract,web,webgl}.js build/site/web/
+
 # Run the host tests against this build and reject skipped tests
-test-web: build-wasm
-    MOSAIC_WASM="$PWD/build/mosaic_web.wasm" node --test --test-reporter=tap web/*.test.mjs web/*.test.js | \
+test-web: build-wasm build-site
+    MOSAIC_WASM="$PWD/build/mosaic_web.wasm" node --test --test-reporter=tap web/*.test.mjs web/*.test.js examples/landing_web/site.test.mjs | \
         awk '{ print } /^# pass [1-9][0-9]*$/ { passed=1 } /^# skipped 0$/ { complete=1 } END { if (!passed || !complete) exit 1 }'
 
 # Catch display probes from implicit Vulkan layers as well as native window creation

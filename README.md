@@ -56,7 +56,7 @@ Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25),
 
 ## Packages
 
-The workspace has 30 members: 13 packages, 3 tools and 14 examples.
+The workspace has 32 members: 13 packages, 3 tools and 16 examples.
 
 ### Pure Blood
 
@@ -98,7 +98,9 @@ Each has a small C seam behind a Mosaic-owned header.
 - **`examples/a2ui_demo`**: a scripted A2UI stream with working actions.
 - **`examples/counter_mosaic`** and **`examples/glass_mosaic`**: small apps with a view in `.mosaic`.
 - **`examples/dashboard_app`**, **`examples/mail_app`**, **`examples/music_app`**, **`examples/settings_app`** and **`examples/text_editor_app`**: larger apps with a shell in `.mosaic`.
-- **`examples/landing_ui`**: the landing page as a library without FFI, for a native or browser host.
+- **`examples/landing_ui`**: the shared landing page without FFI.
+- **`examples/landing_app`** runs it in a native window with `just run-landing`. Run from the workspace root to load the same fonts as the site.
+- **`examples/landing_web`** compiles it to WebAssembly. Run `just build-site` and serve `build/site/` over HTTP. Append `?backend=webgpu`, `?backend=webgl2` or `?backend=canvas` to select a renderer.
 
 The examples show user interfaces, not finished products, and all their data is built in:
 
@@ -222,7 +224,7 @@ nix develop -c just check               # shader copy, documented facts, types a
 nix develop -c just test                # all Blood tests, uncached, on llvmpipe
 nix develop -c just test-asan           # packages with C code under AddressSanitizer
 nix develop -c just test-ubsan          # the same under UndefinedBehaviorSanitizer
-nix develop -c just build               # all 16 native binaries
+nix develop -c just build               # all 17 native binaries
 nix develop -c just test-cli            # scaffold, build, render and serve a standalone app
 nix develop -c just test-headless       # scripted capture with a fake display socket on Linux
 nix develop -c just test-mobile         # SDL callback lifecycle with the counter shared library

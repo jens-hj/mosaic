@@ -162,13 +162,20 @@ export function paintShape(ctx, s, dpr) {
     ctx.lineCap = ["butt", "round", "square"][s.cap] ?? "butt";
     ctx.miterLimit = s.miter || 4;
     for (const { props: [dx, dy, blur, spread], color } of s.shadows) {
-        ctx.save();
-        ctx.translate(dx, dy);
-        ctx.filter = `blur(${Math.max(0, blur * dpr / 2)}px)`;
-        trace(ctx, s, spread);
-        ctx.fillStyle = css(color);
-        ctx.fill(rule);
-        ctx.restore();
+        // A blur filter applied directly to the compositor after a WebGL blit
+        // can erase earlier draws on Chromium. Isolate just the shadow's ink.
+        const [x, y, w, h] = around(s, Math.abs(spread) + 2 * blur + 1);
+        const left = Math.max(0, Math.floor((x + dx) * dpr)), top = Math.max(0, Math.floor((y + dy) * dpr));
+        const width = Math.min(ctx.canvas.width, Math.ceil((x + dx + w) * dpr)) - left;
+        const height = Math.min(ctx.canvas.height, Math.ceil((y + dy + h) * dpr)) - top;
+        if (width <= 0 || height <= 0) continue;
+        const shadow = newCanvas(width, height).getContext("2d");
+        shadow.setTransform(dpr, 0, 0, dpr, dx * dpr - left, dy * dpr - top);
+        shadow.filter = `blur(${Math.max(0, blur * dpr / 2)}px)`;
+        trace(shadow, s, spread);
+        shadow.fillStyle = css(color);
+        shadow.fill(rule);
+        ctx.drawImage(shadow.canvas, left / dpr, top / dpr, width / dpr, height / dpr);
     }
     if (s.fill) paintWith(ctx, s.fill, s.rect, around(s, 1), dpr, () => {
         trace(ctx, s);
@@ -444,6 +451,8 @@ export async function createRenderer(canvas, {
         for (const s of decodeCommands(words, pool)) {
             const box = gpu && s.op === SHAPE && packBox(s);
             if (box) {
+                const [x, y, width, height] = s.rect;
+                if (x + width < -1 || y + height < -1 || x > w + 1 || y > h + 1) continue;
                 boxes.push(...box);
                 if (boxes.length === MAX_BOXES * BOX_FLOATS) flush();
                 continue;
