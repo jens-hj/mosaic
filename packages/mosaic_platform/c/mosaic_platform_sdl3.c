@@ -13,6 +13,16 @@
 #include <SDL3/SDL_metal.h>
 #endif
 
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#endif
+
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+#define MOSAIC_MOBILE 1
+#else
+#define MOSAIC_MOBILE 0
+#endif
+
 #define MOSAIC_CURSOR_COUNT (MOSAIC_CURSOR_RESIZE_NESW + 1)
 #define MOSAIC_CURSOR_PROPERTY "mosaic.cursor_kind"
 
@@ -34,6 +44,38 @@ typedef struct MosaicWindowSlot {
 static int g_sdl_refcount = 0;
 static size_t g_virtual_count;
 static char *g_clipboard;
+static Uint32 g_lifecycle_event;
+static uint32_t g_last_transition;
+
+int32_t mosaic_platform_is_mobile(void) {
+    return MOSAIC_MOBILE;
+}
+
+/* SDL_SendAppEvent calls watchers directly without queueing the event. Forward
+ * it in FIFO order without touching UI state on the notifying thread. Peeping
+ * bypasses watchers, so the forwarded event cannot recursively trigger us. */
+static bool SDLCALL watch_lifecycle(void *userdata, SDL_Event *event) {
+    (void)userdata;
+    SDL_Event queued = {0};
+    queued.type = g_lifecycle_event;
+    switch (event->type) {
+        case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        case SDL_EVENT_DID_ENTER_BACKGROUND:
+            queued.user.code = MOSAIC_EV_APP_SUSPENDED;
+            break;
+        case SDL_EVENT_WILL_ENTER_FOREGROUND:
+        case SDL_EVENT_DID_ENTER_FOREGROUND:
+            queued.user.code = MOSAIC_EV_APP_RESUMED;
+            break;
+        case SDL_EVENT_LOW_MEMORY:
+            queued.user.code = MOSAIC_EV_LOW_MEMORY;
+            break;
+        default: return true;
+    }
+    if (SDL_PeepEvents(&queued, 1, SDL_ADDEVENT, 0, 0) != 1)
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Mosaic lifecycle event lost: %s", SDL_GetError());
+    return true;
+}
 
 int32_t mosaic_platform_is_headless(void) {
     if (g_virtual_count) return 1;
@@ -96,6 +138,9 @@ static void set_legacy_x11_title(SDL_Window *window, const char *title) {
 #endif
 
 static void quit_video(void) {
+    SDL_RemoveEventWatch(watch_lifecycle, NULL);
+    g_lifecycle_event = 0;
+    g_last_transition = MOSAIC_EVENT_NONE;
     SDL_Quit();
 #ifdef SDL_PLATFORM_LINUX
     if (restore_ctype) {
@@ -167,7 +212,18 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
             SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
         }
         SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_SCALE_TO_DISPLAY, "0");
+#ifdef __ANDROID__
+        /* Let the UI thread process suspension before the next resume. */
+        SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
+#endif
         if (!SDL_Init(SDL_INIT_VIDEO)) {
+            if (MOSAIC_MOBILE) SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Mosaic video init: %s", SDL_GetError());
+            return 0;
+        }
+        g_lifecycle_event = SDL_RegisterEvents(1);
+        if (!g_lifecycle_event || !SDL_AddEventWatch(watch_lifecycle, NULL)) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Mosaic lifecycle init: %s", SDL_GetError());
+            quit_video();
             return 0;
         }
 #ifdef SDL_PLATFORM_LINUX
@@ -177,6 +233,18 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
     }
 
     SDL_WindowFlags sdl_flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#if MOSAIC_MOBILE
+    (void)flags;
+    SDL_Rect bounds = {0};
+    if (!SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &bounds)) {
+        SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Mosaic display bounds: %s", SDL_GetError());
+        if (!g_sdl_refcount) quit_video();
+        return 0;
+    }
+    width = bounds.w;
+    height = bounds.h;
+    sdl_flags |= SDL_WINDOW_FULLSCREEN;
+#else
     if (flags & MOSAIC_WINDOW_RESIZABLE) {
         sdl_flags |= SDL_WINDOW_RESIZABLE;
     }
@@ -186,12 +254,14 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
     if (flags & MOSAIC_WINDOW_BORDERLESS) {
         sdl_flags |= SDL_WINDOW_BORDERLESS;
     }
+#endif
 #ifdef __APPLE__
     sdl_flags |= SDL_WINDOW_METAL;
 #endif
 
     SDL_Window *win = SDL_CreateWindow(title ? title : "Mosaic", width, height, sdl_flags);
     if (!win) {
+        if (MOSAIC_MOBILE) SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Mosaic window: %s", SDL_GetError());
         if (g_sdl_refcount == 0) {
             quit_video();
         }
@@ -426,6 +496,7 @@ static bool set_csd_hit_test(MosaicWindowSlot *slot, HitTest next) {
 int32_t mosaic_window_set_csd_resize_border(uint64_t handle, int32_t border_px) {
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
     if (!slot) return 0;
+    if (MOSAIC_MOBILE && slot->window) return 1;
     HitTest next = slot->hit;
     next.border = border_px > 0 ? border_px : 0;
     return set_csd_hit_test(slot, next);
@@ -452,9 +523,9 @@ int32_t mosaic_window_set_drag_regions(uint64_t handle, const MosaicDragRect *dr
 
 void mosaic_window_set_min_size(uint64_t handle, int32_t min_w, int32_t min_h) {
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
-    if (slot && slot->window) {
+    if (slot && slot->window && !MOSAIC_MOBILE) {
         SDL_SetWindowMinimumSize(slot->window, min_w > 0 ? min_w : 0, min_h > 0 ? min_h : 0);
-    } else if (slot) {
+    } else if (slot && slot->virtual_window.id) {
         slot->virtual_window.min_w = min_w;
         slot->virtual_window.min_h = min_h;
     }
@@ -569,6 +640,12 @@ int32_t mosaic_window_surface(uint64_t handle, MosaicSurfaceHandle *out) {
     SDL_PropertiesID props = SDL_GetWindowProperties(slot->window);
     void *native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
     if (!native) return 0;
+    /* API 31+. Repeat the hint for every replacement ANativeWindow. The
+     * default compatibility and seamless-only strategy both have value 0. */
+    struct ANativeWindow;
+    typedef int32_t (*SetFrameRate)(struct ANativeWindow *, float, int8_t, int8_t);
+    SetFrameRate set_rate = (SetFrameRate)dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRateWithChangeStrategy");
+    if (set_rate) (void)set_rate(native, 120.0f, 0, 0);
     out->kind = MOSAIC_SURFACE_ANDROID;
     out->handle_a = (uint64_t)(uintptr_t)native;
     return 1;
@@ -707,6 +784,16 @@ static uint32_t touch_slot(const SDL_TouchFingerEvent *f, SDL_WindowID *owner) {
 
 static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out, char **text_copy) {
     memset(out, 0, sizeof(*out));
+    if (ev->type == g_lifecycle_event) {
+        out->kind = (uint32_t)ev->user.code;
+        if (out->kind == MOSAIC_EV_LOW_MEMORY) return 1;
+        if (out->kind == g_last_transition) return 0;
+        g_last_transition = out->kind;
+        if (out->kind == MOSAIC_EV_APP_SUSPENDED) {
+            for (size_t i = 0; i < g_contact_count; ++i) g_contacts[i].window_id = 0;
+        }
+        return 1;
+    }
     if (ev->type >= SDL_EVENT_USER && ev->type == mosaic_platform_a11y_event_type()) {
         out->window_id = ev->user.windowID;
         if (!ev->user.code) {
@@ -904,6 +991,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out, char *
         case SDL_EVENT_FINGER_MOTION:
         case SDL_EVENT_FINGER_CANCELED:
         case SDL_EVENT_FINGER_UP: {
+            if (g_last_transition == MOSAIC_EV_APP_SUSPENDED) return 0;
             out->u0 = touch_slot(&ev->tfinger, &out->window_id);
             if (!out->u0) return 0;
             out->kind = (ev->type == SDL_EVENT_FINGER_DOWN) ? MOSAIC_EVENT_TOUCH_DOWN

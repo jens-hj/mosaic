@@ -46,6 +46,41 @@ priv fn down_id(event: Option<Event>) -> u32 {
     }
 }
 
+test "lifecycle ABI preserves global events and ignores unknown kinds" {
+    assert decode_window_event(RawEvent { kind: 22 }) == .Some(WindowEvent { window_id: 0, event: .AppSuspended })
+    assert decode_window_event(RawEvent { kind: 23 }) == .Some(WindowEvent { window_id: 0, event: .AppResumed })
+    assert decode_window_event(RawEvent { kind: 24 }) == .Some(WindowEvent { window_id: 0, event: .LowMemory })
+    assert decode_window_event(RawEvent { kind: 255 }).is_none()
+}
+
+test "SDL lifecycle watch coalesces will and did, clears contacts and preserves memory warnings" {
+    provide { PlatformSys, SdlTest } {
+        let w = dummy_window()?
+        defer Window.close(move w)
+        assert SdlTest.push(0, 23, 0, 0) == 1
+        assert SdlTest.push(0, 23, 1, 0) == 1
+        assert SdlTest.push(w.id(), 14, 1, 2) == 1
+        assert SdlTest.push(0, 22, 0, 0) == 1
+        assert SdlTest.push(0, 22, 1, 0) == 1
+        assert SdlTest.push(w.id(), 14, 1, 3) == 1
+        assert SdlTest.push(0, 24, 0, 0) == 1
+        assert SdlTest.push(0, 24, 0, 0) == 1
+        assert SdlTest.push(0, 23, 0, 0) == 1
+        assert SdlTest.push(0, 23, 1, 0) == 1
+        assert SdlTest.push(w.id(), 16, 1, 2) == 1
+        assert SdlTest.push(0, 22, 1, 0) == 1
+        assert SdlTest.push(0, 23, 1, 0) == 1
+        assert next_event(w) == .Some(.AppResumed)
+        assert next_event(w) is .Some(.TouchDown { .. })
+        let quit_seen: u64 = 0
+        let expected: Vec<Event> = [.AppSuspended, .LowMemory, .LowMemory, .AppResumed, .AppSuspended, .AppResumed]
+        for event in expected {
+            assert wait_window_event_for([w.id()], mut quit_seen, 50) == .Some(WindowEvent { window_id: 0, event })
+        }
+        assert next_event(w).is_none()
+    }
+}
+
 test "preedit preserves 171 three-byte scalars" {
     provide { PlatformSys, SdlTest, std.mem.Arena } {
         let w = dummy_window()?

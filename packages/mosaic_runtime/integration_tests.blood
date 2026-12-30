@@ -2,6 +2,7 @@ namespace mosaic_runtime
 
 // Use the platform's real SDL queue with a dummy window and a fixed GPU target.
 priv extern service WindowFixture {
+    fn native_surface() -> i32 = "mosaic_platform_test_native_surface"
     fn headless(events: std.ffi.CStr) = "mosaic_platform_test_headless"
     fn video_initialized() -> i32 = "mosaic_platform_test_video_initialized"
     fn dummy() = "mosaic_platform_test_dummy"
@@ -168,6 +169,85 @@ priv fn test_button(mut r: Runtime) -> mosaic_widgets.ElementId {
 
 priv fn contact(id: u32, nx: f32) -> mosaic_platform.Event {
     .TouchDown { finger_id: id, nx, ny: 0.5, pressure: 1.0 }
+}
+
+// MOSAIC_TEST_NATIVE_SURFACE=1 runs this same sequence on a real swapchain under Xvfb.
+test "host lifecycle detaches, cancels input and reuses the renderer after resume" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let native = WindowFixture.native_surface() != 0
+        if !native { WindowFixture.headless(c"") }
+        let r = AppConfig.new("lifecycle").size(400, 100).open()?
+        defer Runtime.close(move r)
+        assert !r.is_suspended() && r.renderer.has_surface() == native
+        let id = test_button(mut r)
+        let scene = sample_text(mut r)
+        assert r.present(mut scene)
+        let pos = mosaic_core.Point.new(25.0, 25.0)
+        let presses: Vec<mosaic_platform.Event> = [.PointerDown { pos, button: 1 }, contact(1, 0.25)]
+        for press in presses {
+            let _ = r.dispatch_ui_event(id, press)
+            assert r.ui.is_pressed(id) && r.ui.captured_element() == .Some(id)
+            let count = r.clock.frame_count
+            let timings = r.last_timings()
+            assert r.handle_host_event(.AppSuspended) == .Some(.AppSuspended)
+            assert r.is_suspended() && !r.renderer.has_surface()
+            assert !r.ui.is_pressed(id) && r.ui.captured_element().is_none()
+            assert r.touch.fingers.is_empty() && r.dispatch_ui_event(id, .AppSuspended).is_empty()
+            assert r.dispatch_ui_event(id, press).is_empty() && !r.ui.is_pressed(id)
+            assert !r.present(mut scene) && r.clock.frame_count == count && r.retry_ms == 0
+            assert r.last_timings() == timings
+            assert r.handle_host_event(.LowMemory) == .Some(.LowMemory) && r.is_suspended()
+            assert !r.renderer.recreate_surface(mosaic_platform.SurfaceHandle {}, 400, 100)
+            assert !r.renderer.has_surface()
+            r.metrics.safe_top = 30.0
+            r.metrics.physical_width = 1
+            r.needs_redraw = false
+            assert r.handle_host_event(.AppResumed) == .Some(.AppResumed)
+            assert !r.is_suspended() && !r.resume_pending && r.renderer.has_surface() == native
+            assert r.metrics == r.window.metrics() && r.needs_redraw
+            assert r.dispatch_ui_event(id, .PointerUp { pos, button: 1 }).is_empty()
+            let next = sample_text(mut r)
+            assert r.present(mut next) && r.clock.frame_count == count + 1
+            if !native { assert has_ink(r.renderer.read_pixels(300, 150)?) }
+        }
+    }
+}
+
+test "SDL suspension returns pinch rollback once and a missing native window backs off" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let id = test_button(mut r)
+        let _ = r.dispatch_ui_event(id, contact(1, 0.25))
+        let _ = r.dispatch_ui_event(id, contact(2, 0.5))
+        assert WindowFixture.push(0, 22, 0, 0) == 1
+        assert WindowFixture.push(0, 22, 1, 0) == 1
+        assert WindowFixture.push(0, 23, 1, 0) == 1
+        assert r.poll_event() == .Some(.AppSuspended) && r.is_suspended()
+        let cancelled = r.dispatch_ui_event(id, .AppSuspended)
+        assert cancelled.len() == 1 && cancelled[0] is .Pinch { phase: .Cancel, .. }
+        assert r.dispatch_ui_event(id, .AppSuspended).is_empty()
+        assert r.wait_event_if_idle_timeout(true, 50) == .Some(.AppResumed)
+        // The dummy SDL driver has no native surface to return.
+        assert !r.is_suspended() && r.resume_pending && r.needs_redraw
+        let scene = sample_text(mut r)
+        assert !r.present(mut scene) && r.clock.frame_count == 0 && r.retry_ms == 16
+        assert !r.present(mut scene) && r.retry_ms == 32
+    }
+}
+
+test "mobile inspector stays docked across explicit undock requests" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let root = test_button(mut r)
+        r.inspector = InspectorState { visible: true, root: .Some(root), dock_only: true, docked: true }
+        r.set_inspector_docked(false)
+        assert r.inspector_docked()
+        r.inspector.docked = false
+        let _ = r.poll_event()
+        assert r.inspector_docked() && r.tool_windows.is_empty_linear()
+    }
 }
 
 test "R-RT-05 cancelled and departed touches release the press and allow a fresh down" {

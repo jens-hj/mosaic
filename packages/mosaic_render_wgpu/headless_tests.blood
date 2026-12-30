@@ -1,5 +1,56 @@
 namespace mosaic_render_wgpu
 
+priv extern service SurfaceTest {
+    fn android_window(surface: mosaic_platform.SurfaceHandle) -> u64 = "mosaic_wgpu_test_android_window"
+}
+
+test "Android surface descriptor carries exactly the native window" {
+    provide { SurfaceTest } {
+        let surface = mosaic_platform.SurfaceHandle { kind: 5, handle_a: 0x12345678, handle_b: 0x23456789 }
+        assert surface.surface_kind() == .Android
+        assert SurfaceTest.android_window(surface) == surface.handle_a
+        assert SurfaceTest.android_window(mosaic_platform.SurfaceHandle { kind: 5 }) == 0
+        assert SurfaceTest.android_window(mosaic_platform.SurfaceHandle { kind: 99, handle_a: 1 }) == 0
+    }
+}
+
+test "detached renderer rejects submissions and retains resident glyphs and images across resume" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(16, 8)?
+        defer WgpuRenderer.close(move r)
+        assert !r.has_surface()
+        let size = mosaic_core.Size.new(16.0, 8.0)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        scene.push_glyph_upload(glyph_bitmap(41, 8))
+        scene.push_image_upload(red_pixel(42))
+        draw_glyph(mut scene, 41, 0.0)
+        scene.push_image(mosaic_render.ImageDraw { key: 42, rect: mosaic_core.Rect.new(8.0, 0.0, 8.0, 8.0) })
+        assert r.render_surface(scene, size, 1.0)
+        scene.glyph_uploads.clear()
+        scene.image_uploads.clear()
+        let _ = r.prepare(scene, size, 1.0)
+        let view = r.headless_view()
+        r.detach_surface()
+        r.detach_surface()
+        assert !r.has_surface() && !r.present()
+        let blank = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        assert !r.render_surface(blank, size, 1.0)
+        assert !r.encode_into(view, 16, 8, blank, size, 1.0)
+        assert rgba_at(r.read_pixels(16, 8)?, 16, 12, 4) == (255, 0, 0, 255)
+        let target = mosaic_platform.SurfaceHandle { kind: 6 }
+        assert !r.recreate_surface(mosaic_platform.SurfaceHandle {}, 16, 8)
+        assert !r.recreate_surface(target, 0, 8) && !r.present()
+        assert r.recreate_surface(target, 24, 8)
+        let missing = r.prepare(scene, mosaic_core.Size.new(24.0, 8.0), 1.0)
+        assert missing.glyphs.is_empty() && missing.images.is_empty()
+        assert r.present()
+        let pixels = r.read_pixels(24, 8)?
+        assert rgba_at(pixels, 24, 4, 4) == (255, 255, 255, 255)
+        assert rgba_at(pixels, 24, 12, 4) == (255, 0, 0, 255)
+        r.detach_surface()
+    }
+}
+
 // Leave the backdrop just outside the image but inside the AA culling margin.
 // Its presence forces the intermediate canvas and final blit.
 priv fn force_offscreen(mut scene: mosaic_render.Scene, width: u32) {

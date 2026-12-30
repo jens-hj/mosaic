@@ -56,6 +56,13 @@ int32_t mosaic_platform_test_push(uint32_t id, uint32_t kind, uint64_t touch, ui
             break;
 #endif
         case MOSAIC_EVENT_SAFE_AREA_CHANGED: ev.type = SDL_EVENT_WINDOW_SAFE_AREA_CHANGED; break;
+        case MOSAIC_EV_APP_SUSPENDED:
+            ev.type = touch ? SDL_EVENT_DID_ENTER_BACKGROUND : SDL_EVENT_WILL_ENTER_BACKGROUND;
+            break;
+        case MOSAIC_EV_APP_RESUMED:
+            ev.type = touch ? SDL_EVENT_DID_ENTER_FOREGROUND : SDL_EVENT_WILL_ENTER_FOREGROUND;
+            break;
+        case MOSAIC_EV_LOW_MEMORY: ev.type = SDL_EVENT_LOW_MEMORY; break;
         default: return 0;
     }
     return SDL_PushEvent(&ev);
@@ -125,6 +132,11 @@ int32_t mosaic_platform_test_a11y_join(uint64_t handle) {
 #endif
 
 /* Each native Blood test runs in its own process. */
+int32_t mosaic_platform_test_native_surface(void) {
+    const char *value = SDL_getenv("MOSAIC_TEST_NATIVE_SURFACE");
+    return value && SDL_strcmp(value, "1") == 0;
+}
+
 void mosaic_platform_test_headless(const char *events) {
     SDL_setenv_unsafe("WAYLAND_DISPLAY", "", 1);
     SDL_setenv_unsafe("DISPLAY", "", 1);
