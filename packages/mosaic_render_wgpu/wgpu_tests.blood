@@ -886,3 +886,385 @@ test "quad opacity matches browser sRGB on opaque roots and preserves linear alp
         assert linear >= 187 && linear <= 189 && half >= 127 && half <= 128
     }
 }
+
+priv fn material_stats(r: WgpuRenderer) -> (u32, u32, u64) needs { WgpuSys } {
+    let uploads = 0u32
+    let resident = 0u32
+    let copied = 0u64
+    WgpuSys.contour_stats(r.raw, mut uploads, mut resident, mut copied)
+    (uploads, resident, copied)
+}
+
+priv fn gray_checker(mut scene: mosaic_render.Scene) {
+    for row in 0..4 {
+        for col in 0..6 {
+            let v: f32 = if (row + col) % 2 == 0 { 0.25 } else { 0.6 }
+            scene.push_shape(mosaic_render.Shape.rect_solid(
+                mosaic_core.Rect.new(col.to_f32() * 32.0, row.to_f32() * 32.0, 32.0, 32.0),
+                mosaic_core.Color.rgb(v, v, v)))
+        }
+    }
+}
+
+test "material captures before its own shadow in parent, opacity and foreground groups" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(192, 128)?
+        defer WgpuRenderer.close(move r)
+        let rect = mosaic_core.Rect.new(56.0, 24.0, 48.0, 48.0)
+        for group in 0..3 {
+            for opacity in [0.0f32, 0.5, 1.0] {
+                let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+                if group != 2 { gray_checker(mut scene) }
+                if group == 1 { scene.push_layer(mosaic_render.LayerDesc { opacity: 0.5 }) }
+                scene.draw_surface(mosaic_render.SurfaceDraw {
+                    outline: mosaic_render.Outline { rect, geometry: .Ellipse },
+                    shadows: [mosaic_render.Shadow { color: mosaic_core.COLOR_BLACK.with_alpha(opacity),
+                        offset: mosaic_core.Vec2.new(10.0, 0.0), blur: 4.0 }],
+                    backdrop: .Some(mosaic_render.BackdropFilter { rect, blur_sigma: 0.0,
+                        sample: if group == 2 { .Foreground } else { .Parent },
+                        refraction: .Some(mosaic_render.Refraction { thickness: 8.0, bezel: 10.0 }) }),
+                })
+                if group == 2 {
+                    gray_checker(mut scene)
+                    scene.pop_foreground_backdrop()
+                }
+                if group == 1 { scene.pop_layer() }
+                let pixels = draw_pixels(mut r, scene, 192, 128)?
+                let (red, green, blue, alpha) = rgba_at(pixels, 192, 80, 48)
+                assert red >= 202 && red <= 204 && green == red && blue == red && alpha == 255
+                let (_, _, copied) = material_stats(r)
+                assert copied > 0 && copied < 192 * 128 / 2
+                if group == 0 {
+                    let (outside, _, _, _) = rgba_at(pixels, 192, 108, 48)
+                    if opacity == 1.0 { assert outside == 0 } else { assert outside > 75 }
+                }
+            }
+        }
+    }
+}
+
+priv fn point_spill(mut r: WgpuRenderer, spot: bool, radius: f32) -> Vec<u8> needs { WgpuSys } fails { RenderError } {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_TRANSPARENT)
+    let pos = mosaic_core.Point.new(48.0, 32.0)
+    let kind: mosaic_render.LightKind = if spot {
+        .Spot { pos, height: 24.0, aim: mosaic_core.Point.new(64.0, 32.0), cone: 0.7 }
+    } else { .Point { pos, height: 24.0 } }
+    scene.draw_surface(mosaic_render.SurfaceDraw {
+        outline: mosaic_render.Outline { rect: mosaic_core.Rect.new(32.0, 16.0, 32.0, 32.0) },
+        surface: .Some(mosaic_render.Surface { profile: .Carved, bevel: 10.0, depth: 8.0 }),
+        lights: [mosaic_render.Light { kind, intensity: 0.0, reach: 1.0,
+            spill: .Some(mosaic_render.LightSpill { radius, reach: 16.0, falloff: 0.5 }) }],
+    })
+    draw_pixels(mut r, scene, 96, 64)?
+}
+
+test "material spill preserves zero alpha and gates the carved profile by cone and radius" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(96, 64)?
+        defer WgpuRenderer.close(move r)
+        let point = point_spill(mut r, false, mosaic_render.LightSpill {}.radius)?
+        let (red, _, _, alpha) = rgba_at(point, 96, 68, 32)
+        assert red > 120 && alpha == 0
+        assert rgba_at(point, 96, 28, 32) == (red, red, red, 0)
+        let (fade, _, _, _) = rgba_at(point, 96, 76, 32)
+        assert fade > 0 && fade < red
+        assert rgba_at(point, 96, 80, 32) == (0, 0, 0, 0)
+        assert rgba_at(point, 96, 63, 32) == (0, 0, 0, 0)
+        let off = point_spill(mut r, false, 0.0)?
+        assert rgba_at(off, 96, 68, 32) == (0, 0, 0, 0)
+        let spot = point_spill(mut r, true, 160.0)?
+        assert rgba_at(spot, 96, 68, 32) == (red, red, red, 0)
+        assert rgba_at(spot, 96, 28, 32) == (0, 0, 0, 0)
+    }
+}
+
+test "material rotating a lamp swaps the lit carved wall and the opposite dome wall" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(96, 128)?
+        defer WgpuRenderer.close(move r)
+        for reverse in [false, true] {
+            let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+            for raised in [false, true] {
+                scene.draw_surface(mosaic_render.SurfaceDraw {
+                    outline: mosaic_render.Outline { rect: mosaic_core.Rect.new(8.0,
+                        if raised { 72.0 } else { 8.0 }, 80.0, 48.0) },
+                    fill: .Some(.Solid(mosaic_core.Color.rgb(0.45, 0.45, 0.45))),
+                    surface: .Some(mosaic_render.Surface { profile: if raised { .Dome } else { .Carved },
+                        bevel: 20.0, depth: 16.0, ambient: 0.25, recess_shadow: 1.0, specular: 0.0 }),
+                    lights: [mosaic_render.Light { kind: .Directional {
+                        angle: if reverse { 3.14159265 } else { 0.0 }, elevation: 0.35 } }],
+                })
+            }
+            let pixels = draw_pixels(mut r, scene, 96, 128)?
+            let near: u32 = if reverse { 85 } else { 11 }
+            let far = 96 - near
+            let (shadow, _, _, _) = rgba_at(pixels, 96, near, 32)
+            let (lit, _, _, _) = rgba_at(pixels, 96, far, 32)
+            let (raised, _, _, _) = rgba_at(pixels, 96, near, 96)
+            let (dark, _, _, _) = rgba_at(pixels, 96, far, 96)
+            assert lit > 165 && shadow < 75 && raised > 135 && dark > shadow && dark < 105
+        }
+    }
+}
+
+priv fn test_drop() -> mosaic_render.Contour {
+    mosaic_render.Contour {
+        id: mosaic_render.ContourId { raw: 0xfedcba9876543211 }, revision: 1,
+        view_box: mosaic_core.Rect.new(0.0, 0.0, 24.0, 30.0),
+        contours: [[mosaic_core.Point.new(10.0, 0.0), mosaic_core.Point.new(17.0, 7.0),
+            mosaic_core.Point.new(22.0, 14.0), mosaic_core.Point.new(24.0, 19.0),
+            mosaic_core.Point.new(23.0, 24.0), mosaic_core.Point.new(19.0, 28.0),
+            mosaic_core.Point.new(13.0, 30.0), mosaic_core.Point.new(7.0, 29.0),
+            mosaic_core.Point.new(2.0, 25.0), mosaic_core.Point.new(0.0, 19.0),
+            mosaic_core.Point.new(2.0, 13.0), mosaic_core.Point.new(8.0, 5.0),
+            mosaic_core.Point.new(10.0, 0.0)]],
+    }
+}
+
+priv fn drop_grid(mut scene: mosaic_render.Scene, phase: f32) {
+    scene.clear(mosaic_core.Color.rgb(0.2, 0.2, 0.2))
+    for i in 0..10 {
+        let v = i.to_f32() * 9.0 + phase
+        scene.push_shape(mosaic_render.Shape.rect_solid(mosaic_core.Rect.new(v, 0.0, 3.0, 80.0), mosaic_core.COLOR_WHITE))
+        scene.push_shape(mosaic_render.Shape.rect_solid(mosaic_core.Rect.new(0.0, v, 80.0, 2.0), mosaic_core.COLOR_WHITE))
+    }
+}
+
+priv fn liquid_drop(mut scene: mosaic_render.Scene, level: f32) {
+    let c = scene.contours[0]
+    let rect = mosaic_core.Rect.new(16.0, 10.0, 48.0, 60.0)
+    let medium = mosaic_render.Medium { plane_offset: mosaic_render.contour_area_level(c, level) ?? 0.0,
+        inset: 1.0, transmittance: mosaic_core.Color.rgb(0.06, 0.5, 1.0), reference_thickness: 10.0 }
+    let handle = c.handle()
+    scene.draw_surface(mosaic_render.SurfaceDraw {
+        outline: mosaic_render.Outline { rect, geometry: .Contour(handle) },
+        backdrop: .Some(mosaic_render.BackdropFilter { rect, blur_sigma: 0.0,
+            refraction: .Some(mosaic_render.Refraction { bezel: 12.0, thickness: 10.0, dispersion: 0.0 }) }),
+        glass: .Some(mosaic_render.GlassOptics { medium: .Some(medium) }),
+    })
+}
+
+test "material moving grid refracts inside both clear and liquid teardrop regions and full fill has no seam" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(80, 80)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        assert scene.upload_contour(test_drop())
+        let last_wet: u64 = 4000
+        for level in [1.0f32, 0.55, 0.15] {
+            drop_grid(mut scene, 0.0)
+            let base = draw_pixels(mut r, scene, 80, 80)?
+            liquid_drop(mut scene, level)
+            let pixels = draw_pixels(mut r, scene, 80, 80)?
+            let (uploads, resident, _) = material_stats(r)
+            assert resident == 1
+            drop_grid(mut scene, 4.0)
+            liquid_drop(mut scene, level)
+            let moved = draw_pixels(mut r, scene, 80, 80)?
+            let (repeat, _, _) = material_stats(r)
+            assert (uploads == 1) == (level == 1.0) && repeat == 0
+            let wet: u64 = 0
+            let clear_motion: u64 = 0
+            let wet_motion: u64 = 0
+            for y in 14..68 {
+                for x in 16..64 {
+                    let i = (80 * y + x) * 4
+                    let blue = pixels[i + 2].to_f32()
+                    let liquid = blue - pixels[i].to_f32() > 45.0
+                    if liquid { wet += 1 }
+                    if std.f32.abs(blue - base[i + 2].to_f32()) > 40.0 &&
+                        std.f32.abs(blue - moved[i + 2].to_f32()) > 40.0 {
+                        if liquid { wet_motion += 1 }
+                        else if y < 36 { clear_motion += 1 }
+                    }
+                }
+                if level == 1.0 && y >= 20 && y <= 64 {
+                    let (red, _, blue, _) = rgba_at(pixels, 80, 40, y.to_u32())
+                    assert blue > red && blue - red > 45
+                }
+            }
+            assert wet < last_wet && wet > 100 && wet_motion > 8
+            if level < 1.0 { assert clear_motion > 8 }
+            last_wet = wet
+            assert rgba_at(pixels, 80, 18, 14) == rgba_at(base, 80, 18, 14)
+        }
+    }
+}
+
+test "material contour clips chain and invert, reject stale revisions, retry allocations and release" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(80, 80)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        let c = test_drop()
+        let id = c.id
+        assert scene.upload_contour(c.clone())
+        let rect = mosaic_core.Rect.new(16.0, 10.0, 48.0, 60.0)
+        for invert in [false, true] {
+            scene.clear(mosaic_core.COLOR_BLACK)
+            scene.push_contour_clip(mosaic_render.ContourClip { id, revision: 1, bounds: rect, inverted: invert })
+            scene.push_clip(mosaic_render.ClipShape { rect: mosaic_core.Rect.new(0.0, 0.0, 60.0, 80.0) })
+            scene.push_shape(mosaic_render.Shape.rect_solid(mosaic_core.Rect.new(0.0, 0.0, 80.0, 80.0), mosaic_core.COLOR_WHITE))
+            scene.pop_clip()
+            scene.pop_clip()
+            if !invert {
+                WgpuSys.test_fail_alloc(1)
+                let ok = draw_frame(mut r, scene, 80, 80)
+                WgpuSys.test_fail_alloc(0)
+                assert !ok
+            }
+            let pixels = draw_pixels(mut r, scene, 80, 80)?
+            let (inside, _, _, _) = rgba_at(pixels, 80, 40, 35)
+            let (outside, _, _, _) = rgba_at(pixels, 80, 18, 14)
+            assert (inside == 255) != invert && (outside == 255) == invert
+            assert rgba_at(pixels, 80, 70, 20) == (0, 0, 0, 255)
+        }
+        c.revision = 0x8000000000000001
+        assert scene.upload_contour(move c)
+        assert !draw_frame(mut r, scene, 80, 80)
+        scene.clear(mosaic_core.COLOR_BLACK)
+        scene.push_contour_clip(mosaic_render.ContourClip { id, revision: 0x8000000000000001, bounds: rect })
+        scene.push_shape(mosaic_render.Shape.rect_solid(rect, mosaic_core.COLOR_WHITE))
+        scene.pop_clip()
+        assert draw_frame(mut r, scene, 80, 80)
+        assert material_stats(r) == (1, 1, 0)
+        scene.clear(mosaic_core.COLOR_BLACK)
+        assert draw_frame(mut r, scene, 80, 80)
+        assert material_stats(r) == (0, 1, 0)
+        assert scene.release_contour(id)
+        assert draw_frame(mut r, scene, 80, 80)
+        assert material_stats(r) == (0, 0, 0)
+    }
+}
+
+test "material behind captures sparse siblings before intervening writes and crops a translated blur" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(320, 100)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        scene.push_shape(mosaic_render.Shape.rect_solid(mosaic_core.Rect.new(88.0, 0.0, 80.0, 100.0), mosaic_core.COLOR_WHITE))
+        for x in [20.0f32, 260.0] {
+            let rect = mosaic_core.Rect.new(x, 35.0, 30.0, 30.0)
+            scene.draw_surface(mosaic_render.SurfaceDraw {
+                outline: mosaic_render.Outline { rect },
+                backdrop: .Some(mosaic_render.BackdropFilter { rect, sample: .Behind,
+                    blur_sigma: if x < 100.0 { 0.0 } else { 2.0 },
+                    translate: mosaic_core.Vec2.new(if x < 100.0 { 0.0 } else { 148.0 }, 0.0) }),
+            })
+            if x < 100.0 {
+                scene.push_shape(mosaic_render.Shape.rect_solid(
+                    mosaic_core.Rect.new(88.0, 0.0, 80.0, 100.0), mosaic_core.COLOR_BLACK))
+            }
+        }
+        let pixels = draw_pixels(mut r, scene, 320, 100)?
+        assert rgba_at(pixels, 320, 127, 50) == (0, 0, 0, 255)
+        assert rgba_at(pixels, 320, 275, 50) == (255, 255, 255, 255)
+        let (_, _, copied) = material_stats(r)
+        assert copied < 320 * 100 / 3
+        // A far-offscreen lookup clamps to a blurred edge, whose neighbors
+        // must be copied too. Stale black texels here would dim a white source.
+        scene.clear(mosaic_core.COLOR_BLACK)
+        scene.push_backdrop(mosaic_render.BackdropFilter { rect: mosaic_core.Rect.new(0.0, 0.0, 80.0, 100.0), blur_sigma: 0.0 })
+        scene.push_shape(mosaic_render.Shape.rect_solid(mosaic_core.Rect.new(-2.0, -2.0, 84.0, 104.0), mosaic_core.COLOR_WHITE))
+        scene.push_backdrop(mosaic_render.BackdropFilter { rect: mosaic_core.Rect.new(50.0, 20.0, 20.0, 20.0),
+            blur_sigma: 6.0, translate: mosaic_core.Vec2.new(500.0, 0.0) })
+        let edge = draw_pixels(mut r, scene, 320, 100)?
+        assert rgba_at(edge, 320, 60, 30) == (255, 255, 255, 255)
+    }
+}
+
+test "material flat glass applies Beer transmission and returns Schlick reflection over an inner contour" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(80, 80)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_WHITE)
+        let rect = mosaic_core.Rect.new(16.0, 10.0, 48.0, 60.0)
+        let c = test_drop()
+        let inner = c.handle()
+        assert scene.upload_contour(move c)
+        scene.draw_surface(mosaic_render.SurfaceDraw {
+            outline: mosaic_render.Outline { rect },
+            surface: .Some(mosaic_render.Surface {}),
+            backdrop: .Some(mosaic_render.BackdropFilter { rect, blur_sigma: 0.0,
+                refraction: .Some(mosaic_render.Refraction { thickness: 20.0, index: 1.5 }) }),
+            glass: .Some(mosaic_render.GlassOptics { transmittance: mosaic_core.Color.rgb(0.5, 1.0, 1.0),
+                reference_thickness: 10.0, fresnel_strength: 1.0 }),
+            medium: .Some(mosaic_render.Medium { inner: .Some(inner), plane_offset: -2.0,
+                transmittance: mosaic_core.Color.rgb(1.0, 0.5, 1.0), reference_thickness: 10.0 }),
+        })
+        let pixels = draw_pixels(mut r, scene, 80, 80)?
+        // 0.96 * 0.5^2 + 0.04 = 0.28 linear = 144 sRGB. Only the drop absorbs green.
+        let (red, green, blue, alpha) = rgba_at(pixels, 80, 40, 45)
+        assert red >= 143 && red <= 145 && green == red && blue == 255 && alpha == 255
+        assert rgba_at(pixels, 80, 18, 14) == (red, 255, 255, 255)
+    }
+}
+
+test "material oversized fields keep true overlapping boundaries and winding for both fill rules" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(80, 80)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        for parity in [false, true] {
+            scene.clear(mosaic_core.COLOR_BLACK)
+            let contour = mosaic_render.Contour {
+                id: mosaic_render.ContourId { raw: 1 }, revision: if parity { 2 } else { 1 },
+                view_box: mosaic_core.Rect.new(0.0, 0.0, 64.0, 40.0),
+                fill_rule: if parity { .EvenOdd } else { .NonZero },
+                contours: [
+                    [mosaic_core.Point.new(0.0, 4.0), mosaic_core.Point.new(32.0, 4.0),
+                        mosaic_core.Point.new(32.0, 35.0), mosaic_core.Point.new(0.0, 35.0), mosaic_core.Point.new(0.0, 4.0)],
+                    [mosaic_core.Point.new(30.0, 6.0), mosaic_core.Point.new(64.0, 6.0),
+                        mosaic_core.Point.new(64.0, 36.0), mosaic_core.Point.new(30.0, 36.0), mosaic_core.Point.new(30.0, 6.0)],
+                ],
+            }
+            let handle = contour.handle()
+            assert scene.upload_contour(move contour)
+            scene.draw_surface(mosaic_render.SurfaceDraw {
+                outline: mosaic_render.Outline { rect: mosaic_core.Rect.new(-280.0, -160.0, 640.0, 400.0),
+                    geometry: .Contour(handle) },
+                fill: .Some(.Solid(mosaic_core.Color.rgb(1.0, 0.0, 0.0))),
+                strokes: [mosaic_render.Stroke { width: 4.0, paint: .Solid(mosaic_core.COLOR_WHITE) }],
+            })
+            let pixels = draw_pixels(mut r, scene, 80, 80)?
+            assert material_stats(r) == (0, 0, 0)
+            let (fill, _, _, _) = rgba_at(pixels, 80, 30, 40)
+            let (_, stroke, _, _) = rgba_at(pixels, 80, 40, 40)
+            assert (stroke == 255) == parity && (fill == 0) == parity
+            assert rgba_at(pixels, 80, 60, 40) == (255, 0, 0, 255)
+        }
+    }
+}
+
+test "material atlas AA agrees with exact rotated contour within a tenth of a physical pixel" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(128, 128)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_TRANSPARENT)
+        let c = test_drop()
+        assert scene.upload_contour(c.clone())
+        let rect = mosaic_core.Rect.new(8.13, 6.27, 24.0, 30.0)
+        let rotation: f32 = 0.27
+        scene.draw_surface(mosaic_render.SurfaceDraw {
+            outline: mosaic_render.Outline { rect, rotation, geometry: .Contour(c.handle()) },
+            fill: .Some(.Solid(mosaic_core.COLOR_WHITE)),
+        })
+        let (sn, cs) = std.f32.sin_cos(rotation)
+        for scale in [1.0f32, 1.5, 2.0, 3.0] {
+            let size = mosaic_core.Size.new(128.0 / scale, 128.0 / scale)
+            let view = r.headless_view()
+            assert r.encode_into(view, 128, 128, scene, size, scale)
+            let pixels = r.read_pixels(128, 128)?
+            for tip in c.contours[0] {
+                let v = tip.sub(c.view_box.center())
+                let x = std.f32.round((rect.center().x + cs*v.x - sn*v.y) * scale)
+                let y = std.f32.round((rect.center().y + sn*v.x + cs*v.y) * scale)
+                // Opaque shape vertices have the legacy half-pixel translation.
+                let world = mosaic_core.Point.new(x / scale, y / scale)
+                let expected = std.f32.clamp(0.5 - c.sample(rect, rotation, world).distance * scale, 0.0, 1.0)
+                let (_, _, _, alpha) = rgba_at(pixels, 128, x.to_u32(), y.to_u32())
+                assert std.f32.abs(alpha.to_f32() / 255.0 - expected) <= 0.1
+            }
+        }
+    }
+}

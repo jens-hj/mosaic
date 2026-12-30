@@ -17,9 +17,6 @@ struct Uniforms {
 // `mosaic_render::gloss_exponent`.
 const GLOSS_EXP_MIN: f32 = LIGHT_GLOSS_EXP_MIN;
 const GLOSS_EXP_MAX: f32 = LIGHT_GLOSS_EXP_MAX;
-// How far a spot's penumbra eases in from the cone's edge; see
-// `mosaic_render::spot_attenuation`.
-const SPOT_PENUMBRA: f32 = LIGHT_SPOT_PENUMBRA;
 // Fractional spread of `(index - 1.0)` across RGB wavelengths at full
 // dispersion; see `mosaic_render::REFRACTION_DISPERSION_SPREAD`.
 const DISPERSION_SPREAD: f32 = REFRACTION_DISPERSION_SPREAD;
@@ -31,11 +28,12 @@ const DISPLACEMENT_ONLY: bool = false;
 // CLIP_MODULE
 
 struct Params {
+    marks: vec4u,
     bounds: vec4<f32>,
     radii: vec4<f32>,
     exps: vec4<f32>,
     rotation: vec4<f32>,
-    // (scale, translate.x, translate.y, _).
+    // (scale, translate.x, translate.y, material index or zero for legacy glass).
     transform: vec4<f32>,
     clip_bounds: vec4<f32>,
     clip_radii: vec4<f32>,
@@ -98,63 +96,6 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) params_index
     return VsOut(vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0), world, params_index);
 }
 
-fn pnorm(v: vec2<f32>, n: f32) -> f32 {
-    if (abs(n - 2.0) < 0.0001) { return length(v); }
-    return pow(pow(v.x, n) + pow(v.y, n), 1.0 / n);
-}
-
-// Analytic signed distance + unit outward normal for superellipse rounded boxes,
-// matching `shape.wgsl`'s `sd_shape` 1:1 so corners never suffer 2x2-quad `dpdx/dpdy`
-// blockiness or un-normalized squircle gradient errors.
-fn field_grad(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, exps: vec4<f32>) -> vec3<f32> {
-    var r: f32;
-    var n: f32;
-    if (p.x >= 0.0) {
-        if (p.y >= 0.0) { r = radii.z; n = exps.z; } else { r = radii.y; n = exps.y; }
-    } else {
-        if (p.y >= 0.0) { r = radii.w; n = exps.w; } else { r = radii.x; n = exps.x; }
-    }
-    r = min(r, min(half_size.x, half_size.y));
-    let sp = vec2<f32>(select(-1.0, 1.0, p.x >= 0.0), select(-1.0, 1.0, p.y >= 0.0));
-    let q = abs(p) - half_size + vec2<f32>(r);
-    let m = max(q, vec2<f32>(0.0));
-
-    var raw: f32;
-    var g_abs: vec2<f32>;
-    if (m.x > 0.0 && m.y > 0.0) {
-        if (abs(n - 2.0) < 0.0001) {
-            let p_norm = length(m);
-            raw = p_norm - r;
-            g_abs = m / max(p_norm, 1e-6);
-        } else {
-            let e = select(0.0, 0.5, n < 1.0);
-            let p_norm = pnorm(m, n);
-            let inv = pow(max(p_norm, 1e-6), 1.0 - n);
-            raw = p_norm - r;
-            g_abs = vec2<f32>(inv * pow(max(m.x, e), n - 1.0), inv * pow(max(m.y, e), n - 1.0));
-        }
-    } else {
-        raw = (m.x + m.y) - r + min(max(q.x, q.y), 0.0);
-        if (m.x > 0.0) {
-            g_abs = vec2<f32>(1.0, 0.0);
-        } else if (m.y > 0.0) {
-            g_abs = vec2<f32>(0.0, 1.0);
-        } else if (q.x > q.y) {
-            g_abs = vec2<f32>(1.0, 0.0);
-        } else {
-            g_abs = vec2<f32>(0.0, 1.0);
-        }
-    }
-    let glen = max(length(g_abs), 1e-6);
-    let dist = raw / glen;
-    let normal_local = (g_abs / glen) * sp;
-    return vec3<f32>(dist, normal_local.x, normal_local.y);
-}
-
-fn field(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, exps: vec4<f32>) -> f32 {
-    return field_grad(p, half_size, radii, exps).x;
-}
-
 // Snell deflection tangent without inverse trig:
 // tan(i - r) = (tan(i) - tan(r)) / (1 + tan(i) * tan(r)).
 fn snell_deflection_tan(incident_tan: f32, incident_sin: f32, index: f32) -> f32 {
@@ -179,63 +120,10 @@ fn sample_backdrop(
     return textureSampleLevel(source, linear_clamp, sample_px / dims, 0.0);
 }
 
-// The preset bezel profile's slope, sampled on the normalized band (x = 0 at
-// the outer rim, 1 at the inner edge). Mirrors `SurfaceProfile::derivative`,
-// pinned by `profile_slope_matches_surface_profile_derivative`; refraction
-// and lighting share it so they always read the same surface.
-fn profile_slope(x: f32, preset: f32) -> f32 {
-    var derivative = 2.0 * (1.0 - x);
-    if (preset > 1.5 && preset < 2.5) { derivative = 2.0 * x; }
-    if (preset >= 2.5) { derivative = 3.14159265 * cos(3.14159265 * x); }
-    if (preset >= 3.5) {
-        // Slope of a fourth-power dome. Clamp the ideal vertical tangent
-        // at the outside edge so refraction remains finite and stable.
-        let v = clamp(1.0 - x, 0.0, 0.999);
-        let root = max(1.0 - v * v * v * v, 0.0);
-        // root^(3/4), expressed with square roots to avoid a general pow in
-        // the hottest fragment path.
-        let denominator = sqrt(root) * sqrt(sqrt(root));
-        derivative = v * v * v / max(denominator, 0.001);
-    }
-    if (preset >= 4.5) { derivative = -derivative; }
-    return derivative;
-}
-
-// The canonical distance falloff; mirrors `mosaic_render::light_falloff`, so
-// a light's bezel highlight fades exactly with the pool its flat lowering
-// bakes into gradient stops.
-fn light_falloff(dist: f32, reach: f32) -> f32 {
-    let r2 = reach * reach;
-    if (r2 <= 1e-7) { return 0.0; }
-    let x = clamp(1.0 - (dist * dist) / r2, 0.0, 1.0);
-    return x * x;
-}
-
-// Mirrors `mosaic_render::spot_attenuation`: 1 on the cone's axis, easing to
-// 0 at its edge over the penumbra.
-fn spot_attenuation(cos_angle: f32, cos_cone: f32) -> f32 {
-    let inner = cos_cone + (1.0 - cos_cone) * SPOT_PENUMBRA;
-    let t = clamp((cos_angle - cos_cone) / max(inner - cos_cone, 1e-6), 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
-
 // Mirrors `mosaic_render::sheen`. The floor keeps `pow` off zero, where
 // non-integer exponents can return NaN.
 fn sheen(n_dot_l: f32, exponent: f32) -> f32 {
     return pow(max(n_dot_l, 1e-4), exponent);
-}
-
-// Mirrors `mosaic_render::spread_lobe`: widen the highlight by the source's
-// own angular size before the material's lobe shapes it. `cos(psi - sigma)`,
-// expanded so no inverse trig is needed, clamped to 1 inside the source's
-// disc. At sigma = 0 it returns `n_dot_l` untouched.
-fn spread_lobe(n_dot_l: f32, sin_spread: f32) -> f32 {
-    let cos_spread = sqrt(max(1.0 - sin_spread * sin_spread, 0.0));
-    if (n_dot_l >= cos_spread) {
-        return 1.0;
-    }
-    let sin_psi = sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0));
-    return n_dot_l * cos_spread + sin_psi * sin_spread;
 }
 
 // Mirrors `mosaic_render::wrap_window`: the azimuthal profile of a wrapped
@@ -249,7 +137,7 @@ fn wrap_window(alpha: f32, wrap: f32, falloff: f32) -> f32 {
     if (alpha <= core) {
         return 1.0;
     }
-    return light_falloff(alpha - core, extent - core);
+    return radial_falloff(alpha - core, extent - core);
 }
 
 // Interleaved gradient noise — the same distribution `paint_noise` uses in
@@ -284,7 +172,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let s = params.rotation.y;
     let local = vec2<f32>(c * rel.x + s * rel.y, -s * rel.x + c * rel.y);
     let inset = 0.0; // CONTOUR_FIELD
-    let fg = field_grad(local, half_size, params.radii, params.exps);
+    let id = u32(params.transform.w);
+    var fg = vec3f(0);
+    if (id > 0u) { fg = material_field(id, local, half_size, params.radii, params.exps); }
+    else { fg = field_grad(local, half_size, params.radii, params.exps); }
     let d = fg.x + inset;
     // Rotate analytic local unit outward normal back into screen space:
     // smooth per-pixel normal with zero 2x2-quad `dpdx/dpdy` stair-stepping!
@@ -310,14 +201,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // so the quartic dome's near-vertical tangent at `x = 0` never aliases into bright 1px dots
     // around curved corners!
     let bz = max(band_width, 1e-5);
-    let dx_px = select(0.5 * aa / bz, min(0.5 * aa / bz, 1.0), eased);
+    let dx_px = min(0.5 * aa / bz, 1.0);
     // Ease only the profile coordinate. Coverage still follows the signed silhouette.
     let depth = select(-d, length(vec2<f32>(d, ease_px)), eased);
     let bezel_x = clamp(depth / bz, dx_px, 1.0);
     var surface_slope = 0.0;
     if (in_bezel) {
         var slope = 0.0;
-        if (params.refraction.w > 5.5) {
+        if (params.refraction.w == 8.0 || (id == 0u && params.refraction.w >= 6.0 && params.refraction.w <= 7.0)) {
             let surface_uniforms = mat4x4<f32>(
                 vec4<f32>(params.uniform0.zw, 0.0, 0.0),
                 vec4<f32>(params.uniform1.zw, 0.0, 0.0),
@@ -331,9 +222,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         } else {
             let x_a = clamp(bezel_x - 0.5 * dx_px, dx_px, 1.0);
             let x_b = clamp(bezel_x + 0.5 * dx_px, dx_px, 1.0);
-            slope = 0.5 * (profile_slope(x_a, params.refraction.w) + profile_slope(x_b, params.refraction.w));
+            slope = 0.5 * (height_slope(x_a, params.refraction.w).y + height_slope(x_b, params.refraction.w).y);
         }
-        surface_slope = slope * params.refraction.y / bz;
+        var relief = params.refraction.y;
+        if (id > 0u) { relief = materials[id].profile.z; }
+        surface_slope = clamp(slope * relief / bz, -256.0, 256.0);
     }
     var refract_offset = vec2<f32>(0.0);
     var refract_offset_r = vec2<f32>(0.0);
@@ -399,25 +292,34 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // SAMPLING_FIELD
-    // Surface lighting on the refractive surface — the bezel and the plateau it
-    // encloses. The band and the surface slope are the refraction's own, so the
-    // highlight sits exactly on the lensing it decorates, and the plateau is
-    // the same profile at slope 0: its normal is `(0, 0, 1)`, so `N·L` is the
-    // light's own height and a point or spot source pools on it the way it
-    // pools on any flat surface. A directional source has no such variation and
-    // does lay a constant term across the plateau, but it is `sheen(sin θ)` —
-    // negligible until the light is nearly overhead, which is the one elevation
-    // at which a flat sheet genuinely should sheen. Only a chain with no
-    // refraction at all — displace-only — has no surface to light.
-    //
-    // The glint lands where the bezel's normal aims at the bulb (`N·L`), not
-    // where it would mirror the viewer into it: a light at elevation θ lights
-    // the point of the profile tilted `90° − θ`, so height walks the highlight
-    // from the outer rim (grazing) to the top of the curve (overhead). A true
-    // halfway vector against this fixed orthographic view can only ever reach
-    // normals tilted 45° or less, which on a typical bezel is a sub-pixel
-    // sliver at the inner edge — height would appear to do nothing.
-    if (!DISPLACEMENT_ONLY && params.lighting.x > 0.5 && params.refraction.x > 0.0 && d <= aa) {
+    var specular = 1.0;
+    var rim = 0.0;
+    if (id > 0u) {
+        let index = params.refraction.z;
+        let f = (index - 1.0) / (index + 1.0);
+        let cosine = inverseSqrt(1.0 + surface_slope * surface_slope);
+        specular = materials[id].response.z * color.a;
+        let strength = materials[id].response.w;
+        let reflection = strength * schlick(f*f, cosine);
+        let path = length(vec3f(refract_offset, params.refraction.y));
+        var transmission = exp(materials[id].optics.rgb * path);
+        if (materials[id].liquid.w >= 0.0) {
+            let offset = vec2f(c*refract_offset.x + s*refract_offset.y, c*refract_offset.y - s*refract_offset.x);
+            let liquid = liquid_mask(id, local + offset, half_size, params.radii, params.exps, aa);
+            transmission *= mix(vec3f(1), exp(materials[id].liquid.rgb * path), liquid.x);
+            rim = liquid.y * color.a;
+        }
+        // The undistorted source is the local environment proxy. A neutral
+        // uniform field therefore conserves energy at every view angle.
+        var rgb = color.rgb * transmission;
+        if (strength > 0.0) {
+            let environment = sample_backdrop(base_logical, u.scale, downsample, dims);
+            rgb = mix(rgb, environment.rgb * color.a / max(environment.a, 1e-6), reflection);
+            specular *= (1.0 - strength) + reflection;
+        }
+        color = vec4f(rgb, color.a);
+    }
+    if (!DISPLACEMENT_ONLY && params.lighting.x > 0.5 && (params.refraction.x > 0.0 || id != 0u) && d <= aa) {
         let x = bezel_x;
         let slope = surface_slope;
         // Smooth per-pixel analytic outward normal (`grad_d` is already unit length).
@@ -433,7 +335,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // glint an overhead light puts at the inner edge survives intact.
         // Past the inner edge `x` holds at 1, so the plateau is all plateau.
         let plateau = smoothstep(0.8, 1.0, x);
-        let frag = vec3<f32>(in.world, 0.0);
+
         var lit = vec3<f32>(0.0);
         let count = u32(params.lighting.x);
         for (var i = 0u; i < 4u; i = i + 1u) {
@@ -442,31 +344,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let b = params_buffer[in.params_index].lights[i * 4u + 1u];
             let energy = params_buffer[in.params_index].lights[i * 4u + 2u];
             let shape = params_buffer[in.params_index].lights[i * 4u + 3u];
-            var light_dir = vec3<f32>(0.0, 0.0, 1.0);
-            var attenuation = 1.0;
-            if (a.w < 0.5) {
-                // Point: toward the bulb. A reach of zero means the author
-                // gave none, and a highlight takes no cutoff of its own — the
-                // radius that sizes a flat pool has no say in how much of a
-                // rim glints. Given one, it clips by the same falloff the
-                // pool bakes into its gradient stops.
-                light_dir = normalize(vec3<f32>(a.xy, a.z) - frag);
-                if (b.w > 0.0) {
-                    attenuation = light_falloff(distance(a.xy, in.world), b.w);
-                }
-            } else if (a.w < 1.5) {
-                // Directional: parallel rays, nothing to fall off over.
-                light_dir = b.xyz;
-            } else {
-                // Spot: a point light gated by its cone around the aim axis.
-                let pos = vec3<f32>(a.xy, a.z);
-                light_dir = normalize(pos - frag);
-                let axis = normalize(vec3<f32>(b.xy, 0.0) - pos);
-                attenuation = spot_attenuation(dot(-light_dir, axis), b.z);
-                if (b.w > 0.0) {
-                    attenuation *= light_falloff(distance(a.xy, in.world), b.w);
-                }
-            }
+            let light = incident(a, b, in.world, false);
+            let light_dir = light.xyz;
+            let attenuation = light.w;
             // `N·L` factors into an elevation term and an azimuth term:
             //   N·L = sin(tilt)·cos(θ)·az + cos(tilt)·sin(θ)
             // where θ is the light's elevation (light_dir.z = sin θ, and the
@@ -520,7 +400,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // Size first, then sharpness: the source's disc sets how wide the
             // highlight holds at full strength, gloss how fast it leaves.
             let spec = sheen(spread_lobe(n_dot_l, shape.x), exponent) * window;
-            lit += energy.rgb * spec * attenuation;
+            var highlight = spec * specular;
+            if (rim > 0.0) { highlight += rim * meniscus(id, params.rotation.xy, light_dir); }
+            lit += energy.rgb * highlight * attenuation;
         }
         // Dither the contribution: a tight highlight ramps through the deep
         // shadows where 8-bit banding is most visible.

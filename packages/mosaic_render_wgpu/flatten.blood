@@ -66,6 +66,7 @@ pub struct ClipGpu {
 
 priv struct ClipState {
     current: Option<mosaic_render.ClipShape> = .None
+    field: u32 = 0
     head: i32 = -1
     /// Intersection of the non-inverted bounds, or unbounded.
     bounds: Option<mosaic_core.Rect> = .None
@@ -204,10 +205,46 @@ pub struct PaintStopGpu {
     pub pad2: f32 = 0.0
 }
 
-/// Liquid Glass backdrop pass parameters matching `backdrop.wgsl`'s `struct Params`.
+/// Shared material and field parameters for the shape and backdrop fragment stages.
+@repr(C)
+priv struct SurfaceGpu {
+    // Tile origin/size in texels, center in atlas, texels/logical px and logical px/view unit.
+    tile: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    mapping: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    // View-box center, geometry kind and optional inner field index.
+    local: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    profile: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    response: [f32; 4] = [1.0, 1.0, 1.0, 0.0]
+    // Log transmission per unit travel, plus recess shadow or liquid inset.
+    optics: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    liquid: [f32; 4] = [0.0, 0.0, 0.0, -1.0]
+    plane: [f32; 4] = [0.0, 1.0, 0.0, 0.0]
+    lights: [[f32; 4]; 16] = [
+        [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0],
+    ]
+}
+
+@derive(Copy)
+priv struct FieldUse {
+    handle: mosaic_render.ContourRef
+    index: u64
+    bounds: mosaic_core.Rect
+    padding: f32
+}
+
+priv struct ExactField {
+    handle: mosaic_render.ContourRef
+    pairs: Vec<PathPointGpu>
+}
+
 @repr(C)
 @derive(Eq)
 pub struct BackdropParamsGpu {
+    /// Shape ranges painted around the sampled face, even when deferred to foreground pop.
+    pub marks: [u32; 4] = [0, 0, 0, 0]
     pub bounds: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     pub radii: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     pub exps: [f32; 4] = [2.0, 2.0, 2.0, 2.0]
@@ -301,6 +338,9 @@ pub struct FlattenedScene {
     pub batches: Vec<DrawBatchGpu>
     pub diagnostics: Vec<FlattenDiagnostic>
     pub clips: Vec<ClipGpu>
+    priv materials: Vec<SurfaceGpu>
+    priv fields: Vec<FieldUse>
+    priv exact: Vec<ExactField>
     priv clip_stack: Vec<ClipState>
     priv groups: Vec<OpenGroup>
     /// Outlines of the `.Behind` siblings sharing the current snapshot; empty when no run is open.
@@ -331,6 +371,9 @@ pub fn FlattenedScene.new() -> FlattenedScene {
         batches: [],
         diagnostics: [],
         clips: [],
+        materials: [],
+        fields: [],
+        exact: [],
         clip_stack: [],
         groups: [],
         behind_rects: [],
@@ -509,9 +552,11 @@ priv fn FlattenedScene.encode_paint_in_rect(
 }
 
 /// `variant`: `0` = general `fs_main`, `1` = `fs_solid_box`, `2` = `fs_box`.
-priv fn FlattenedScene.push_shape_instance_with_variant(mut f: FlattenedScene, move inst: ShapeInstanceGpu, variant: u32) {
+priv fn FlattenedScene.push_part(mut f: FlattenedScene, move inst: ShapeInstanceGpu, variant: u32, deferred: bool) {
     let idx = f.shapes.len().to_u32()
+    if deferred { inst.rot_misc[3] = -inst.rot_misc[3] }
     f.shapes.push(move inst)
+    if deferred { return }
     let bn = f.batches.len()
     if bn > 0 && f.batches[bn - 1].kind == 0 && f.batches[bn - 1].pad == variant {
         f.batches[bn - 1].count = f.batches[bn - 1].count + 1
@@ -520,23 +565,19 @@ priv fn FlattenedScene.push_shape_instance_with_variant(mut f: FlattenedScene, m
     }
 }
 
-priv fn FlattenedScene.push_shape_instance(mut f: FlattenedScene, move inst: ShapeInstanceGpu) {
-    f.push_shape_instance_with_variant(move inst, 0)
-}
-
-priv fn pack_clip(clip: mosaic_render.ClipShape, head: i32) -> ClipGpu {
+priv fn pack_clip(clip: mosaic_render.ClipShape, head: i32, field: u32) -> ClipGpu {
     let center = clip.rect.center()
     let half = clip.rect.half_size()
     let (sn, cs) = std.f32.sin_cos(clip.rotation)
     ClipGpu {
         bounds: [center.x, center.y, half.x, half.y],
-        radii: [clip.radii.tl, clip.radii.tr, clip.radii.br, clip.radii.bl],
-        exps: [clip.exps.tl, clip.exps.tr, clip.exps.br, clip.exps.bl],
+        radii: if field > 0 { [field.to_f32(), 0.0, 0.0, 0.0] } else { [clip.radii.tl, clip.radii.tr, clip.radii.br, clip.radii.bl] },
+        exps: if field > 0 { [-1.0, 0.0, 0.0, 0.0] } else { [clip.exps.tl, clip.exps.tr, clip.exps.br, clip.exps.bl] },
         rot: [cs, sn, if clip.inverted { 1.0 } else { 0.0 }, head.to_f32()],
     }
 }
 
-priv fn FlattenedScene.push_clip(mut f: FlattenedScene, inner: mosaic_render.ClipShape) {
+priv fn FlattenedScene.push_clip(mut f: FlattenedScene, inner: mosaic_render.ClipShape, field: u32) {
     let n = f.clip_stack.len()
     let state = if n == 0 { ClipState {} } else { f.clip_stack[n - 1].clone() }
     if state.empty || inner.rect.is_empty() {
@@ -557,7 +598,7 @@ priv fn FlattenedScene.push_clip(mut f: FlattenedScene, inner: mosaic_render.Cli
         }
     }
     if state.current is .Some(outer) {
-        match inner.combine(outer) {
+        match (if field != 0 || state.field != 0 { mosaic_render.ClipCombine.Both } else { inner.combine(outer) }) {
             .Empty => state.empty = true,
             .One(merged) => state.current = .Some(merged),
             .Both => {
@@ -567,7 +608,7 @@ priv fn FlattenedScene.push_clip(mut f: FlattenedScene, inner: mosaic_render.Cli
                     state.empty = true
                     f.diagnostics.push(.ClipIndexOverflow)
                 } else {
-                    f.clips.push(pack_clip(outer, state.head))
+                    f.clips.push(pack_clip(outer, state.head, state.field))
                     state.head = (f.clips.len() - 1).to_i32()
                     state.current = .Some(inner)
                 }
@@ -576,6 +617,7 @@ priv fn FlattenedScene.push_clip(mut f: FlattenedScene, inner: mosaic_render.Cli
     } else {
         state.current = .Some(inner)
     }
+    state.field = field
     f.clip_stack.push(move state)
 }
 
@@ -588,7 +630,7 @@ priv fn FlattenedScene.inline_clip(f: FlattenedScene) -> Option<ClipGpu> {
     let n = f.clip_stack.len()
     if n == 0 { return .None }
     let .Some(clip) = f.clip_stack[n - 1].current else { return .None }
-    let packed = pack_clip(clip, f.clip_stack[n - 1].head)
+    let packed = pack_clip(clip, f.clip_stack[n - 1].head, f.clip_stack[n - 1].field)
     packed.rot[2] += 1.0
     .Some(packed)
 }
@@ -670,7 +712,7 @@ priv fn FlattenedScene.backdrop_source_bits(mut f: FlattenedScene, bd: mosaic_re
 priv fn FlattenedScene.can_use_box_clip(f: FlattenedScene, sharp: bool) -> bool {
     let n = f.clip_stack.len()
     if n == 0 { return true }
-    if f.clip_stack[n - 1].head >= 0 { return false }
+    if f.clip_stack[n - 1].field != 0 || f.clip_stack[n - 1].head >= 0 { return false }
     let .Some(clip) = f.clip_stack[n - 1].current else { return true }
     let r = clip.radii
     !clip.inverted && (!sharp || (r.tl <= 0.0 && r.tr <= 0.0 && r.br <= 0.0 && r.bl <= 0.0))
@@ -773,6 +815,9 @@ priv fn FlattenedScene.flatten_with_scale(
     f.batches.clear()
     f.diagnostics.clear()
     f.clips.clear()
+    f.materials.clear()
+    f.materials.push(SurfaceGpu {})
+    f.fields.clear()
     f.clip_stack.clear()
     f.groups.clear()
     f.end_behind_run()
@@ -796,12 +841,14 @@ priv fn FlattenedScene.flatten_with_scale(
 
     for cmd in scene.commands {
         match cmd {
-            .PushContourClip(c) => f.push_clip(mosaic_render.ClipShape {
-                rect: c.bounds, rotation: c.rotation, inverted: c.inverted,
-            }),
-            .DrawSurface(d) => f.fallback_surface(d, false, viewport),
-            .PushForegroundSurface(d) => f.fallback_surface(d, true, viewport),
-            .PushClip(clip) => f.push_clip(clip),
+            .PushContourClip(c) => {
+                let handle = mosaic_render.ContourRef { id: c.id, revision: c.revision }
+                let index: u32 = if c.bounds.is_empty() { 0 } else { f.add_field(handle, c.bounds, AA_PAD) }
+                f.push_clip(mosaic_render.ClipShape { rect: c.bounds, rotation: c.rotation, inverted: c.inverted }, index)
+            }
+            .DrawSurface(d) => f.flatten_surface(d, false, viewport),
+            .PushForegroundSurface(d) => f.flatten_surface(d, true, viewport),
+            .PushClip(clip) => f.push_clip(clip, 0),
             .PopClip => {
                 let _ = f.clip_stack.pop() ?? ClipState {}
             }
@@ -1030,10 +1077,16 @@ priv fn FlattenedScene.flatten_image(
     f.push_image_draw(move g)
 }
 
-priv fn FlattenedScene.flatten_shape(
+priv fn FlattenedScene.flatten_shape(mut f: FlattenedScene, sh: mosaic_render.Shape, viewport: Option<mosaic_core.Rect>) {
+    f.shape_parts(sh, viewport, 0, false)
+}
+
+priv fn FlattenedScene.shape_parts(
     mut f: FlattenedScene,
     sh: mosaic_render.Shape,
     viewport: Option<mosaic_core.Rect>,
+    material: u32,
+    deferred: bool,
 ) {
     let center = sh.rect.center()
     let half = sh.rect.half_size()
@@ -1088,6 +1141,13 @@ priv fn FlattenedScene.flatten_shape(
         }
     }
 
+    let lit = material > 0 && !deferred
+    if material > 0 && f.materials[material.to_u64()].local[2] == 3.0 {
+        geom_kind = 3.0
+        radii = [material.to_f32(), 0.0, 0.0, 0.0]
+        is_box = false
+    }
+
     // 1. Light spills (emitted outside the shape's boundary, additive zero-alpha energy).
     for spill in sh.spills {
         let slots = spill.slots()
@@ -1102,14 +1162,14 @@ priv fn FlattenedScene.flatten_shape(
             rot_misc: [cos_r, sin_r, MODE_SPILL, reach + AA_PAD],
             spill_a: slots[0],
             spill_b: slots[1],
-            spill_aux: [0.0, slots[2][0], slots[2][1], slots[2][2]],
+            spill_aux: [if spill.has_profile { spill.edge_slope } else { 512.0 }, slots[2][0], slots[2][1], slots[2][2]],
         }
         f.stamp_clip(mut inst, geom_kind)
-        f.push_shape_instance(move inst)
+        f.push_part(move inst, 0, deferred)
     }
 
     // 2. Shadows.
-    let allow_box_fast = is_box && f.can_use_box_clip(false)
+    let allow_box_fast = !lit && is_box && f.can_use_box_clip(false)
     let is_sharp_box = allow_box_fast
         && radii[0] <= 0.0 && radii[1] <= 0.0 && radii[2] <= 0.0 && radii[3] <= 0.0
         && f.can_use_box_clip(true)
@@ -1139,7 +1199,7 @@ priv fn FlattenedScene.flatten_shape(
             rot_misc: [cos_r, sin_r, MODE_SHADOW, pad],
         }
         f.stamp_clip(mut inst, geom_kind)
-        f.push_shape_instance_with_variant(move inst, if allow_box_fast { 2 } else { 0 })
+        f.push_part(move inst, if allow_box_fast { 2 } else { 0 }, deferred)
     }
 
     // 3. Fill.
@@ -1150,7 +1210,7 @@ priv fn FlattenedScene.flatten_shape(
             radii,
             exps,
             color: ep.color,
-            params: [0.0, 0.0, 0.0, ep.paint_index.to_f32()],
+            params: [if lit { material.to_f32() } else { 0.0 }, 0.0, 0.0, ep.paint_index.to_f32()],
             rot_misc: [cos_r, sin_r, MODE_FILL, AA_PAD],
         }
         f.stamp_clip(mut inst, geom_kind)
@@ -1161,7 +1221,7 @@ priv fn FlattenedScene.flatten_shape(
         } else {
             0
         }
-        f.push_shape_instance_with_variant(move inst, variant)
+        f.push_part(move inst, variant, deferred)
     }
 
     // 4. Strokes.
@@ -1189,7 +1249,7 @@ priv fn FlattenedScene.flatten_shape(
         } else {
             0
         }
-        f.push_shape_instance_with_variant(move inst, variant)
+        f.push_part(move inst, variant, deferred)
     }
 }
 
@@ -1343,6 +1403,9 @@ priv fn FlattenedScene.flatten_backdrop(
         uniform3: u3,
     }
 
+    // The dynamic pipeline slot replaces the kernel kind on submission.
+    // Keep its declared sample reach available to the native crop planner.
+    if custom_kernel_spec is .Some(kernel) { p.rotation[3] = kernel.reach.to_f32() }
     if f.inline_clip() is .Some(clip) {
         p.clip_bounds = clip.bounds
         p.clip_radii = clip.radii
@@ -1401,26 +1464,169 @@ priv fn FlattenedScene.flatten_backdrop(
     f.flatten_backdrop_trim(bd, viewport)
 }
 
-/// Until the material pipeline is available, retain the legacy glass pass. Draw its underlay
-/// only outside the face, after sampling, so it cannot contaminate the snapshot.
-priv fn FlattenedScene.fallback_surface(mut f: FlattenedScene, d: mosaic_render.SurfaceDraw,
-    foreground: bool, viewport: Option<mosaic_core.Rect>) {
-    let shape = d.as_shape()
-    if d.backdrop is .Some(filter) {
-        let b = filter.clone()
-        b.lights = d.lights.clone()
-        if !foreground { f.flatten_backdrop(b, false, viewport) }
-        if !shape.shadows.is_empty() || !shape.spills.is_empty() {
-            f.push_clip(mosaic_render.ClipShape { rect: shape.rect, radii: shape.radii,
-                exps: shape.exps, rotation: shape.rotation, inverted: true })
-            f.flatten_shape(mosaic_render.Shape { rect: shape.rect, radii: shape.radii,
-                exps: shape.exps, rotation: shape.rotation, shadows: shape.shadows.clone(),
-                spills: shape.spills.clone() }, viewport)
-            let _ = f.clip_stack.pop() ?? ClipState {}
-            shape.shadows.clear()
-            shape.spills.clear()
-        }
-        if foreground { f.flatten_backdrop(b, true, viewport) }
+priv fn FlattenedScene.add_field(mut f: FlattenedScene, handle: mosaic_render.ContourRef,
+    bounds: mosaic_core.Rect, padding: f32) -> u32 {
+    let index = f.materials.len()
+    f.materials.push(SurfaceGpu { local: [0.0, 0.0, 3.0, 0.0] })
+    f.fields.push(FieldUse { handle, index, bounds, padding })
+    index.to_u32()
+}
+
+priv fn absorption(c: mosaic_core.Color, reference: f32, extra: f32) -> [f32; 4] {
+    [std.f32.ln(std.f32.max(c.r, 0.000001)) / reference,
+        std.f32.ln(std.f32.max(c.g, 0.000001)) / reference,
+        std.f32.ln(std.f32.max(c.b, 0.000001)) / reference, extra]
+}
+
+priv fn FlattenedScene.material(mut f: FlattenedScene, d: mosaic_render.SurfaceDraw) -> u32 {
+    let rect = d.outline.rect
+    let mat = d.surface.clone() ?? mosaic_render.Surface {}
+    let p = SurfaceGpu {
+        local: [rect.width * 0.5, rect.height * 0.5, if d.outline.geometry is .Ellipse { 1.0 } else { 0.0 }, 0.0],
+        profile: [mat.profile.code(), mat.bevel, mat.depth, mat.gloss],
+        response: [mat.ambient, mat.diffuse, mat.specular, mat.fresnel],
     }
-    f.flatten_shape(shape, viewport)
+    p.optics[3] = mat.recess_shadow
+    if d.glass is .Some(g) { p.optics = absorption(g.transmittance, g.reference_thickness, mat.recess_shadow) }
+    if d.medium is .Some(m) {
+        p.liquid = absorption(m.transmittance, m.reference_thickness, m.inset)
+        p.plane = [m.plane_normal.x, m.plane_normal.y, m.plane_offset, 0.0]
+        if m.inner is .Some(inner) { p.local[3] = f.add_field(inner, rect, AA_PAD).to_f32() }
+    }
+    for i in 0..std.num.min(d.lights.len(), 4) {
+        let slots = d.lights[i].slots()
+        for j in 0..4 { p.lights[4 * i + j] = slots[j] }
+        p.plane[3] += 1.0
+    }
+    let index = f.materials.len()
+    if d.outline.geometry is .Contour(handle) {
+        let pad = AA_PAD
+        for spill in d.spills { pad = std.f32.max(pad, spill.settings.reach + AA_PAD) }
+        for shadow in d.shadows { pad = std.f32.max(pad, shadow.blur + shadow.spread + AA_PAD) }
+        for stroke in d.strokes { pad = std.f32.max(pad, stroke.offset + stroke.width * 0.5 + AA_PAD) }
+        p.local[2] = 3.0
+        f.fields.push(FieldUse { handle, index, bounds: rect, padding: pad })
+    }
+    f.materials.push(move p)
+    index.to_u32()
+}
+
+priv fn FlattenedScene.flatten_surface(mut f: FlattenedScene, d: mosaic_render.SurfaceDraw,
+    foreground: bool, viewport: Option<mosaic_core.Rect>) {
+    if f.is_clipped_out() || d.outline.rect.is_empty() || (!foreground && f.is_culled(d.paint_bounds(), viewport)) {
+        if foreground { f.groups.push(.Empty) }
+        f.note_culled()
+        return
+    }
+    let material = f.material(d)
+    let shape = d.as_shape()
+    let .Some(filter) = d.backdrop else {
+        f.shape_parts(shape, viewport, material, false)
+        return
+    }
+    let b = filter.clone()
+    b.lights = d.lights.clone()
+    if d.surface is .Some(m) {
+        b.gloss = m.gloss
+        if b.refraction is .Some(optical) {
+            let refraction = optical.clone()
+            refraction.profile = m.profile.clone()
+            refraction.bezel = m.bevel
+            refraction.ease_px = m.ease_px
+            b.refraction = .Some(move refraction)
+        }
+    }
+    let i = f.backdrops.len()
+    f.flatten_backdrop(b, foreground, viewport)
+    if i == f.backdrops.len() {
+        // A culled face may still cast a visible shadow or spill.
+        shape.fill = .None
+        f.shape_parts(shape, viewport, material, false)
+        return
+    }
+    // Reserve the marks here, with the original ancestor clip. The pass encoder draws
+    // them on the destination at capture time (foreground children have finished then).
+    let start = f.shapes.len().to_u32()
+    f.shape_parts(shape, .None, material, true)
+    let under = (shape.spills.len() + shape.shadows.len()).to_u32()
+    let count = f.shapes.len().to_u32() - start
+    if count >= under { f.backdrops[i].marks = [start, under, start + under, count - under] }
+    f.backdrops[i].transform[3] = material.to_f32()
+}
+
+
+// Only needed when the atlas cannot represent this draw at the requested
+// accuracy. Split at intersections so the winding test still sees every
+// directed edge, but the nearest-point loop skips seams inside filled unions.
+priv fn edge_cross(a: mosaic_core.Vec2, b: mosaic_core.Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+priv fn field_inside(c: mosaic_render.Contour, p: mosaic_core.Point) -> bool {
+    let count: i64 = 0
+    for ring in c.contours {
+        for j in 1..ring.len() {
+            let a = ring[j - 1]
+            let b = ring[j]
+            if (a.y > p.y) == (b.y > p.y) { continue }
+            let side = edge_cross(b.sub(a), p.sub(a))
+            if b.y > a.y && side > 0.0 { count += 1 }
+            if b.y < a.y && side < 0.0 { count -= 1 }
+        }
+    }
+    if c.fill_rule is .EvenOdd { count % 2 != 0 } else { count != 0 }
+}
+
+priv fn exact_field(c: mosaic_render.Contour) -> ExactField {
+    let result = ExactField { handle: c.handle(), pairs: [] }
+    let center = c.view_box.center()
+    for ring in c.contours {
+        for i in 1..ring.len() {
+            let a = ring[i - 1]
+            let b = ring[i]
+            let v = b.sub(a)
+            if v.dot(v) == 0.0 { continue }
+            let cuts: Vec<f32> = [0.0, 1.0]
+            for other in c.contours {
+                for j in 1..other.len() {
+                    let delta = other[j - 1].sub(a)
+                    let w = other[j].sub(other[j - 1])
+                    let den = edge_cross(v, w)
+                    let t = -1.0
+                    if den == 0.0 {
+                        if edge_cross(delta, v) == 0.0 { t = delta.dot(v) / v.dot(v) }
+                    } else {
+                        let u = edge_cross(delta, v) / den
+                        if u >= 0.0 && u <= 1.0 { t = edge_cross(delta, w) / den }
+                    }
+                    if t > 0.0 && t < 1.0 { cuts.push(t) }
+                }
+            }
+            cuts.sort()
+            let n = mosaic_core.Vec2.new(v.y, -v.x).normalize()
+            for k in 1..cuts.len() {
+                let lo = a.lerp(b, cuts[k - 1])
+                let hi = a.lerp(b, cuts[k])
+                if lo == hi { continue }
+                let mid = lo.lerp(hi, 0.5)
+                let eps = 0.000001 * std.f32.max(std.f32.abs(mid.x) + std.f32.abs(mid.y), lo.distance_to(hi))
+                let right = field_inside(c, mid.add(n.scale(eps)))
+                let left = field_inside(c, mid.add(n.scale(-eps)))
+                let side: u32 = if left == right { 0 } else if left { 1 } else { 2 }
+                result.pairs.push(PathPointGpu { x: lo.x - center.x, y: lo.y - center.y, closed: side })
+                result.pairs.push(PathPointGpu { x: hi.x - center.x, y: hi.y - center.y })
+            }
+        }
+    }
+    move result
+}
+
+priv fn append_exact_field(mut f: FlattenedScene, c: mosaic_render.Contour) -> [f32; 4] {
+    let start = f.path_points.len()
+    let index = for i in 0..f.exact.len() {
+        if f.exact[i].handle == c.handle() { break i }
+    } else { f.exact.len() }
+    if index == f.exact.len() { f.exact.push(exact_field(c)) }
+    for p in f.exact[index].pairs { f.path_points.push(p) }
+    [start.to_f32(), f.path_points.len().to_f32(), 0.0, if c.fill_rule is .EvenOdd { 1.0 } else { 0.0 }]
 }
