@@ -45,44 +45,58 @@ export function measureRuns(ctx, runs, segmenter = new Intl.Segmenter(undefined,
     return new Float32Array(out);
 }
 
-/** Draws a run of finished lines, or of uploaded glyphs, at its origin. `scratch` makes canvases. */
-export function drawText(ctx, run, glyphs, dpr, scratch) {
-    const ink = target => {
-        if (run.lines.length) setFont(target, run.font);
-        for (const line of run.lines) {
-            const x = run.x + line.x, y = run.y + line.baseline;
-            // Whole pixels keep unrotated text sharp.
-            if (run.rotation) target.fillText(line.text, x, y);
-            else target.fillText(line.text, Math.round(x * dpr) / dpr, Math.round(y * dpr) / dpr);
-        }
-        for (const { key, rect: [x, y, w, h] } of run.glyphs) {
-            const mask = glyphs.get(key);
-            if (mask) target.drawImage(mask, run.x + x, run.y + y, w, h);
-        }
-    };
-    const turn = target => {
+/** Fills the lines and glyphs of a run, turned about its origin, in the fill style of `target`. */
+export function inkRun(target, run, glyphs, dpr) {
+    target.save();
+    if (run.rotation) {
         target.translate(run.x, run.y);
         target.rotate(run.rotation);
         target.translate(-run.x, -run.y);
-    };
-    const box = run.glyphs.length ? glyphBounds(run) : [run.x, run.y, run.width, run.height];
+    }
+    if (run.lines.length) setFont(target, run.font);
+    for (const line of run.lines) {
+        const x = run.x + line.x, y = run.y + line.baseline;
+        // Whole pixels keep unrotated text sharp.
+        if (run.rotation) target.fillText(line.text, x, y);
+        else target.fillText(line.text, Math.round(x * dpr) / dpr, Math.round(y * dpr) / dpr);
+    }
+    for (const { key, rect: [x, y, w, h] } of run.glyphs) {
+        const mask = glyphs.get(key);
+        if (mask) target.drawImage(mask, run.x + x, run.y + y, w, h);
+    }
+    target.restore();
+}
+
+/** Box that the paint of a run fills. */
+export const inkBox = run => run.glyphs.length ? glyphBounds(run) : [run.x, run.y, run.width, run.height];
+
+/**
+ * Whole pixels around the ink of `text` drawn at 0, 0 at `dpr`, as left, top, right and bottom. Sets
+ * the font of `ctx`. The ink of a font that does not say how far it goes lies within its size.
+ */
+export function lineBounds(ctx, font, text, dpr) {
+    setFont(ctx, font);
+    const m = ctx.measureText(text), far = (value, instead) => Number.isFinite(value) ? value : instead;
+    const left = -far(m.actualBoundingBoxLeft, font.size), right = far(m.actualBoundingBoxRight, m.width + font.size);
+    const top = -far(m.actualBoundingBoxAscent, 1.5 * font.size), bottom = far(m.actualBoundingBoxDescent, font.size);
+    // Smoothing reaches into the next pixel.
+    return [Math.floor(left * dpr) - 2, Math.floor(top * dpr) - 2, Math.ceil(right * dpr) + 2, Math.ceil(bottom * dpr) + 2];
+}
+
+/** Draws a run of finished lines, or of uploaded glyphs, at its origin. `scratch` makes canvases. */
+export function drawText(ctx, run, glyphs, dpr, scratch) {
+    const box = inkBox(run);
     // Letters reach over the box of their run, so paint a font size more on every side.
     const pad = run.font.size || 0;
     const area = [box[0] - pad, box[1] - pad, box[2] + 2 * pad, box[3] + 2 * pad];
     if (!run.glyphs.length && (!run.rotation || run.paint?.kind === 1)) {
-        paintWith(ctx, run.paint, box, area, dpr, () => {
-            if (run.rotation) turn(ctx);
-            ink(ctx);
-        });
+        paintWith(ctx, run.paint, box, area, dpr, () => inkRun(ctx, run, glyphs, dpr));
         return;
     }
     // The paint keeps its place when the run turns, so color the finished ink instead.
     for (const { op } of brushes(ctx, run.paint, box, area, dpr)) {
         const layer = scratch();
-        layer.save();
-        turn(layer);
-        ink(layer);
-        layer.restore();
+        inkRun(layer, run, glyphs, dpr);
         layer.globalCompositeOperation = "source-in";
         const { style } = brushes(layer, run.paint, box, area, dpr).find(b => b.op === op);
         layer.fillStyle = style;

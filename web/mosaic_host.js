@@ -232,11 +232,19 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {});
     const app = new MosaicModule(instance.exports);
     const reduced = [];
+    /** Takes the page over to another canvas, once there is something to take over. */
+    let moved = () => {};
+    const say = () => { if (canvas.dataset) canvas.dataset.renderer = renderer.kind; };
     const renderer = await createRenderer(canvas, {
         initGpu, forceBackend,
         onRestore() {
             app.call("reset_quad_batches");
+            say();
             schedule();
+        },
+        onCanvas(fresh) {
+            canvas = fresh;
+            moved();
         },
         onReduced(text) {
             reduced.push(text);
@@ -316,7 +324,8 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
             });
             if (document.activeElement === canvas) ime.focus({ preventScroll: true });
         } else if (document.activeElement === ime) canvas.focus({ preventScroll: true });
-        if (meta.redraw || meta.unmeasured) schedule();
+        // What moved is drawn once more where it came to rest.
+        if (meta.redraw || meta.unmeasured || renderer.unsettled) schedule();
         else if (meta.wake >= 0) timer = setTimeout(schedule, meta.wake);
         if (meta.diagnosticsChanged) onDiagnostics(app.receive("diagnostics"));
         if (meta.calls) for (const call of app.receive("take_calls").split("\u001e").slice(0, -1)) {
@@ -328,8 +337,10 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     function resize() {
         const { width, height } = canvas.getBoundingClientRect();
         dpr = window.devicePixelRatio || 1;
-        canvas.width = Math.max(1, Math.round(width * dpr));
-        canvas.height = Math.max(1, Math.round(height * dpr));
+        const size = [width, height].map(v => Math.max(1, Math.round(v * dpr)));
+        // Setting a size clears the canvas, also if it had that before.
+        if (canvas.width !== size[0]) canvas.width = size[0];
+        if (canvas.height !== size[1]) canvas.height = size[1];
         app.call("push_resize", width, height, dpr);
         mediaDpr?.removeEventListener("change", resize);
         mediaDpr = matchMedia(`(resolution: ${dpr}dppx)`);
@@ -347,6 +358,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     // Text measured before its font arrived has the widths of another font.
     if (document.fonts) on(document.fonts, "loadingdone", () => {
         app.call("reset_measures");
+        renderer.fontsChanged();
         schedule();
     });
     const follow = () => {
@@ -381,42 +393,8 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
         else app.call("push_pointer_cancel");
         schedule();
     }
-    on(canvas, "pointerdown", ev => {
-        if (ev.pointerType === "touch" || ev.isPrimary) press(ev);
-    });
-    on(canvas, "pointermove", ev => {
-        if (ev.pointerType === "touch") {
-            if (!held.has(ev.pointerId)) return;
-            touch(ev, MOVE);
-        } else if (ev.isPrimary) app.call("push_pointer_move", ...pos(ev));
-        schedule();
-    });
-    on(canvas, "pointerup", ev => {
-        if (ev.pointerType === "touch") {
-            if (held.delete(ev.pointerId)) touch(ev, UP);
-        } else if (ev.isPrimary) {
-            held.delete(ev.pointerId);
-            app.call("push_pointer_up", ...pos(ev), ev.button + 1);
-        }
-        effects(ev);
-        schedule();
-    });
-    // Some browsers count the end of a touch as a gesture, but not the pointer that it lifts.
-    on(canvas, "touchend", effects);
-    on(canvas, "pointercancel", lose);
-    on(canvas, "lostpointercapture", lose);
-    on(canvas, "pointerleave", ev => {
-        if (ev.pointerType === "touch" || !ev.isPrimary || held.has(ev.pointerId)) return;
-        app.call("push_pointer_move", -1, -1);
-        schedule();
-    });
-    on(canvas, "wheel", ev => {
-        const factor = ev.deltaMode === 1 ? -1 : ev.deltaMode === 2 ? -canvas.clientHeight / 48 : -1 / 48;
-        if (app.call("push_wheel", ...pos(ev), factor * ev.deltaX, factor * ev.deltaY)) ev.preventDefault();
-        schedule();
-    }, { passive: false });
-
-    for (const target of [canvas, ime]) {
+    /** What the canvas and the field for text both listen to. `on` adds the listeners. */
+    function listenToKeys(target, on) {
         on(target, "keydown", ev => {
             if (composing || ev.isComposing || ev.keyCode === 229 || isClipboardKey(ev)) return;
             const code = keycode(ev);
@@ -446,6 +424,59 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
             schedule();
         });
     }
+    /** Listeners of the canvas that is there now. A lost GPU can put another one in its place. */
+    let inputs = null;
+    function listen() {
+        inputs?.abort();
+        inputs = new AbortController();
+        const { signal } = inputs, on = (target, type, fn, options) => target.addEventListener(type, fn, { ...options, signal });
+        on(canvas, "pointerdown", ev => {
+            if (ev.pointerType === "touch" || ev.isPrimary) press(ev);
+        });
+        on(canvas, "pointermove", ev => {
+            if (ev.pointerType === "touch") {
+                if (!held.has(ev.pointerId)) return;
+                touch(ev, MOVE);
+            } else if (ev.isPrimary) app.call("push_pointer_move", ...pos(ev));
+            schedule();
+        });
+        on(canvas, "pointerup", ev => {
+            if (ev.pointerType === "touch") {
+                if (held.delete(ev.pointerId)) touch(ev, UP);
+            } else if (ev.isPrimary) {
+                held.delete(ev.pointerId);
+                app.call("push_pointer_up", ...pos(ev), ev.button + 1);
+            }
+            effects(ev);
+            schedule();
+        });
+        // Some browsers count the end of a touch as a gesture, but not the pointer that it lifts.
+        on(canvas, "touchend", effects);
+        on(canvas, "pointercancel", lose);
+        on(canvas, "lostpointercapture", lose);
+        on(canvas, "pointerleave", ev => {
+            if (ev.pointerType === "touch" || !ev.isPrimary || held.has(ev.pointerId)) return;
+            app.call("push_pointer_move", -1, -1);
+            schedule();
+        });
+        on(canvas, "wheel", ev => {
+            const factor = ev.deltaMode === 1 ? -1 : ev.deltaMode === 2 ? -canvas.clientHeight / 48 : -1 / 48;
+            if (app.call("push_wheel", ...pos(ev), factor * ev.deltaX, factor * ev.deltaY)) ev.preventDefault();
+            schedule();
+        }, { passive: false });
+        listenToKeys(canvas, on);
+    }
+    listen();
+    listenToKeys(ime, on);
+    moved = () => {
+        observer.disconnect();
+        observer.observe(canvas);
+        listen();
+        // The old canvas took what its pointers were doing with it.
+        if (held.size) app.call("blur");
+        held.clear();
+        schedule();
+    };
     on(window, "blur", () => {
         composing = false;
         ime.value = "";
@@ -490,9 +521,14 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     updateMotion();
     setDarkMode(theme.matches);
     follow();
+    say();
     return {
         version: ABI_VERSION,
         get renderer() { return renderer.kind; },
+        /** The canvas that shows the view. Another one takes its place if the GPU has to change. */
+        get canvas() { return canvas; },
+        /** What the renderer did so far, see `createRenderer`. */
+        get stats() { return renderer.stats; },
         /** Sentences about effects that this browser leaves out. */
         get reduced() { return [...reduced]; },
         get route() { return route; },
@@ -512,6 +548,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
         destroy() {
             if (signal.aborted) return;
             controller.abort();
+            inputs.abort();
             observer.disconnect();
             mediaDpr.removeEventListener("change", resize);
             cancelAnimationFrame(raf);

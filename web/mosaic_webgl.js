@@ -1,8 +1,12 @@
-// WebGL2 scratch renderer. Canvas2D blits each result synchronously, so the
-// default framebuffer always contains premultiplied, encoded sRGB.
-import { BOX_FLOATS, QUAD_FLOATS } from "./mosaic_gpu_contract.js";
+// WebGL2 renderers. The resident engine draws whole frames on the canvas of the page, see
+// mosaic_gpu_contract.js. The blitting driver draws on a scratch canvas, which Canvas2D copies
+// synchronously. Framebuffers always contain premultiplied, encoded sRGB.
+import {
+    BOX_FLOATS, CLIP_WORDS, COVER, GLASS, ITEMS, ITEM_WORDS, PAGE_HEIGHT, PAGE_SLOTS, PAGE_WIDTH, PAINT, PAINTED,
+    QUAD_FLOATS, SCRATCH_HEIGHT, SCRATCH_WIDTH, SurfacePool, pageSize,
+} from "./mosaic_gpu_contract.js";
 import { encode } from "./mosaic_paint.js";
-import { blurLevel, packBackdrop } from "./mosaic_web.js";
+import { BLUR_TAPS, blurLevel, blurWeights, packBackdrop } from "./mosaic_web.js";
 
 const HEAD = `#version 300 es
 precision highp float;
@@ -17,6 +21,12 @@ vec2 corner() {
 }
 vec4 clip(vec2 world, vec2 viewport) {
     return vec4(world / viewport * vec2(2, -2) + vec2(-1, 1), 0, 1);
+}
+`;
+
+const DECODE = `
+vec3 decode(vec3 v) {
+    return mix(pow((v + .055) / 1.055, vec3(2.4)), v / 12.92, lessThanEqual(v, vec3(.04045)));
 }
 `;
 
@@ -145,12 +155,9 @@ void main() {
 `;
 
 const GLASS_FRAGMENT = SAMPLING + GLASS_PARAMS + `
-in vec2 world;
 uniform vec2 crop;
 uniform bool blurred;
-uniform float easePx;
-const float PI = 3.14159265;
-
+float clipping() { return 1.; }
 vec4 backdrop(vec2 logical) {
     vec2 texel = (logical * rotation.w - crop) / rotation.z;
     if (blurred) return textureLod(source, texel / vec2(textureSize(source, 0)), 0.);
@@ -161,6 +168,13 @@ vec4 backdrop(vec2 logical) {
     return mix(mix(premul(fetchAt(p)), premul(fetchAt(p + ivec2(1, 0))), f.x),
                mix(premul(fetchAt(p + ivec2(0, 1))), premul(fetchAt(p + 1)), f.x), f.y);
 }
+` + optics();
+
+/** What glass does with the `backdrop` that the shader before it can sample. */
+function optics() { return `
+in vec2 world;
+uniform float easePx;
+const float PI = 3.14159265;
 
 vec3 fieldGrad(vec2 p, vec2 h) {
     int i = p.y < 0. ? (p.x < 0. ? 0 : 1) : (p.x < 0. ? 3 : 2);
@@ -212,24 +226,29 @@ vec3 easedBend(float d, float bz, float dx, float delta) {
     return refraction.y * sign(slope) * vec3(deflection(t, a, ior - delta),
         deflection(t, a, ior), deflection(t, a, ior + delta));
 }
+vec4 rimSample(vec2 at, vec2 normal, vec3 bend, float delta) {
+    vec4 green = backdrop(at - normal * bend.y);
+    if (delta <= 0.) return green;
+    vec4 red = backdrop(at - normal * bend.x), blue = backdrop(at - normal * bend.z);
+    return vec4(red.r, green.g, blue.b, (red.a + green.a + blue.a) / 3.);
+}
 // Match WebGPU's eased_rim: integrate along the normal over one physical pixel.
 vec4 easedRim(vec2 base, vec2 normal, float d, float bz, float dx, float fade, float delta) {
     float aa = 1. / rotation.w;
     vec3 travel = abs(easedBend(d + .5 * aa, bz, dx, delta) - easedBend(d - .5 * aa, bz, dx, delta)) * fade;
     float texels = (max(travel.x, max(travel.y, travel.z)) + aa / transform.x) * rotation.w / rotation.z;
     int taps = int(clamp(ceil(texels), 1., 16.));
-    vec4 sum = vec4(0);
-    for (int i = 0; i < taps; ++i) {
-        float along = aa * ((float(i) + .5) / float(taps) - .5);
-        vec3 bend = easedBend(d + along, bz, dx, delta) * fade;
-        vec2 at = base + normal * (along / transform.x);
-        vec4 green = backdrop(at - normal * bend.y);
-        if (delta > 0.) {
-            vec4 red = backdrop(at - normal * bend.x), blue = backdrop(at - normal * bend.z);
-            sum += vec4(red.r, green.g, blue.b, (red.a + green.a + blue.a) / 3.);
-        } else sum += green;
+    vec4 color;
+    // Most of the rim bends so evenly that its one tap is in the middle of the pixel.
+    if (taps == 1) color = rimSample(base, normal, easedBend(d, bz, dx, delta) * fade, delta);
+    else {
+        vec4 sum = vec4(0);
+        for (int i = 0; i < taps; ++i) {
+            float along = aa * ((float(i) + .5) / float(taps) - .5);
+            sum += rimSample(base + normal * (along / transform.x), normal, easedBend(d + along, bz, dx, delta) * fade, delta);
+        }
+        color = sum / float(taps);
     }
-    vec4 color = sum / float(taps);
     color.a = clamp(max(color.a, max(color.r, max(color.g, color.b))), 0., 1.);
     return color;
 }
@@ -272,7 +291,7 @@ void main() {
     mat2 turn = mat2(c, s, -s, c);
     vec3 field = fieldGrad(rel * turn, bounds.zw);
     vec2 normal = turn * field.yz;
-    float d = field.x, aa = 1. / rotation.w, mask = clamp(.5 - d / aa, 0., 1.);
+    float d = field.x, aa = 1. / rotation.w, mask = clamp(.5 - d / aa, 0., 1.) * clipping();
     if (mask <= 0.) discard;
 
     float bezel = easePx > 0. ? min(refraction.x, min(bounds.z, bounds.w)) : refraction.x;
@@ -319,7 +338,7 @@ void main() {
     }
     result = vec4(encode(color.rgb / max(color.a, 1e-5)) * color.a, color.a) * mask;
 }
-`;
+`; }
 
 // The same stagger, four edge planes, and ceramic/metal response as the
 // WebGPU batch. Keep the lamp and noise in the batch's local coordinates.
@@ -382,7 +401,9 @@ void main() {
 }
 `;
 
-const TILE_FRAGMENT = FRAGMENT + TILE_PARAMS + `
+const TILE_FRAGMENT = FRAGMENT + "float clipping() { return 1.; }" + TILE_PARAMS + tiles();
+
+function tiles() { return `
 in vec2 local;
 flat in vec4 top, bottom, pose, pigment;
 flat in float inner;
@@ -419,7 +440,7 @@ vec3 facet(float width) {
 }
 void main() {
     vec2 h = bounds.zw * .5, q = abs(local + origin - bounds.xy - h) - h;
-    float coverage = clamp(.5 - max(q.x, q.y) * dpr, 0., 1.);
+    float coverage = clamp(.5 - max(q.x, q.y) * dpr, 0., 1.) * clipping();
     vec3 side = facet(pass == RELIEF ? min(bevel, inner * .5) : 0.);
     vec3 key = lightColor.rgb * lightColor.a, c = pigment.rgb;
     if (pass == SHADOW) {
@@ -453,11 +474,326 @@ void main() {
     lit *= mix(1., .82 + .18 * smoothstep(0., 1.6, side.z), relief);
     result = vec4(encode(lit) * alpha, alpha);
 }
+`; }
+
+// ---- resident engine ----
+
+// Words of four floats in rows: clips and paints first, then the items.
+const STORE_WIDTH = 512;
+const STORE = `
+uniform sampler2D store;
+vec4 word(int i) { return texelFetch(store, ivec2(i & ${STORE_WIDTH - 1}, i >> ${Math.log2(STORE_WIDTH)}), 0); }
+`;
+const constants = (prefix, values) => Object.entries(values).map(([name, value]) => `const int ${prefix}${name} = ${value};\n`).join("");
+
+// Surfaces of the engine have their top row first, so gl_FragCoord counts
+// from the top left like everything else. Only the last copy turns them.
+const DOWN = VERTEX.replace("vec2(2, -2) + vec2(-1, 1)", "2. - 1.");
+
+const ITEM_VERTEX = DOWN + STORE + `
+uniform int first;
+uniform vec2 extent;
+flat out ivec4 how;
+flat out vec4 a, b, c, d, color, more;
+void main() {
+    int i = first + gl_InstanceID * ${ITEM_WORDS};
+    vec4 quad = word(i);
+    how = ivec4(word(i + 1));
+    a = word(i + 2);
+    b = word(i + 3);
+    c = word(i + 4);
+    d = word(i + 5);
+    color = word(i + 6);
+    more = word(i + 7);
+    gl_Position = clip(mix(quad.xy, quad.zw, corner()), extent);
+}
 `;
 
-// A device owns all objects made in one context generation. This also
-// covers partial initialization if a later compile, link or probe fails.
-function createDevice(gl, canvas) {
+// How much of a pixel outlines and clips leave.
+const COVERED = STORE + `
+float along(float at, float reach) { return clamp(min(at + .5, reach) - max(at - .5, -reach), 0., 1.); }
+float distanceTo(vec2 p, vec2 h, vec4 radii, vec4 exps) {
+    int i = p.y < 0. ? (p.x < 0. ? 0 : 1) : (p.x < 0. ? 3 : 2);
+    float r = min(radii[i], min(h.x, h.y)), n = exps[i];
+    vec2 q = abs(p) - h + r, m = max(q, 0.);
+    if (m.x > 0. && m.y > 0. && abs(n - 2.) > 1e-4) {
+        float norm = pnorm(m, n);
+        vec2 g = pow(max(norm, 1e-6), 1. - n) * pow(max(m, n < 1. ? .5 : 0.), vec2(n - 1.));
+        return (norm - r) / max(length(g), 1e-6);
+    }
+    return length(m) - r + min(max(q.x, q.y), 0.);
+}
+float band(float d, float half_) {
+    return half_ > 0. ? clamp(.5 - d + half_, 0., 1.) - clamp(.5 - d - half_, 0., 1.) : clamp(.5 - d, 0., 1.);
+}
+float inBox(vec2 p, vec2 h, vec4 radii, vec4 exps, float half_) {
+    if (half_ <= 0. && radii == vec4(0)) return along(p.x, h.x) * along(p.y, h.y);
+    return band(distanceTo(p, h, radii, exps), half_);
+}
+float inEllipse(vec2 p, vec2 h, float half_) {
+    h = max(h, 1e-4);
+    float k = length(p / h);
+    return band(k < 1e-5 ? -min(h.x, h.y) : k * (k - 1.) / max(length(p / (h * h)), 1e-5), half_);
+}
+vec2 turned(vec2 p, vec2 cs) { return vec2(dot(p, cs), dot(p, vec2(-cs.y, cs.x))); }
+float clippedBy(int at, int count) {
+    float all = 1.;
+    for (int i = at; i < at + count * ${CLIP_WORDS}; i += ${CLIP_WORDS}) {
+        vec4 box = word(i), turn = word(i + 3);
+        float inside = inBox(turned(gl_FragCoord.xy - box.xy, turn.xy), box.zw, word(i + 1), word(i + 2), 0.);
+        all *= turn.z > .5 ? 1. - inside : inside;
+    }
+    return all;
+}
+`;
+
+const SLOTS = Array.from({ length: PAGE_SLOTS }, (_, i) => i);
+const ITEM_COVER = FRAGMENT + COVERED + constants("", COVER) + `
+flat in ivec4 how;
+flat in vec4 a, b, c, d, color, more;
+uniform sampler2D ${SLOTS.map(i => `page${i}`).join(", ")};
+vec4 texel(ivec2 at) {
+    ${SLOTS.slice(1).map(i => `if (how.y == ${i}) return texelFetch(page${i}, at, 0);`).join("\n    ")}
+    return texelFetch(page0, at, 0);
+}
+float filtered(vec2 at) {
+    at = (b.xy + at) / vec2(${PAGE_WIDTH}, ${PAGE_HEIGHT});
+    ${SLOTS.slice(1).map(i => `if (how.y == ${i}) return textureLod(page${i}, at, 0.).r;`).join("\n    ")}
+    return textureLod(page0, at, 0.).r;
+}
+// Leaves out the rows and columns that the sprite does without.
+ivec2 inSprite() {
+    ivec2 at = ivec2(gl_FragCoord.xy) - ivec2(a.xy), cut = ivec2(b.zw);
+    return ivec2(b.xy) + ivec2(at.x < cut.x ? at.x : max(cut.x, at.x - int(a.z)), at.y < cut.y ? at.y : max(cut.y, at.y - int(a.w)));
+}
+float covered() {
+    float all = 1.;
+    if (how.x == MASK) all = texel(inSprite()).r;
+    else if (how.x == SMOOTH) {
+        vec2 at = (gl_FragCoord.xy - a.xy) * c.x;
+        at = mix(at, max(b.zw, at - a.zw), greaterThan(at, b.zw));
+        all = filtered(clamp(at, vec2(.5), c.yz - .5));
+    } else if (how.x == ROUND) all = inBox(turned(gl_FragCoord.xy - a.xy, d.xy), a.zw, b, c, d.z);
+    else if (how.x == ELLIPSE) all = inEllipse(turned(gl_FragCoord.xy - a.xy, d.xy), a.zw, d.z);
+    return how.w > 0 ? all * clippedBy(how.z, how.w) : all;
+}
+`;
+
+const ITEM_FRAGMENT = ITEM_COVER + `
+float boxDistance() {
+    vec2 p = gl_FragCoord.xy - a.xy, size = a.zw;
+    if (b.z > .5) {
+        vec2 h = max(size, 1e-4);
+        float k = length(p / h);
+        return k < 1e-5 ? -min(h.x, h.y) : k * (k - 1.) / max(length(p / (h * h)), 1e-5);
+    }
+    float r = min(b.x, min(size.x, size.y));
+    vec2 q = abs(p) - size + r;
+    return pnorm(max(q, 0.), max(b.y, 2.)) - r + min(max(q.x, q.y), 0.);
+}
+void main() {
+    // Derivatives are only defined where all pixels of a quad come by.
+    float d = how.x == BOX ? boxDistance() : 0., aa = max(fwidth(d), 1e-4);
+    if (how.x == BOX) {
+        float rim = abs(d + b.w * .5) - b.w * .5;
+        float stroke = b.w > 0. ? more.a * clamp(.5 - rim / aa, 0., 1.) : 0.;
+        result = premul(color) * clamp(.5 - d / aa, 0., 1.) * (1. - stroke) + premul(vec4(more.rgb, stroke));
+        if (how.w > 0) result *= clippedBy(how.z, how.w);
+        result = floor(result * 255. + .5) / 255.;
+    } else if (how.x == COLOR) {
+        result = texel(inSprite()) * color.a;
+        if (how.w > 0) result *= clippedBy(how.z, how.w);
+    } else result = color * covered();
+}
+`;
+
+// Paints of mosaic_paint.js, see `packPaint` for the words.
+const PAINT_FRAGMENT = ITEM_COVER + DECODE + constants("P_", PAINT) + `
+uniform float dpr;
+uniform sampler2D picture;
+const float PI = 3.14159265;
+vec3 fromOklab(vec3 c) {
+    vec3 v = vec3(c.x + .39633778 * c.y + .21580376 * c.z, c.x - .105561346 * c.y - .06385417 * c.z, c.x - .08948418 * c.y - 1.2914855 * c.z);
+    v = v * v * v;
+    return vec3(4.0767417 * v.x - 3.3077116 * v.y + .23096994 * v.z, -1.268438 * v.x + 2.6097574 * v.y - .34131938 * v.z,
+        -.0041960863 * v.x - .7034186 * v.y + 1.7076147 * v.z);
+}
+vec3 fromSpace(vec3 c, int space) {
+    if (space == 2) return c;
+    if (space == 3) return decode(c);
+    return fromOklab(space == 1 ? vec3(c.x, c.y * cos(c.z), c.y * sin(c.z)) : c);
+}
+float extended(float t, int mode) {
+    if (mode == 1) return fract(t);
+    if (mode == 2) return 1. - abs(1. - fract(t * .5) * 2.);
+    return clamp(t, 0., 1.);
+}
+vec4 ramp(int stops, int count, int space, float t) {
+    if (count == 0) return vec4(0);
+    int next = 0;
+    while (next < count && (next == 0 ? t > word(stops + 1).x : t >= word(stops + 2 * next + 1).x)) ++next;
+    int i = stops + 2 * max(next - 1, 0), j = stops + 2 * min(next, count - 1);
+    vec4 x = word(i), y = word(j);
+    float from = word(i + 1).x, span = word(j + 1).x - from, f = span > 1e-6 ? (t - from) / span : 0.;
+    float alpha = mix(x.a, y.a, f);
+    float wx = alpha > 1e-7 ? (1. - f) * x.a / alpha : 1. - f, wy = alpha > 1e-7 ? f * y.a / alpha : f;
+    vec3 color = x.xyz * wx + y.xyz * wy;
+    if (space == 1) {
+        // Gray has no hue of its own.
+        float from_ = x.y < 1e-4 && y.y >= 1e-4 ? y.z : x.z, to = y.y < 1e-4 && x.y >= 1e-4 ? x.z : y.z;
+        float arc = to - from_;
+        if (arc > PI) arc -= 2. * PI;
+        if (arc < -PI) arc += 2. * PI;
+        color.z = from_ + arc * f;
+    }
+    return vec4(fromSpace(color, space) * alpha, alpha);
+}
+vec4 spline(vec4 p, vec4 q, vec4 r, vec4 s, float t) {
+    return .5 * (2. * q + (r - p) * t + (2. * p - 5. * q + 4. * r - s) * t * t + (3. * q - p - 3. * r + s) * t * t * t);
+}
+vec4 mesh(int colors, ivec2 size, int space, vec2 at) {
+    vec2 g = clamp(at, 0., 1.) * vec2(size - 1), f = fract(g);
+    ivec2 cell = ivec2(floor(g));
+    vec4 rows[4];
+    for (int j = 0; j < 4; ++j) {
+        int row = colors + clamp(cell.y + j - 1, 0, size.y - 1) * size.x;
+        rows[j] = spline(word(row + max(cell.x - 1, 0)), word(row + cell.x),
+            word(row + min(cell.x + 1, size.x - 1)), word(row + min(cell.x + 2, size.x - 1)), f.x);
+    }
+    vec4 v = spline(rows[0], rows[1], rows[2], rows[3], f.y);
+    float alpha = clamp(v.a, 0., 1.);
+    return vec4(fromSpace(alpha > 1e-7 ? v.rgb / alpha : v.rgb, space) * alpha, alpha);
+}
+vec4 blend(vec4 below, vec4 top, int mode) {
+    if (mode == 256) return vec4(below.rgb + top.rgb, below.a);
+    if (mode == 512) return vec4(below.rgb * (1. - top.a + top.rgb), below.a);
+    return top + below * (1. - top.a);
+}
+vec4 painted(int i, int count, vec2 p) {
+    vec4 all = vec4(0), held[4];
+    int depth = 0;
+    for (; count > 0; --count) {
+        vec4 op = word(i), at = word(i + 1);
+        ivec4 how_ = ivec4(word(i + 2));
+        int code = int(op.x), stops = i + 3;
+        i += 3 + int(op.w) * (code == P_MESH ? 1 : 2);
+        vec4 one;
+        if (code == P_PUSH) {
+            held[min(depth++, 3)] = all;
+            all = vec4(0);
+            continue;
+        }
+        if (code == P_POP) {
+            one = all;
+            all = held[min(--depth, 3)];
+        } else if (code == P_SOLID) one = at;
+        else if (code == P_MESH) one = mesh(stops, how_.zw, how_.x, (p - at.xy) * at.zw);
+        else {
+            vec2 v = p - at.xy;
+            float t = code == P_LINE ? dot(v, at.zw) : code == P_RADIAL ? length(v * at.zw) :
+                code == P_DIAMOND ? abs(v.x) * at.z + abs(v.y) * at.w :
+                v == vec2(0) ? fract(-at.z / (2. * PI)) : fract((atan(v.y, v.x) - at.z) / (2. * PI));
+            one = ramp(stops, int(op.w), how_.x, extended(t, how_.y));
+        }
+        all = blend(all, one * op.z, int(op.y));
+    }
+    return all;
+}
+// The canvas spreads the error of a gradient over 8 by 8 pixels.
+float dither() {
+    ivec2 at = ivec2(gl_FragCoord.xy);
+    int m = (at.x & 1) << 4 | (at.x & 2) << 1 | (at.x & 4) >> 2 | (at.y & 1) << 5 | (at.y & 2) << 2 | (at.y & 4) >> 1;
+    return (float(m) / 64. - 63. / 128.) / 255.;
+}
+float level(float v) { return clamp(ceil(v * 255. - .004), 0., 255.) / 255.; }
+vec3 level3(vec3 v) { return vec3(level(v.r), level(v.g), level(v.b)); }
+void main() {
+    float all = covered();
+    if (all <= 0.) discard;
+    vec2 p = gl_FragCoord.xy / dpr;
+    int at = int(more.x);
+    vec4 op = word(at);
+    if (int(op.x) == P_PICTURE) {
+        vec4 place = word(at + 1), uv = word(at + 2), size = word(at + 3);
+        vec2 q = uv.xy + (turned(p - place.xy, place.zw) * size.xy + .5) * uv.zw;
+        result = (size.z > .5 ? texelFetch(picture, ivec2(gl_FragCoord.xy), 0) : textureLod(picture, q, 0.)) * op.z * all;
+        return;
+    }
+    vec4 c = painted(at, int(more.y), p);
+    vec3 cover = min(c.rgb, c.a), light = c.rgb - cover;
+    cover = encode(cover / max(c.a, 1e-7));
+    if (more.z > .5) {
+        // Paints that a canvas has no gradient for have whole levels, like the pictures it takes.
+        c.a = level(c.a);
+        result = vec4(floor(level3(cover) * c.a * 255. + .5) / 255., c.a);
+        // Light ends at white before an edge takes its part of it.
+        if (max(light.r, max(light.g, light.b)) > 1. / 512.) result.rgb = min(result.rgb + level3(encode(light)), 1.);
+    } else result = vec4(clamp(cover * c.a + dither(), 0., c.a), c.a);
+    result *= all;
+}
+`;
+
+// Part of a surface from its texel `origin`, as if nothing were past `last`.
+const PART = FRAGMENT + DECODE + `
+uniform sampler2D source;
+uniform ivec2 origin, last;
+vec4 fetchAt(ivec2 p) { return texelFetch(source, origin + clamp(p, ivec2(0), last), 0); }
+vec4 linear(vec4 c) { return vec4(decode(c.rgb / max(c.a, 1e-5)) * c.a, c.a); }
+`;
+// What clear glass looks at. The target encodes the colors again, and
+// decodes them when it is sampled, so they mix as light.
+const LOOK_FRAGMENT = PART + `
+void main() { result = linear(fetchAt(ivec2(gl_FragCoord.xy))); }
+`;
+const SHRINK_FRAGMENT = PART + `
+uniform int blockSize;
+void main() {
+    ivec2 at = ivec2(gl_FragCoord.xy) * blockSize;
+    vec4 sum = vec4(0);
+    for (int y = 0; y < blockSize; ++y)
+        for (int x = 0; x < blockSize; ++x)
+            sum += linear(fetchAt(at + ivec2(x, y)));
+    result = sum / float(blockSize * blockSize);
+}
+`;
+const SOFTEN_FRAGMENT = PART + `
+uniform ivec2 axis;
+uniform int radius;
+uniform float weights[${BLUR_TAPS + 1}];
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    vec4 sum = fetchAt(p);
+    for (int i = 1; i <= radius; ++i) sum += weights[i] * (fetchAt(p + axis * i) + fetchAt(p - axis * i));
+    result = sum * weights[0];
+}
+`;
+const STAMP_FRAGMENT = PART + `
+uniform bool colored;
+void main() {
+    vec4 c = texelFetch(source, origin + ivec2(gl_FragCoord.xy), 0);
+    result = colored ? c : c.aaaa;
+}
+`;
+
+const CLIPPED = `
+uniform ivec2 clips;
+float clipping() { return clips.y > 0 ? clippedBy(clips.x, clips.y) : 1.; }
+`;
+const LENS_VERTEX = GLASS_VERTEX.replace(VERTEX, DOWN);
+const LENS_FRAGMENT = FRAGMENT + COVERED + CLIPPED + GLASS_PARAMS + `
+uniform sampler2D source;
+uniform vec4 region; // first texel and size, of what the texture holds
+vec4 backdrop(vec2 logical) {
+    vec2 texel = clamp(logical * rotation.w / rotation.z - region.xy, vec2(.5), region.zw - .5);
+    return textureLod(source, texel / vec2(textureSize(source, 0)), 0.);
+}
+` + optics();
+const WALL_VERTEX = TILE_VERTEX.replace(VERTEX, DOWN);
+const WALL_FRAGMENT = FRAGMENT + COVERED + CLIPPED + TILE_PARAMS + tiles();
+
+// Everything made in one context generation. This also covers partial
+// initialization if a later compile, link or probe fails.
+function createObjects(gl) {
     const resources = new Map();
     function make(type) {
         const object = gl["create" + type]();
@@ -476,6 +812,74 @@ function createDevice(gl, canvas) {
         gl.bindVertexArray(null);
         for (const object of resources.keys()) drop(object);
     }
+    function uniformsOf(p) {
+        const uniforms = {};
+        for (let i = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i--;) {
+            const { name } = gl.getActiveUniform(p, i);
+            uniforms[name.replace(/\[0\]$/, "")] = gl.getUniformLocation(p, name);
+        }
+        return uniforms;
+    }
+
+    function instances(stride) {
+        const vao = make("VertexArray"), buffer = make("Buffer");
+        gl.bindVertexArray(vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        for (let i = 0; i < 4; i++) {
+            gl.enableVertexAttribArray(i);
+            gl.vertexAttribPointer(i, 4, gl.FLOAT, false, stride * 4, 16 * i);
+            gl.vertexAttribDivisor(i, 1);
+        }
+        return { vao, buffer };
+    }
+
+    const batches = new Map();
+    function releaseQuadBatch(id) {
+        const batch = batches.get(id);
+        if (!batch) return;
+        drop(batch.vao);
+        drop(batch.buffer);
+        batches.delete(id);
+    }
+    function uploadQuadBatch(id, revision, data, count) {
+        if (batches.get(id)?.revision === revision) return;
+        if (data.length !== count * QUAD_FLOATS) throw new RangeError("Invalid Mosaic quad count");
+        releaseQuadBatch(id);
+        const batch = instances(QUAD_FLOATS);
+        gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+        batches.set(id, { ...batch, revision, count });
+    }
+
+    /** Draws the shadows, faces and halos of a batch with the program of `u`. */
+    function drawTiles(u, batch, cmd, width, height, dpr) {
+        gl.uniform4fv(u.bounds, cmd.bounds);
+        gl.uniform1f(u.dpr, dpr);
+        gl.uniform1f(u.bloom, cmd.bloom);
+        gl.uniform2f(u.viewport, width, height);
+        gl.uniform2fv(u.origin, cmd.origin);
+        gl.uniform2fv(u.shadowOffset, cmd.shadowOffset);
+        gl.uniform3f(u.light, ...cmd.lightPos, Math.max(cmd.lightHeight, 1));
+        gl.uniform4fv(u.lightColor, cmd.lightColor);
+        gl.uniform1f(u.ambient, cmd.ambient);
+        gl.uniform1f(u.bevel, cmd.bevel);
+        gl.uniform1f(u.gloss, Math.min(1, Math.max(0, cmd.gloss)));
+        gl.uniform1f(u.time, cmd.time);
+        gl.uniform1f(u.progress, cmd.progress);
+        gl.bindVertexArray(batch.vao);
+        gl.enable(gl.BLEND);
+        function draw(pass) {
+            gl.uniform1i(u.pass, pass);
+            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, batch.count);
+        }
+        if (cmd.shadowOffset[0] || cmd.shadowOffset[1]) draw(0);
+        draw(1);
+        if (cmd.bloom > 0) draw(2);
+    }
+    return { make, drop, dispose, uniformsOf, instances, batches, releaseQuadBatch, uploadQuadBatch, drawTiles };
+}
+
+function createDevice(gl, canvas) {
+    const objects = createObjects(gl), { make, drop, dispose, uniformsOf, instances, batches, uploadQuadBatch, releaseQuadBatch } = objects;
 
     function program(vertex, fragment) {
         const p = make("Program");
@@ -493,24 +897,8 @@ function createDevice(gl, canvas) {
         if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
         gl.validateProgram(p);
         if (!gl.getProgramParameter(p, gl.VALIDATE_STATUS)) throw new Error(gl.getProgramInfoLog(p));
-        const uniforms = {};
-        for (let i = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i--;) {
-            const { name } = gl.getActiveUniform(p, i);
-            uniforms[name.replace(/\[0\]$/, "")] = gl.getUniformLocation(p, name);
-        }
+        const uniforms = uniformsOf(p);
         return () => { gl.useProgram(p); return uniforms; };
-    }
-
-    function instances(stride) {
-        const vao = make("VertexArray"), buffer = make("Buffer");
-        gl.bindVertexArray(vao);
-        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-        for (let i = 0; i < 4; i++) {
-            gl.enableVertexAttribArray(i);
-            gl.vertexAttribPointer(i, 4, gl.FLOAT, false, stride * 4, 16 * i);
-            gl.vertexAttribDivisor(i, 1);
-        }
-        return { vao, buffer };
     }
 
     function texture() {
@@ -523,7 +911,8 @@ function createDevice(gl, canvas) {
         return t;
     }
 
-    let useFloat = !!(gl.getExtension("EXT_color_buffer_float") && gl.getExtension("OES_texture_float_linear"));
+    // Half floats are filterable in WebGL2 as it is, and enough to blur in.
+    let useFloat = Boolean(gl.getExtension("EXT_color_buffer_float") ?? gl.getExtension("EXT_color_buffer_half_float"));
     function target(previous, w, h) {
         if (previous?.w === w && previous.h === h) return previous;
         if (previous) { drop(previous.texture); drop(previous.fbo); }
@@ -554,23 +943,6 @@ function createDevice(gl, canvas) {
         bind(dest);
         gl.bindTexture(gl.TEXTURE_2D, input);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
-    }
-
-    const batches = new Map();
-    function releaseQuadBatch(id) {
-        const batch = batches.get(id);
-        if (!batch) return;
-        drop(batch.vao);
-        drop(batch.buffer);
-        batches.delete(id);
-    }
-    function uploadQuadBatch(id, revision, data, count) {
-        if (batches.get(id)?.revision === revision) return;
-        if (data.length !== count * QUAD_FLOATS) throw new RangeError("Invalid Mosaic quad count");
-        releaseQuadBatch(id);
-        const batch = instances(QUAD_FLOATS);
-        gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-        batches.set(id, { ...batch, revision, count });
     }
 
     let box, reduce, blur, glass, tile, boxes, snapshot;
@@ -633,29 +1005,7 @@ function createDevice(gl, canvas) {
         if (!batch.count) return;
         gl.enable(gl.SCISSOR_TEST);
         gl.scissor(left, canvas.height - bottom, right - left, bottom - top);
-        const u = tile();
-        gl.uniform4fv(u.bounds, cmd.bounds);
-        gl.uniform1f(u.dpr, dpr);
-        gl.uniform1f(u.bloom, cmd.bloom);
-        gl.uniform2f(u.viewport, width, height);
-        gl.uniform2fv(u.origin, cmd.origin);
-        gl.uniform2fv(u.shadowOffset, cmd.shadowOffset);
-        gl.uniform3f(u.light, ...cmd.lightPos, Math.max(cmd.lightHeight, 1));
-        gl.uniform4fv(u.lightColor, cmd.lightColor);
-        gl.uniform1f(u.ambient, cmd.ambient);
-        gl.uniform1f(u.bevel, cmd.bevel);
-        gl.uniform1f(u.gloss, Math.min(1, Math.max(0, cmd.gloss)));
-        gl.uniform1f(u.time, cmd.time);
-        gl.uniform1f(u.progress, cmd.progress);
-        gl.bindVertexArray(batch.vao);
-        gl.enable(gl.BLEND);
-        function draw(pass) {
-            gl.uniform1i(u.pass, pass);
-            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, batch.count);
-        }
-        if (cmd.shadowOffset[0] || cmd.shadowOffset[1]) draw(0);
-        draw(1);
-        if (cmd.bloom > 0) draw(2);
+        objects.drawTiles(tile(), batch, cmd, width, height, dpr);
         gl.disable(gl.SCISSOR_TEST);
     }
 
@@ -773,5 +1123,344 @@ export async function initWebGl(opts = {}, onLost = opts.onLost) {
             device?.dispose();
             device = null;
         },
+    };
+}
+
+// Bytes per pixel of the formats that surfaces have.
+const SIZES = { RGBA8: 4, SRGB8_ALPHA8: 4, RGBA16F: 8 };
+
+/** Resident engine in a context that nothing else uses. Throws if the context cannot do it. */
+function createEngine(gl) {
+    const objects = createObjects(gl), { make, drop, dispose, uniformsOf, batches } = objects;
+    const stats = { framebufferChecks: 0, surfaceBytes: 0 };
+    let frameNumber = 0;
+
+    // ---- programs ----
+
+    // Browsers compile side by side as long as nobody asks how it went.
+    function start(vertex, fragment) {
+        const p = make("Program"), shaders = [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]].map(([type, source]) => {
+            const shader = gl.createShader(type);
+            if (!shader) throw new Error("Cannot allocate WebGL shader");
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            gl.attachShader(p, shader);
+            return shader;
+        });
+        gl.linkProgram(p);
+        return { p, shaders };
+    }
+    const UNITS = ["source", "store", ...SLOTS.map(i => `page${i}`), "picture"];
+    function finish({ p, shaders }) {
+        const linked = gl.getProgramParameter(p, gl.LINK_STATUS);
+        const why = linked ? "" : [gl.getProgramInfoLog(p), ...shaders.map(shader => gl.getShaderInfoLog(shader))].filter(Boolean).join("\n");
+        for (const shader of shaders) gl.deleteShader(shader);
+        if (!linked) throw new Error(why || "Cannot link a Mosaic program");
+        const uniforms = uniformsOf(p);
+        gl.useProgram(p);
+        UNITS.forEach((name, unit) => { if (uniforms[name]) gl.uniform1i(uniforms[name], unit); });
+        return () => { gl.useProgram(p); return uniforms; };
+    }
+
+    // ---- textures and surfaces ----
+
+    const unit = name => gl.activeTexture(gl.TEXTURE0 + UNITS.indexOf(name));
+    function bind(name, texture) {
+        unit(name);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+    }
+    function texture(format, width, height, filter = gl.LINEAR) {
+        const t = make("Texture");
+        bind("source", t);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+        gl.texStorage2D(gl.TEXTURE_2D, 1, gl[format], width, height);
+        return t;
+    }
+    const complete = new Map();
+    /** A texture to draw to, or null if this format is not one for that. Asks once for each format. */
+    function surface(format, width, height) {
+        if (complete.get(format) === false) return null;
+        const made = { format, width, height, texture: texture(format, width, height), fbo: make("Framebuffer") };
+        gl.bindFramebuffer(gl.FRAMEBUFFER, made.fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, made.texture, 0);
+        if (!complete.has(format)) {
+            stats.framebufferChecks++;
+            complete.set(format, gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE);
+            if (!complete.get(format)) {
+                discard(made);
+                return null;
+            }
+        }
+        stats.surfaceBytes += width * height * (SIZES[format] ?? 0);
+        return made;
+    }
+    function discard(old) {
+        if (complete.get(old.format)) stats.surfaceBytes -= old.width * old.height * (SIZES[old.format] ?? 0);
+        drop(old.texture);
+        drop(old.fbo);
+    }
+
+    const pool = new SurfacePool(surface, discard);
+
+    /** Draws on `width` by `height` pixels of a surface. What it had there does not matter if it is `fresh`. */
+    function onto({ fbo }, width, height, fresh) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.viewport(0, 0, width, height);
+        if (fresh) gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT0]);
+    }
+
+    const [item, paint, lens, wall, look, shrink, soften, stamper] = begin();
+    function begin() {
+        try {
+            const programs = [[ITEM_VERTEX, ITEM_FRAGMENT], [ITEM_VERTEX, PAINT_FRAGMENT], [LENS_VERTEX, LENS_FRAGMENT],
+                [WALL_VERTEX, WALL_FRAGMENT], [FULLSCREEN, LOOK_FRAGMENT], [FULLSCREEN, SHRINK_FRAGMENT],
+                [FULLSCREEN, SOFTEN_FRAGMENT], [FULLSCREEN, STAMP_FRAGMENT]].map(sources => start(...sources)).map(finish);
+            gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+            gl.disable(gl.DITHER);
+            if (gl.getParameter(gl.MAX_TEXTURE_SIZE) < PAGE_WIDTH) throw new Error("Mosaic needs larger WebGL textures");
+            // Either extension makes half floats drawable. Without them blurs lose a little in the dark.
+            if (!gl.getExtension("EXT_color_buffer_float") && !gl.getExtension("EXT_color_buffer_half_float")) complete.set("RGBA16F", false);
+            for (const format of ["RGBA8", "SRGB8_ALPHA8", "R8", "RGBA16F"]) {
+                const probe = surface(format, 1, 1);
+                if (probe) discard(probe);
+                else if (format !== "RGBA16F") throw new Error(`Cannot draw to ${format} in WebGL`);
+            }
+            if (gl.getError() !== gl.NO_ERROR) throw new Error("Mosaic WebGL2 setup failed");
+            return programs;
+        } catch (error) {
+            dispose();
+            throw error;
+        }
+    }
+    const blurFormat = complete.get("RGBA16F") ? "RGBA16F" : "SRGB8_ALPHA8";
+
+    // ---- sprites ----
+
+    let sheet = null;
+    const nothing = texture("RGBA8", 1, 1), plain = make("VertexArray");
+    const createPage = color => surface(color ? "RGBA8" : "R8", ...pageSize(color));
+    function stamp(source, width, height, moves) {
+        gl.bindVertexArray(plain);
+        gl.disable(gl.BLEND);
+        sheet ??= texture("RGBA8", SCRATCH_WIDTH, SCRATCH_HEIGHT, gl.NEAREST);
+        bind("source", sheet);
+        // What is premultiplied on the canvas stays exactly as it is.
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, source);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        const u = stamper();
+        let page = null;
+        for (const move of moves) {
+            if (move.page !== page) {
+                page = move.page;
+                gl.bindFramebuffer(gl.FRAMEBUFFER, page.fbo);
+                gl.uniform1i(u.colored, +page.color);
+            }
+            gl.viewport(move.x, move.y, move.width, move.height);
+            gl.uniform2i(u.origin, move.from[0] - move.x, move.from[1] - move.y);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+    }
+    function createPicture(width, height, bytes) {
+        const t = texture("RGBA8", width, height);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+        return { texture: t };
+    }
+
+    // ---- frames ----
+
+    // Three stores in turn, so that none is written while the GPU reads it.
+    const stores = [];
+    function put(array, count, row) {
+        const full = Math.floor(count / STORE_WIDTH), rest = count % STORE_WIDTH;
+        if (full) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, row, STORE_WIDTH, full, gl.RGBA, gl.FLOAT, array, 0);
+        if (rest) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, row + full, rest, 1, gl.RGBA, gl.FLOAT, array, 4 * full * STORE_WIDTH);
+    }
+    /** Uploads the words and items of a frame, and returns the word that the items start with. */
+    function store({ words, wordCount, items, itemCount }) {
+        const slot = frameNumber % 3, base = Math.ceil(wordCount / STORE_WIDTH), rows = base + Math.ceil(itemCount * ITEM_WORDS / STORE_WIDTH);
+        if (!(stores[slot]?.rows >= rows)) {
+            if (stores[slot]) drop(stores[slot].texture);
+            const room = Math.max(16, 2 ** Math.ceil(Math.log2(rows)));
+            stores[slot] = { rows: room, texture: texture("RGBA32F", STORE_WIDTH, room, gl.NEAREST) };
+        }
+        bind("store", stores[slot].texture);
+        put(words, wordCount, 0);
+        put(items, itemCount * ITEM_WORDS, base);
+        return base * STORE_WIDTH;
+    }
+
+    let main = null;
+    const on = layer => layer ? layer.surface : main;
+    const weights = new Float32Array(BLUR_TAPS + 1);
+
+    /** Copies what glass looks at, small and blurred if it blurs. */
+    function take(snap) {
+        const { x, y, reduction, sigma } = snap, blurs = sigma > 0;
+        const width = Math.ceil(snap.width / reduction), height = Math.ceil(snap.height / reduction);
+        const first = pool.borrow(blurs ? blurFormat : "SRGB8_ALPHA8", width, height);
+        const pass = (target, u, input, left, top, right, bottom) => {
+            gl.uniform2i(u.origin, left, top);
+            gl.uniform2i(u.last, right - 1, bottom - 1);
+            bind("source", input.texture);
+            onto(target, width, height, true);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+        };
+        snap.surface = first;
+        snap.region = [x / reduction, y / reduction, width, height];
+        if (!blurs) {
+            pass(first, look(), on(snap.source), x, y, snap.width, snap.height);
+            return;
+        }
+        let u = shrink();
+        gl.uniform1i(u.blockSize, reduction);
+        pass(first, u, on(snap.source), x, y, snap.width, snap.height);
+        const second = pool.borrow(blurFormat, width, height);
+        u = soften();
+        gl.uniform1i(u.radius, blurWeights(sigma, weights));
+        gl.uniform1fv(u.weights, weights);
+        gl.uniform2i(u.axis, 1, 0);
+        pass(second, u, first, 0, 0, width, height);
+        gl.uniform2i(u.axis, 0, 1);
+        pass(first, u, second, 0, 0, width, height);
+        pool.give(second);
+    }
+
+    const params = new Float32Array(100);
+    function drawOne(draw, { width, height, dpr }, base) {
+        const { kind, area: [left, top, right, bottom] } = draw;
+        if (kind === ITEMS || kind === PAINTED) {
+            const u = kind === ITEMS ? item() : paint();
+            gl.uniform1i(u.first, base + draw.first * ITEM_WORDS);
+            gl.uniform2f(u.extent, width, height);
+            for (const i of SLOTS) if (draw.pages[i]) bind(`page${i}`, draw.pages[i].texture);
+            if (kind === PAINTED) {
+                gl.uniform1f(u.dpr, dpr);
+                bind("picture", draw.picture ? (draw.picture.surface ?? draw.picture).texture : nothing);
+            }
+            gl.bindVertexArray(plain);
+            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, draw.count);
+            return;
+        }
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(left, top, right - left, bottom - top);
+        if (kind === GLASS) {
+            const u = lens();
+            gl.uniform4fv(u.params, packBackdrop(draw.record, width / dpr, height / dpr, dpr, params));
+            gl.uniform4fv(u.region, draw.snap.region);
+            gl.uniform1f(u.easePx, draw.record.easePx ?? 0);
+            gl.uniform2i(u.clips, draw.clips, draw.clipCount);
+            bind("source", draw.snap.surface.texture);
+            gl.bindVertexArray(plain);
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+        } else {
+            const batch = batches.get(draw.record.id);
+            if (batch) {
+                const u = wall();
+                gl.uniform2i(u.clips, draw.clips, draw.clipCount);
+                objects.drawTiles(u, batch, draw.record, width / dpr, height / dpr, dpr);
+            }
+        }
+        gl.disable(gl.SCISSOR_TEST);
+    }
+
+    function render(frame) {
+        const { width, height, passes } = frame;
+        frameNumber++;
+        if (main?.width !== width || main.height !== height) {
+            if (main) discard(main);
+            main = surface("RGBA8", width, height);
+        }
+        const base = store(frame);
+        gl.bindVertexArray(plain);
+        for (const { target, clear, snaps, draws } of passes) {
+            if (target) target.surface ??= pool.borrow("RGBA8", width, height);
+            gl.disable(gl.BLEND);
+            for (const snap of snaps) take(snap);
+            if (clear || draws.length) {
+                onto(on(target), width, height, Boolean(clear));
+                if (clear) {
+                    gl.clearColor(...clear);
+                    gl.clear(gl.COLOR_BUFFER_BIT);
+                }
+                gl.enable(gl.BLEND);
+                for (const draw of draws) drawOne(draw, frame, base);
+            }
+            // A layer is only looked at once, by what puts it on the one below.
+            for (const { source } of snaps) if (source && source !== target) release(source);
+            for (const { picture } of draws) if (picture?.layer) release(picture);
+        }
+        for (const { snaps } of passes) for (const snap of snaps) {
+            pool.give(snap.surface);
+            snap.surface = null;
+        }
+        // Rows of the canvas count from the bottom.
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, main.fbo);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+        gl.blitFramebuffer(0, 0, width, height, 0, height, width, 0, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        pool.tidy();
+    }
+    function release(layer) {
+        pool.give(layer.surface);
+        layer.surface = null;
+    }
+
+    return {
+        stats, render, stamp, createPicture, createPage, dispose, dropPage: discard,
+        dropPicture(picture) { drop(picture.texture); },
+        uploadQuadBatch: objects.uploadQuadBatch, releaseQuadBatch: objects.releaseQuadBatch,
+    };
+}
+
+const attributes = { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false };
+
+/**
+ * Finds out on `canvas`, which nobody sees, whether this browser has WebGL2. Resolves to null if not,
+ * and else to what mosaic_renderer.js opens drivers with. `onLost` and `onRestored` get the engine
+ * whose context went, and came back empty.
+ */
+export async function openWebGl(canvas, { onLost = () => {}, onRestored = () => {} } = {}) {
+    const probe = canvas.getContext("webgl2", { ...attributes, preserveDrawingBuffer: true });
+    if (!probe || probe.isContextLost()) return null;
+    const leave = () => probe.getExtension("WEBGL_lose_context")?.loseContext();
+    return {
+        resident(target) {
+            const gl = target.getContext("webgl2", { ...attributes, preserveDrawingBuffer: false });
+            if (!gl || gl.isContextLost()) return null;
+            leave();
+            let inner = createEngine(gl), lost = false;
+            const engine = {
+                kind: "webgl2", canvas: target,
+                get stats() { return inner.stats; },
+                isLost: () => lost || gl.isContextLost(),
+                dispose() {
+                    target.removeEventListener("webglcontextlost", lose);
+                    target.removeEventListener("webglcontextrestored", restore);
+                    if (!lost) inner.dispose();
+                    lost = true;
+                },
+            };
+            for (const name of ["render", "stamp", "createPage", "dropPage", "createPicture", "dropPicture", "uploadQuadBatch", "releaseQuadBatch"])
+                engine[name] = (...args) => inner[name](...args);
+            function lose(event) {
+                // Without this the context would not come back.
+                event.preventDefault();
+                lost = true;
+                onLost(engine);
+            }
+            function restore() {
+                inner = createEngine(gl);
+                lost = false;
+                onRestored(engine);
+            }
+            target.addEventListener("webglcontextlost", lose);
+            target.addEventListener("webglcontextrestored", restore);
+            return engine;
+        },
+        blitting: lost => initWebGl(canvas, lost),
+        dispose: leave,
     };
 }

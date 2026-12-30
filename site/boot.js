@@ -13,9 +13,10 @@ async function loadFonts() {
 }
 
 try {
-    await Promise.race([loadFonts(), new Promise(resolve => setTimeout(resolve, 3000))]);
-    const host = await mountMosaicHost(canvas, "./landing.wasm", { forceBackend });
-    canvas.dataset.renderer = host.renderer;
+    let timer;
+    await Promise.race([loadFonts(), new Promise(resolve => { timer = setTimeout(resolve, 3000); })]);
+    clearTimeout(timer);
+    await mountMosaicHost(canvas, "./landing.wasm", { forceBackend });
 } catch (error) {
     canvas.hidden = true;
     document.querySelector("#error").hidden = false;
