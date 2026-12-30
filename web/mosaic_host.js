@@ -37,7 +37,8 @@ export class MosaicModule {
         this.handle = 0n;
     }
     open(width, height, proof = false) {
-        this.handle = proof ? this.exports.mosaic_web_create_proof(width, height) :
+        this.handle = proof === "material" ? this.exports.mosaic_web_create_material_proof(width, height) :
+            proof ? this.exports.mosaic_web_create_proof(width, height) :
             this.exports.mosaic_web_create(width, height);
     }
     close() {
@@ -75,6 +76,19 @@ export class MosaicModule {
         const ptr = this.#reserve("meta", META_WORDS * 4);
         if (!this.call("tick_and_encode", seconds, ptr, META_WORDS)) throw new Error("Failed to encode Mosaic frame");
         return decodeMeta(new Float32Array(this.exports.memory.buffer, ptr, META_WORDS));
+    }
+    /** Call outside a borrowed frame. Allocation and atlas construction can grow WASM memory. */
+    contourAtlas({ id, revision, viewBox }, scale, padding) {
+        scale = Math.fround(scale);
+        if (!(scale > 0) || !Number.isInteger(padding) || padding < 0 || padding > 2048) return null;
+        const gutter = padding + 1;
+        const width = Math.ceil(Math.fround(viewBox[2] * scale)) + 2 * gutter;
+        const height = Math.ceil(Math.fround(viewBox[3] * scale)) + 2 * gutter;
+        if (!(width * width + height * height < 4095 * 4095)) return null;
+        const bytes = 4 * width * height, ptr = this.#reserve("contour", bytes);
+        if (!this.call("contour_atlas", id, revision, scale, padding, ptr, bytes)) return null;
+        return { width, height, scale, origin: [viewBox[0] - gutter / scale, viewBox[1] - gutter / scale],
+            rgba: new Uint8Array(this.exports.memory.buffer, ptr, bytes).slice() };
     }
     /** Views of the current frame, valid until the next call. */
     frame({ words, pool, pixels }) {
@@ -238,6 +252,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     const renderer = await createRenderer(canvas, {
         initGpu, forceBackend,
         onRestore() {
+            // ABI v6 resets both retained batch and contour revisions.
             app.call("reset_quad_batches");
             say();
             schedule();

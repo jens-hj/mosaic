@@ -199,8 +199,8 @@ test "web app routes input through retained widgets, emits cursor, IME and typed
     assert !h.tick_and_encode(0.016).wants_text_input
 }
 
-test "v5 upload deltas wait for commit, replace revisions, replay and release" {
-    assert WEB_ABI_VERSION == 5
+test "v6 upload deltas wait for commit, replace revisions, replay and release" {
+    assert WEB_ABI_VERSION == 6
     let e = WebSceneEncoder.new()
     let scene = mosaic_render.Scene.overlay()
     let id = mosaic_render.QuadBatchId { raw: 0xfedcba9876543210 }
@@ -269,7 +269,7 @@ test "platform effects have unique pending ids and one acknowledgement each" {
     assert s.next_wake(-1) == -1
 }
 
-test "v5 service exports preserve queued requests and accepted results across host suspension" {
+test "v6 service exports preserve queued requests and accepted results across host suspension" {
     let handle = mosaic_web_create(400.0, 300.0)
     defer { mosaic_web_destroy(handle) }
     let b = take_browser(handle)
@@ -293,4 +293,40 @@ test "v5 service exports preserve queued requests and accepted results across ho
     assert answered.host.services.take_text_mask(12) is .Some(mask) && mask.alpha == [123]
     assert answered.host.services.take_effect_result(42) == .Some(true)
     put_browser(handle, move answered)
+}
+
+test "v6 contours commit atomically, replay after device loss and release once" {
+    let scene = mosaic_render.Scene.overlay()
+    let id = mosaic_render.ContourId { raw: 0xfedcba9876543210 }
+    let rect = mosaic_core.Rect.new(0.0, 0.0, 10.0, 10.0)
+    let c = mosaic_render.Contour { id, revision: 7, view_box: rect,
+        contours: [[mosaic_core.POINT_ZERO, mosaic_core.Point.new(10.0, 0.0),
+            mosaic_core.Point.new(5.0, 10.0), mosaic_core.POINT_ZERO]] }
+    assert scene.upload_contour(c.clone())
+    scene.push_contour_clip(mosaic_render.ContourClip { id, revision: 7, bounds: rect, inverted: true })
+    scene.draw_surface(mosaic_render.SurfaceDraw {
+        outline: mosaic_render.Outline { rect, geometry: .Contour(c.handle()) },
+        backdrop: .Some(mosaic_render.BackdropFilter { rect, sample: .Foreground }),
+    })
+    scene.pop_foreground_backdrop()
+    scene.pop_clip()
+    let e = WebSceneEncoder.new()
+    let first = e.encode(scene)
+    assert opcodes(first) == [21.0, 25.0, 24.0, 11.0, 5.0]
+    assert size_at(first.words, 1) == 28
+    assert e.encode(scene).words == first.words
+    e.commit(scene)
+    assert opcodes(e.encode(scene)) == [25.0, 24.0, 11.0, 5.0]
+    e.reset_batches()
+    assert e.encode(scene).words == first.words
+    e.commit(scene)
+    scene.clear(mosaic_core.COLOR_BLACK)
+    c.revision = 8
+    assert scene.upload_contour(move c)
+    assert opcodes(e.encode(scene)) == [1.0, 21.0]
+    e.commit(scene)
+    assert scene.release_contour(id)
+    assert opcodes(e.encode(scene)) == [1.0, 22.0]
+    e.commit(scene)
+    assert opcodes(e.encode(scene)) == [1.0]
 }

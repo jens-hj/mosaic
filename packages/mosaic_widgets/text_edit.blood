@@ -12,6 +12,9 @@ const PASSWORD_BULLET: str = "•"
 
 /// Editing state of a mounted `TextInput` that its `WidgetKind` payload does not carry.
 priv struct InputState {
+    style: TextInputStyle = TextInputStyle {}
+    origin_offset: f32 = 0.0
+    center_caret: bool = false
     password: bool = false
     /// Hash of the text the view was built with, before any editing.
     initial_hash: u64 = 0
@@ -457,16 +460,18 @@ pub fn UiTree.focused_text_input_hit_info(ui: UiTree) -> Option<TextInputHitInfo
         let rect = ui.layout_rect(fid)
         let pad = ui.elements[idx].visual.text_padding
         let first = input_line_area(rect, pad, multiline, line_height)
-        let text = buffer.to_str()
         return .Some(TextInputHitInfo {
+            align: ui.elements[idx].input.style.align,
+            preedit_at: buffer.cursor,
+            preedit_len: if buffer.preedit.is_empty() { 0 } else { str_to_scalars(buffer.preedit).len() + 2 },
             id: fid,
-            text: if ui.elements[idx].input.password { mask_text(text) } else { move text },
+            text: visible_input_text(ui, idx, buffer),
             style: ui.resolved_text_style(fid),
             rect,
             padding: pad,
             scroll_x,
             multiline,
-            origin: mosaic_core.Point.new(first.x - scroll_x, first.y - ui.elements[idx].input.scroll_y),
+            origin: mosaic_core.Point.new(first.x + ui.elements[idx].input.origin_offset, first.y - ui.elements[idx].input.scroll_y),
             inner_width: first.width,
         })
     }
@@ -597,4 +602,91 @@ priv fn release_code_editor(mut ui: UiTree, id: ElementId) {
         state.scroll.end_dual_thumb_drag()
         state.dragging_sel = false
     }
+}
+
+@derive(Copy, Eq)
+pub enum FocusPolicy {
+    ReplaceBorder
+    Outer
+    External
+}
+
+@derive(Eq)
+pub struct TextInputStyle {
+    pub align: mosaic_text.TextAlign = .Left
+    pub padding_x: f32 = 10.0
+    pub padding_y: f32 = 4.0
+    pub fill: mosaic_core.Color = mosaic_core.COLOR_TRANSPARENT
+    pub border: mosaic_core.Color = mosaic_core.COLOR_WHITE
+    pub border_width: f32 = 1.0
+    pub radius: f32 = 10.0
+    pub caret_color: mosaic_core.Color = mosaic_core.COLOR_WHITE
+    pub selection_color: mosaic_core.Color = mosaic_core.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.32 }
+    pub focus_policy: FocusPolicy = .ReplaceBorder
+}
+
+pub fn UiTree.set_text_input_align(mut ui: UiTree, id: ElementId, align: mosaic_text.TextAlign) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].widget is .TextInput { multiline, .. } {
+        ui.elements[idx].input.style.align = align
+        ui.elements[idx].text_align = if multiline { align.code().to_u8() } else { 0 }
+        mark_text_dirty(mut ui, id)
+        ui.dirty = true
+    }
+}
+
+pub fn UiTree.set_text_input_style(mut ui: UiTree, id: ElementId, style: TextInputStyle) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if !(ui.elements[idx].widget is .TextInput { .. }) { return }
+    ui.elements[idx].input.style = style.clone()
+    let v = ui.elements[idx].visual.clone()
+    v.text_padding = mosaic_core.Edges.xy(style.padding_x, style.padding_y)
+    v.radii = mosaic_render.CornerRadii.all(style.radius)
+    v.fill = .Some(.Solid(style.fill))
+    v.strokes.clear()
+    if style.border_width > 0.0 { v.strokes.push(mosaic_render.Stroke.inset(style.border, style.border_width)) }
+    v.focus_stroke = match style.focus_policy {
+        .External => .None,
+        .ReplaceBorder => .Some(mosaic_render.Stroke.inset(style.caret_color, 2.0)),
+        .Outer => .Some(mosaic_render.Stroke { paint: .Solid(style.caret_color), offset: 2.0, width: 2.0 }),
+    }
+    ui.set_visual(id, move v)
+    ui.set_text_input_align(id, style.align)
+}
+
+pub fn UiTree.set_text_input_focus_stroke(mut ui: UiTree, id: ElementId, move stroke: mosaic_render.Stroke) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    ui.elements[idx].visual.focus_stroke = .Some(move stroke)
+    touch_surface(mut ui, idx)
+    ui.dirty = true
+}
+
+/// Symmetric 1px guard for a 1.5px centered caret. The shaper always sees an unbounded
+/// left-aligned single line. Both hosts supply the advance of the actual display string.
+pub fn UiTree.place_single_line(mut ui: UiTree, req: TextInputMetricReq, width: f32, caret: f32,
+    height: f32, move selection: Vec<mosaic_core.Rect>) {
+    if !ui.alive(req.id) { return }
+    let available = std.f32.max(req.inner_width - 2.0, 0.0)
+    let factor: f32 = match req.align { .Left => 0.0, .Center => 0.5, .Right => 1.0 }
+    let shift = factor * std.f32.max(available - width, 0.0)
+    let reveal = std.f32.clamp(req.prev_scroll_x, caret - available, caret)
+    let scroll = std.f32.clamp(reveal, 0.0, std.f32.max(width - available, 0.0))
+    ui.set_text_input_metrics(req.id, caret, 0.0, 0.0, scroll, height)
+    let idx = req.id.index.to_u64()
+    ui.elements[idx].input.origin_offset = 1.0 + shift - scroll
+    ui.elements[idx].input.center_caret = true
+    ui.elements[idx].input.selection = move selection
+}
+
+priv fn committed_index(index: u64, base: u64, count: u64) -> u64 {
+    if index <= base { index } else { index - std.num.min(index - base, count) }
+}
+
+/// The shaper reports display indices, which include the bracketed preedit.
+pub fn TextInputHitInfo.buffer_point(info: TextInputHitInfo, at: TextPressPoint) -> TextPressPoint {
+    TextPressPoint { caret: committed_index(at.caret, info.preedit_at, info.preedit_len),
+        cell: committed_index(at.cell, info.preedit_at, info.preedit_len) }
 }

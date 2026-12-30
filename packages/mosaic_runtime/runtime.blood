@@ -532,31 +532,6 @@ priv fn font_spec_from_resolved(style: mosaic_widgets.ResolvedTextStyle) -> mosa
     }
 }
 
-/// Measures caret, selection, and vertical scroll of a multiline input, including soft wraps.
-priv fn Runtime.sync_multiline_input(
-    mut r: Runtime,
-    req: mosaic_widgets.TextInputMetricReq,
-    spec: mosaic_text.FontSpec,
-    scale: f32,
-) needs { mosaic_text.TextSys } {
-    let caret = r.text.caret_rect_multiline(req.text, spec, scale, req.inner_width, req.cursor)
-    // The byte length is past the last character, so this is the caret at the very end.
-    let end = r.text.caret_rect_multiline(req.text, spec, scale, req.inner_width, req.text.len())
-    let selection: Vec<mosaic_core.Rect> = if req.has_selection {
-        r.text.selection_rects(req.text, spec, scale, req.inner_width, req.sel_start, req.sel_end)
-    } else {
-        []
-    }
-    let content_height = end.max_y()
-    r.ui.set_text_input_metrics(req.id, caret.x, 0.0, 0.0, 0.0, caret.height)
-    r.ui.set_text_input_layout(req.id, mosaic_widgets.TextInputLayout {
-        caret,
-        selection: move selection,
-        content_height,
-        scroll_y: req.scroll_y_for(caret, content_height),
-    })
-}
-
 priv fn Runtime.sync_text_input_metrics(
     mut r: Runtime,
     root: mosaic_widgets.ElementId,
@@ -567,42 +542,19 @@ priv fn Runtime.sync_text_input_metrics(
     for req in move reqs {
         if r.composition is .Some(ime) { place_preedit(mut req, ime) }
         let spec = font_spec_from_resolved(req.style)
+        if req.multiline { spec.align = req.align }
+        let width: f32 = if req.multiline { req.inner_width } else { 0.0 }
+        let m = r.text.input_metrics(req.text, spec, scale, width, req.cursor,
+            req.sel_start, if req.has_selection { req.sel_end } else { req.sel_start })
         if req.multiline {
-            r.sync_multiline_input(req, spec, scale)
-            continue
-        }
-        let total_sz = r.text.measure(if req.text.is_empty() { "M" } else { req.text }, spec, scale, 0.0)
-        let lh = if total_sz.height > 1.0 {
-            total_sz.height
+            r.ui.set_text_input_metrics(req.id, m.caret.x, 0.0, 0.0, 0.0, m.caret.height)
+            r.ui.set_text_input_layout(req.id, mosaic_widgets.TextInputLayout {
+                caret: m.caret, selection: move m.selection, content_height: m.content_height,
+                scroll_y: req.scroll_y_for(m.caret, m.content_height),
+            })
         } else {
-            spec.size * spec.line_height
+            r.ui.place_single_line(req, m.advance, m.caret.x, m.caret.height, move m.selection)
         }
-        let text_w = if req.text.is_empty() { 0.0 } else { total_sz.width }
-        let caret_x = r.text.caret_x(req.text, spec, scale, req.cursor)
-        let sel_start_x = if req.has_selection {
-            r.text.caret_x(req.text, spec, scale, req.sel_start)
-        } else {
-            0.0
-        }
-        let sel_end_x = if req.has_selection {
-            r.text.caret_x(req.text, spec, scale, req.sel_end)
-        } else {
-            0.0
-        }
-        let scroll_x: f32 = if text_w <= req.inner_width - 2.0 {
-            0.0
-        } else {
-            let sx = req.prev_scroll_x
-            let vis_w = std.f32.max(req.inner_width - 2.0, 1.0)
-            if caret_x - sx > vis_w {
-                sx = caret_x - vis_w
-            } else if caret_x - sx < 0.0 {
-                sx = caret_x
-            }
-            let max_sx = std.f32.max(text_w - vis_w + 4.0, 0.0)
-            std.f32.clamp(sx, 0.0, max_sx)
-        }
-        r.ui.set_text_input_metrics(req.id, caret_x, sel_start_x, sel_end_x, scroll_x, lh)
     }
 }
 

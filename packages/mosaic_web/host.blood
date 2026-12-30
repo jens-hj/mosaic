@@ -41,6 +41,7 @@ pub struct WebAppHost {
     /// Last place of the pointer. The tree does not follow it while a widget drag holds it.
     priv pointer: mosaic_core.Point = mosaic_core.Point { x: -1.0, y: -1.0 }
     priv touch: TouchState
+    priv material: Option<mosaic_widgets.MaterialProof> = .None
     priv proof: Option<mosaic_widgets.QuadProof> = .None
     priv demo: Option<DemoControls> = .None
     priv live: Option<LiveView> = .None
@@ -303,6 +304,10 @@ pub fn WebAppHost.begin_frame(mut h: WebAppHost, dt: f32) -> (f32, bool) {
     h.ui.advance_idle(dt - step)
     let inertial = advance_touch(mut h, dt)
     let active = h.ui.tick(step) || inertial
+    if h.material is .Some(material) {
+        material.update(mut h.ui, if h.services.reduced_motion { 0.0 } else { h.services.time.to_f32() })
+        if !h.services.reduced_motion { active = true }
+    }
     if h.proof is .Some(proof) {
         proof.update(mut h.ui, if h.services.reduced_motion { 0.0 } else { h.services.time.to_f32() })
         if !h.services.reduced_motion { active = true }
@@ -342,7 +347,22 @@ pub fn WebAppHost.commit_frame(mut h: WebAppHost) {
     h.encoder.commit(h.scene)
 }
 
-/// The next frame will include every live batch again.
+/// Combined device reset. Replay every live batch and contour on the next frame.
 pub fn WebAppHost.reset_quad_batches(mut h: WebAppHost) {
     h.encoder.reset_batches()
+}
+
+/// Called only on an atlas miss. JS allocates the exact byte count from the upload view box,
+/// passing physical pixels per local unit and padding in physical pixels.
+pub fn WebAppHost.contour_atlas(h: WebAppHost, id: u64, revision: u64, scale: f32, padding: u32,
+    mut out: [u8]) -> bool {
+    for c in h.scene.contours {
+        if c.id.raw == id && c.revision == revision {
+            let .Some(a) = mosaic_render.build_contour_atlas(c, scale, padding.to_u64()) else { return false }
+            if out.len() != a.rgba.len() { return false }
+            let _ = std.slice.copy_from(mut out, a.rgba.view_of())
+            return true
+        }
+    }
+    false
 }

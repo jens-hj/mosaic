@@ -1,4 +1,4 @@
-# Mosaic web ABI v5
+# Mosaic web ABI v6
 
 The stream uses f32 words, logical pixels, straight linear RGBA, and UTF-8 byte spans.
 The header is the opcode and a two-word length including the header. Each u32 is
@@ -17,6 +17,11 @@ both estimated runs and pending masks. The host rejects other ABI versions.
 | 18 TextMask | key u64, width u32, height u32, existing font record, text span |
 | 19 OpenURL | id u64, URL span, new-tab flag |
 | 20 CopyText | id u64, text span |
+| 21 UploadContour | id u64, revision u64, viewBox xywh, fillRule, contourCount u32, then pointCount u32 and xy pairs per ring |
+| 22 ReleaseContour | id u64 |
+| 23 DrawSurface | outline, geometry, paint, strokes, shadows, flags u32, optional material/glass/medium, directCount u32 and lights, spillCount u32 and spills |
+| 24 PushForegroundSurface | same body as 23, glass required, closed by 11 |
+| 25 PushContourClip | outline, id u64, revision u64, inverted, closed by 5 |
 
 `Refraction.ease_px` is a logical pixel distance. Zero keeps both existing
 deflection fades. For positive values keep signed distance for coverage, use
@@ -24,6 +29,80 @@ deflection fades. For positive values keep signed distance for coverage, use
 fade, and omit the outer deflection fade. Clamp bezel to half-size and bypass
 bending at zero bezel or thickness. WebGPU and WebGL2 average up to 16 samples
 along the normal where an eased rim maps one pixel across multiple texels.
+
+## Surfaces and contours in version 6
+
+Version 6 keeps the metadata and records 1–20 unchanged. Deploy matching WASM and JS.
+All tags and booleans occupy one f32. Counts, flags and ids use the limb encodings above.
+Keep all scalars finite. A contour reference is an id and revision, both u64.
+
+Each ring has at least three noncollinear points and repeats its first vertex at the end.
+The point budget is 65,536 per upload including closing vertices. All vertices lie within
+the positive local view box. Fill rules are 0 NonZero and 1 EvenOdd. Fit uniformly and
+center within the outline rect, then apply its rotation. Outer and inner contours share
+a local coordinate frame. Retain uploads by id and replace on revision change. A stale
+reference fails frame decoding. Commit and reset use the same exports as retained batches.
+The combined reset is still named `mosaic_web_reset_quad_batches`.
+
+The shared Blood atlas builder is available as
+`mosaic_web_contour_atlas(handle,id,revision,scale,padding,ptr,byteLength)` returning
+a boolean. Use `MosaicModule.contourAtlas(upload,scale,padding)` outside a borrowed frame.
+It returns owned RGBA8 bytes, dimensions, origin and scale or null for an unavailable
+field. Scale is physical pixels per local unit. For each axis take ceil(view extent ×
+scale) + 2 × (padding + 1) texels. Texel centers start half a pixel past the padded
+origin. Decode distance as (R + 256G − 32768) / 8 physical pixels, negative inside.
+Normalize (B/127.5 − 1, A/127.5 − 1) for the local outward gradient. Byte values
+are 0–255. Quantization error at samples is at most 1/16 px. Decode before interpolation
+and use exact segments for unresolved corners or fields outside the range. Key geometry by
+revision, view, scale and padding independently of position, light and liquid level.
+
+The outline is the same 13 scalars as opcode 2 (xywh, radii, exponents, rotation).
+Geometry is 0 box, 1 full ellipse or 2 followed by a contour reference. The optional fill
+paint (0 absent), counted strokes and counted shadows use opcode 2 encoding. Bits 0, 1,
+2 indicate material, glass, medium respectively. Reject higher bits. Glass and medium
+require material. A spill-only record can omit all three. Fields follow in this order.
+
+* Material is 12 scalars in three vec4s. The first is (profile, bevel, depth, gloss),
+  the second (ambient, diffuse, specular, Fresnel), the last (recessShadow, easePx, 0, 0).
+  Profiles 0–9 are Flat, Convex, Concave, Lip, Dome, Cove, CoveLens, SmoothDome, Program
+  and Carved. Program requires a native shader. In legacy glass only, 0 means no refraction.
+* Glass is 19 scalars in order behind, sigma, scale, tx, ty, thickness, index, dispersion,
+  amplitude, width, power, displacementKind, kernelKind, strength, programs, Tr, Tg, Tb,
+  referenceThickness. Fresnel resolves to the material slot. Trim tint and border are
+  included in the fill and strokes. Foreground records set behind to 0.
+* Medium is (inset, normalX, normalY, offset), (Tr,Tg,Tb,referenceThickness), innerKind
+  and a contour reference only when innerKind is 1. Kind 0 uses the inset outer field.
+  Liquid occupies dot(local,normal) ≥ offset. Use finite out-of-range planes for full
+  and empty. Both transmissions are linear RGB in [0,1] at positive reference thickness.
+* Up to four direct lights in declaration order each use (px,py,height,kind),
+  (direction.xyz or aim.xy and cosHalfCone or zeros,reach), (RGB × alpha × intensity,wrap),
+  (sinSpread,falloff,0,0). Kinds 0, 1, 2 are point, directional, spot. Positions and
+  aim use world logical pixels. Directional lights ignore reach.
+* Up to four spills in descending intensity × alpha with stable ties use the same
+  first two vec4s with independent radius replacing reach. The last two vec4s are
+  (RGB × alpha × spill intensity,outward reach), (falloff,tint,edgeSlope,hasProfile).
+  One unlit edge paint follows each spill. The spot cone gates the complete response.
+  Add RGB with zero alpha.
+
+Capture the source at the start of the group, before any spill or shadow. A Parent
+read includes earlier siblings. A Behind run shares its initial source. Foreground
+uses the isolated completed children. Composite spill, exterior shadow, sampled face,
+trim and focus under the parent clip. Keep write bounds separate from expanded read
+bounds. A surface without glass needs no snapshot.
+
+`mosaic_gpu_contract.js` defines draw kind 4 and `packSurface`. Its 20 vec4 header
+uses slots 0–1 for write/read device LTRB, 2–4 for logical rect/radii/exponents,
+5 for rotation/geometry/flags/page, 6 for UV scale/bias, 7–9 material, 10–14 glass
+(padded with zero), 15–16 medium, 17 inner page/outer scale/inner scale/DPR,
+18 direct and spill spans, 19 paint and clip spans. All offsets are absolute vec4
+indices. Each spill has a fifth vec4 for paint start, operation count and two zeros.
+Legacy item and glass layouts stay unchanged. Capability flags are `surfaces`,
+`contours` and `lightSpill`. Drivers advertise them only when their material path
+is available. The temporary fallback reports unsupported effects and approximates
+contours by their bounds.
+
+Use `MosaicModule.open(800,500,"material")` for the shared proof fixture. The
+corresponding WASM export is `mosaic_web_create_material_proof`.
 
 ## Retained batches
 

@@ -29,6 +29,7 @@ pub struct StoredHost {
     priv encoder: WebSceneEncoder
     priv pointer: mosaic_core.Point
     priv touch: TouchState
+    priv material: Option<mosaic_widgets.MaterialProof> = .None
     priv proof: Option<mosaic_widgets.QuadProof>
     priv demo: Option<DemoControls>
     priv live: Option<LiveView>
@@ -37,24 +38,24 @@ pub struct StoredHost {
 pub fn WebAppHost.suspend(move value: WebAppHost) -> StoredHost {
     let WebAppHost {
         scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, cache, encoder, pointer, touch, proof, demo, live,
+        problems_changed, cache, encoder, pointer, touch, material, proof, demo, live,
     } = value
     let ui = mosaic_widgets.UiTree.suspend(move ui)
     StoredHost {
         scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, cache, encoder, pointer, touch, proof, demo, live,
+        problems_changed, cache, encoder, pointer, touch, material, proof, demo, live,
     }
 }
 
 pub fn StoredHost.resume(move value: StoredHost) -> WebAppHost {
     let StoredHost {
         scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, cache, encoder, pointer, touch, proof, demo, live,
+        problems_changed, cache, encoder, pointer, touch, material, proof, demo, live,
     } = value
     let ui = mosaic_widgets.StoredTree.resume(move ui)
     WebAppHost {
         scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, cache, encoder, pointer, touch, proof, demo, live,
+        problems_changed, cache, encoder, pointer, touch, material, proof, demo, live,
     }
 }
 
@@ -91,6 +92,17 @@ pub fn mosaic_web_create_proof(width: f32, height: f32) -> u64 {
     let h = WebAppHost.from_tree(move ui, proof.root, width, height)
     h.scene = move scene
     h.proof = .Some(proof)
+    std.hot.box_new(StoredBrowser { host: WebAppHost.suspend(move h), frame: WebCommandStream {} })
+}
+
+@export("mosaic_web_create_material_proof")
+pub fn mosaic_web_create_material_proof(width: f32, height: f32) -> u64 {
+    let ui = mosaic_widgets.UiTree.new()
+    let scene = mosaic_render.Scene.overlay()
+    let proof = mosaic_widgets.MaterialProof.mount(mut ui, mut scene)
+    let h = WebAppHost.from_tree(move ui, proof.root, width, height)
+    h.scene = move scene
+    h.material = .Some(proof)
     std.hot.box_new(StoredBrowser { host: WebAppHost.suspend(move h), frame: WebCommandStream {} })
 }
 
@@ -489,4 +501,13 @@ pub fn mosaic_web_set_time(handle: u64, seconds: f64) {
     let b = take_browser(handle)
     b.host.services.set_time(seconds)
     put_browser(handle, move b)
+}
+
+@export("mosaic_web_contour_atlas")
+pub fn mosaic_web_contour_atlas(handle: u64, id: u64, revision: u64, scale: f32, padding: u32,
+    mut out: [u8]) -> bool {
+    let b = take_browser(handle)
+    let ok = b.host.contour_atlas(id, revision, scale, padding, mut out)
+    put_browser(handle, move b)
+    ok
 }

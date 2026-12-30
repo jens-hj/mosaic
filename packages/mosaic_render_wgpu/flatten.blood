@@ -704,37 +704,6 @@ priv fn FlattenedScene.stamp_clip(f: FlattenedScene, mut inst: ShapeInstanceGpu,
     }
 }
 
-priv fn pack_light_slots(light: mosaic_render.Light) -> [[f32; 4]; 4] {
-    let c = light.color
-    let energy = c.a * light.intensity
-    let rgb = [c.r * energy, c.g * energy, c.b * energy]
-    let d = [std.f32.sin(light.spread), light.falloff, 0.0, 0.0]
-    match light.kind {
-        .Point { pos, height } => [
-            [pos.x, pos.y, height, 0.0],
-            [0.0, 0.0, 0.0, light.reach],
-            [rgb[0], rgb[1], rgb[2], light.wrap],
-            d,
-        ],
-        .Directional { angle, elevation } => {
-            let (sa, ca) = std.f32.sin_cos(angle)
-            let (se, ce) = std.f32.sin_cos(elevation)
-            [
-                [0.0, 0.0, 0.0, 1.0],
-                [-ca * ce, -sa * ce, se, 0.0],
-                [rgb[0], rgb[1], rgb[2], light.wrap],
-                d,
-            ]
-        }
-        .Spot { pos, height, aim, cone } => [
-            [pos.x, pos.y, height, 2.0],
-            [aim.x, aim.y, std.f32.cos(cone * 0.5), light.reach],
-            [rgb[0], rgb[1], rgb[2], light.wrap],
-            d,
-        ],
-    }
-}
-
 /// Flattens `scene` into reusable GPU arrays without allocating new buffers when capacity suffices.
 pub fn FlattenedScene.flatten_scaled(mut f: FlattenedScene, scene: mosaic_render.Scene, scale: f32) {
     f.flatten_with_scale(scene, if scale > 0.0 { scale } else { 1.0 }, .None, true)
@@ -827,6 +796,11 @@ priv fn FlattenedScene.flatten_with_scale(
 
     for cmd in scene.commands {
         match cmd {
+            .PushContourClip(c) => f.push_clip(mosaic_render.ClipShape {
+                rect: c.bounds, rotation: c.rotation, inverted: c.inverted,
+            }),
+            .DrawSurface(d) => f.fallback_surface(d, false, viewport),
+            .PushForegroundSurface(d) => f.fallback_surface(d, true, viewport),
             .PushClip(clip) => f.push_clip(clip),
             .PopClip => {
                 let _ = f.clip_stack.pop() ?? ClipState {}
@@ -1116,26 +1090,19 @@ priv fn FlattenedScene.flatten_shape(
 
     // 1. Light spills (emitted outside the shape's boundary, additive zero-alpha energy).
     for spill in sh.spills {
-        let slots = pack_light_slots(spill.light)
-        let profile_code = match spill.profile {
-            .Some(p) => p.code(),
-            .None => 0.0,
-        }
-        let ep = match sh.fill {
-            .Some(fp) => f.encode_paint_in_rect(fp, sh.rect),
-            .None => EncodedPaint { color: [1.0, 1.0, 1.0, 1.0], paint_index: 0 },
-        }
-        let reach = std.f32.max(spill.reach, 0.0)
+        let slots = spill.slots()
+        let ep = f.encode_paint_in_rect(spill.paint, sh.rect)
+        let reach = std.f32.max(spill.settings.reach, 0.0)
         let inst = ShapeInstanceGpu {
             bounds: [center.x, center.y, half.x, half.y],
             radii,
             exps,
             color: ep.color,
-            params: [reach, std.f32.clamp(spill.fade, 0.0, 1.0), std.f32.clamp(spill.tint, 0.0, 1.0), ep.paint_index.to_f32()],
+            params: [reach, std.f32.clamp(spill.settings.falloff, 0.0, 1.0), std.f32.clamp(spill.settings.tint, 0.0, 1.0), ep.paint_index.to_f32()],
             rot_misc: [cos_r, sin_r, MODE_SPILL, reach + AA_PAD],
             spill_a: slots[0],
             spill_b: slots[1],
-            spill_aux: [profile_code, slots[2][0], slots[2][1], slots[2][2]],
+            spill_aux: [0.0, slots[2][0], slots[2][1], slots[2][2]],
         }
         f.stamp_clip(mut inst, geom_kind)
         f.push_shape_instance(move inst)
@@ -1399,7 +1366,7 @@ priv fn FlattenedScene.flatten_backdrop(
     let light_count = if bd.lights.len() > 4 { 4u64 } else { bd.lights.len() }
     p.lighting = [light_count.to_f32(), std.f32.clamp(bd.gloss, 0.0, 1.0), dispersion, ease_px]
     for i in 0..light_count {
-        let slots = pack_light_slots(bd.lights[i])
+        let slots = bd.lights[i].slots()
         p.lights[i * 4] = slots[0]
         p.lights[i * 4 + 1] = slots[1]
         p.lights[i * 4 + 2] = slots[2]
@@ -1432,4 +1399,28 @@ priv fn FlattenedScene.flatten_backdrop(
     let source_bits = f.backdrop_source_bits(bd)
     f.batches.push(DrawBatchGpu { kind: 1, start: bidx, count: 1, pad: source_bits, key_hash })
     f.flatten_backdrop_trim(bd, viewport)
+}
+
+/// Until the material pipeline is available, retain the legacy glass pass. Draw its underlay
+/// only outside the face, after sampling, so it cannot contaminate the snapshot.
+priv fn FlattenedScene.fallback_surface(mut f: FlattenedScene, d: mosaic_render.SurfaceDraw,
+    foreground: bool, viewport: Option<mosaic_core.Rect>) {
+    let shape = d.as_shape()
+    if d.backdrop is .Some(filter) {
+        let b = filter.clone()
+        b.lights = d.lights.clone()
+        if !foreground { f.flatten_backdrop(b, false, viewport) }
+        if !shape.shadows.is_empty() || !shape.spills.is_empty() {
+            f.push_clip(mosaic_render.ClipShape { rect: shape.rect, radii: shape.radii,
+                exps: shape.exps, rotation: shape.rotation, inverted: true })
+            f.flatten_shape(mosaic_render.Shape { rect: shape.rect, radii: shape.radii,
+                exps: shape.exps, rotation: shape.rotation, shadows: shape.shadows.clone(),
+                spills: shape.spills.clone() }, viewport)
+            let _ = f.clip_stack.pop() ?? ClipState {}
+            shape.shadows.clear()
+            shape.spills.clear()
+        }
+        if foreground { f.flatten_backdrop(b, true, viewport) }
+    }
+    f.flatten_shape(shape, viewport)
 }

@@ -165,7 +165,7 @@ test("the WebGPU driver uploads and filters only the crop, once for each picture
     const devices = fakeGpu(t), backend = checkBackend(await initWebGpu(gpuCanvas()));
     const [device] = devices, { calls } = device;
     assert.equal(backend.kind, "webgpu");
-    assert.deepEqual(backend.capabilities, { quadBatches: true, easedRim: true, croppedBackdrops: true });
+    assert.deepEqual(backend.capabilities, { surfaces: false, contours: false, lightSpill: false, quadBatches: true, easedRim: true, croppedBackdrops: true });
     backend.resize(800, 500, 1);
     const draw = (crop, s = {}) => {
         calls.length = 0;
@@ -468,7 +468,7 @@ function maskModule(taken) {
     const pool = new TextEncoder().encode("serifA");
     const words = record(TEXT_MASK, 7, 0, 0, 0, 3, 0, 2, 0, 20, 400, 0, 0, 0, 0, 5, 0, 5, 0, 1, 0);
     return {
-        memory, mosaic_web_version: () => 5, blood_alloc(size) { next += size + 15 & ~15; return next - (size + 15 & ~15); }, blood_free() {},
+        memory, mosaic_web_version: () => 6, blood_alloc(size) { next += size + 15 & ~15; return next - (size + 15 & ~15); }, blood_free() {},
         mosaic_web_measure_requests(_, ptr) { new Float32Array(memory.buffer, ptr, 4).set([words.length, 0, pool.length, 0]); return 1; },
         mosaic_web_copy_frame(_, at, n, text) {
             new Float32Array(memory.buffer, at, n).set(words);

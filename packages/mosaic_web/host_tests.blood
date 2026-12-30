@@ -388,3 +388,46 @@ test "culled text stays in reading order and retained batches survive remeasurem
     h.reset_quad_batches()
     assert opcodes(settled(mut h).stream).contains(OP_UPLOAD_QUAD_BATCH)
 }
+
+test "web centered glyphs, pointer drag and IME use the same measured origin" {
+    let ui = mosaic_widgets.UiTree.new()
+    let ink = mosaic_core.COLOR_WHITE
+    let field = ui.mount_text_input("abcd", "hint", false, ink, ink, ink, ink, ink, mosaic_layout.Style.fixed(200.0, 60.0))
+    ui.set_text_input_align(field, .Center)
+    ui.set_focused(.Some(field))
+    let h = WebAppHost.from_tree(move ui, field, 200.0, 60.0)
+    let frame = settled(mut h)
+    assert h.ui.focused_text_input_hit_info() is .Some(info) && info.origin.x == 76.0
+    assert frame.ime_caret.x == 123.25
+    let text_x = for cmd in h.scene.commands { if cmd is .Text(t) { break t.origin.x } } else { -1.0 }
+    assert text_x == 76.0
+    let _ = h.push_pointer_down(2.0, 30.0, 1)
+    let _ = h.push_pointer_move(199.0, 30.0)
+    assert h.ui.text_input_selection(field) == .Some((0, 4))
+    let _ = h.push_pointer_up(199.0, 30.0, 1)
+    h.ui.set_text_input_str(field, "")
+    assert settled(mut h).ime_caret.x == 99.25
+    h.ui.set_focused(.None)
+    let _ = settled(mut h)
+    let hint = for cmd in h.scene.commands { if cmd is .Text(t) { break t.origin.x } } else { -1.0 }
+    assert hint == 80.5
+}
+
+test "web multiline alignment is per row including blank lines and pointer selection" {
+    let ui = mosaic_widgets.UiTree.new()
+    let ink = mosaic_core.COLOR_WHITE
+    let field = ui.mount_text_input_styled("abcd\n\ni", "", true, mosaic_widgets.TextInputStyle { align: .Right },
+        ink, ink, mosaic_layout.Style.fixed(200.0, 120.0))
+    ui.set_focused(.Some(field))
+    let h = WebAppHost.from_tree(move ui, field, 200.0, 120.0)
+    let frame = settled(mut h)
+    let .Some(info) = h.ui.focused_text_input_hit_info() else { fail std.NotFound {} }
+    assert info.origin.x == 10.0 && frame.ime_caret.x == 190.0
+    assert text_hit(mut h, info, mosaic_core.Point.new(141.0, 10.0)).caret == 0
+    assert text_hit(mut h, info, mosaic_core.Point.new(190.0, 10.0)).caret == 4
+    h.ui.set_text_input_cursor_from_click(field, 5)
+    let blank = settled(mut h)
+    assert blank.ime_caret.x == 190.0 && blank.ime_caret.y < frame.ime_caret.y
+    h.ui.set_text_input_align(field, .Center)
+    assert settled(mut h).ime_caret.x == 100.0
+}

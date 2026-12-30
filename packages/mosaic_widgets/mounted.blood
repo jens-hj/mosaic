@@ -216,6 +216,7 @@ pub struct ClippedTextRun {
 /// Measurement request exported from mounted `TextInput` elements so `Runtime` can compute
 /// exact SDF caret, selection highlight, horizontal scroll, and line height metrics.
 pub struct TextInputMetricReq {
+    pub align: mosaic_text.TextAlign = .Left
     pub id: ElementId
     pub text: str
     pub style: ResolvedTextStyle
@@ -235,6 +236,9 @@ pub struct TextInputMetricReq {
 
 /// Hit-test metadata for the currently focused `TextInput`.
 pub struct TextInputHitInfo {
+    pub align: mosaic_text.TextAlign = .Left
+    pub preedit_at: u64 = 0
+    pub preedit_len: u64 = 0
     pub id: ElementId
     pub text: str
     pub style: ResolvedTextStyle
@@ -554,11 +558,19 @@ pub fn UiTree.mount_text_input(
     muted_color: mosaic_core.Color,
     move style: mosaic_layout.Style,
 ) -> ElementId {
-    let id = ui.add_element(
-        move style,
-        Visual { text_padding: mosaic_core.Edges.xy(10.0, if multiline { 8.0 } else { 4.0 }) },
-        INTERACTION_BUTTON,
-    )
+    ui.mount_text_input_styled(initial, placeholder, multiline, TextInputStyle { fill: bg, border,
+        caret_color: accent, selection_color: accent.with_alpha(0.32), padding_y: if multiline { 8.0 } else { 4.0 } },
+        text_color, muted_color, move style)
+}
+
+pub fn UiTree.mount_text_input_styled(
+    mut ui: UiTree, initial: str, placeholder: str, multiline: bool, input: TextInputStyle,
+    text_color: mosaic_core.Color, muted_color: mosaic_core.Color, move style: mosaic_layout.Style,
+) -> ElementId {
+    let id = ui.add_element(move style, Visual.none(), INTERACTION_BUTTON)
+    let bg = input.fill
+    let border = input.border
+    let accent = input.caret_color
     let buf = EditBuffer.from_str(initial)
     ui.elements[id.index.to_u64()].widget = .TextInput {
         buffer: move buf,
@@ -576,6 +588,7 @@ pub fn UiTree.mount_text_input(
         line_height: 18.0,
     }
     ui.set_text_options(id, TextOptions { wrap: multiline })
+    ui.set_text_input_style(id, input)
     ui.set_cursor(id, .Text)
     ui.set_accessibility(id, .TextInput, placeholder)
     note_initial_text(mut ui, id, initial)
@@ -1435,7 +1448,7 @@ pub fn UiTree.collect_text_input_metric_reqs(
     if !ui.alive(root) { return }
     let idx = root.index.to_u64()
     if !ui.elements[idx].visible { return }
-    if ui.elements[idx].widget is .TextInput { buffer, multiline, scroll_x, .. } {
+    if ui.elements[idx].widget is .TextInput { buffer, placeholder, multiline, scroll_x, .. } {
         let rect = ui.layout_rect(root)
         let pad = ui.elements[idx].visual.text_padding
         let inner_w = std.f32.max(rect.width - pad.horizontal(), 1.0)
@@ -1443,7 +1456,10 @@ pub fn UiTree.collect_text_input_metric_reqs(
         let pre_extra: u64 = if buffer.preedit.is_empty() { 0 } else { str_to_scalars(buffer.preedit).len() + 2 }
         out.push(TextInputMetricReq {
             id: root,
-            text: visible_input_text(ui, idx, buffer),
+            align: ui.elements[idx].input.style.align,
+            text: if buffer.len_chars() == 0 && pre_extra == 0 && !ui.is_focused(root) {
+                placeholder.clone()
+            } else { visible_input_text(ui, idx, buffer) },
             style: ui.resolved_text_style(root),
             cursor: buffer.cursor + pre_extra,
             sel_start: slo,
@@ -1484,6 +1500,8 @@ pub fn UiTree.set_text_input_metrics(
         }
         other => ui.elements[idx].widget = move other,
     }
+    ui.elements[idx].input.origin_offset = -scroll_x
+    ui.elements[idx].input.center_caret = false
     // Multiline geometry measured for older text no longer applies.
     ui.elements[idx].input.caret = .None
     ui.elements[idx].input.selection.clear()
@@ -1582,7 +1600,10 @@ priv fn input_caret_area(
     input: InputState,
 ) -> (mosaic_core.Rect, f32) {
     let area = first
-    if !multiline { return (area, caret_x - scroll_x) }
+    if !multiline {
+        area.x += input.origin_offset + scroll_x - (if input.center_caret { 0.75 } else { 0.0 })
+        return (area, caret_x - scroll_x)
+    }
     if input.caret is .Some(caret) {
         area.y += caret.y - input.scroll_y
         area.height = caret.height
@@ -2521,7 +2542,8 @@ pub fn UiTree.paint_widget(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mu
     match ui.elements[idx].widget {
         .None => {}
         .Slider { state, accent, track, thumb, track_h, thumb_r } => {
-            state.paint_styled(rect, accent, track, thumb, track_h, thumb_r, ui.is_hovered(id), mut scene)
+            state.paint_surfaces(rect, accent, track, thumb, track_h, thumb_r, ui.is_hovered(id),
+                ui.elements[idx].visual.slider_surfaces, mut scene)
         }
         .Toggle { state, accent, track_off, knob, border } => {
             state.paint_styled(rect, accent, track_off, knob, border, mut scene)
@@ -2583,16 +2605,7 @@ pub fn UiTree.paint_widget(ui: UiTree, id: ElementId, rect: mosaic_core.Rect, mu
             let chev = if lit { accent } else { text_color.with_alpha(0.75) }
             state.paint_trigger(rect, bg, bcol, chev, mut scene)
         }
-        .TextInput { accent, border, bg, .. } => {
-            let focused = ui.is_focused(id)
-            scene.push_shape(mosaic_render.Shape {
-                rect,
-                radii: mosaic_render.CornerRadii.all(std.f32.min(10.0, rect.height * 0.28)),
-                exps: mosaic_render.CORNER_EXPS_CIRCULAR,
-                fill: .Some(.Solid(bg)),
-                strokes: [mosaic_render.Stroke.inset(if focused { accent } else { border }, if focused { 2.0 } else { 1.0 })],
-            })
-        }
+        .TextInput { .. } => {} // The Visual is the sole owner of the input frame.
         .CodeEditor { state, theme } => {
             if rect.width <= 1.0 || rect.height <= 1.0 { return }
             scene.push_clip(mosaic_render.ClipShape { rect })
@@ -3185,4 +3198,10 @@ pub fn UiTree.collect_text_reqs(
     for c in ui.elements[idx].children {
         ui.collect_text_reqs(c, scale, post_layout, mut out)
     }
+}
+
+pub fn UiTree.set_slider_surfaces(mut ui: UiTree, id: ElementId, move surfaces: SliderSurfaces) {
+    if !ui.alive(id) { return }
+    ui.elements[id.index.to_u64()].visual.slider_surfaces = .Some(move surfaces)
+    ui.dirty = true
 }

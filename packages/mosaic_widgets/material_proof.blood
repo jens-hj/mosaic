@@ -1,0 +1,85 @@
+/// Shared 800x500 fixture. Keep the scene between frames and call update before layout.
+namespace mosaic_widgets
+
+@derive(Copy)
+pub struct MaterialProof {
+    pub root: ElementId
+    pub lens: ElementId
+    pub well: ElementId
+    pub raised: ElementId
+    pub field: ElementId
+}
+
+priv fn proof_drop() -> mosaic_render.Contour {
+    // An ordinary asymmetric closed polygon. No renderer knows its shape.
+    mosaic_render.Contour {
+        id: mosaic_render.ContourId { raw: 0xfedcba9876543211 }, revision: 1,
+        view_box: mosaic_core.Rect.new(0.0, 0.0, 24.0, 30.0),
+        contours: [[mosaic_core.Point.new(10.0, 0.0), mosaic_core.Point.new(17.0, 7.0),
+            mosaic_core.Point.new(22.0, 14.0), mosaic_core.Point.new(24.0, 19.0),
+            mosaic_core.Point.new(23.0, 24.0), mosaic_core.Point.new(19.0, 28.0),
+            mosaic_core.Point.new(13.0, 30.0), mosaic_core.Point.new(7.0, 29.0),
+            mosaic_core.Point.new(2.0, 25.0), mosaic_core.Point.new(0.0, 19.0),
+            mosaic_core.Point.new(2.0, 13.0), mosaic_core.Point.new(8.0, 5.0),
+            mosaic_core.Point.new(10.0, 0.0)]],
+    }
+}
+
+pub fn MaterialProof.mount(mut ui: UiTree, mut scene: mosaic_render.Scene) -> MaterialProof {
+    let root = ui.container(mosaic_layout.Style.stack())
+    let checker: Vec<mosaic_render.Shape> = []
+    for row in 0..13 {
+        for col in 0..20 {
+            let value: f32 = if (row + col) % 2 == 0 { 0.62 } else { 0.88 }
+            checker.push(mosaic_render.Shape.rect_solid(
+                mosaic_core.Rect.new(col.to_f32() * 40.0, row.to_f32() * 40.0, 40.0, 40.0),
+                mosaic_core.Color.rgb(value, value, value)))
+        }
+    }
+    let grid = ui.add_element(proof_style(0.0, 0.0, 800.0, 500.0), Visual { custom_shapes: move checker }, INTERACTION_NONE)
+    let lens = ui.add_element(proof_style(40.0, 40.0, 200.0, 160.0), Visual {
+        radii: mosaic_render.CornerRadii.all(55.0), glass: .Some(mosaic_render.GlassOptics {}),
+        shadows: [mosaic_render.Shadow { color: mosaic_core.COLOR_BLACK.with_alpha(0.5),
+            offset: mosaic_core.Vec2.new(5.0, 10.0), blur: 20.0 }],
+    }, INTERACTION_NONE)
+    let relief = Visual { fill: .Some(.Solid(mosaic_core.Color.from_hex(0x865149))),
+        radii: mosaic_render.CornerRadii.all(56.0), surface: .Some(mosaic_render.Surface {
+            profile: .Carved, bevel: 32.0, depth: 20.0, ambient: 0.5, recess_shadow: 0.9 }) }
+    let well = ui.add_element(proof_style(302.0, 54.0, 180.0, 132.0), relief.clone(), INTERACTION_NONE)
+    relief.surface = .Some(mosaic_render.Surface { profile: .Dome, bevel: 54.0, depth: 24.0, ambient: 0.5 })
+    let raised = ui.add_element(proof_style(558.0, 54.0, 180.0, 132.0), move relief, INTERACTION_NONE)
+    let children: Vec<ElementId> = [grid, lens, well, raised]
+    let drop = proof_drop()
+    let handle = drop.handle()
+    let levels: [f32; 3] = [1.0, 0.55, 0.15]
+    for i in 0..3 {
+        let x = 48.0 + i.to_f32() * 148.0
+        let medium = mosaic_render.Medium { plane_offset: mosaic_render.contour_area_level(drop, levels[i]) ?? 0.0,
+            inset: 2.0, transmittance: mosaic_core.Color.rgb(0.08, 0.48, 0.92), reference_thickness: 24.0 }
+        let lamp = mosaic_render.Light { kind: .Directional { angle: 0.6, elevation: 0.8 },
+            spill: .Some(mosaic_render.LightSpill {}), intensity: 0.35 }
+        children.push(ui.add_element(proof_style(x, 265.0, 120.0, 150.0), Visual {
+            contour: .Some(handle), clip_children: true, medium: .Some(medium), lights: [lamp],
+            glass: .Some(mosaic_render.GlassOptics {}),
+        }, INTERACTION_NONE))
+    }
+    let _ = scene.upload_contour(move drop)
+    let ink = mosaic_core.COLOR_WHITE
+    let field = ui.mount_text_input_styled("Center", "Type here", false,
+        TextInputStyle { align: .Center, radius: 27.0, fill: mosaic_core.Color.from_hex(0x402523),
+            caret_color: mosaic_core.Color.from_hex(0xffbf93) }, ink, ink, proof_style(510.0, 312.0, 244.0, 54.0))
+    children.push(field)
+    ui.set_children(root, move children)
+    ui.set_focused(.Some(field))
+    let proof = MaterialProof { root, lens, well, raised, field }
+    proof.update(mut ui, 0.0)
+    proof
+}
+
+pub fn MaterialProof.update(proof: MaterialProof, mut ui: UiTree, seconds: f32) {
+    let pos = mosaic_core.Point.new(510.0 + 220.0 * std.f32.sin(seconds), 70.0)
+    let spill = mosaic_render.LightSpill { intensity: 0.45, reach: 30.0, radius: 240.0 }
+    ui.update_visual_lights(proof.well, [mosaic_render.Light { kind: .Point { pos, height: 110.0 }, spill: .Some(spill) }])
+    ui.update_visual_lights(proof.raised, [mosaic_render.Light { kind: .Spot { pos, height: 110.0,
+        aim: mosaic_core.Point.new(648.0, 120.0), cone: 1.4 }, spill: .Some(spill) }])
+}

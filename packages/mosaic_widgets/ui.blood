@@ -77,6 +77,14 @@ pub fn EventCtx.stop_propagation(mut ctx: EventCtx) {
 /// Visual styling for a retained element.
 @derive(Eq)
 pub struct Visual {
+    pub surface: Option<mosaic_render.Surface> = .None
+    pub glass: Option<mosaic_render.GlassOptics> = .None
+    pub medium: Option<mosaic_render.Medium> = .None
+    pub lights: Vec<mosaic_render.Light> = []
+    pub spills: Vec<mosaic_render.LightSpillDraw> = []
+    pub contour: Option<mosaic_render.ContourRef> = .None
+    pub ellipse: bool = false
+    pub slider_surfaces: Option<SliderSurfaces> = .None
     pub fill: Option<mosaic_render.Paint> = .None
     pub hover_fill: Option<mosaic_render.Paint> = .None
     pub press_fill: Option<mosaic_render.Paint> = .None
@@ -690,6 +698,25 @@ pub fn UiTree.set_visual(mut ui: UiTree, id: ElementId, move visual: Visual) {
         ui.layout_revision += 1
     }
     ui.elements[id.index.to_u64()].visual = move visual
+    sync_visual_lanes(mut ui, id)
+    ui.dirty = true
+}
+
+/// Paint-only changes preserve text padding, editing state and layout constraints.
+pub fn UiTree.update_visual_lights(mut ui: UiTree, id: ElementId, move lights: Vec<mosaic_render.Light>) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].visual.lights == lights { return }
+    ui.elements[idx].visual.lights = move lights
+    sync_visual_lanes(mut ui, id)
+    ui.dirty = true
+}
+
+pub fn UiTree.set_visual_surface(mut ui: UiTree, id: ElementId, move surface: Option<mosaic_render.Surface>) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].visual.surface == surface { return }
+    ui.elements[idx].visual.surface = move surface
     sync_visual_lanes(mut ui, id)
     ui.dirty = true
 }
@@ -1428,7 +1455,11 @@ priv fn touch_surface(mut ui: UiTree, idx: u64) {
 }
 
 priv fn shows_focus_ring(ui: UiTree, id: ElementId) -> bool {
-    ui.elements[id.index.to_u64()].visual.focus_stroke is .Some(_) && ui.focus_visible(id)
+    let idx = id.index.to_u64()
+    if ui.elements[idx].widget is .TextInput { .. } {
+        return !(ui.elements[idx].input.style.focus_policy is .External) && ui.focus_visible(id)
+    }
+    ui.elements[idx].visual.focus_stroke is .Some(_) && ui.focus_visible(id)
 }
 
 priv fn surface_cache_valid(ui: UiTree, id: ElementId, rect: mosaic_core.Rect) -> bool {
@@ -1470,7 +1501,10 @@ priv fn resolve_surface(ui: UiTree, id: ElementId, rect: mosaic_core.Rect) -> Op
     }
     let strokes = ui.elements[idx].anim.anim_strokes.current.clone()
     if shows_focus_ring(ui, id) {
+        let input = ui.elements[idx].widget is .TextInput { .. }
+        if input && ui.elements[idx].input.style.focus_policy is .ReplaceBorder { strokes.clear() }
         if ui.elements[idx].visual.focus_stroke is .Some(fs) { strokes.push(fs.clone()) }
+        else if input { strokes.push(mosaic_render.Stroke.inset(ui.elements[idx].input.style.caret_color, 2.0)) }
     }
     for si in 0..strokes.len() {
         strokes[si].paint = strokes[si].paint.resolve_in_rect(rect, true)
@@ -1527,10 +1561,17 @@ priv fn element_ink(n: ElementNode, rect: mosaic_core.Rect) -> Option<mosaic_cor
         || !n.text_highlights.is_empty() || n.shaped_rich.is_some()
         || (n.quad_batch.is_some() && !n.visual.clip_children) { return .None }
     let reach: f32 = 0.0
+    for spill in n.visual.spills { reach = std.f32.max(reach, spill.settings.reach) }
+    for light in n.anim.anim_lights.current {
+        if light.spill is .Some(sp) { reach = std.f32.max(reach, sp.reach) }
+    }
     for s in n.anim.anim_strokes.current { reach = std.f32.max(reach, stroke_reach(s)) }
     if n.visual.focus_stroke is .Some(s) { reach = std.f32.max(reach, stroke_reach(s)) }
     for s in n.anim.anim_shadow.current { reach = std.f32.max(reach, shadow_reach(s)) }
     if n.anim.anim_backdrop.current is .Some(b) {
+        for light in b.lights {
+            if light.spill is .Some(sp) { reach = std.f32.max(reach, sp.reach) }
+        }
         if !(b.sample is .Parent) { return .None }
         if b.border is .Some(s) { reach = std.f32.max(reach, stroke_reach(s)) }
         reach += 4.0 * std.f32.max(b.blur_sigma, 0.0)
@@ -1730,72 +1771,62 @@ priv fn paint_branch(
         eff_opacity = eff_opacity * 0.45
     }
     let has_layer = eff_opacity < 0.999 || vis.mask is .Some(_)
+    let enhanced = vis.surface.is_some() || vis.medium.is_some() || vis.glass.is_some()
+        || vis.contour.is_some() || vis.ellipse || !vis.spills.is_empty() || !ui.elements[idx].anim.anim_lights.current.is_empty()
+        || (!shadows.is_empty() && (backdrop.is_some() || vis.filter_chain.is_some()))
+    if backdrop is .Some(b) {
+        for light in b.lights { if light.spill.is_some() { enhanced = true } }
+    }
+    if vis.filter_chain is .Some(chain) {
+        for op in chain.ops {
+            if op is .Refract { lights, .. } {
+                for light in lights { if light.spill.is_some() { enhanced = true } }
+            }
+        }
+    }
     if has_layer {
         scene.push_layer(mosaic_render.LayerDesc {
             opacity: eff_opacity,
-            bounds: .Some(rect),
+            bounds: if enhanced { .None } else { .Some(rect) },
             mask: vis.mask.clone(),
         })
     }
 
-    // 1. Optional Liquid Glass backdrop and filter chain (shadows first if any, then the passes).
-    // A `.Foreground` filter opens a group here that closes after the element's content.
-    let foreground_backdrop = false
-    if backdrop is .Some(_) || vis.filter_chain is .Some(_) {
-        if !shadows.is_empty() {
-            scene.push_shape(mosaic_render.Shape {
-                rect,
-                radii: radii,
-                exps: exps,
-                rotation: rotation,
-                shadows: shadows.clone(),
-            })
+    // The group owns its underlay. No shadow or spill command may precede the source read.
+    let shape = if surface_cache_valid(ui, root, rect) {
+        ui.elements[idx].cached_shape.clone()
+    } else { resolve_surface(ui, root, rect) }
+    let foreground_backdrop = backdrop is .Some(b) && b.sample is .Foreground
+    if enhanced && !rect.is_empty() {
+        let geometry: mosaic_render.OutlineGeometry = if vis.contour is .Some(c) {
+            .Contour(c)
+        } else if vis.ellipse { .Ellipse } else { .Box }
+        let outline = mosaic_render.Outline { rect, radii, exps, rotation, geometry }
+        let draw = mosaic_render.SurfaceDraw { outline, surface: vis.surface.clone(), glass: vis.glass.clone(),
+            medium: vis.medium, backdrop: backdrop.clone(), lights: ui.elements[idx].anim.anim_lights.current.clone(),
+            spills: vis.spills.clone(), shadows: shadows.clone() }
+        if shape is .Some(sh) {
+            draw.fill = sh.fill.clone()
+            draw.strokes = sh.strokes.clone()
         }
-    }
-    if backdrop is .Some(bd) {
-        let positioned = mosaic_render.BackdropFilter {
-            rect,
-            radii: radii,
-            exps: exps,
-            rotation: rotation,
-            scale: bd.scale,
-            translate: bd.translate,
-            blur_sigma: bd.blur_sigma,
-            displacement: bd.displacement.clone(),
-            refraction: bd.refraction.clone(),
-            spectral_aberration: bd.spectral_aberration,
-            optical_kernel: bd.optical_kernel.clone(),
-            gloss: bd.gloss,
-            lights: bd.lights.clone(),
-            tint: bd.tint,
-            border: bd.border.clone(),
-            sample: bd.sample,
+        if vis.filter_chain is .Some(chain) {
+            let passes = chain.to_backdrop_filters(rect, radii, exps, rotation, .None, .None, vis.filter_sample)
+            scene.draw_surface_chain(move draw, move passes)
+        } else { scene.draw_surface(move draw) }
+    } else {
+        if backdrop is .Some(bd) {
+            let positioned = bd.clone()
+            positioned.rect = rect
+            positioned.radii = radii
+            positioned.exps = exps
+            positioned.rotation = rotation
+            if foreground_backdrop { scene.push_foreground_backdrop(move positioned) }
+            else { scene.push_backdrop(move positioned) }
         }
-        if bd.sample is .Foreground {
-            foreground_backdrop = true
-            scene.push_foreground_backdrop(move positioned)
-        } else {
-            scene.push_backdrop(move positioned)
+        if vis.filter_chain is .Some(chain) {
+            scene.push_filter_chain(rect, radii, exps, rotation, chain, .None, .None, vis.filter_sample)
         }
-    }
-    if vis.filter_chain is .Some(chain) {
-        scene.push_filter_chain(
-            rect,
-            radii,
-            exps,
-            rotation,
-            chain,
-            .None,
-            .None,
-            vis.filter_sample,
-        )
-    }
-
-    // 2. SDF shape with animated fill, strokes, and focus ring, reused while nothing changed.
-    if surface_cache_valid(ui, root, rect) {
-        if ui.elements[idx].cached_shape is .Some(sh) { scene.push_shape(sh.clone()) }
-    } else if resolve_surface(ui, root, rect) is .Some(sh) {
-        scene.push_shape(move sh)
+        if move shape is .Some(sh) { scene.push_shape(move sh) }
     }
 
     // 2b. Optional image texture anchored to the element's layout rect.
@@ -1851,7 +1882,6 @@ priv fn paint_branch(
     if ui.elements[idx].widget is .TextInput {
         buffer,
         multiline,
-        accent,
         caret_x,
         sel_start_x,
         sel_end_x,
@@ -1860,6 +1890,8 @@ priv fn paint_branch(
         ..
     } {
         let first = input_line_area(rect, vis.text_padding, multiline, line_height)
+        let style = ui.elements[idx].input.style
+        let origin_x = first.x + ui.elements[idx].input.origin_offset
         let inner_x = first.x
         let inner_w = first.width
         let lh = first.height
@@ -1874,31 +1906,32 @@ priv fn paint_branch(
             ),
         })
         let scroll_y = if multiline { ui.elements[idx].input.scroll_y } else { 0.0 }
-        if focused && multiline && buffer.has_selection() {
+        if focused && !ui.elements[idx].input.selection.is_empty() {
             for sel in ui.elements[idx].input.selection {
                 scene.push_shape(mosaic_render.Shape {
-                    rect: mosaic_core.Rect.new(inner_x + sel.x, oy + sel.y - scroll_y, sel.width, sel.height),
+                    rect: mosaic_core.Rect.new(origin_x + sel.x, oy + sel.y - scroll_y, sel.width, sel.height),
                     radii: mosaic_render.CornerRadii.all(2.0),
-                    fill: .Some(.Solid(accent.with_alpha(0.32))),
+                    fill: .Some(.Solid(style.selection_color)),
                 })
             }
         }
-        if focused && buffer.has_selection() && !multiline {
+        if focused && buffer.has_selection() && !multiline && ui.elements[idx].input.selection.is_empty() {
             let sx0 = std.f32.min(sel_start_x, sel_end_x)
             let sx1 = std.f32.max(sel_start_x, sel_end_x)
             let sw = sx1 - sx0
             if sw > 0.5 {
                 scene.push_shape(mosaic_render.Shape {
-                    rect: mosaic_core.Rect.new(inner_x - scroll_x + sx0, oy - 1.0, sw, lh + 2.0),
+                    rect: mosaic_core.Rect.new(origin_x + sx0, oy - 1.0, sw, lh + 2.0),
                     radii: mosaic_render.CornerRadii.all(2.0),
-                    fill: .Some(.Solid(accent.with_alpha(0.32))),
+                    fill: .Some(.Solid(style.selection_color)),
                 })
             }
         }
         if ui.elements[idx].text_run is .Some(tr) {
             let ink = displayed_text_paint(ui, root, tr)
-            let text_ox = inner_x - scroll_x + tr.origin.x
+            let text_ox = origin_x + tr.origin.x
             let text_oy = oy + tr.origin.y - scroll_y
+            paint_text_highlights(ui, idx, mosaic_core.Point.new(text_ox, text_oy), mut scene)
             for dr in ui.elements[idx].decoration_rects {
                 scene.push_shape(mosaic_render.Shape {
                     rect: mosaic_core.Rect.new(text_ox + dr.x, text_oy + dr.y, dr.width, dr.height),
@@ -1919,7 +1952,7 @@ priv fn paint_branch(
             scene.push_shape(mosaic_render.Shape {
                 rect: mosaic_core.Rect.new(area.x + cursor, area.y, 1.5, area.height),
                 radii: mosaic_render.CornerRadii.all(0.75),
-                fill: .Some(.Solid(accent)),
+                fill: .Some(.Solid(style.caret_color)),
             })
         }
         scene.pop_clip()
@@ -1951,7 +1984,10 @@ priv fn paint_branch(
 
     // 4. Descendants sorted by z_index (with optional analytical SDF clip).
     let clip = clip_shape_of(ui, root)
-    if clip is .Some(shape) { scene.push_clip(shape) }
+    if clip is .Some(c) {
+        if vis.contour is .Some(handle) { scene.push_contour_clip(c.contour(handle)) }
+        else { scene.push_clip(c) }
+    }
     if ui.elements[idx].quad_batch is .Some(local) {
         let draw = local.clone()
         draw.origin.x += rect.x

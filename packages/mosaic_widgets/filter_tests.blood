@@ -137,3 +137,60 @@ test "layout, hover, focus, and transitions invalidate the cached surface shape"
     let _ = ui.tick(0.3)
     assert ui.refresh_shape_cache() == 1
 }
+
+test "refractive underlays share one source boundary inside the parent clip" {
+    let ui = UiTree.new()
+    let root = ui.add_element(mosaic_layout.Style.stack(), Visual { clip_children: true }, INTERACTION_NONE)
+    let lamp = mosaic_render.Light { kind: .Point { pos: mosaic_core.POINT_ZERO, height: 5.0 },
+        intensity: 0.0, spill: .Some(mosaic_render.LightSpill {}) }
+    let id = ui.button(mosaic_layout.Style.fixed(80.0, 60.0), Visual {})
+    ui.set_children(root, [id])
+    ui.compute_layout(root, mosaic_core.Size.new(100.0, 90.0))
+    let modes: [mosaic_render.BackdropSample; 3] = [.Parent, .Behind, .Foreground]
+    for mode in modes {
+        ui.set_visual(id, Visual { backdrop: .Some(sampled_glass(mode)), lights: [lamp.clone()],
+            shadows: [mosaic_render.Shadow { color: mosaic_core.COLOR_BLACK.with_alpha(0.5) }] })
+        let scene = painted(ui, root)
+        assert scene.commands[0] is .PushClip(_)
+        if mode is .Foreground {
+            assert scene.commands[1] is .PushForegroundSurface(d) && d.shadows.len() == 1 && d.spills.len() == 1
+            assert scene.commands[2] is .PopForegroundBackdrop
+        } else {
+            assert scene.commands[1] is .DrawSurface(d) && d.shadows.len() == 1 && d.spills.len() == 1
+                && d.backdrop is .Some(b) && b.sample == mode
+            assert scene.commands.len() == 3
+        }
+        assert scene.commands[scene.commands.len() - 1] is .PopClip
+    }
+}
+
+test "independent lighting interpolates position and both energies on the filter lane" {
+    let ui = UiTree.new()
+    let a = mosaic_render.Light { kind: .Point { pos: mosaic_core.POINT_ZERO, height: 8.0 },
+        spill: .Some(mosaic_render.LightSpill {}) }
+    let id = mount_one(mut ui, Visual { lights: [a.clone()] })
+    let b = a.clone()
+    b.kind = .Point { pos: mosaic_core.Point.new(100.0, 40.0), height: 12.0 }
+    ui.set_transition(id, ElementTransition { filters: .Some(half_second()) })
+    ui.update_visual_lights(id, [b])
+    let _ = ui.tick(0.25)
+    let scene = painted(ui, id)
+    assert scene.commands[0] is .DrawSurface(d) && d.lights[0].kind is .Point { pos, .. }
+        && pos.x > 0.0 && pos.x < 100.0 && d.spills.len() == 1
+    let dark = dark_light(a)
+    assert dark.intensity == 0.0 && dark.spill is .Some(sp) && sp.intensity == 0.0
+}
+
+test "managed slider styles track and fill separately without changing its thumb" {
+    let ui = UiTree.new()
+    let id = ui.mount_slider(0.0, 1.0, 0.1, 0.5, mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(200.0, 30.0))
+    ui.set_slider_surfaces(id, SliderSurfaces {
+        track: .Some(mosaic_render.Surface { profile: .Carved }),
+        filled: .Some(mosaic_render.Surface { profile: .Dome }),
+    })
+    ui.compute_layout(id, mosaic_core.Size.new(200.0, 30.0))
+    let scene = painted(ui, id)
+    assert scene.commands[0] is .DrawSurface(d) && d.surface is .Some(m) && m.profile is .Carved
+    assert scene.commands[1] is .DrawSurface(d) && d.surface is .Some(m) && m.profile is .Dome
+    assert scene.commands[2] is .Shape(_)
+}

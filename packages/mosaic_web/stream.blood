@@ -5,7 +5,7 @@
 namespace mosaic_web
 
 /// Version of the exports, the frame metadata, and this stream. The page refuses any other.
-pub const WEB_ABI_VERSION: u32 = 5
+pub const WEB_ABI_VERSION: u32 = 6
 
 pub const OP_CLEAR: f32 = 1.0
 pub const OP_SHAPE: f32 = 2.0
@@ -28,6 +28,12 @@ pub const OP_RELEASE_QUAD_BATCH: f32 = 17.0
 pub const OP_TEXT_MASK: f32 = 18.0
 pub const OP_OPEN_URL: f32 = 19.0
 pub const OP_COPY_TEXT: f32 = 20.0
+
+pub const OP_UPLOAD_CONTOUR: f32 = 21.0
+pub const OP_RELEASE_CONTOUR: f32 = 22.0
+pub const OP_DRAW_SURFACE: f32 = 23.0
+pub const OP_PUSH_FOREGROUND_SURFACE: f32 = 24.0
+pub const OP_PUSH_CONTOUR_CLIP: f32 = 25.0
 
 /// Words of the opcode and record length.
 const HEADER_WORDS: u64 = 3
@@ -60,11 +66,12 @@ pub struct WebText {
 /// single marker through UiTree.paint so clips, layers and scroll offsets survive.
 pub struct WebSceneEncoder {
     priv labels: Map<u64, WebText>
+    priv contours: Map<u64, u64>
     priv committed: Map<u64, u64>
 }
 
 pub fn WebSceneEncoder.new() -> WebSceneEncoder {
-    WebSceneEncoder { labels: Map.new(), committed: Map.new() }
+    WebSceneEncoder { labels: Map.new(), contours: Map.new(), committed: Map.new() }
 }
 
 pub fn WebSceneEncoder.text_run(
@@ -253,41 +260,31 @@ priv fn WebCommandStream.shape(mut s: WebCommandStream, sh: mosaic_render.Shape)
             }
         }
     }
-    if sh.fill is .Some(fill) { s.paint(fill) } else { s.words.push(0.0) }
-    s.size(sh.strokes.len())
-    for st in sh.strokes { s.stroke(st) }
-    s.size(sh.shadows.len())
-    for shadow in sh.shadows {
+    s.parts(sh.fill, sh.strokes, sh.shadows)
+    s.finish(start)
+}
+
+priv fn WebCommandStream.parts(mut s: WebCommandStream, fill_paint: Option<mosaic_render.Paint>,
+    strokes: Vec<mosaic_render.Stroke>, shadows: Vec<mosaic_render.Shadow>) {
+    if fill_paint is .Some(fill) { s.paint(fill) } else { s.words.push(0.0) }
+    s.size(strokes.len())
+    for st in strokes { s.stroke(st) }
+    s.size(shadows.len())
+    for shadow in shadows {
         s.quad(shadow.offset.x, shadow.offset.y, shadow.blur, shadow.spread)
         s.color(shadow.color)
     }
-    s.finish(start)
 }
 
 /// Four vec4 slots per light, as `backdrop.wgsl` reads them:
 /// `(pos, height, kind)`, `(direction | aim and cone cosine, reach)`, `(energy, wrap)`,
 /// `(sine of the spread, falloff, 0, 0)`.
 priv fn WebCommandStream.light(mut s: WebCommandStream, light: mosaic_render.Light) {
-    let c = light.color
-    let energy = c.a * light.intensity
-    match light.kind {
-        .Point { pos, height } => {
-            s.quad(pos.x, pos.y, height, 0.0)
-            s.quad(0.0, 0.0, 0.0, light.reach)
-        }
-        .Directional { angle, elevation } => {
-            let (sa, ca) = std.f32.sin_cos(angle)
-            let (se, ce) = std.f32.sin_cos(elevation)
-            s.quad(0.0, 0.0, 0.0, 1.0)
-            s.quad(-ca * ce, -sa * ce, se, 0.0)
-        }
-        .Spot { pos, height, aim, cone } => {
-            s.quad(pos.x, pos.y, height, 2.0)
-            s.quad(aim.x, aim.y, std.f32.cos(cone * 0.5), light.reach)
-        }
-    }
-    s.quad(c.r * energy, c.g * energy, c.b * energy, light.wrap)
-    s.quad(std.f32.sin(light.spread), light.falloff, 0.0, 0.0)
+    s.slots(light.slots())
+}
+
+priv fn WebCommandStream.slots(mut s: WebCommandStream, slots: [[f32; 4]; 4]) {
+    for q in slots { s.quad(q[0], q[1], q[2], q[3]) }
 }
 
 /// Lights one glass surface can take, like the native renderer.
@@ -311,22 +308,7 @@ priv fn WebCommandStream.backdrop(mut s: WebCommandStream, op: f32, bd: mosaic_r
         s.quad(0.0, 0.0, 1.0, 0.0)
         s.words.push(0.0)
     }
-    if bd.displacement is .Some(d) {
-        s.quad(d.amplitude, d.width, d.power, d.kind.code())
-        if d.custom_program.is_some() { programs = true }
-    } else {
-        s.quad(0.0, 1.0, 1.0, 0.0)
-    }
-    let (kernel, strength): (f32, f32) = match bd.optical_kernel {
-        .None => if bd.spectral_aberration > 0.0 { (1.0, bd.spectral_aberration) } else { (0.0, 0.0) },
-        .TangentAberration(v) => (1.0, v),
-        .LiquidContour(v) => (2.0, v),
-        .LiquidAdjacent(v) => (3.0, v),
-        .Custom { kernel: _, strength: v } => (4.0, v),
-    }
-    s.words.push(kernel)
-    s.words.push(strength)
-    s.flag(programs)
+    s.optics(bd, programs)
     s.words.push(bd.gloss)
     let lights = std.num.min(bd.lights.len(), MAX_LIGHTS)
     s.size(lights)
@@ -404,7 +386,7 @@ priv fn WebCommandStream.write_run(mut s: WebCommandStream, run: mosaic_render.T
     }
 }
 
-/// ABI v5 mirrors the strings of painted runs in order. Compact consecutive
+/// ABI v6 mirrors the strings of painted runs in order. Compact consecutive
 /// skipped labels into one transparent, off-canvas line between visible runs.
 /// Write directly into the retained pool, without joining a page-sized string.
 priv fn WebCommandStream.mirror(mut s: WebCommandStream, e: WebSceneEncoder, skipped: [mosaic_widgets.SkippedText]) {
@@ -510,10 +492,13 @@ priv fn WebCommandStream.draw_batch(mut s: WebCommandStream, d: mosaic_render.Qu
 /// output buffers must never consume the resource delta.
 pub fn WebSceneEncoder.commit(mut e: WebSceneEncoder, scene: mosaic_render.Scene) {
     e.committed.clear()
+    e.contours.clear()
+    for c in scene.contours { e.contours.insert(c.id.raw, c.revision) }
     for b in scene.quad_batches { e.committed.insert(b.id.raw, b.revision) }
 }
 
 pub fn WebSceneEncoder.reset_batches(mut e: WebSceneEncoder) {
+    e.contours.clear()
     e.committed.clear()
 }
 
@@ -539,6 +524,32 @@ priv fn encode_frame(
         s.color(c)
         s.finish(start)
     }
+    for id in e.contours.keys_view() {
+        let found = for c in scene.contours { if c.id.raw == id { break true } } else { false }
+        if !found {
+            let start = s.begin(OP_RELEASE_CONTOUR)
+            s.key(id)
+            s.finish(start)
+        }
+    }
+    for c in scene.contours {
+        if e.contours.lookup(c.id.raw) != .Some(c.revision) {
+            let start = s.begin(OP_UPLOAD_CONTOUR)
+            s.key(c.id.raw)
+            s.key(c.revision)
+            s.rect(c.view_box)
+            s.flag(c.fill_rule is .EvenOdd)
+            s.size(c.contours.len())
+            for ring in c.contours {
+                s.size(ring.len())
+                for p in ring {
+                    s.words.push(p.x)
+                    s.words.push(p.y)
+                }
+            }
+            s.finish(start)
+        }
+    }
     for id in e.committed.keys_view() {
         if !has_batch(scene, id) {
             let start = s.begin(OP_RELEASE_QUAD_BATCH)
@@ -561,6 +572,16 @@ priv fn encode_frame(
             first = last
         }
         match cmd {
+            .DrawSurface(d) => s.surface(OP_DRAW_SURFACE, d),
+            .PushForegroundSurface(d) => s.surface(OP_PUSH_FOREGROUND_SURFACE, d),
+            .PushContourClip(c) => {
+                let start = s.begin(OP_PUSH_CONTOUR_CLIP)
+                s.outline(c.bounds, mosaic_render.CORNER_RADII_ZERO, mosaic_render.CORNER_EXPS_CIRCULAR, c.rotation)
+                s.key(c.id.raw)
+                s.key(c.revision)
+                s.flag(c.inverted)
+                s.finish(start)
+            }
             .Shape(sh) => s.shape(sh),
             .DrawQuadBatch(draw) => s.draw_batch(draw),
             .Text(run) => s.text(e, run),
@@ -593,4 +614,88 @@ priv fn encode_frame(
 priv fn WebCommandStream.quiet(mut s: WebCommandStream, op: f32) {
     s.words.push(op)
     s.size(HEADER_WORDS)
+}
+
+
+priv fn WebCommandStream.optics(mut s: WebCommandStream, bd: mosaic_render.BackdropFilter, custom: bool) {
+    let programs = custom
+    if bd.displacement is .Some(d) {
+        s.quad(d.amplitude, d.width, d.power, d.kind.code())
+        if d.custom_program.is_some() { programs = true }
+    } else {
+        s.quad(0.0, 1.0, 1.0, 0.0)
+    }
+    let (kernel, strength): (f32, f32) = match bd.optical_kernel {
+        .None => if bd.spectral_aberration > 0.0 { (1.0, bd.spectral_aberration) } else { (0.0, 0.0) },
+        .TangentAberration(v) => (1.0, v),
+        .LiquidContour(v) => (2.0, v),
+        .LiquidAdjacent(v) => (3.0, v),
+        .Custom { kernel: _, strength: v } => (4.0, v),
+    }
+    s.words.push(kernel)
+    s.words.push(strength)
+    s.flag(programs)
+}
+
+priv fn WebCommandStream.transmission(mut s: WebCommandStream, c: mosaic_core.Color, thickness: f32) {
+    s.quad(c.r, c.g, c.b, thickness)
+}
+
+priv fn WebCommandStream.surface(mut s: WebCommandStream, op: f32, d: mosaic_render.SurfaceDraw) {
+    let start = s.begin(op)
+    let o = d.outline
+    s.outline(o.rect, o.radii, o.exps, o.rotation)
+    match o.geometry {
+        .Box => s.words.push(0.0),
+        .Ellipse => s.words.push(1.0),
+        .Contour(c) => {
+            s.words.push(2.0)
+            s.key(c.id.raw)
+            s.key(c.revision)
+        }
+    }
+    s.parts(d.fill, d.strokes, d.shadows)
+    let flags: u64 = if d.surface.is_some() { 1 } else { 0 }
+    if d.glass.is_some() { flags += 2 }
+    if d.medium.is_some() { flags += 4 }
+    s.size(flags)
+    let programs = false
+    if d.surface is .Some(m) {
+        s.quad(m.profile.code(), m.bevel, m.depth, m.gloss)
+        s.quad(m.ambient, m.diffuse, m.specular, m.fresnel)
+        s.quad(m.recess_shadow, m.ease_px, 0.0, 0.0)
+        programs = m.profile is .Program(_)
+    }
+    if d.glass is .Some(g) && d.backdrop is .Some(b) {
+        s.flag(b.sample is .Behind)
+        s.quad(b.blur_sigma, b.scale, b.translate.x, b.translate.y)
+        if b.refraction is .Some(r) {
+            s.words.push(r.thickness)
+            s.words.push(r.index)
+            s.words.push(r.dispersion)
+        } else {
+            s.words.push(0.0)
+            s.words.push(1.0)
+            s.words.push(0.0)
+        }
+        s.optics(b, programs)
+        s.transmission(g.transmittance, g.reference_thickness)
+    }
+    if d.medium is .Some(m) {
+        s.quad(m.inset, m.plane_normal.x, m.plane_normal.y, m.plane_offset)
+        s.transmission(m.transmittance, m.reference_thickness)
+        s.flag(m.inner.is_some())
+        if m.inner is .Some(c) {
+            s.key(c.id.raw)
+            s.key(c.revision)
+        }
+    }
+    s.size(d.lights.len())
+    for l in d.lights { s.light(l) }
+    s.size(d.spills.len())
+    for sp in d.spills {
+        s.slots(sp.slots())
+        s.paint(sp.paint)
+    }
+    s.finish(start)
 }

@@ -1,0 +1,390 @@
+namespace mosaic_render
+
+pub fn Light.slots(light: Light) -> [[f32; 4]; 4] {
+    let c = light.color
+    let energy = c.a * light.intensity
+    let rgb = [c.r * energy, c.g * energy, c.b * energy]
+    let d = [std.f32.sin(light.spread), light.falloff, 0.0, 0.0]
+    match light.kind {
+        .Point { pos, height } => [
+            [pos.x, pos.y, height, 0.0],
+            [0.0, 0.0, 0.0, light.reach],
+            [rgb[0], rgb[1], rgb[2], light.wrap],
+            d,
+        ],
+        .Directional { angle, elevation } => {
+            let (sa, ca) = std.f32.sin_cos(angle)
+            let (se, ce) = std.f32.sin_cos(elevation)
+            [
+                [0.0, 0.0, 0.0, 1.0],
+                [-ca * ce, -sa * ce, se, 0.0],
+                [rgb[0], rgb[1], rgb[2], light.wrap],
+                d,
+            ]
+        }
+        .Spot { pos, height, aim, cone } => [
+            [pos.x, pos.y, height, 2.0],
+            [aim.x, aim.y, std.f32.cos(cone * 0.5), light.reach],
+            [rgb[0], rgb[1], rgb[2], light.wrap],
+            d,
+        ],
+    }
+}
+
+@derive(Copy, Eq)
+pub enum OutlineGeometry {
+    Box
+    Ellipse
+    Contour(ContourRef)
+}
+
+@derive(Eq)
+pub struct Outline {
+    pub rect: mosaic_core.Rect
+    pub radii: CornerRadii = CORNER_RADII_ZERO
+    pub exps: CornerExponents = CORNER_EXPS_CIRCULAR
+    pub rotation: f32 = 0.0
+    pub geometry: OutlineGeometry = .Box
+}
+
+@derive(Eq)
+pub struct Surface {
+    pub profile: SurfaceProfile = .Flat
+    pub bevel: f32 = 0.0
+    pub depth: f32 = 0.0
+    pub gloss: f32 = 0.55
+    pub ambient: f32 = 1.0
+    pub diffuse: f32 = 1.0
+    pub specular: f32 = 1.0
+    pub fresnel: f32 = 0.0
+    pub recess_shadow: f32 = 0.0
+    pub ease_px: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct Medium {
+    pub inset: f32 = 0.0
+    pub plane_normal: mosaic_core.Vec2 = mosaic_core.Vec2 { x: 0.0, y: 1.0 }
+    pub plane_offset: f32 = 0.0
+    pub transmittance: mosaic_core.Color = mosaic_core.COLOR_WHITE
+    pub reference_thickness: f32 = 1.0
+    pub inner: Option<ContourRef> = .None
+}
+
+@derive(Eq)
+pub struct GlassOptics {
+    pub transmittance: mosaic_core.Color = mosaic_core.COLOR_WHITE
+    pub reference_thickness: f32 = 1.0
+    pub fresnel_strength: f32 = 0.0
+    pub medium: Option<Medium> = .None
+}
+
+@derive(Copy, Eq)
+pub struct LightSpill {
+    pub intensity: f32 = 0.25
+    pub reach: f32 = 24.0
+    pub radius: f32 = 160.0
+    pub falloff: f32 = 1.0
+    pub tint: f32 = 0.0
+}
+
+@derive(Eq)
+pub struct LightSpillDraw {
+    pub light: Light
+    pub settings: LightSpill = LightSpill {}
+    pub paint: Paint = .Solid(mosaic_core.COLOR_WHITE)
+    pub edge_slope: f32 = 0.0
+    pub has_profile: bool = false
+}
+
+@derive(Eq)
+pub struct SurfaceDraw {
+    pub outline: Outline
+    pub fill: Option<Paint> = .None
+    pub strokes: Vec<Stroke> = []
+    pub shadows: Vec<Shadow> = []
+    pub surface: Option<Surface> = .None
+    pub glass: Option<GlassOptics> = .None
+    pub backdrop: Option<BackdropFilter> = .None
+    pub medium: Option<Medium> = .None
+    pub lights: Vec<Light> = []
+    pub spills: Vec<LightSpillDraw> = []
+}
+
+pub fn LightSpillDraw.slots(draw: LightSpillDraw) -> [[f32; 4]; 4] {
+    let light = draw.light.clone()
+    light.intensity = draw.settings.intensity
+    let slots = light.slots()
+    slots[1][3] = draw.settings.radius
+    slots[2][3] = draw.settings.reach
+    slots[3] = [draw.settings.falloff, draw.settings.tint, draw.edge_slope, if draw.has_profile { 1.0 } else { 0.0 }]
+    slots
+}
+
+/// Portable profile oracle. Arbitrary WGSL programs use the convex spill fallback.
+pub fn SurfaceProfile.height_slope(profile: SurfaceProfile, at: f32) -> (f32, f32) {
+    let x = std.f32.clamp(at, 0.0, 1.0)
+    let v = 1.0 - x
+    match profile {
+        .Flat => (0.0, 0.0),
+        .Convex | .Program(_) => (1.0 - v * v, 2.0 * v),
+        .Carved => (v * v - 1.0, -2.0 * v),
+        .Concave => (x * x, 2.0 * x),
+        .Lip => (std.f32.sin(3.14159265 * x), 3.14159265 * std.f32.cos(3.14159265 * x)),
+        .SmoothDome => (1.0 - v * v * v * v, 4.0 * v * v * v),
+        .CoveLens => {
+            let t = std.f32.max(1.0 - x * (44.0 / 12.0), 0.0)
+            (1.0 - x * x * (3.0 - 2.0 * x) - (6.0 / 34.0) * t * t * t,
+                -6.0 * x * v + (66.0 / 34.0) * t * t)
+        }
+        .Dome | .Cove => {
+            let h = std.f32.pow(1.0 - v * v * v * v, 0.25)
+            let u = std.f32.min(v, 0.999)
+            let d = u * u * u / std.f32.max(std.f32.pow(1.0 - u * u * u * u, 0.75), 0.001)
+            if profile is .Dome { (h, d) } else { (1.0 - h, -d) }
+        }
+    }
+}
+
+pub fn Surface.slope(mat: Surface, distance: f32) -> f32 {
+    if mat.bevel <= 0.0 || mat.depth <= 0.0 || distance <= -mat.bevel { return 0.0 }
+    let (_, slope) = mat.profile.height_slope(-distance / mat.bevel)
+    std.f32.clamp(slope * mat.depth / mat.bevel, -256.0, 256.0)
+}
+
+priv fn spill_energy(draw: LightSpillDraw) -> f32 {
+    draw.light.color.a * draw.settings.intensity
+}
+
+priv fn select_spill(mut selected: Vec<LightSpillDraw>, move draw: LightSpillDraw) {
+    let energy = spill_energy(draw)
+    if !(energy > 0.0) || !(draw.settings.reach > 0.0) { return }
+    if !(draw.light.kind is .Directional { .. }) && !(draw.settings.radius > 0.0) { return }
+    draw.settings.radius = std.f32.max(draw.settings.radius, 0.0)
+    draw.settings.falloff = std.f32.clamp(draw.settings.falloff, 0.0, 1.0)
+    draw.settings.tint = std.f32.clamp(draw.settings.tint, 0.0, 1.0)
+    for i in 0..selected.len() {
+        if energy > spill_energy(selected[i]) {
+            draw = std.mem.replace(mut selected[i], move draw)
+        }
+    }
+    if selected.len() < 4 { selected.push(move draw) }
+}
+
+priv fn quadratic(s: f32, radius: f32) -> f32 {
+    if radius <= 0.0 { return 0.0 }
+    let q = std.f32.clamp(1.0 - s * s / (radius * radius), 0.0, 1.0)
+    q * q
+}
+
+/// Additive, zero-alpha reference. Supply the straight sample of draw.paint at world - normal*d.
+pub fn LightSpillDraw.sample(draw: LightSpillDraw, world: mosaic_core.Point, normal: mosaic_core.Vec2,
+    distance: f32, paint: mosaic_core.Color, coverage: f32) -> mosaic_core.Color {
+    let s = draw.settings
+    if distance < 0.0 || distance > s.reach || s.reach <= 0.0 { return mosaic_core.COLOR_TRANSPARENT }
+    let fade = s.reach * s.falloff
+    let tail = distance - (s.reach - fade)
+    let weight: f32 = if tail > 0.0 && fade > 0.000001 { quadratic(tail, fade) } else { 1.0 }
+    let slots = draw.slots()
+    let xy = mosaic_core.Vec2.new(slots[1][0], slots[1][1])
+    let z = slots[1][2]
+    let flat = std.f32.clamp(z + normal.dot(xy), 0.0, 1.0)
+    if slots[0][3] != 1.0 {
+        let emitter = mosaic_core.Point.new(slots[0][0], slots[0][1])
+        let delta = emitter.sub(world.add(normal.scale(-distance)))
+        let h = slots[0][2]
+        let len2 = delta.dot(delta) + h * h
+        let len = std.f32.sqrt(std.f32.max(len2, 0.000001))
+        xy = delta.scale(1.0 / len)
+        z = h / len
+        flat = if len2 < 0.000001 { 1.0 } else { z * z }
+        weight *= quadratic(delta.length(), s.radius)
+        if slots[0][3] == 2.0 {
+            let axis = mosaic_core.Point.new(slots[1][0], slots[1][1]).sub(emitter)
+            let cos = (z * h - axis.dot(xy)) / std.f32.sqrt(std.f32.max(axis.dot(axis) + h * h, 0.000001))
+            let q = slots[1][2]
+            let t = std.f32.clamp((cos - q) / std.f32.max(SPOT_PENUMBRA * (1.0 - q), 0.000001), 0.0, 1.0)
+            // Gate the profile term too, otherwise a carved rim can light outside a spot.
+            weight *= t * t * (3.0 - 2.0 * t)
+        }
+    }
+    if draw.has_profile {
+        let k = draw.edge_slope
+        flat = std.f32.max(flat, (z + k * normal.dot(xy)) / std.f32.sqrt(1.0 + k * k))
+    }
+    let gain = weight * flat * coverage
+    let tint = if paint.a > 0.0 { s.tint } else { 0.0 }
+    mosaic_core.Color.rgba(slots[2][0] * gain * std.f32.lerp(1.0, paint.r, tint),
+        slots[2][1] * gain * std.f32.lerp(1.0, paint.g, tint),
+        slots[2][2] * gain * std.f32.lerp(1.0, paint.b, tint), 0.0)
+}
+
+priv fn transmission_color(c: mosaic_core.Color) -> mosaic_core.Color {
+    mosaic_core.Color.rgb(std.f32.clamp(c.r, 0.0, 1.0), std.f32.clamp(c.g, 0.0, 1.0), std.f32.clamp(c.b, 0.0, 1.0))
+}
+
+/// Canonicalize once, before either backend sees the group. Legacy refraction supplies relief
+/// only when no explicit material was authored. Its thickness remains the optical path length.
+pub fn SurfaceDraw.resolve(move d: SurfaceDraw) -> SurfaceDraw {
+    let edge = d.fill.clone()
+    if d.backdrop.is_none() && d.glass.is_some() {
+        d.backdrop = .Some(BackdropFilter { rect: d.outline.rect, blur_sigma: 0.0, refraction: .Some(Refraction {}) })
+    }
+    if d.backdrop is .Some(b) {
+        let bd = b.clone()
+        bd.rect = d.outline.rect
+        bd.radii = d.outline.radii
+        bd.exps = d.outline.exps
+        bd.rotation = d.outline.rotation
+        if d.glass.is_none() { d.glass = .Some(GlassOptics {}) }
+        if d.surface.is_none() && bd.refraction is .Some(r) {
+            d.surface = .Some(Surface { profile: r.profile.clone(), bevel: r.bezel, depth: r.thickness,
+                ease_px: r.ease_px, gloss: bd.gloss })
+        }
+        if bd.tint is .Some(c) {
+            d.fill = if d.fill is .Some(fill) {
+                .Some(.Stack { layers: [PaintStackLayer { paint: .Solid(c) }, PaintStackLayer { paint: fill.clone() }] })
+            } else { .Some(.Solid(c)) }
+        }
+        if bd.border is .Some(st) {
+            let strokes: Vec<Stroke> = [st.clone()]
+            for stroke in move d.strokes { strokes.push(move stroke) }
+            d.strokes = move strokes
+        }
+        bd.tint = .None
+        bd.border = .None
+        for light in bd.lights { d.lights.push(light.clone()) }
+        bd.lights.clear()
+        d.backdrop = .Some(move bd)
+    }
+    if d.glass.is_some() || d.medium.is_some() || !d.lights.is_empty() {
+        if d.surface.is_none() { d.surface = .Some(Surface {}) }
+    }
+    if d.glass is .Some(authored) {
+        let g = authored.clone()
+        if d.medium.is_none() { d.medium = g.medium }
+        g.medium = .None
+        g.transmittance = transmission_color(g.transmittance)
+        if !(g.reference_thickness > 0.0) { g.reference_thickness = 1.0 }
+        if d.surface is .Some(mat) && g.fresnel_strength > 0.0 {
+            let m = mat.clone()
+            m.fresnel = g.fresnel_strength
+            d.surface = .Some(move m)
+        }
+        if edge.is_none() { edge = .Some(.Solid(g.transmittance)) }
+        d.glass = .Some(move g)
+    }
+    if d.medium is .Some(m) {
+        let medium = m
+        medium.transmittance = transmission_color(m.transmittance)
+        medium.inset = std.f32.max(m.inset, 0.0)
+        if !(medium.reference_thickness > 0.0) { medium.reference_thickness = 1.0 }
+        if medium.plane_normal == mosaic_core.VEC2_ZERO { medium.plane_normal = mosaic_core.Vec2.new(0.0, 1.0) }
+        d.medium = .Some(medium)
+    }
+    if edge.is_none() && !d.strokes.is_empty() { edge = .Some(d.strokes[d.strokes.len() - 1].paint.clone()) }
+    if d.surface is .Some(mat) {
+        let m = mat.clone()
+        m.depth = std.f32.max(m.depth, 0.0)
+        m.bevel = std.f32.max(m.bevel, 0.0)
+        m.gloss = std.f32.clamp(m.gloss, 0.0, 1.0)
+        m.ambient = std.f32.max(m.ambient, 0.0)
+        m.diffuse = std.f32.max(m.diffuse, 0.0)
+        m.specular = std.f32.max(m.specular, 0.0)
+        m.fresnel = std.f32.clamp(m.fresnel, 0.0, 1.0)
+        m.recess_shadow = std.f32.clamp(m.recess_shadow, 0.0, 1.0)
+        m.ease_px = std.f32.max(m.ease_px, 0.0)
+        d.surface = .Some(move m)
+    }
+    let slope = if d.surface is .Some(mat) { mat.slope(0.0) } else { 0.0 }
+    let selected: Vec<LightSpillDraw> = []
+    for sp in move d.spills { select_spill(mut selected, move sp) }
+    let direct: Vec<Light> = []
+    for light in d.lights {
+        if light.spill is .Some(settings) {
+            select_spill(mut selected, LightSpillDraw { light: light.clone(), settings,
+                paint: edge.clone() ?? .Solid(mosaic_core.COLOR_WHITE), edge_slope: slope, has_profile: d.surface.is_some() })
+        }
+        if direct.len() < 4 {
+            let source = light.clone()
+            source.spill = .None
+            direct.push(move source)
+        }
+    }
+    d.lights = move direct
+    d.spills = move selected
+    move d
+}
+
+pub fn SurfaceDraw.as_shape(d: SurfaceDraw) -> Shape {
+    let o = d.outline
+    Shape { rect: o.rect, radii: o.radii, exps: o.exps, rotation: o.rotation,
+        geometry: if o.geometry is .Ellipse { .Ellipse {} } else { .Box },
+        fill: d.fill.clone(), strokes: d.strokes.clone(), shadows: d.shadows.clone(), spills: d.spills.clone() }
+}
+
+pub fn SurfaceDraw.paint_bounds(d: SurfaceDraw) -> mosaic_core.Rect {
+    d.as_shape().paint_bounds()
+}
+
+pub fn SurfaceDraw.read_bounds(d: SurfaceDraw) -> mosaic_core.Rect {
+    let bounds = d.paint_bounds()
+    let .Some(b) = d.backdrop else { return bounds }
+    let reach = 4.0 * std.f32.max(b.blur_sigma, 0.0) + b.translate.length() + std.f32.abs(b.spectral_aberration)
+    reach += (bounds.width + bounds.height) * std.f32.abs(1.0 / std.f32.max(b.scale, 0.001) - 1.0)
+    if b.refraction is .Some(r) { reach += r.thickness * std.f32.max(r.index, 1.0) }
+    if b.displacement is .Some(disp) { reach += std.f32.abs(disp.amplitude) }
+    match b.optical_kernel {
+        .Custom { kernel, .. } => reach += kernel.reach.to_f32(),
+        .LiquidAdjacent(v) | .LiquidContour(v) | .TangentAberration(v) => reach += std.f32.abs(v),
+        .None => {}
+    }
+    bounds.expand(reach)
+}
+
+pub fn Scene.draw_surface(mut s: Scene, move draw: SurfaceDraw) {
+    s.emit_surface(draw.resolve())
+}
+
+priv fn Scene.emit_surface(mut s: Scene, move d: SurfaceDraw) {
+    if d.backdrop is .Some(b) && b.sample is .Foreground {
+        s.commands.push(.PushForegroundSurface(move d))
+    } else { s.commands.push(.DrawSurface(move d)) }
+}
+
+/// Earlier refractions keep their own direct shading and slope. Transfer their exterior
+/// emission to the final pass so no dependent sampler sees it, even in a foreground chain.
+priv fn intermediate_surface(mut group: SurfaceDraw, move pass: BackdropFilter) -> SurfaceDraw {
+    let source = SurfaceDraw { outline: group.outline.clone(), backdrop: .Some(move pass) }.resolve()
+    for spill in move source.spills {
+        if group.fill is .Some(fill) { spill.paint = fill.clone() }
+        else if group.glass is .Some(g) { spill.paint = .Solid(g.transmittance) }
+        group.spills.push(move spill)
+    }
+    source.spills = []
+    move source
+}
+
+pub fn Scene.draw_surface_chain(mut s: Scene, move group: SurfaceDraw, move passes: Vec<BackdropFilter>) {
+    if passes.is_empty() {
+        s.draw_surface(move group)
+        return
+    }
+    if group.backdrop is .Some(b) {
+        let first = b.clone()
+        s.emit_surface(intermediate_surface(mut group, move first))
+    }
+    let final_pass = passes.pop() ?? BackdropFilter { rect: group.outline.rect }
+    let foreground = final_pass.sample is .Foreground
+    let nested: Vec<SurfaceDraw> = []
+    for pass in move passes {
+        let source = intermediate_surface(mut group, move pass)
+        if foreground { nested.push(move source) } else { s.emit_surface(move source) }
+    }
+    group.backdrop = .Some(move final_pass)
+    s.draw_surface(move group)
+    while !nested.is_empty() {
+        let d = nested.pop() catch { std.NotFound {} => return }
+        s.emit_surface(move d)
+    }
+}

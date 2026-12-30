@@ -697,6 +697,7 @@ pub fn TextEngine.hit_test_x(
 }
 
 priv struct EditingLayout {
+    advance: f32 = 0.0
     cells: Vec<RawTextCell>
     carets: Vec<f32>
     step: f32
@@ -751,7 +752,7 @@ priv fn editing_layout(
         }
         carets[i] = x
     }
-    EditingLayout { cells: move cells, carets: move carets, step: metrics.line_step }
+    EditingLayout { cells: move cells, carets: move carets, step: metrics.line_step, advance: metrics.width }
 }
 
 /// Nearest source scalar boundary, in paragraph-local logical pixels.
@@ -807,9 +808,14 @@ pub fn TextEngine.selection_rects(
     start_char: u64,
     end_char: u64,
 ) -> Vec<mosaic_core.Rect> needs { TextSys } {
-    let rects: Vec<mosaic_core.Rect> = []
-    if start_char == end_char { return rects }
+    if start_char == end_char { return [] }
     let layout = editing_layout(mut t, text, spec, scale, max_width)
+    selection_from_layout(layout, spec, start_char, end_char)
+}
+
+priv fn selection_from_layout(layout: EditingLayout, spec: FontSpec, start_char: u64,
+    end_char: u64) -> Vec<mosaic_core.Rect> {
+    let rects: Vec<mosaic_core.Rect> = []
     let last = layout.cells.len() - 1
     let start = std.num.min(start_char, end_char)
     let end = std.num.min(std.num.max(start_char, end_char), last)
@@ -952,4 +958,22 @@ pub fn TextEngine.shape_rich_paragraph(
         bg_shapes: move shapes,
         line_count: metrics.line_count.to_u64(),
     }
+}
+
+/// Width, boundary and visual selection spans from one shaping operation.
+pub struct InputMetrics {
+    pub advance: f32
+    pub caret: mosaic_core.Rect
+    pub selection: Vec<mosaic_core.Rect>
+    pub content_height: f32
+}
+
+pub fn TextEngine.input_metrics(mut t: TextEngine, text: str, spec: FontSpec, scale: f32,
+    width: f32, cursor: u64, start: u64, end: u64) -> InputMetrics needs { TextSys } {
+    let l = editing_layout(mut t, text, spec, scale, width)
+    let last = l.cells.len() - 1
+    let i = std.num.min(cursor, last)
+    let caret = mosaic_core.Rect.new(l.carets[i], l.cells[i].line.to_f32() * l.step, 1.5, l.step)
+    InputMetrics { advance: l.advance, caret, selection: selection_from_layout(l, spec, start, end),
+        content_height: (l.cells[last].line.to_f32() + 1.0) * l.step }
 }

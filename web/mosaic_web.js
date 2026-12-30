@@ -815,7 +815,7 @@ export async function initWebGpu(canvas, onLost = () => {}, found = null) {
     });
     return {
         kind: "webgpu", canvas,
-        capabilities: { quadBatches: true, easedRim: true, croppedBackdrops: true },
+        capabilities: { surfaces: false, contours: false, lightSpill: false, quadBatches: true, easedRim: true, croppedBackdrops: true },
         isLost() { return lost; },
         dispose() {
             lost = true;

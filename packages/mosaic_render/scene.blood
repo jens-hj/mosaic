@@ -462,6 +462,8 @@ pub fn is_safe_wgsl_expr(expr: str) -> bool {
 /// Refractive bezel surface cross-section profile (codes match `backdrop.wgsl`).
 @derive(Eq)
 pub enum SurfaceProfile {
+    Flat
+    Carved
     Convex
     Concave
     Lip
@@ -477,6 +479,8 @@ pub enum SurfaceProfile {
 
 pub fn SurfaceProfile.code(p: SurfaceProfile) -> f32 {
     match p {
+        .Flat => 0.0,
+        .Carved => 9.0,
         .Convex => 1.0,
         .Concave => 2.0,
         .Lip => 3.0,
@@ -522,8 +526,9 @@ pub enum LightKind {
 }
 
 /// Scene light illuminating refractive glass bezels (`backdrop.wgsl`) or spilling off shapes (`shape.wgsl`).
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct Light {
+    pub spill: Option<LightSpill> = .None
     pub kind: LightKind
     pub color: mosaic_core.Color = mosaic_core.COLOR_WHITE
     pub intensity: f32 = 1.0
@@ -537,20 +542,6 @@ pub struct Light {
     pub falloff: f32 = 0.5
 }
 
-/// Outside-the-edge light spill emitted by a lit shape (`mode == 3` in `shape.wgsl`).
-@derive(Eq)
-pub struct LightSpill {
-    pub light: Light
-    /// Outward reach from the shape's boundary in logical pixels.
-    pub reach: f32 = 24.0
-    /// Fraction of `reach` over which spill fades to zero (`0.0..=1.0`).
-    pub fade: f32 = 0.85
-    /// Fraction of surface material color tinting the spilled light (`0.0..=1.0`).
-    pub tint: f32 = 0.5
-    /// Optional bezel surface slope contributing to rim emission.
-    pub profile: Option<SurfaceProfile> = .None
-}
-
 /// SDF drawable shape (box, ellipse/arc, or polyline path) with fill, strokes, shadows, and spill.
 @derive(Eq)
 pub struct Shape {
@@ -562,7 +553,9 @@ pub struct Shape {
     pub fill: Option<Paint> = .None
     pub strokes: Vec<Stroke> = []
     pub shadows: Vec<Shadow> = []
-    pub spills: Vec<LightSpill> = []
+    pub spills: Vec<LightSpillDraw> = []
+    pub surface: Option<Surface> = .None
+    pub lights: Vec<Light> = []
 }
 
 pub fn Shape.rect_solid(rect: mosaic_core.Rect, color: mosaic_core.Color) -> Shape {
@@ -1053,6 +1046,9 @@ pub struct TextMaskResult {
 /// Retained draw command in painter order.
 @derive(Eq)
 pub enum PaintCmd {
+    DrawSurface(SurfaceDraw)
+    PushForegroundSurface(SurfaceDraw)
+    PushContourClip(ContourClip)
     Shape(Shape)
     Backdrop(BackdropFilter)
     Text(TextRun)
@@ -1075,6 +1071,7 @@ pub struct Scene {
     /// Live resources survive clear. Backends reconcile by id/revision and
     /// evict absent ids. Keep the scene to replay after device loss.
     pub quad_batches: Vec<QuadBatch> = []
+    pub contours: Vec<Contour> = []
     pub glyph_uploads: Vec<GlyphUpload> = []
     pub image_uploads: Vec<ImageUpload> = []
 }
@@ -1118,10 +1115,29 @@ pub fn Scene.draw_quad_batch(mut s: Scene, move draw: QuadBatchDraw) {
 }
 
 pub fn Scene.push_shape(mut s: Scene, move shape: Shape) {
+    if shape.surface.is_some() || !shape.lights.is_empty() || !shape.spills.is_empty() {
+        if s.intern_outline(shape) is .Some(outline) {
+            s.draw_surface(SurfaceDraw { outline, fill: move shape.fill, strokes: move shape.strokes,
+                shadows: move shape.shadows, surface: move shape.surface, lights: move shape.lights,
+                spills: move shape.spills })
+            return
+        }
+        // Open geometry has no interior. Preserve its ordinary stroke path.
+        shape.spills.clear()
+        shape.surface = .None
+        shape.lights.clear()
+    }
     s.commands.push(.Shape(move shape))
 }
 
 pub fn Scene.push_backdrop(mut s: Scene, move backdrop: BackdropFilter) {
+    for light in backdrop.lights {
+        if light.spill.is_some() {
+            let outline = Outline { rect: backdrop.rect, radii: backdrop.radii, exps: backdrop.exps, rotation: backdrop.rotation }
+            s.draw_surface(SurfaceDraw { outline, backdrop: .Some(move backdrop) })
+            return
+        }
+    }
     s.commands.push(.Backdrop(move backdrop))
 }
 
@@ -1150,6 +1166,14 @@ pub fn Scene.pop_layer(mut s: Scene) {
 }
 
 pub fn Scene.push_foreground_backdrop(mut s: Scene, move backdrop: BackdropFilter) {
+    for light in backdrop.lights {
+        if light.spill.is_some() {
+            backdrop.sample = .Foreground
+            let outline = Outline { rect: backdrop.rect, radii: backdrop.radii, exps: backdrop.exps, rotation: backdrop.rotation }
+            s.draw_surface(SurfaceDraw { outline, backdrop: .Some(move backdrop) })
+            return
+        }
+    }
     s.commands.push(.PushForegroundBackdrop(move backdrop))
 }
 
@@ -1181,6 +1205,15 @@ pub fn Scene.push_filter_chain(
     sample: BackdropSample,
 ) {
     let passes = chain.to_backdrop_filters(rect, radii, exps, rotation, tint, border, sample)
+    let enhanced = false
+    for pass in passes {
+        for light in pass.lights { if light.spill.is_some() { enhanced = true } }
+    }
+    if enhanced {
+        let outline = Outline { rect, radii, exps, rotation }
+        s.draw_surface_chain(SurfaceDraw { outline }, move passes)
+        return
+    }
     if sample is .Foreground {
         // Innermost group filters first, so the last pass is opened first.
         let n = passes.len()
@@ -1232,13 +1265,24 @@ pub fn Shape.paint_bounds(sh: Shape) -> mosaic_core.Rect {
     let center = sh.rect.center()
     let half = sh.rect.half_size()
     let is_box = sh.geometry is .Box
+    let miter: f32 = 1.0
+    if sh.geometry is .Path { points, join, miter_limit, .. } {
+        if join is .Miter { miter = std.f32.max(miter_limit, 1.0) }
+        for p in points {
+            half.x = std.f32.max(half.x, std.f32.abs(p.x))
+            half.y = std.f32.max(half.y, std.f32.abs(p.y))
+        }
+    }
     let pad: f32 = 0.0
     for spill in sh.spills {
-        pad = std.f32.max(pad, spill.reach)
+        pad = std.f32.max(pad, spill.settings.reach)
+    }
+    for l in sh.lights {
+        if l.spill is .Some(sp) { pad = std.f32.max(pad, sp.reach) }
     }
     for stroke in sh.strokes {
         if stroke.width > 0.0 && stroke.edge_mask != 0 {
-            pad = std.f32.max(pad, stroke.offset + stroke.width * 0.5)
+            pad = std.f32.max(pad, stroke.offset + stroke.width * 0.5 * miter)
         }
     }
     pad = pad + PAINT_AA_PAD

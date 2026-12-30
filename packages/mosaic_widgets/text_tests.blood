@@ -337,3 +337,55 @@ test "text follows align and justify inside asymmetric padding" {
     ui.compute_layout(root, mosaic_core.Size.new(200.0, 100.0))
     assert painted_text_origin(ui, root) == mosaic_core.Point.new(40.0, 26.0)
 }
+
+priv fn input_request(ui: UiTree, id: ElementId) -> TextInputMetricReq {
+    let reqs: Vec<TextInputMetricReq> = []
+    ui.collect_text_input_metric_reqs(id, mut reqs)
+    reqs[0].clone()
+}
+
+test "centered input shares one origin through overflow, fit, overflow and empty caret" {
+    let ui = UiTree.new()
+    let id = input_fixture(mut ui, "ab", false)
+    ui.set_text_input_align(id, .Center)
+    let req = input_request(ui, id)
+    ui.place_single_line(req, 30.0, 30.0, 16.0, [])
+    assert ui.focused_text_input_hit_info() is .Some(info) && info.origin.x == 85.0
+    assert ui.focused_text_input_area() is .Some((area, dx)) && area.x + dx == 114.25
+    ui.place_single_line(req, 240.0, 240.0, 16.0, [])
+    assert ui.focused_text_input_hit_info() is .Some(info) && info.origin.x == -51.0 && info.scroll_x == 62.0
+    let prev = input_request(ui, id)
+    ui.place_single_line(prev, 40.0, 0.0, 16.0, [])
+    assert ui.focused_text_input_hit_info() is .Some(info) && info.origin.x == 80.0 && info.scroll_x == 0.0
+    ui.place_single_line(prev, 200.0, 0.0, 16.0, [])
+    assert ui.focused_text_input_hit_info() is .Some(info) && info.origin.x == 11.0
+    ui.set_text_input_str(id, "")
+    let empty = input_request(ui, id)
+    assert empty.text.is_empty()
+    ui.place_single_line(empty, 0.0, 0.0, 16.0, [])
+    assert ui.focused_text_input_area() is .Some((area, dx)) && area.x + dx == 99.25
+    ui.set_focused(.None)
+    assert input_request(ui, id).text == "hint"
+}
+
+test "input frame owns exactly one focus stroke and relighting preserves padding and edits" {
+    let ui = UiTree.new()
+    let id = input_fixture(mut ui, "edit", false)
+    let policies: [FocusPolicy; 3] = [.ReplaceBorder, .Outer, .External]
+    for policy in policies {
+        ui.set_text_input_style(id, TextInputStyle { align: .Right, radius: 25.0, padding_x: 14.0, focus_policy: policy })
+        let revision = ui.layout_revision
+        ui.set_visual_surface(id, .Some(mosaic_render.Surface { profile: .Carved }))
+        ui.update_visual_lights(id, [mosaic_render.Light { kind: .Directional { angle: 0.5, elevation: 1.0 } }])
+        assert ui.layout_revision == revision && ui.text_input_str(id) == "edit"
+        let req = input_request(ui, id)
+        assert req.inner_width == 172.0 && req.align is .Right
+        ui.place_single_line(req, 24.0, 24.0, 16.0, [])
+        assert ui.focused_text_input_hit_info() is .Some(info) && info.origin.x == 161.0
+        let scene = painted(ui, id)
+        let expected: u64 = if policy is .Outer { 2 } else { 1 }
+        assert scene.commands[0] is .DrawSurface(d) && d.outline.radii.tl == 25.0 && d.strokes.len() == expected
+        assert scene.commands[1] is .PushClip(_)
+        assert scene.commands[2] is .Shape(caret) && caret.rect.x == 184.25 && caret.rect.width == 1.5
+    }
+}

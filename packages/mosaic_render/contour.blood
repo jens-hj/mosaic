@@ -1,0 +1,314 @@
+/// Retained closed paths. The repeated endpoint is required, including on the wire.
+namespace mosaic_render
+
+@derive(Copy, Eq)
+pub struct ContourId { pub raw: u64 }
+
+@derive(Copy, Eq)
+pub struct ContourRef {
+    pub id: ContourId
+    pub revision: u64
+}
+
+@derive(Eq)
+pub struct Contour {
+    pub id: ContourId
+    pub revision: u64
+    pub view_box: mosaic_core.Rect
+    pub fill_rule: FillRule = .NonZero
+    pub contours: Vec<Vec<mosaic_core.Point>>
+}
+
+pub fn Contour.handle(c: Contour) -> ContourRef {
+    ContourRef { id: c.id, revision: c.revision }
+}
+
+@derive(Copy, Eq)
+pub struct ContourClip {
+    pub id: ContourId
+    pub revision: u64
+    pub bounds: mosaic_core.Rect
+    pub rotation: f32 = 0.0
+    pub inverted: bool = false
+}
+
+pub fn ClipShape.contour(c: ClipShape, ref: ContourRef) -> ContourClip {
+    ContourClip { id: ref.id, revision: ref.revision, bounds: c.rect, rotation: c.rotation, inverted: c.inverted }
+}
+
+priv fn cross2(a: mosaic_core.Vec2, b: mosaic_core.Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+pub fn Contour.valid(c: Contour) -> bool {
+    let v = c.view_box
+    if !std.f32.is_finite(v.x + v.y + v.width + v.height) || v.is_empty() || c.contours.is_empty() { return false }
+    let count: u64 = 0
+    for ring in c.contours {
+        count += ring.len()
+        if count > 65536 || ring.len() < 4 || ring[0] != ring[ring.len() - 1] { return false }
+        let noncollinear = false
+        let axis = mosaic_core.VEC2_ZERO
+        for p in ring {
+            if !std.f32.is_finite(p.x + p.y) || p.x < v.x || p.y < v.y || p.x > v.max_x() || p.y > v.max_y() { return false }
+            if axis == mosaic_core.VEC2_ZERO { axis = p.sub(ring[0]) }
+            if cross2(axis, p.sub(ring[0])) != 0.0 { noncollinear = true }
+        }
+        if !noncollinear { return false }
+    }
+    true
+}
+
+pub fn Scene.upload_contour(mut s: Scene, move c: Contour) -> bool {
+    if !c.valid() { return false }
+    for i in 0..s.contours.len() {
+        if s.contours[i].id == c.id {
+            if s.contours[i].revision == c.revision { return s.contours[i] == c }
+            s.contours[i] = move c
+            return true
+        }
+    }
+    s.contours.push(move c)
+    true
+}
+
+pub fn Scene.release_contour(mut s: Scene, id: ContourId) -> bool {
+    for i in 0..s.contours.len() {
+        if s.contours[i].id == id { return (try s.contours.swap_remove(i)).is_ok() }
+    }
+    false
+}
+
+pub fn Scene.push_contour_clip(mut s: Scene, clip: ContourClip) {
+    s.commands.push(.PushContourClip(clip))
+}
+
+@derive(Copy)
+pub struct ContourSample {
+    pub distance: f32 = 0.0
+    pub gradient: mosaic_core.Vec2 = mosaic_core.VEC2_ZERO
+    pub valid: bool = false
+}
+
+priv fn inside_contour(c: Contour, p: mosaic_core.Point) -> bool {
+    let winding: i64 = 0
+    for ring in c.contours {
+        for i in 1..ring.len() {
+            let a = ring[i - 1]
+            let b = ring[i]
+            if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y) {
+                winding += if b.y > a.y { 1 } else { -1 }
+            }
+        }
+    }
+    if c.fill_rule is .EvenOdd { winding % 2 != 0 } else { winding != 0 }
+}
+
+@derive(Copy, Eq)
+priv struct Boundary {
+    a: mosaic_core.Point
+    b: mosaic_core.Point
+    outward: mosaic_core.Vec2
+}
+
+/// Split at intersections, then discard intervals with filled (or empty) space on both sides.
+/// Orient remaining segments with the interior to the left for integration by Green's theorem.
+priv fn boundaries(c: Contour) -> Vec<Boundary> {
+    let edges: Vec<Boundary> = []
+    if !c.valid() { return edges }
+    for ring in c.contours {
+        for i in 1..ring.len() {
+            let a = ring[i - 1]
+            let b = ring[i]
+            let v = b.sub(a)
+            if v.dot(v) == 0.0 { continue }
+            let cuts: Vec<f32> = [0.0, 1.0]
+            for other in c.contours {
+                for j in 1..other.len() {
+                    let u = other[j - 1].sub(a)
+                    let w = other[j].sub(other[j - 1])
+                    let den = cross2(v, w)
+                    if den != 0.0 {
+                        let t = cross2(u, w) / den
+                        let s = cross2(u, v) / den
+                        if t > 0.0 && t < 1.0 && s >= 0.0 && s <= 1.0 { cuts.push(t) }
+                    } else if cross2(u, v) == 0.0 {
+                        let t = u.dot(v) / v.dot(v)
+                        if t > 0.0 && t < 1.0 { cuts.push(t) }
+                    }
+                }
+            }
+            cuts.sort()
+            let n = mosaic_core.Vec2.new(v.y, -v.x).normalize()
+            for k in 1..cuts.len() {
+                let lo = a.lerp(b, cuts[k - 1])
+                let hi = a.lerp(b, cuts[k])
+                if lo == hi { continue }
+                let mid = lo.lerp(hi, 0.5)
+                let eps = std.f32.max(std.f32.abs(mid.x) + std.f32.abs(mid.y), lo.distance_to(hi)) * 0.000001
+                let right = inside_contour(c, mid.add(n.scale(eps)))
+                if right == inside_contour(c, mid.add(n.scale(-eps))) { continue }
+                let edge = if right {
+                    Boundary { a: hi, b: lo, outward: n.scale(-1.0) }
+                } else { Boundary { a: lo, b: hi, outward: n } }
+                if !edges.contains(edge) { edges.push(edge) }
+            }
+        }
+    }
+    edges
+}
+
+priv fn sample_boundary(c: Contour, edges: Vec<Boundary>, p: mosaic_core.Point) -> ContourSample {
+    let best = ContourSample {}
+    let sign: f32 = if inside_contour(c, p) { -1.0 } else { 1.0 }
+    for edge in edges {
+        let v = edge.b.sub(edge.a)
+        let t = std.f32.clamp(p.sub(edge.a).dot(v) / v.dot(v), 0.0, 1.0)
+        let delta = p.sub(edge.a.add(v.scale(t)))
+        let d = delta.length()
+        if !best.valid || d < std.f32.abs(best.distance) {
+            best = ContourSample { distance: sign * d, valid: true,
+                gradient: if d > 0.0 { delta.scale(sign / d) } else { edge.outward } }
+        }
+    }
+    best
+}
+
+pub fn contour_sdf_grad(c: Contour, local: mosaic_core.Point) -> ContourSample {
+    sample_boundary(c, boundaries(c), local)
+}
+
+/// RG is little-endian biased signed fixed point, BA is unorm of (unit gradient + 1)/2.
+/// Texel centers include one extra gutter beyond the requested physical padding.
+pub struct ContourAtlas {
+    pub width: u64
+    pub height: u64
+    pub origin: mosaic_core.Point
+    pub scale: f32
+    pub rgba: Vec<u8>
+}
+
+priv fn encode_normal(x: f32) -> u8 {
+    std.f32.round(std.f32.clamp(x * 127.5 + 127.5, 0.0, 255.0)).to_u8()
+}
+
+pub fn build_contour_atlas(c: Contour, scale: f32, padding: u64) -> Option<ContourAtlas> {
+    if !c.valid() || !(scale > 0.0) || padding > 2048 { return .None }
+    let gutter = padding + 1
+    let w = std.f32.ceil(c.view_box.width * scale) + 2.0 * gutter.to_f32()
+    let h = std.f32.ceil(c.view_box.height * scale) + 2.0 * gutter.to_f32()
+    // 1/8 physical px units. Fall back to the exact evaluator instead of saturating.
+    if !(w * w + h * h < 4095.0 * 4095.0) { return .None }
+    let width = w.to_u64()
+    let height = h.to_u64()
+    let origin = mosaic_core.Point.new(c.view_box.x - gutter.to_f32() / scale, c.view_box.y - gutter.to_f32() / scale)
+    let edges = boundaries(c)
+    if edges.is_empty() { return .None }
+    let rgba = Vec.with_capacity<u8>(width * height * 4)
+    for y in 0..height {
+        for x in 0..width {
+            let p = origin.add(mosaic_core.Vec2.new((x.to_f32() + 0.5) / scale, (y.to_f32() + 0.5) / scale))
+            let s = sample_boundary(c, edges, p)
+            let code = (std.f32.round(s.distance * scale * 8.0) + 32768.0).to_u64()
+            rgba.push((code & 255).to_u8())
+            rgba.push((code >> 8).to_u8())
+            rgba.push(encode_normal(s.gradient.x))
+            rgba.push(encode_normal(s.gradient.y))
+        }
+    }
+    .Some(ContourAtlas { width, height, origin, scale, rgba: move rgba })
+}
+
+/// Integral of (x - x0) dy below a horizontal plane, including holes and concave rings.
+priv fn area_below(edges: Vec<Boundary>, y: f32, x0: f32) -> f32 {
+    let area: f32 = 0.0
+    for edge in edges {
+        let a = edge.a
+        let b = edge.b
+        if a.y <= y && b.y <= y { continue }
+        if a.y < y { a = a.lerp(b, (y - a.y) / (b.y - a.y)) }
+        if b.y < y { b = b.lerp(a, (y - b.y) / (a.y - b.y)) }
+        area += ((a.x - x0) + (b.x - x0)) * 0.5 * (b.y - a.y)
+    }
+    area
+}
+
+/// Solve only on level/geometry changes. Returns the local offset for normal (0, 1).
+pub fn contour_area_level(c: Contour, fraction: f32) -> Option<f32> {
+    let edges = boundaries(c)
+    let lo = c.view_box.y
+    let hi = c.view_box.max_y()
+    let area = area_below(edges, lo, c.view_box.x)
+    if !(area > 0.0) || !std.f32.is_finite(fraction) { return .None }
+    if fraction <= 0.0 { return .Some(hi + 1.0) }
+    if fraction >= 1.0 { return .Some(lo - 1.0) }
+    for _ in 0..24 {
+        let y = (lo + hi) * 0.5
+        if area_below(edges, y, c.view_box.x) > fraction * area { lo = y } else { hi = y }
+    }
+    .Some((lo + hi) * 0.5)
+}
+
+/// Path vertices are relative to the center. Normalize explicitly closed subpaths to the
+/// retained representation, interning by geometry so translation and relighting reuse the id.
+pub fn Scene.intern_outline(mut s: Scene, sh: Shape) -> Option<Outline> {
+    let o = Outline { rect: sh.rect, radii: sh.radii, exps: sh.exps, rotation: sh.rotation }
+    match sh.geometry {
+        .Box => {}
+        .Ellipse { sweep, .. } => {
+            if sweep < 6.283185 { return .None }
+            o.geometry = .Ellipse
+        }
+        .Path { points, closed, contours, fill_rule, contour_closed, .. } => {
+            let half = sh.rect.half_size()
+            let v = mosaic_core.Rect.new(-half.x, -half.y, sh.rect.width, sh.rect.height)
+            let rings: Vec<Vec<mosaic_core.Point>> = []
+            let first: u64 = 0
+            for i in 0..=contours.len() {
+                if !(contour_closed.get_cloned(i) ?? closed) { return .None }
+                let end = path_contour_end(contours, i, first, points.len())
+                if end < first + 3 { return .None }
+                let ring = points.slice(first, end)
+                if points[first] != points[end - 1] { ring.push(points[first]) }
+                rings.push(move ring)
+                first = end
+            }
+            let raw = std.u64.MAX
+            for c in s.contours {
+                if c.view_box == v && c.fill_rule == fill_rule && c.contours == rings {
+                    o.geometry = .Contour(c.handle())
+                    return .Some(o)
+                }
+                if c.id.raw <= raw && c.id.raw > (std.u64.MAX / 2) { raw = c.id.raw - 1 }
+            }
+            let id = ContourId { raw }
+            if !s.upload_contour(Contour { id, revision: 1, view_box: v, fill_rule, contours: move rings }) { return .None }
+            o.geometry = .Contour(ContourRef { id, revision: 1 })
+        }
+    }
+    .Some(o)
+}
+
+/// Centered uniform fit, shared by surface and clip queries. The field is evaluated in
+/// view-box space, then both its signed distance and normal return to world coordinates.
+pub fn Contour.sample(c: Contour, bounds: mosaic_core.Rect, rotation: f32, world: mosaic_core.Point) -> ContourSample {
+    if !c.valid() || bounds.is_empty() { return ContourSample {} }
+    let scale = std.f32.min(bounds.width / c.view_box.width, bounds.height / c.view_box.height)
+    let (sn, cs) = std.f32.sin_cos(rotation)
+    let p = world.sub(bounds.center())
+    let local = c.view_box.center().add(mosaic_core.Vec2.new(cs * p.x + sn * p.y, cs * p.y - sn * p.x).scale(1.0 / scale))
+    let sample = contour_sdf_grad(c, local)
+    let g = sample.gradient
+    ContourSample { distance: sample.distance * scale, valid: sample.valid,
+        gradient: mosaic_core.Vec2.new(cs * g.x - sn * g.y, sn * g.x + cs * g.y) }
+}
+
+pub fn Scene.contour_clip_contains(s: Scene, clip: ContourClip, point: mosaic_core.Point) -> bool {
+    for c in s.contours {
+        if c.id == clip.id && c.revision == clip.revision {
+            let sample = c.sample(clip.bounds, clip.rotation, point)
+            return sample.valid && ((sample.distance <= 0.0) != clip.inverted)
+        }
+    }
+    false
+}

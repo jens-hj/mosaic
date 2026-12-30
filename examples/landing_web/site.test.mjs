@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { MosaicModule } from "../../build/site/web/mosaic_host.js";
 import {
-    BACKDROP, DRAW_QUAD_BATCH, TEXT_MASK, UPLOAD_QUAD_BATCH, decodeCommands,
+    DRAW_SURFACE, DRAW_QUAD_BATCH, TEXT_MASK, UPLOAD_QUAD_BATCH, decodeCommands,
 } from "../../build/site/web/mosaic_stream.js";
 
 test("the staged landing module retains its wall, answers masks and routes input", async t => {
@@ -30,7 +30,7 @@ test("the staged landing module retains its wall, answers masks and routes input
     const settled = frame();
     assert.ok(!settled.some(c => c.op === UPLOAD_QUAD_BATCH && c.id === wall.id));
     assert.ok(!app.requests("measure_requests").some(c => c.op === TEXT_MASK));
-    const lens = commands => commands.findLast(c => c.op === BACKDROP && c.easePx > 0).rect;
+    const lens = commands => commands.findLast(c => c.op === DRAW_SURFACE && c.glass && c.shadows.length && c.material[9] > 0).rect;
     const home = lens(settled);
     const [x, y, w, h] = home;
     app.call("push_pointer_down", x + w / 2, y + h / 2, 1, 1);

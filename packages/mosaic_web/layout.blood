@@ -175,22 +175,10 @@ priv fn text_hit(
 ) -> mosaic_widgets.TextPressPoint {
     let scale = h.dpr
     let l = layout_text(mut h.measures, [style_part(info.text, info.style, scale)], LayoutLimits {
+        align: if info.multiline { info.align.code().to_u8() } else { 0 },
         width: if info.multiline { info.inner_width } else { 0.0 }, scale,
     })
-    text_press(l, pos.x - info.origin.x, pos.y - info.origin.y)
-}
-
-/// Horizontal scroll that keeps the caret of a single-line input in view.
-priv fn input_scroll(req: mosaic_widgets.TextInputMetricReq, caret: f32, width: f32) -> f32 {
-    if width <= req.inner_width - 2.0 { return 0.0 }
-    let visible = std.f32.max(req.inner_width - 2.0, 1.0)
-    let scroll = req.prev_scroll_x
-    if caret - scroll > visible {
-        scroll = caret - visible
-    } else if caret < scroll {
-        scroll = caret
-    }
-    std.f32.clamp(scroll, 0.0, std.f32.max(width - visible + 4.0, 0.0))
+    info.buffer_point(text_press(l, pos.x - info.origin.x, pos.y - info.origin.y))
 }
 
 priv fn sync_metrics(mut h: WebAppHost) {
@@ -199,27 +187,22 @@ priv fn sync_metrics(mut h: WebAppHost) {
     h.ui.collect_text_input_metric_reqs(h.root, mut inputs)
     for req in inputs {
         let l = layout_text(mut h.measures, [style_part(req.text, req.style, scale)], LayoutLimits {
+            align: if req.multiline { req.align.code().to_u8() } else { 0 },
             width: if req.multiline { req.inner_width } else { 0.0 }, scale,
         })
         let caret = text_caret(l, req.cursor)
+        let selection: Vec<mosaic_core.Rect> = if req.has_selection {
+            text_selection(l, req.sel_start, req.sel_end, req.style.font_size * 0.5)
+        } else { [] }
         if req.multiline {
             h.ui.set_text_input_metrics(req.id, caret.x, 0.0, 0.0, 0.0, caret.height)
-            let selection: Vec<mosaic_core.Rect> = if req.has_selection {
-                text_selection(l, req.sel_start, req.sel_end, req.style.font_size * 0.5)
-            } else { [] }
             h.ui.set_text_input_layout(req.id, mosaic_widgets.TextInputLayout {
                 caret, selection: move selection, content_height: l.size.height,
                 scroll_y: req.scroll_y_for(caret, l.size.height),
             })
-            continue
-        }
-        let (start, end): (f32, f32) = if req.has_selection {
-            (text_caret(l, req.sel_start).x, text_caret(l, req.sel_end).x)
         } else {
-            (0.0, 0.0)
+            h.ui.place_single_line(req, l.size.width, caret.x, caret.height, move selection)
         }
-        h.ui.set_text_input_metrics(req.id, caret.x, start, end,
-            input_scroll(req, caret.x, l.size.width), caret.height)
     }
 }
 

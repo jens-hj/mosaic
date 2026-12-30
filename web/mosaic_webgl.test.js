@@ -105,7 +105,7 @@ test("factory uses the host target and synchronous draws populate all program un
     const gpu = checkBackend(await initWebGl(canvas));
     assert.equal(gpu.kind, "webgl2");
     assert.equal(gpu.canvas, canvas);
-    assert.deepEqual(gpu.capabilities, { quadBatches: true, easedRim: true });
+    assert.deepEqual(gpu.capabilities, { surfaces: false, contours: false, lightSpill: false, quadBatches: true, easedRim: true });
     gpu.resize(1200, 750, 1.5);
     assert.deepEqual([canvas.width, canvas.height], [1200, 750]);
     assert.equal(gpu.drawBoxes(new Float32Array(32), 800, 500, 1.5), undefined);

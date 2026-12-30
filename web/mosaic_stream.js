@@ -5,14 +5,16 @@
 import { QUAD_FLOATS } from "./mosaic_gpu_contract.js";
 
 /** Version of the module's exports, frame metadata and records that these files speak. */
-export const ABI_VERSION = 5;
+export const ABI_VERSION = 6;
 export const META_WORDS = 23;
 
 export const CLEAR = 1, SHAPE = 2, TEXT = 3, PUSH_CLIP = 4, POP_CLIP = 5, PUSH_LAYER = 6,
     POP_LAYER = 7, BACKDROP = 8, IMAGE = 9, PUSH_FOREGROUND = 10, POP_FOREGROUND = 11,
     IMAGE_UPLOAD = 12, GLYPH_UPLOAD = 13, MEASURE = 14,
     UPLOAD_QUAD_BATCH = 15, DRAW_QUAD_BATCH = 16, RELEASE_QUAD_BATCH = 17,
-    TEXT_MASK = 18, OPEN_URL = 19, COPY_TEXT = 20;
+    TEXT_MASK = 18, OPEN_URL = 19, COPY_TEXT = 20,
+    UPLOAD_CONTOUR = 21, RELEASE_CONTOUR = 22, DRAW_SURFACE = 23,
+    PUSH_FOREGROUND_SURFACE = 24, PUSH_CONTOUR_CLIP = 25;
 
 const HEADER_WORDS = 3;
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -75,6 +77,7 @@ class Reader {
     }
     paint() {
         const kind = this.word();
+        if (!Number.isInteger(kind) || kind < 0 || kind > 8) throw new RangeError("Invalid Mosaic paint");
         if (!kind) return null;
         if (kind === 1) return { kind, color: this.quad() };
         if (kind === 8) return { kind, layers: this.list(paintLayer) };
@@ -138,8 +141,85 @@ class Reader {
             tint: this.quad(), border: this.word() ? this.stroke() : null, easePx: this.word(),
         };
     }
+    tag(max) {
+        const value = this.word();
+        if (!Number.isInteger(value) || value < 0 || value > max) throw new RangeError("Invalid Mosaic tag");
+        return value;
+    }
+    reference() { return { id: this.key(), revision: this.key() }; }
+    uploadContour() {
+        const ref = this.reference(), viewBox = this.quad(), evenOdd = this.tag(1);
+        const [x, y, w, h] = viewBox;
+        let remaining = 65536;
+        const contours = this.list(r => {
+            const count = r.size();
+            if (count < 4 || count > remaining || count * 2 > r.end - r.i)
+                throw new RangeError("Invalid Mosaic contour count");
+            remaining -= count;
+            const points = [];
+            let axis, area = false;
+            for (let i = 0; i < count; i++) {
+                const p = point(r);
+                if (p[0] < x || p[0] > Math.fround(x + w) || p[1] < y || p[1] > Math.fround(y + h))
+                    throw new RangeError("Mosaic contour outside view box");
+                points.push(p);
+                const dx = p[0] - points[0][0], dy = p[1] - points[0][1];
+                if (!axis && (dx || dy)) axis = [dx, dy];
+                if (axis && axis[0] * dy !== axis[1] * dx) area = true;
+                if (i === count - 1 && (dx || dy || !area)) throw new RangeError("Open or empty Mosaic contour");
+            }
+            return points;
+        });
+        if (!contours.length || w <= 0 || h <= 0) throw new RangeError("Invalid Mosaic contour");
+        return { ...ref, viewBox, evenOdd, contours };
+    }
+    surface(op) {
+        const s = this.outline();
+        s.geometry = this.tag(2);
+        s.contour = s.geometry === 2 ? this.reference() : null;
+        s.fill = this.paint();
+        s.strokes = this.list(stroke);
+        s.shadows = this.list(shadow);
+        const flags = s.flags = this.size();
+        if (flags > 7 || (flags && !(flags & 1)) || (op === PUSH_FOREGROUND_SURFACE && !(flags & 2)))
+            throw new RangeError("Invalid Mosaic material flags");
+        s.material = flags & 1 ? [...this.quad(), ...this.quad(), ...this.quad()] : null;
+        if (s.material) {
+            const [p, bevel, depth, gloss, ambient, diffuse, specular, fresnel, shadow, ease, a, b] = s.material;
+            if (!Number.isInteger(p) || p < 0 || p > 9 || a || b || Math.min(bevel, depth, ambient, diffuse, specular, ease) < 0 ||
+                ![gloss, fresnel, shadow].every(unit)) throw new RangeError("Invalid Mosaic surface");
+        }
+        s.glass = flags & 2 ? {
+            behind: this.tag(1), sigma: this.word(), scale: this.word(), translate: [this.word(), this.word()],
+            thickness: this.word(), index: this.word(), dispersion: this.word(),
+            displacement: { amplitude: this.word(), width: this.word(), power: this.word(), kind: this.tag(3) },
+            kernel: { kind: this.tag(4), strength: this.word() }, programs: this.tag(1), transmission: this.quad(),
+        } : null;
+        const g = s.glass;
+        if (g && (g.sigma < 0 || g.scale <= 0 || g.thickness < 0 || g.index < 1 ||
+            (g.behind && op === PUSH_FOREGROUND_SURFACE) || !transmission(g.transmission)))
+            throw new RangeError("Invalid Mosaic glass");
+        s.medium = flags & 4 ? { plane: this.movable(this.quad()), transmission: this.movable(this.quad()),
+            inner: this.tag(1) ? this.reference() : null } : null;
+        s.lights = this.slots(false);
+        s.spills = this.slots(true);
+        return s;
+    }
+    slots(spill) {
+        const n = this.size(), out = [];
+        if (n > 4) throw new RangeError("Invalid Mosaic light count");
+        for (let i = 0; i < n; i++) {
+            const slots = light(this);
+            out.push(spill ? { slots, paint: this.paint() } : slots);
+        }
+        return out;
+    }
     record(op) {
         switch (op) {
+        case UPLOAD_CONTOUR: return this.uploadContour();
+        case RELEASE_CONTOUR: return { id: this.key() };
+        case DRAW_SURFACE: case PUSH_FOREGROUND_SURFACE: return this.surface(op);
+        case PUSH_CONTOUR_CLIP: return { ...this.outline(), contour: this.reference(), inverted: this.tag(1) };
         case CLEAR: return { color: this.quad() };
         case SHAPE: return this.shape();
         case TEXT: return this.text();
@@ -180,6 +260,23 @@ class Reader {
     }
 }
 
+const unit = x => x >= 0 && x <= 1;
+const transmission = t => unit(t[0]) && unit(t[1]) && unit(t[2]) && t[3] > 0;
+function validateDynamic(s) {
+    if (s.rect[2] <= 0 || s.rect[3] <= 0) throw new RangeError("Invalid Mosaic outline");
+    if (s.op === PUSH_CONTOUR_CLIP) return;
+    if (s.medium) {
+        const [inset, nx, ny] = s.medium.plane;
+        if (inset < 0 || !(nx || ny) || !transmission(s.medium.transmission)) throw new RangeError("Invalid Mosaic medium");
+    }
+    const kind = l => [0, 1, 2].includes(l[3]);
+    for (const l of s.lights) if (!kind(l) || l[14] || l[15]) throw new RangeError("Invalid Mosaic light");
+    for (const { slots: l, paint } of s.spills) {
+        if (!kind(l) || !paint || l[7] < 0 || l[11] < 0 || !unit(l[12]) || !unit(l[13]) || ![0, 1].includes(l[15]))
+            throw new RangeError("Invalid Mosaic spill");
+    }
+}
+
 const quad = r => r.quad(), stroke = r => r.stroke(), mask = r => r.mask();
 const paintLayer = r => ({ blend: r.word(), opacity: r.word(), paint: r.paint() });
 const paintStop = r => ({ at: r.word(), color: r.quad() });
@@ -200,6 +297,10 @@ function recordSize(reader, at) {
     reader.move(at + 1, Math.min(at + HEADER_WORDS, words.length));
     const size = reader.size();
     if (size < HEADER_WORDS || at + size > words.length) throw new RangeError("Invalid Mosaic record size");
+    if (words[at] >= UPLOAD_CONTOUR) {
+        for (let i = at + HEADER_WORDS; i < at + size; i++)
+            if (!Number.isFinite(words[i])) throw new RangeError("Nonfinite Mosaic material word");
+    }
     return size;
 }
 
@@ -209,6 +310,7 @@ function readRecord(reader, at, size) {
     const record = reader.record(op);
     if (reader.i !== reader.end) throw new RangeError("Mosaic record is longer than its content");
     record.op = op;
+    if (op >= DRAW_SURFACE) validateDynamic(record);
     return record;
 }
 
@@ -222,7 +324,7 @@ export function* decodeCommands(words, pool) {
 }
 
 /** Records that carry data only once, or a view of the module's memory. */
-const passing = new Set([IMAGE_UPLOAD, GLYPH_UPLOAD, MEASURE, UPLOAD_QUAD_BATCH, RELEASE_QUAD_BATCH, TEXT_MASK, OPEN_URL, COPY_TEXT]);
+const passing = new Set([UPLOAD_CONTOUR, RELEASE_CONTOUR, IMAGE_UPLOAD, GLYPH_UPLOAD, MEASURE, UPLOAD_QUAD_BATCH, RELEASE_QUAD_BATCH, TEXT_MASK, OPEN_URL, COPY_TEXT]);
 
 /**
  * Decodes frame after frame, and keeps the objects of the records that did not change. Those that
@@ -243,6 +345,7 @@ export class FrameDecoder {
     #to = [];
     #places = [];
     #count = 0;
+    #contours = new Map();
 
     /** Records of the last frame that were decoded anew. */
     decoded = 0;
@@ -277,6 +380,7 @@ export class FrameDecoder {
             while (changedTo > changedFrom && pool[changedTo - 1] === this.#pool[changedTo - 1]) changedTo--;
         }
         let n = 0;
+        let contours = this.#contours;
         this.decoded = 0;
         try {
             for (let i = 0; i < words.length; n++) {
@@ -292,6 +396,16 @@ export class FrameDecoder {
                     this.#to[n] = reader.to;
                     this.decoded++;
                 }
+                const record = records[n];
+                if (record.op === UPLOAD_CONTOUR || record.op === RELEASE_CONTOUR) {
+                    if (contours === this.#contours) contours = new Map(contours);
+                    if (record.op === UPLOAD_CONTOUR) contours.set(record.id, record.revision);
+                    else contours.delete(record.id);
+                } else if (record.op >= DRAW_SURFACE) {
+                    validateDynamic(record);
+                    for (const ref of [record.contour, record.medium?.inner])
+                        if (ref && contours.get(ref.id) !== ref.revision) throw new RangeError("Stale Mosaic contour");
+                }
                 this.#starts[n] = i;
                 this.#sizes[n] = size;
                 i += size;
@@ -301,6 +415,7 @@ export class FrameDecoder {
             this.#count = this.#poolLength = 0;
             throw error;
         }
+        this.#contours = contours;
         this.#count = n;
         records.length = n;
         if (this.#bits.length < bits.length) this.#bits = new Uint32Array(Math.ceil(bits.length * 1.25));

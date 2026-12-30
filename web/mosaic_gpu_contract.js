@@ -38,6 +38,12 @@ export function checkBackend(backend) {
         "drawQuadBatch", "releaseQuadBatch", "isLost", "dispose"]) {
         if (typeof backend[name] !== "function") throw new TypeError(`Missing Mosaic GPU method ${name}`);
     }
+    const caps = backend.capabilities;
+    if (caps.lightSpill && !caps.surfaces) throw new TypeError("Mosaic spill requires surface support");
+    for (const name of [...(caps.surfaces ? ["drawSurface"] : []),
+        ...(caps.contours ? ["uploadContour", "releaseContour", "pushContourClip", "popClip"] : [])]) {
+        if (typeof backend[name] !== "function") throw new TypeError(`Missing Mosaic GPU method ${name}`);
+    }
     return backend;
 }
 
@@ -150,4 +156,50 @@ export class SurfacePool {
         for (let i = idle.length; i--;) if (idle[i].used < this.#frame - PATIENCE) this.#free(idle.splice(i, 1)[0]);
         this.#frame++;
     }
+}
+
+/**
+ * ABI 6 resident surface draw. Draw.first is a vec4 index into Frame.words. Coordinates
+ * are logical px except write/read bounds (device LTRB) and atlas UVs (normalized).
+ * All spans are absolute vec4 indices, never byte offsets. Missing spans are [0,0].
+ * The planner takes draw.snap BEFORE scheduling the spill, shadow, face and trim.
+ *
+ * @typedef {object} MaterialBackend
+ * @property {{surfaces:boolean,contours:boolean,lightSpill:boolean}} capabilities
+ * @property {(id:bigint,revision:bigint,record:object)=>void} uploadContour
+ * @property {(id:bigint)=>void} releaseContour
+ * @property {(record:object,sourceCanvas:?object,cropRect:?object,w:number,h:number,dpr:number)=>void} drawSurface
+ * @property {(record:object)=>void} pushContourClip paired with popClip()
+ * @property {()=>void} popClip
+ */
+export const SURFACE = 4;
+export const SURFACE_WORDS = 20, LIGHT_WORDS = 4, SPILL_WORDS = 5;
+export const SURFACE_SLOT = Object.freeze({
+    write: 0, read: 1, rect: 2, radii: 3, exps: 4,
+    // rotation, geometry, flags, atlas page (-1 absent)
+    outline: 5, uv: 6, // local xy scale and bias
+    material: 7, // 3 vec4, wire order
+    glass: 10, // 19 scalars in wire order and one zero
+    medium: 15, // plane and transmission, 2 vec4
+    inner: 17, // inner atlas page (-1 absent), outer and inner physical px/local unit, DPR
+    lights: 18, // direct start, count, spill start, count
+    paint: 19, // paint start, op count, clip start, count
+});
+// A spill's fifth word is its paint start, operation count, 0, 0. Atlas RGBA8 encodes
+// ((R + 256*G) - 32768)/8 physical px and normalize(BA/127.5 - 1), using byte values.
+export function packSurface(out, first, record, params) {
+    if (!Number.isSafeInteger(first) || first < 0 || first >= 2 ** 24 ||
+        out.length < 4 * (first + SURFACE_WORDS)) throw new RangeError("Invalid Mosaic surface span");
+    const put = (slot, values) => out.set(values, 4 * (first + SURFACE_SLOT[slot]));
+    out.fill(0, first * 4, (first + SURFACE_WORDS) * 4);
+    for (const key of ["rect", "radii", "exps", "material"]) if (record[key]) put(key, record[key]);
+    for (const key of ["write", "read", "uv", "lights", "paint"]) if (params[key]) put(key, params[key]);
+    put("outline", [record.rotation, record.geometry, record.flags, params.page ?? -1]);
+    put("inner", [params.innerPage ?? -1, params.scale ?? 1, params.innerScale ?? 1, params.dpr]);
+    const g = record.glass, m = record.medium;
+    if (g) put("glass", [g.behind, g.sigma, g.scale, ...g.translate, g.thickness, g.index, g.dispersion,
+        g.displacement.amplitude, g.displacement.width, g.displacement.power, g.displacement.kind,
+        g.kernel.kind, g.kernel.strength, g.programs, ...g.transmission]);
+    if (m) put("medium", [...m.plane, ...m.transmission]);
+    return first + SURFACE_WORDS;
 }

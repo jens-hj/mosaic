@@ -3,7 +3,7 @@
 // quads if there is any. Paths are built with the rotation of their shape, but filled without it:
 // paints stay where they are when a shape turns.
 import {
-    UPLOAD_QUAD_BATCH, DRAW_QUAD_BATCH, RELEASE_QUAD_BATCH,
+    UPLOAD_QUAD_BATCH, DRAW_QUAD_BATCH, RELEASE_QUAD_BATCH, DRAW_SURFACE, PUSH_FOREGROUND_SURFACE, PUSH_CONTOUR_CLIP,
     BACKDROP, CLEAR, GLYPH_UPLOAD, IMAGE, IMAGE_UPLOAD, POP_CLIP, POP_FOREGROUND, POP_LAYER,
     PUSH_CLIP, PUSH_FOREGROUND, PUSH_LAYER, SHAPE, TEXT, FrameDecoder,
 } from "./mosaic_stream.js";
@@ -712,7 +712,7 @@ export class Compositor {
     // ---- frames ----
 
     draw(words, pool, pixels, width, height, dpr) {
-        const records = this.#decoder.read(words, pool);
+        const records = legacyMaterials(this.#decoder.read(words, pool), message => this.#reduce(message));
         this.unsettled = false;
         if (!this.#engine || this.#engine.isLost()) {
             // There will be a frame for the next engine, but uploads only come once.
@@ -1663,7 +1663,7 @@ function createPainter(canvas, root, media, reduce, open, onRestore) {
                 fill: s.tint[3] > 0 ? { kind: 1, color: s.tint } : null }, dpr);
         }
 
-        for (const s of decoder.read(words, pool)) {
+        for (const s of legacyMaterials(decoder.read(words, pool), reduce)) {
             const box = gpu && s.op === SHAPE && packBox(s);
             if (box) {
                 const [x, y, width, height] = s.rect;
@@ -1781,4 +1781,37 @@ function createPainter(canvas, root, media, reduce, open, onRestore) {
             gpu?.dispose();
         },
     };
+}
+
+// Temporary compatibility path for drivers that cannot consume resident surface words.
+// Preserve group boundaries and paint the exterior through an inverse clip after capture.
+function legacyMaterials(records, reduce) {
+    if (!records.some(s => s.op >= DRAW_SURFACE)) return records;
+    const out = [];
+    for (const s of records) {
+        if (s.op < DRAW_SURFACE) { out.push(s); continue; }
+        if (s.op === PUSH_CONTOUR_CLIP) {
+            reduce("Contour clips use bounding boxes on this backend.");
+            out.push({ ...s, op: PUSH_CLIP });
+            continue;
+        }
+        const foreground = s.op === PUSH_FOREGROUND_SURFACE;
+        const shape = { ...s, op: SHAPE, geometry: s.geometry === 2 ? 0 : s.geometry, sweep: 2 * Math.PI, start: 0, cap: 0 };
+        const m = s.material;
+        if (s.geometry === 2 || s.medium || s.spills.length || (m && (!s.glass || m[0] >= 8 || m[7])) ||
+            s.glass?.transmission.slice(0, 3).some(x => x !== 1))
+            reduce("Surface lighting, transmission, contours and spill are unavailable on this backend.");
+        if (s.glass) {
+            const glass = { ...shape, ...s.glass, op: foreground ? PUSH_FOREGROUND : BACKDROP,
+                profile: m[0], bezel: m[1], gloss: m[3], easePx: m[9], tint: [0, 0, 0, 0], border: null };
+            if (!foreground) out.push(glass);
+            if (s.shadows.length) {
+                out.push({ ...shape, op: PUSH_CLIP, inverted: true }, { ...shape, fill: null, strokes: [] }, { op: POP_CLIP });
+                shape.shadows = [];
+            }
+            if (foreground) out.push(glass);
+        }
+        if (shape.fill || shape.strokes.length || shape.shadows.length) out.push(shape);
+    }
+    return out;
 }

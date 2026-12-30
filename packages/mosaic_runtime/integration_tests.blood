@@ -600,3 +600,23 @@ test "quad proof presents native text and a moving lens over the section seam" {
         assert first != r.renderer.read_pixels(800, 500)?
     }
 }
+
+test "native centered text uses the same advance for painting, IME and pointer boundaries" {
+    provide { WindowFixture, mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let r = test_runtime()?
+        defer Runtime.close(move r)
+        let id = test_field(mut r)
+        r.ui.set_text_input_align(id, .Center)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        r.layout_and_paint(id, mut scene)
+        let .Some(info) = r.ui.focused_text_input_hit_info() else { fail std.NotFound {} }
+        let spec = font_spec_from_resolved(info.style)
+        let w = r.text.measure("doc", spec, r.effective_scale(), 0.0).width
+        assert std.f32.abs(info.origin.x + w * 0.5 - 200.0) < 0.01
+        assert input_press_point(mut r, info, mosaic_core.Point.new(1.0, 50.0)).caret == 0
+        assert input_press_point(mut r, info, mosaic_core.Point.new(399.0, 50.0)).caret == 3
+        assert r.ui.focused_text_input_area() is .Some((area, dx)) && area.x + dx == info.origin.x + dx - 0.75
+        let text_x = for cmd in scene.commands { if cmd is .Text(t) { break t.origin.x } } else { -1.0 }
+        assert text_x == info.origin.x
+    }
+}

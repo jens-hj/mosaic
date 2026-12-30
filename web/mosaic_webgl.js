@@ -1104,7 +1104,7 @@ export async function initWebGl(opts = {}, onLost = opts.onLost) {
     canvas.addEventListener("webglcontextrestored", restored);
     return {
         canvas, kind: "webgl2",
-        capabilities: { quadBatches: true, easedRim: true },
+        capabilities: { surfaces: false, contours: false, lightSpill: false, quadBatches: true, easedRim: true },
         isLost() { return !device || gl.isContextLost(); },
         resize(w, h, dpr) {
             if (canvas.width !== w) canvas.width = w;

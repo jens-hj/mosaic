@@ -76,7 +76,8 @@ test("U-3 lengths and offsets past 2^24 and 2^16 stay exact", () => {
 });
 
 test("U-3 a module of another version is refused before anything runs", () => {
-    assert.throws(() => new MosaicModule({ mosaic_web_version: () => 4 }), /version 4.*needs 5/);
+    assert.throws(() => new MosaicModule({ mosaic_web_version: () => 5 }), /version 5.*needs 6/);
+    assert.throws(() => new MosaicModule({ mosaic_web_version: () => 7 }), /version 7.*needs 6/);
     assert.throws(() => new MosaicModule({}), /version unknown/);
 });
 

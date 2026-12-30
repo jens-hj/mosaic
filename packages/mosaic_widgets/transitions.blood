@@ -304,9 +304,40 @@ priv fn mix_kernel(a: mosaic_render.OpticalKernel, b: mosaic_render.OpticalKerne
 }
 
 priv fn dark_light(l: mosaic_render.Light) -> mosaic_render.Light {
-    let out = l
+    let out = l.clone()
     out.intensity = 0.0
+    if l.spill is .Some(sp) {
+        let dark = sp
+        dark.intensity = 0.0
+        out.spill = .Some(dark)
+    }
     out
+}
+
+priv fn mix_emitter(a: mosaic_render.LightKind, b: mosaic_render.LightKind, t: f32) -> mosaic_render.LightKind {
+    if a is .Point { pos, height } && b is .Point { pos: p, height: h } {
+        return .Point { pos: pos.lerp(p, t), height: std.f32.lerp(height, h, t) }
+    }
+    if a is .Spot { pos, height, aim, cone } && b is .Spot { pos: p, height: h, aim: target, cone: c } {
+        return .Spot { pos: pos.lerp(p, t), height: std.f32.lerp(height, h, t),
+            aim: aim.lerp(target, t), cone: std.f32.lerp(cone, c, t) }
+    }
+    if a is .Directional { angle, elevation } && b is .Directional { angle: r, elevation: e } {
+        return .Directional { angle: std.f32.lerp(angle, r, t), elevation: std.f32.lerp(elevation, e, t) }
+    }
+    if t < 0.5 { a } else { b }
+}
+
+priv fn mix_spill(a: Option<mosaic_render.LightSpill>, b: Option<mosaic_render.LightSpill>, t: f32)
+    -> Option<mosaic_render.LightSpill> {
+    if a.is_none() && b.is_none() { return .None }
+    let from = a ?? (b ?? mosaic_render.LightSpill {})
+    let to = b ?? from
+    if a.is_none() { from.intensity = 0.0 }
+    if b.is_none() { to.intensity = 0.0 }
+    .Some(mosaic_render.LightSpill { intensity: mix_nonneg(from.intensity, to.intensity, t),
+        reach: mix_nonneg(from.reach, to.reach, t), radius: mix_nonneg(from.radius, to.radius, t),
+        falloff: std.f32.lerp(from.falloff, to.falloff, t), tint: std.f32.lerp(from.tint, to.tint, t) })
 }
 
 priv fn mix_lights(a: Vec<mosaic_render.Light>, b: Vec<mosaic_render.Light>, t: f32) -> Vec<mosaic_render.Light> {
@@ -324,7 +355,8 @@ priv fn mix_lights(a: Vec<mosaic_render.Light>, b: Vec<mosaic_render.Light>, t: 
             to.wrap
         }
         out.push(mosaic_render.Light {
-            kind: if t < 0.5 { from.kind } else { to.kind },
+            kind: mix_emitter(from.kind, to.kind, t),
+            spill: mix_spill(from.spill, to.spill, t),
             color: mix_color(from.color, to.color, t),
             intensity: mix_nonneg(from.intensity, to.intensity, t),
             reach: mix_nonneg(from.reach, to.reach, t),
@@ -625,6 +657,41 @@ priv fn step_shadows(mut lane: ShadowsLane, dt: f32) -> bool {
     true
 }
 
+@derive(Eq)
+pub struct LightsLane {
+    pub current: Vec<mosaic_render.Light>
+    pub from: Vec<mosaic_render.Light>
+    pub to: Vec<mosaic_render.Light>
+    pub progress: mosaic_core.AnimatedF32
+}
+
+priv fn lights_lane(s: Vec<mosaic_render.Light>) -> LightsLane {
+    LightsLane { current: s.clone(), from: [], to: s.clone(), progress: mosaic_core.AnimatedF32.at(1.0) }
+}
+
+priv fn retarget_lights(mut lane: LightsLane, to: Vec<mosaic_render.Light>, tr: Option<mosaic_core.Transition>) {
+    if lane.to == to { return }
+    if tr is .Some(t) {
+        lane.progress = restart_progress(lane.progress, lane.from == to, t)
+        lane.from = lane.current.clone()
+    } else {
+        lane.progress = mosaic_core.AnimatedF32.at(1.0)
+        lane.from = []
+        lane.current = to.clone()
+    }
+    lane.to = to.clone()
+}
+
+priv fn step_lights(mut lane: LightsLane, dt: f32) -> bool {
+    if !step_f32(mut lane.progress, dt) { return false }
+    lane.current = if lane.progress.active {
+        mix_lights(lane.from, lane.to, lane.progress.current)
+    } else {
+        lane.to.clone()
+    }
+    true
+}
+
 /// Animated Liquid Glass backdrop. A missing side is replaced by the other side's neutral filter.
 @derive(Eq)
 pub struct BackdropLane {
@@ -706,6 +773,7 @@ pub struct ElementAnimState {
     pub anim_exps: QuadLane
     pub anim_strokes: StrokesLane
     pub anim_shadow: ShadowsLane
+    pub anim_lights: LightsLane
     pub anim_backdrop: BackdropLane
     /// Transient drag displacement, added on top of the authored translate.
     pub anim_drag_x: mosaic_core.AnimatedF32
@@ -773,6 +841,8 @@ priv fn dim_with(d: mosaic_layout.Dimension, v: f32) -> mosaic_layout.Dimension 
 /// Whether the backdrop replaces the element's own fill and strokes. A `.Foreground` backdrop
 /// filters them instead.
 priv fn is_glass(visual: Visual) -> bool {
+    if visual.glass.is_some() || visual.surface.is_some() || visual.medium.is_some()
+        || visual.contour.is_some() || !visual.lights.is_empty() || !visual.spills.is_empty() || visual.ellipse { return false }
     if visual.backdrop is .Some(bd) { !(bd.sample is .Foreground) } else { false }
 }
 
@@ -796,6 +866,7 @@ priv fn initial_anim_state(style: mosaic_layout.Style, visual: Visual) -> Elemen
         anim_exps: quad_lane(exps_quad(visual.exps)),
         anim_strokes: if glass { strokes_lane([]) } else { strokes_lane(visual.strokes) },
         anim_shadow: shadows_lane(visual.shadows),
+        anim_lights: lights_lane(visual.lights),
         anim_backdrop: backdrop_lane(visual.backdrop),
         anim_drag_x: mosaic_core.AnimatedF32.at(0.0),
         anim_drag_y: mosaic_core.AnimatedF32.at(0.0),
@@ -828,6 +899,7 @@ priv fn anim_any_active(a: ElementAnimState) -> bool {
         || a.anim_exps.progress.active
         || a.anim_strokes.progress.active
         || a.anim_shadow.progress.active
+        || a.anim_lights.progress.active
         || a.anim_backdrop.progress.active
         || a.anim_drag_x.active
         || a.anim_drag_y.active
@@ -870,8 +942,9 @@ priv fn step_lanes(mut a: ElementAnimState, dt: f32) -> LaneStep {
     let exps = step_quad(mut a.anim_exps, dt)
     let strokes = step_strokes(mut a.anim_strokes, dt)
     let shadow = step_shadows(mut a.anim_shadow, dt)
+    let lights = step_lights(mut a.anim_lights, dt)
     let glass = step_backdrop(mut a.anim_backdrop, dt)
-    let visual = opacity || rot || fill || font || radii || exps || strokes || shadow || glass
+    let visual = opacity || rot || fill || font || radii || exps || strokes || shadow || lights || glass
     out.any = visual || out.moved || out.width || out.height || out.boxes || out.text
     out
 }
@@ -1100,6 +1173,11 @@ priv fn sync_visual_lanes(mut ui: UiTree, id: ElementId) {
         let shadows = ui.elements[idx].visual.shadows.clone()
         let tr = lane_transition(ui, id, .Shadows)
         retarget_shadows(mut ui.elements[idx].anim.anim_shadow, shadows, tr)
+    }
+    if ui.elements[idx].anim.anim_lights.to != ui.elements[idx].visual.lights {
+        let lights = ui.elements[idx].visual.lights.clone()
+        let tr = lane_transition(ui, id, .Filters)
+        retarget_lights(mut ui.elements[idx].anim.anim_lights, lights, tr)
     }
     if ui.elements[idx].anim.anim_backdrop.to != ui.elements[idx].visual.backdrop {
         let backdrop = ui.elements[idx].visual.backdrop.clone()
@@ -1452,6 +1530,9 @@ priv fn restore_anim_state(mut ui: UiTree, id: ElementId, old: ElementAnimState)
 
     let glass = old.anim_backdrop.clone()
     let glass_tr = resolve_transition(ui, id, .Filters)
+    let lamps = old.anim_lights.clone()
+    retarget_lights(mut lamps, ui.elements[idx].anim.anim_lights.to, glass_tr)
+    ui.elements[idx].anim.anim_lights = move lamps
     retarget_backdrop(mut glass, ui.elements[idx].anim.anim_backdrop.to, glass_tr)
     ui.elements[idx].anim.anim_backdrop = move glass
 
