@@ -2,6 +2,7 @@
 #include "fallback_font.h"
 #include <freetype/ftmm.h>
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -326,4 +327,84 @@ void mosaic_text_rasterize(uint64_t handle, uint32_t font_id, uint32_t glyph_id,
     uint64_t key = ((uint64_t)font_id << 54) | ((uint64_t)sub << 52) |
                    ((uint64_t)(px > 256 ? 256 : px) << 38) | glyph_id;
     mosaic_text_rasterize_key(handle, font_id > MAX_FACE_ID ? 0 : key, buf, cap, out);
+}
+
+/* Integrate A8 over the destination pixel footprint. Point sampling a
+ * downsized hollow glyph can miss the entire outline. */
+static uint32_t mask_coverage(const uint8_t *bitmap, MosaicGlyphBitmapInfo bm,
+                              uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (w == bm.width && h == bm.height) return bitmap[y * w + x];
+    double x0 = (double)x * bm.width / w, x1 = (double)(x + 1) * bm.width / w;
+    double y0 = (double)y * bm.height / h, y1 = (double)(y + 1) * bm.height / h;
+    double sum = 0;
+    for (uint32_t sy = (uint32_t)y0; sy < y1; ++sy) {
+        double dy = fmin(y1, sy + 1.0) - fmax(y0, sy);
+        for (uint32_t sx = (uint32_t)x0; sx < x1; ++sx) {
+            double dx = fmin(x1, sx + 1.0) - fmax(x0, sx);
+            sum += dx * dy * bitmap[sy * bm.width + sx];
+        }
+    }
+    return (uint32_t)round(sum / ((x1 - x0) * (y1 - y0)));
+}
+
+void mosaic_text_raster_mask(uint64_t handle, const MosaicShapedGlyph *glyphs, uint32_t count,
+                             uint32_t width, uint32_t height, uint8_t *alpha, uint32_t ink[4]) {
+    if (!handle || !count || !glyphs || !alpha || !ink || !width || !height ||
+        width > 16384 || height > 16384 || width * height > 16777216) return;
+    double left = glyphs[0].x, top = glyphs[0].y, right = left, bottom = top;
+    for (uint32_t i = 0; i < count; ++i) {
+        const MosaicShapedGlyph *g = &glyphs[i];
+        if (!isfinite(g->x) || !isfinite(g->y) || !isfinite(g->width) || !isfinite(g->height) ||
+            g->width <= 0 || g->height <= 0) return;
+        left = fmin(left, g->x);
+        top = fmin(top, g->y);
+        right = fmax(right, (double)g->x + g->width);
+        bottom = fmax(bottom, (double)g->y + g->height);
+    }
+    if (right <= left || bottom <= top) return;
+    double fit = fmin(1, fmin(width / (right - left), height / (bottom - top)));
+    double ox = floor((width - (right - left) * fit) * .5 + .5);
+    double oy = floor((height - (bottom - top) * fit) * .5 + .5);
+    uint32_t x0 = width, y0 = height, x1 = 0, y1 = 0;
+    uint8_t *bitmap = NULL;
+    uint32_t capacity = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const MosaicShapedGlyph *g = &glyphs[i];
+        MosaicGlyphBitmapInfo bm;
+        mosaic_text_rasterize_key(handle, g->key, bitmap, capacity, &bm);
+        if (bm.byte_len > capacity) {
+            uint8_t *grown = realloc(bitmap, bm.byte_len);
+            if (!grown) {
+                free(bitmap);
+                memset(alpha, 0, width * height);
+                return;
+            }
+            bitmap = grown;
+            capacity = bm.byte_len;
+            mosaic_text_rasterize_key(handle, g->key, bitmap, capacity, &bm);
+        }
+        if (!bm.ok) continue;
+        // The selected bitmap strike may differ from the requested logical size.
+        uint32_t dx = (uint32_t)fmin(width - 1, round(ox + (g->x - left) * fit));
+        uint32_t dy = (uint32_t)fmin(height - 1, round(oy + (g->y - top) * fit));
+        uint32_t w = (uint32_t)fmax(1, round(g->width * fit));
+        uint32_t h = (uint32_t)fmax(1, round(g->height * fit));
+        for (uint32_t y = 0; y < h && dy + y < height; ++y) {
+            for (uint32_t x = 0; x < w && dx + x < width; ++x) {
+                uint32_t a = mask_coverage(bitmap, bm, x, y, w, h);
+                if (!a) continue;
+                uint8_t *out = &alpha[(dy + y) * width + dx + x];
+                *out = a + ((255 - a) * *out + 127) / 255;
+                if (dx + x < x0) x0 = dx + x;
+                if (dy + y < y0) y0 = dy + y;
+                if (dx + x >= x1) x1 = dx + x + 1;
+                if (dy + y >= y1) y1 = dy + y + 1;
+            }
+        }
+    }
+    free(bitmap);
+    if (x1) {
+        ink[0] = x0; ink[1] = y0;
+        ink[2] = x1 - x0; ink[3] = y1 - y0;
+    }
 }

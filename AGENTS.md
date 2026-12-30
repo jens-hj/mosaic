@@ -14,7 +14,7 @@ Build **Mosaic**, a GPU-accelerated, reactive, multi-platform GUI framework in *
 
 - **Pure Blood core:** Reactivity, retained tree, layout engine, styling/theming (using Blood's typed `needs`/`provide` capabilities where cleaner than thread-locals), widgets, scene graph, and eventually a Svelte-style `.mosaic` frontend compiler (or native Blood DSL).
 - **Thin native platform seam (do NOT port `winit` line-by-line):** Use either **SDL3** via flat C FFI or thin per-OS native shims (`.m` Objective-C for macOS/iOS, C for Linux/Windows, Kotlin/JNI for Android, JS for Web) behind a minimal C ABI (`mosaic_platform.h`), plus **`wgpu-native` v29** (desktop/mobile) and browser WebGPU (WASM), **HarfBuzz + FreeType** for text, and **`accesskit_c`** for accessibility.
-- **WGSL shaders:** The 15 WGSL shaders in `packages/mosaic_render_wgpu/shaders` started from Rust Mosaic's and mostly share their names, but the contents have diverged. Compare before porting a change. The browser host has its own WGSL in `web/mosaic_web.js`.
+- **WGSL shaders:** The 16 WGSL shaders in `packages/mosaic_render_wgpu/shaders` started from Rust Mosaic's and mostly share their names, but the contents have diverged. Compare before porting a change. The browser host has its own WGSL in `web/mosaic_web.js`.
 
 ## Toolchain & Commands
 

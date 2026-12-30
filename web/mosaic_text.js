@@ -100,29 +100,63 @@ function glyphBounds({ x, y, glyphs }) {
         Math.max(...glyphs.map(g => g.rect[1] + g.rect[3])) - top];
 }
 
-/** One logical pixel per A8 sample. Align the ink's top left to the bitmap
- * origin and report the bounds of actual coverage, including clipping. */
-export function rasterTextMask({ width, height, text, font }, canvas = document.createElement("canvas")) {
-    if (!width || !height || width > 16384 || height > 16384 || width * height > 16777216)
+/**
+ * Coverage of `req.text` as `width` by `height` tightly packed bytes, one per logical pixel, with the
+ * ink centered and shrunk uniformly if needed. The font is `req.font`, or `fontFamily`,
+ * `fontWeight` and `fontSize`. `ink`, also as `inkX`, `inkY`, `inkW` and `inkH`, bounds the bytes that
+ * are not zero, and is all zero without any.
+ */
+export function rasterTextMask(req, canvas = document.createElement("canvas")) {
+    const { width, height, text } = req;
+    const font = req.font ?? { family: req.fontFamily, weight: req.fontWeight, size: req.fontSize, italic: 0, spacing: 0 };
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 ||
+        width > 16384 || height > 16384 || width * height > 16777216)
         throw new RangeError("Invalid Mosaic text mask extent");
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     setFont(ctx, font);
-    const metrics = ctx.measureText(text);
-    ctx.fillText(text, metrics.actualBoundingBoxLeft, metrics.actualBoundingBoxAscent);
-    const { data } = ctx.getImageData(0, 0, width, height);
-    const alpha = new Uint8Array(width * height);
+    const m = ctx.measureText(text);
+    const w = m.actualBoundingBoxLeft + m.actualBoundingBoxRight;
+    const h = m.actualBoundingBoxAscent + m.actualBoundingBoxDescent;
+    if (w > 0 && h > 0) {
+        // Match mosaic_text_raster_mask: fit the ink, not the advance or line box.
+        const fit = Math.min(1, width / w, height / h);
+        const x = Math.round((width - w * fit) / 2), y = Math.round((height - h * fit) / 2);
+        ctx.setTransform(fit, 0, 0, fit, x, y);
+        ctx.fillText(text, m.actualBoundingBoxLeft, m.actualBoundingBoxAscent);
+    }
+    const { data } = ctx.getImageData(0, 0, width, height), alpha = new Uint8Array(width * height);
     let left = width, top = height, right = 0, bottom = 0;
-    for (let i = 0; i < alpha.length; i++) {
-        alpha[i] = data[4 * i + 3];
-        if (!alpha[i]) continue;
-        const x = i % width, y = Math.floor(i / width);
-        left = Math.min(left, x);
-        top = Math.min(top, y);
-        right = Math.max(right, x + 1);
+    for (let y = 0, i = 0; y < height; y++) for (let x = 0; x < width; x++, i++) {
+        if (!(alpha[i] = data[4 * i + 3])) continue;
+        if (x < left) left = x;
+        if (x >= right) right = x + 1;
+        if (y < top) top = y;
         bottom = y + 1;
     }
     const ink = right ? [left, top, right - left, bottom - top] : [0, 0, 0, 0];
-    return { alpha, ink };
+    const [inkX, inkY, inkW, inkH] = ink;
+    return { alpha, ink, inkX, inkY, inkW, inkH };
+}
+
+/**
+ * Says whether the font of a mask is there. Asks the browser to load it if not, and calls `retry`
+ * once it arrived or failed. A mask is kept for good, so it must not be made with a stand-in.
+ */
+export function fontGate(fonts, retry) {
+    const asked = new Map();
+    return ({ font, text }) => {
+        const css = fontCss(font), key = `${css}\n${text}`;
+        if (!fonts?.check || asked.get(key) || fonts.check(css, text)) return true;
+        if (!asked.has(key)) {
+            asked.set(key, false);
+            const settle = () => {
+                asked.set(key, true);
+                retry();
+            };
+            fonts.load(css, text).then(settle, settle);
+        }
+        return false;
+    };
 }

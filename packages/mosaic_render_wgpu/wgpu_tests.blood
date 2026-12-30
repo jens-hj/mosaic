@@ -693,3 +693,196 @@ test "text baselines snap to where the shader paints the shapes around them" {
     // Without an ascent the origin itself is snapped.
     assert flattened_glyph_top(41.4, 0.0, 1.0) == 33.0
 }
+
+// A narrow white stripe brackets source x=69..74. The legacy outer fade
+// visits x=51, 82, 75 on three successive pixels. Easing visits 74, 72, 69.
+priv fn rim_pixels(
+    mut r: WgpuRenderer, ease_px: f32, bezel: f32, thickness: f32,
+) -> Vec<u8> needs { WgpuSys } fails { RenderError } {
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    scene.push_shape(mosaic_render.Shape.rect_solid(mosaic_core.Rect.new(67.0, 0.0, 10.0, 220.0), mosaic_core.COLOR_WHITE))
+    scene.push_backdrop(mosaic_render.BackdropFilter {
+        rect: mosaic_core.Rect.new(10.0, 10.0, 200.0, 200.0), blur_sigma: 0.0,
+        refraction: .Some(mosaic_render.Refraction { ease_px, bezel, thickness, index: 1.52, dispersion: 0.0 }),
+    })
+    draw_pixels(mut r, scene, 220, 220)?
+}
+
+test "eased glass holds the refracted stripe steady at the rim and zero keeps the outer fade" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(220, 220)?
+        defer WgpuRenderer.close(move r)
+        let legacy = rim_pixels(mut r, 0.0, 57.0, 80.0)?
+        let eased = rim_pixels(mut r, 2.4, 57.0, 80.0)?
+        for x in 10..13 {
+            assert rgba_at(eased, 220, x.to_u32(), 110) == (255, 255, 255, 255)
+        }
+        assert rgba_at(legacy, 220, 10, 110) == (0, 0, 0, 255)
+        assert rgba_at(legacy, 220, 11, 110) == (0, 0, 0, 255)
+        assert rgba_at(legacy, 220, 12, 110) == (255, 255, 255, 255)
+        assert legacy == rim_pixels(mut r, 0.0, 57.0, 80.0)?
+        assert rim_pixels(mut r, 2.4, 0.0, 80.0)? == rim_pixels(mut r, 2.4, 57.0, 0.0)?
+        assert rim_pixels(mut r, 2.4, 100.0, 80.0)? == rim_pixels(mut r, 2.4, 300.0, 80.0)?
+    }
+}
+
+priv fn quad_grid(id: mosaic_render.QuadBatchId, revision: u64, color: mosaic_core.Color) -> mosaic_render.QuadBatch {
+    let instances = Vec.with_capacity<mosaic_render.QuadInstance>(4000)
+    for i in 0..4000 {
+        let x = (i % 80).to_f32() * 10.0
+        let y = (i / 80).to_f32() * 10.0
+        instances.push(mosaic_render.QuadInstance {
+            p0: mosaic_core.Point.new(x + 1.0, y + 1.0), p1: mosaic_core.Point.new(x + 9.0, y + 1.0),
+            p2: mosaic_core.Point.new(x + 9.0, y + 9.0), p3: mosaic_core.Point.new(x + 1.0, y + 9.0),
+            phase: (i % 2).to_f32(), color,
+        })
+    }
+    mosaic_render.QuadBatch { id, revision, instances: move instances }
+}
+
+test "retained lit quads render 4000 centers, move the light, retry revision updates and release" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(800, 500)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        let id = mosaic_render.QuadBatchId { raw: 0xfedcba9876543210 }
+        let draw = mosaic_render.QuadBatchDraw {
+            batch_id: id, revision: 1, bounds: mosaic_core.Rect.new(0.0, 0.0, 800.0, 500.0),
+            light_pos: mosaic_core.Point.new(45.0, 245.0), bevel: 1.9, light_height: 110.0,
+            shadow_offset: mosaic_core.Vec2.new(1.0, 2.0),
+        }
+        scene.upload_quad_batch(quad_grid(id, 1, mosaic_core.Color.rgb(0.45, 0.06, 0.02)))
+        scene.draw_quad_batch(draw.clone())
+        let first = draw_pixels(mut r, scene, 800, 500)?
+        assert r.quad_stats() == (1, 1)
+        for i in 0..4000 {
+            let x = (i % 80).to_u32() * 10
+            let y = (i / 80).to_u32() * 10
+            let (red, _, _, alpha) = rgba_at(first, 800, x + 5, y + 5)
+            let (gap, _, _, _) = rgba_at(first, 800, x, y)
+            assert red > 45 && alpha == 255 && gap < 45
+        }
+        assert first == draw_pixels(mut r, scene, 800, 500)?
+        assert r.quad_stats() == (0, 1)
+        scene.clear(mosaic_core.COLOR_BLACK)
+        draw.light_pos.x = 755.0
+        scene.draw_quad_batch(draw.clone())
+        let moved = draw_pixels(mut r, scene, 800, 500)?
+        assert r.quad_stats() == (0, 1)
+        let (left, _, _, _) = rgba_at(first, 800, 45, 245)
+        let (right, _, _, _) = rgba_at(moved, 800, 45, 245)
+        assert left > right + 40
+        scene.clear(mosaic_core.COLOR_BLACK)
+        draw.revision = 0x8000000000000001
+        scene.upload_quad_batch(quad_grid(id, draw.revision, mosaic_core.Color.rgb(0.02, 0.06, 0.45)))
+        scene.draw_quad_batch(move draw)
+        WgpuSys.test_fail_alloc(1)
+        let ok = draw_frame(mut r, scene, 800, 500)
+        WgpuSys.test_fail_alloc(0)
+        assert !ok && r.quad_stats() == (0, 1)
+        let changed = draw_pixels(mut r, scene, 800, 500)?
+        let (red, _, blue, _) = rgba_at(changed, 800, 45, 245)
+        assert blue > red && r.quad_stats() == (1, 1)
+        assert scene.release_quad_batch(id)
+        let released = draw_pixels(mut r, scene, 800, 500)?
+        assert r.quad_stats() == (0, 0)
+        assert rgba_at(released, 800, 45, 245) == (0, 0, 0, 255)
+    }
+}
+
+test "retained lit quads honor local origin, bounds, stagger, grout and chained clips" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(64, 64)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        let id = mosaic_render.QuadBatchId { raw: 1 }
+        scene.upload_quad_batch(quad_grid(id, 3, mosaic_core.Color.rgb(0.9, 0.0, 0.0)))
+        scene.push_clip(mosaic_render.ClipShape {
+            rect: mosaic_core.Rect.new(0.0, 0.0, 45.0, 64.0), radii: mosaic_render.CornerRadii.all(6.0),
+        })
+        scene.push_clip(mosaic_render.ClipShape { rect: mosaic_core.Rect.new(4.0, 20.0, 10.0, 10.0), inverted: true })
+        let draw = mosaic_render.QuadBatchDraw {
+            batch_id: id, revision: 3, origin: mosaic_core.Point.new(4.0, 0.0),
+            bounds: mosaic_core.Rect.new(4.0, 10.0, 58.0, 40.0), progress: 0.5,
+            grout_color: mosaic_core.Color.rgb(0.0, 1.0, 0.0),
+        }
+        scene.draw_quad_batch(draw.clone())
+        scene.pop_clip()
+        scene.pop_clip()
+        draw.bounds = mosaic_core.Rect.new(0.0, 50.0, 64.0, 14.0)
+        draw.progress = 1.0
+        scene.draw_quad_batch(move draw)
+        let pixels = draw_pixels(mut r, scene, 64, 64)?
+        assert rgba_at(pixels, 64, 9, 5) == (0, 0, 0, 255)
+        assert rgba_at(pixels, 64, 9, 25) == (0, 0, 0, 255)
+        assert rgba_at(pixels, 64, 49, 35) == (0, 0, 0, 255)
+        let (red, green, _, _) = rgba_at(pixels, 64, 9, 35)
+        assert red > green
+        let (_, grout, _, _) = rgba_at(pixels, 64, 19, 35)
+        assert grout > 150
+        let (settled, _, _, _) = rgba_at(pixels, 64, 19, 55)
+        assert settled > 100 && r.quad_stats() == (1, 1)
+    }
+}
+
+test "quad batches with matching low bits survive partial eviction and draw record growth" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(32, 16)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        let first = mosaic_render.QuadBatchId { raw: 7 }
+        let second = mosaic_render.QuadBatchId { raw: 0x100000007 }
+        let q = mosaic_render.QuadInstance {
+            p0: mosaic_core.Point.new(0.0, 0.0), p1: mosaic_core.Point.new(16.0, 0.0),
+            p2: mosaic_core.Point.new(16.0, 16.0), p3: mosaic_core.Point.new(0.0, 16.0),
+            color: mosaic_core.Color.rgb(1.0, 0.0, 0.0),
+        }
+        let d = mosaic_render.QuadBatchDraw {
+            batch_id: first, revision: 1, bounds: mosaic_core.Rect.new(0.0, 0.0, 32.0, 16.0),
+        }
+        scene.upload_quad_batch(mosaic_render.QuadBatch { id: first, revision: 1, instances: [q] })
+        scene.draw_quad_batch(d.clone())
+        assert draw_frame(mut r, scene, 32, 16)
+        q.color = mosaic_core.Color.rgb(0.0, 0.0, 1.0)
+        scene.upload_quad_batch(mosaic_render.QuadBatch { id: second, revision: 1, instances: [q] })
+        d.batch_id = second
+        d.origin.x = 16.0
+        scene.draw_quad_batch(move d)
+        let both = draw_pixels(mut r, scene, 32, 16)?
+        assert r.quad_stats() == (1, 2)
+        let (red, _, blue, _) = rgba_at(both, 32, 8, 8)
+        assert red > blue
+        let (red2, _, blue2, _) = rgba_at(both, 32, 24, 8)
+        assert blue2 > red2
+        assert scene.release_quad_batch(first)
+        let one = draw_pixels(mut r, scene, 32, 16)?
+        assert r.quad_stats() == (0, 1)
+        assert rgba_at(one, 32, 8, 8) == (0, 0, 0, 255)
+        assert rgba_at(one, 32, 24, 8) == rgba_at(both, 32, 24, 8)
+    }
+}
+
+test "quad opacity matches browser sRGB on opaque roots and preserves linear alpha on transparent targets" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(16, 16)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        let id = mosaic_render.QuadBatchId { raw: 7 }
+        let q = mosaic_render.QuadInstance {
+            p0: mosaic_core.Point.new(0.0, 0.0), p1: mosaic_core.Point.new(16.0, 0.0),
+            p2: mosaic_core.Point.new(16.0, 16.0), p3: mosaic_core.Point.new(0.0, 16.0),
+            color: mosaic_core.Color.rgba(1.0, 1.0, 1.0, 0.5),
+        }
+        scene.upload_quad_batch(mosaic_render.QuadBatch { id, revision: 1, instances: [q] })
+        scene.draw_quad_batch(mosaic_render.QuadBatchDraw {
+            batch_id: id, revision: 1, bounds: mosaic_core.Rect.new(0.0, 0.0, 16.0, 16.0), ambient: 2.0,
+        })
+        let opaque = draw_pixels(mut r, scene, 16, 16)?
+        let (red, _, _, alpha) = rgba_at(opaque, 16, 8, 8)
+        assert red >= 127 && red <= 129 && alpha == 255
+        scene.load = .Clear(mosaic_core.COLOR_TRANSPARENT)
+        let transparent = draw_pixels(mut r, scene, 16, 16)?
+        let (linear, _, _, half) = rgba_at(transparent, 16, 8, 8)
+        assert linear >= 187 && linear <= 189 && half >= 127 && half <= 128
+    }
+}

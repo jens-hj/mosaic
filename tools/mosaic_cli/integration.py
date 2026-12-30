@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
+HOST = sorted(p.name for p in (ROOT / "web").glob("*.js") if not p.name.endswith(".test.js"))
 
 
 def run(*args, cwd=ROOT, env=None, ok=True):
@@ -24,6 +25,7 @@ def run(*args, cwd=ROOT, env=None, ok=True):
 def install(tmp):
     stage = tmp / "stage"
     run("sh", "tools/install/stage.sh", stage)
+    assert {p.name for p in (stage / "share/mosaic/web").iterdir()} == set(HOST)
     if os.uname().machine != "x86_64":
         return stage / "bin/mosaic"
     archive = tmp / "mosaic-0.1.0-linux-x86_64.tar.gz"
@@ -52,10 +54,12 @@ def test_server(cli, project, env):
                 if address:
                     break
             url = address.group()
-            for item in ("", "app.mosaic", "app.js", "mosaic_host.js", "mosaic_web.wasm?v=1"):
+            for item in ("", "app.mosaic", "app.js", *HOST, "mosaic_web.wasm?v=1"):
                 with urllib.request.urlopen(url + item, timeout=10) as response:
                     assert response.headers["Cache-Control"] == "no-cache"
                     data = response.read()
+                    if item in HOST:
+                        assert data == (ROOT / "web" / item).read_bytes()
                     if item.startswith("mosaic_web.wasm"):
                         assert response.headers["Content-Type"] == "application/wasm"
                         assert data[:4] == b"\x00asm"

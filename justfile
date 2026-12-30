@@ -123,7 +123,7 @@ build-wasm:
 
 # Run the host tests against this build and reject skipped tests
 test-web: build-wasm
-    MOSAIC_WASM="$PWD/build/mosaic_web.wasm" node --test --test-reporter=tap web/*.test.mjs | \
+    MOSAIC_WASM="$PWD/build/mosaic_web.wasm" node --test --test-reporter=tap web/*.test.mjs web/*.test.js | \
         awk '{ print } /^# pass [1-9][0-9]*$/ { passed=1 } /^# skipped 0$/ { complete=1 } END { if (!passed || !complete) exit 1 }'
 
 # Catch display probes from implicit Vulkan layers as well as native window creation

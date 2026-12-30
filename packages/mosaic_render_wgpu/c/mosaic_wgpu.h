@@ -164,7 +164,7 @@ typedef struct MosaicBackdropParamsGpu {
     float uniform1[4];
     float uniform2[4];
     float uniform3[4];
-    float lighting[4];
+    float lighting[4]; /* light count, gloss, dispersion, ease_px */
     float lights[16][4];
 } MosaicBackdropParamsGpu;
 
@@ -172,13 +172,22 @@ typedef struct MosaicBackdropParamsGpu {
 #define MOSAIC_BACKDROP_BEHIND 1u /* sample the snapshot shared by a run of `.Behind` siblings */
 #define MOSAIC_BACKDROP_REUSE 2u  /* that snapshot is already current: skip the copy */
 
+typedef struct MosaicQuadInstanceGpu {
+    float a[4], b[4], surface[4], color[4];
+} MosaicQuadInstanceGpu;
+
+typedef struct MosaicQuadDrawGpu {
+    float bounds[4], origin_time[4], light[4], color[4], material[4], shadow[4];
+    MosaicClipGpu clip;
+} MosaicQuadDrawGpu;
+
 typedef struct MosaicDrawBatchGpu {
     uint32_t kind; /* 0=shapes, 1=backdrop, 2=glyphs, 3=image, 4=push_layer, 5=pop_layer,
-                      6=push_foreground_backdrop, 7=pop_foreground_backdrop */
+                      6=push_foreground_backdrop, 7=pop_foreground_backdrop, 8=lit quads */
     uint32_t start;
     uint32_t count;
-    uint32_t pad; /* shapes: pipeline variant; backdrop: MOSAIC_BACKDROP_* bits */
-    uint64_t key_hash; /* CPU only: expected dynamic backdrop identity */
+    uint32_t pad; /* shapes: pipeline variant; backdrop: MOSAIC_BACKDROP_* bits; quads: shadow=1, halo=2 */
+    uint64_t key_hash; /* CPU only: dynamic backdrop identity or quad batch id */
 } MosaicDrawBatchGpu;
 
 typedef struct MosaicFrameDesc {
@@ -250,7 +259,8 @@ uint64_t mosaic_wgpu_create_for_surface(
     const char *mask_image_wgsl,
     const char *mask_combine_wgsl,
     const char *masked_layer_wgsl,
-    const char *blit_wgsl
+    const char *blit_wgsl,
+    const char *quad_wgsl
 );
 
 uint64_t mosaic_wgpu_create_headless(
@@ -270,7 +280,8 @@ uint64_t mosaic_wgpu_create_headless(
     const char *mask_image_wgsl,
     const char *mask_combine_wgsl,
     const char *masked_layer_wgsl,
-    const char *blit_wgsl
+    const char *blit_wgsl,
+    const char *quad_wgsl
 );
 
 void mosaic_wgpu_headless_size(uint64_t handle, uint32_t *width, uint32_t *height);
@@ -301,11 +312,19 @@ uint64_t mosaic_wgpu_create_from_device(
     const char *mask_image_wgsl,
     const char *mask_combine_wgsl,
     const char *masked_layer_wgsl,
-    const char *blit_wgsl
+    const char *blit_wgsl,
+    const char *quad_wgsl
 );
 
 void mosaic_wgpu_begin_frame(uint64_t handle, uint64_t *glyphs, uint32_t *glyph_count,
                              uint64_t *images, uint32_t *image_count);
+/* Between begin_frame and submission, retain or upload each live scene batch,
+ * then evict absent ids and write just the small per-draw parameters. */
+void mosaic_wgpu_quad_stats(uint64_t handle, uint32_t *uploads, uint32_t *resident);
+int32_t mosaic_wgpu_retain_quads(uint64_t handle, uint64_t id, uint64_t revision);
+int32_t mosaic_wgpu_upload_quads(uint64_t handle, uint64_t id, uint64_t revision,
+                                 const MosaicQuadInstanceGpu *data, uint64_t count);
+int32_t mosaic_wgpu_finish_quads(uint64_t handle, const MosaicQuadDrawGpu *draws, uint64_t count);
 void mosaic_wgpu_set_image_budget(uint64_t handle, uint64_t bytes);
 void mosaic_wgpu_destroy(uint64_t handle);
 /* Between frames, before releasing the native window. Retains the device and all caches. */

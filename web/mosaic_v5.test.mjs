@@ -35,19 +35,22 @@ test("v5 quad records use exact ids, borrowed 64-byte instances and shared draw 
     assert.throws(() => decode(record(RELEASE_QUAD_BATCH, 0, 65536, 0, 0)), RangeError);
 });
 
-test("v5 masks decode UTF-8 and return clipped A8 coverage with nonzero ink bounds", () => {
+test("v5 masks decode UTF-8 and return fitted A8 coverage with nonzero ink bounds", () => {
     const [request] = decode(record(TEXT_MASK, ...key, 3, 0, 2, 0, 18, 550, 0, 0, 0, 0, 4, 0, 4, 0, 2, 0), "Monoé");
     assert.deepEqual(request, { op: TEXT_MASK, key: id, width: 3, height: 2,
         font: { family: "Mono", size: 18, weight: 550, italic: 0, spacing: 0 }, text: "é" });
     const data = new Uint8Array(24);
     data[7] = 127;
     data[23] = 255;
-    const ctx = {
-        measureText: () => ({ actualBoundingBoxLeft: -1, actualBoundingBoxAscent: 12 }),
-        fillText(...args) { assert.deepEqual(args, ["é", -1, 12]); },
+    const calls = [], ctx = {
+        measureText: () => ({ actualBoundingBoxLeft: -1, actualBoundingBoxRight: 17,
+            actualBoundingBoxAscent: 12, actualBoundingBoxDescent: 4 }),
+        setTransform(...args) { calls.push(args); },
+        fillText(...args) { calls.push(args); },
         getImageData: () => ({ data }),
     };
     const mask = rasterTextMask(request, { getContext: () => ctx });
+    assert.deepEqual(calls, [[.125, 0, 0, .125, 1, 0], ["é", -1, 12]]);
     assert.deepEqual([...mask.alpha], [0, 127, 0, 0, 0, 255]);
     assert.deepEqual(mask.ink, [1, 0, 2, 2]);
     assert.equal(ctx.font, '550 18px "Mono"');

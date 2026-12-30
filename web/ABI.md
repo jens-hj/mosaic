@@ -22,8 +22,8 @@ both estimated runs and pending masks. The host rejects other ABI versions.
 deflection fades. For positive values keep signed distance for coverage, use
 `hypot(d, ease_px) / bezel` for dome depth, retain the two-sample slope and inner
 fade, and omit the outer deflection fade. Clamp bezel to half-size and bypass
-bending at zero bezel or thickness. The shader changes are pending on both
-current backends.
+bending at zero bezel or thickness. WebGPU and WebGL2 average up to 16 samples
+along the normal where an eased rim maps one pixel across multiple texels.
 
 ## Retained batches
 
@@ -80,8 +80,9 @@ is replaced to replay every live revision on the next tick.
   text, font and layout. Request fields are text, font_family, font_weight
   (u16), font_size (f32), width and height (u32). Use loaded fonts. Limit
   each dimension to 16384 and the area to 16777216 pixels.
-  `mosaic_web_measure_requests` emits 18 beside 14. Align the ink at the
-  top left, clip to the extent and supply tightly packed row-major A8 with
+  `mosaic_web_measure_requests` emits 18 beside 14. Fit the ink uniformly
+  without enlarging it, then center it by rounding each half-margin to the
+  nearest pixel (ties up). Supply tightly packed row-major A8 with
   `mosaic_web_supply_text_mask(handle,key,width,height,ink_x,ink_y,ink_w,ink_h,ptr,len)`.
   Ink bounds cover nonzero pixels, or all zero for empty ink. Take the
   `TextMaskResult` with `take_text_mask(key)`. The result owns its alpha bytes.
@@ -89,7 +90,8 @@ is replaced to replay every live revision on the next tick.
   URLs get an id automatically. Duplicate outstanding ids are refused.
   Trusted pointer and key handlers drain `mosaic_web_take_effects` synchronously
   using the same sizes and copy protocol as measurements. The browser allows
-  HTTP(S) URLs and resolves relative paths against the page. It reports each
+  HTTP(S) and `mailto:` URLs and resolves relative paths against the page.
+  Mail links ignore the new-tab flag. It reports each
   outcome via `mosaic_web_effect_result(handle,id,ok)`. Consume results once
   with `take_effect_result(id)`.
 - `mosaic_web_set_reduced_motion(handle,flag)` updates the preference.
@@ -111,4 +113,6 @@ integration test. Mount `mosaic_widgets.QuadProof.mount(mut ui, mut scene)` once
 then clear the scene, call `proof.update(mut ui,seconds)`, and lay out and paint
 `proof.root`. At zero seconds the lens is at (300,150) with diameter 200.
 The fixture emits 4,000 instances, a seam, labels, a button and a final eased
-lens. Quad rendering and eased shading await backend implementation.
+lens. WebGPU, WebGL2 and native wgpu render retained lit quad batches and
+eased glass. By default the web host tries WebGPU, WebGL2 and then Canvas2D.
+Set `forceBackend` to `"webgpu"`, `"webgl2"` or `"canvas"` to select a renderer.

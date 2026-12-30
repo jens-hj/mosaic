@@ -2,7 +2,7 @@
 // mosaic_renderer.js, and the layout of the exchanged memory in mosaic_stream.js.
 import { ABI_VERSION, META_WORDS, TEXT_MASK, OPEN_URL, COPY_TEXT, decodeCommands, decodeMeta } from "./mosaic_stream.js";
 import { createRenderer } from "./mosaic_renderer.js";
-import { measureRuns, rasterTextMask } from "./mosaic_text.js";
+import { fontGate, measureRuns, rasterTextMask } from "./mosaic_text.js";
 
 export { decodeCommands };
 
@@ -11,6 +11,8 @@ const encoder = new TextEncoder();
 
 /** Rounds of measuring text before a frame shows with estimates and the next one goes on. */
 const MEASURE_ROUNDS = 3;
+/** Milliseconds between updates of the text for screen readers while something keeps moving. */
+const MIRROR_INTERVAL = 500;
 
 const keys = new Map(Object.entries({
     Tab: 9, Enter: 13, Backspace: 8, Delete: 127, Escape: 27, ArrowLeft: 1073741904,
@@ -89,12 +91,17 @@ export class MosaicModule {
         const { words, pool } = this.frame({ words: a + b * 65536, pool: c + d * 65536, pixels: 0 });
         return Array.from(decodeCommands(words, pool));
     }
-    /** Decode all requests before calling back into WASM, which can grow memory. */
+    /**
+     * Answers all requests. They are decoded before the first call back into the module, which can
+     * grow its memory. A mask that `raster` returns null for is asked for again in the next round.
+     */
     measure(measure, raster = rasterTextMask) {
         const runs = [];
         for (const request of this.requests("measure_requests")) {
             if (request.op !== TEXT_MASK) { runs.push(request); continue; }
-            const { alpha, ink } = raster(request);
+            const mask = raster(request);
+            if (!mask) continue;
+            const { alpha, ink } = mask;
             const ptr = this.#reserve("alpha", alpha.length);
             new Uint8Array(this.exports.memory.buffer, ptr, alpha.length).set(alpha);
             if (!this.call("supply_text_mask", request.key, request.width, request.height, ...ink, ptr, alpha.length))
@@ -107,10 +114,32 @@ export class MosaicModule {
     }
 }
 
-/** Start privileged operations before leaving the event handler. Never
- * replay a consumed effect while waiting for an asynchronous clipboard write. */
+/** Goes to `url` in a new tab that knows neither this page nor its address. False if it was blocked. */
+function openTab(url, page) {
+    // With "noopener" in its features `open` returns null, and nobody could tell whether it worked.
+    const tab = page.open("about:blank", "_blank");
+    if (!tab) return false;
+    tab.opener = null;
+    const link = tab.document?.createElement("a");
+    if (!link) {
+        tab.location.replace(url);
+        return true;
+    }
+    link.href = url;
+    link.rel = "noopener noreferrer";
+    tab.document.body.append(link);
+    link.click();
+    return true;
+}
+
+/**
+ * Starts what the module asked for since the last gesture, before the handler of `event` returns:
+ * browsers only open tabs and write the clipboard for a user who just did something. `done` gets
+ * the id of each effect and whether it worked. The module forgets an effect once it is taken, so
+ * they stay with it while the browser does not count `event` as such a gesture.
+ */
 export function drainEffects(event, app, done, page = window) {
-    if (!event.isTrusted) return;
+    if (!event.isTrusted || page.navigator?.userActivation?.isActive === false) return;
     for (const effect of app.requests("take_effects")) {
         const finish = ok => done(effect.id, ok);
         try {
@@ -119,14 +148,14 @@ export function drainEffects(event, app, done, page = window) {
                 continue;
             }
             if (effect.op !== OPEN_URL) throw new Error("Invalid Mosaic effect");
-            const url = new URL(effect.url, page.location.href);
-            if (!["http:", "https:"].includes(url.protocol)) { finish(false); continue; }
-            if (effect.newTab) {
-                const tab = page.open("about:blank", "_blank");
-                if (!tab) { finish(false); continue; }
-                tab.opener = null;
-                tab.location.replace(url.href);
-            } else page.location.assign(url.href);
+            const url = new URL(effect.url, page.location.href), mail = url.protocol === "mailto:";
+            if (!mail && !["http:", "https:"].includes(url.protocol)) { finish(false); continue; }
+            // A mail program opens beside the page, and would leave a new tab empty.
+            if (effect.newTab && !mail) {
+                finish(openTab(url.href, page));
+                continue;
+            }
+            page.location.assign(url.href);
         } catch { finish(false); continue; }
         finish(true);
     }
@@ -191,11 +220,12 @@ export class RouteHistory {
 /**
  * Mounts the module at `wasmUrl` on `canvas`. `onDiagnostics` gets what is wrong with the last
  * source, one problem per line, and an empty string once nothing is. `onEvent` gets
- * `{ event, handler, value, args }` for every handler that a source names.
+ * `{ event, handler, value, args }` for every handler that a source names. `forceBackend` picks
+ * what draws, see `createRenderer`.
  */
 export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.wasm", {
     onDiagnostics = text => { if (text) console.warn(text); },
-    onEvent = () => {}, proof = false, initGpu,
+    onEvent = () => {}, proof = false, initGpu, forceBackend,
 } = {}) {
     const response = await fetch(wasmUrl);
     if (!response.ok) throw new Error(`Mosaic WASM request failed (${response.status})`);
@@ -203,7 +233,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     const app = new MosaicModule(instance.exports);
     const reduced = [];
     const renderer = await createRenderer(canvas, {
-        initGpu,
+        initGpu, forceBackend,
         onRestore() {
             app.call("reset_quad_batches");
             schedule();
@@ -227,13 +257,23 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     ime.spellcheck = false;
     ime.tabIndex = -1;
     ime.style.cssText = "position:fixed;opacity:0;pointer-events:none;resize:none;padding:0;border:0;width:2px;height:20px;top:0;left:0;font:16px monospace";
-    canvas.after(ime);
-    const oldTabIndex = canvas.getAttribute("tabindex");
+    // Screen readers cannot look into a canvas, so its text is also here. Nothing in it takes the
+    // focus: the canvas stays the only tab stop, and handles the keys itself.
+    const mirror = document.createElement("div");
+    mirror.setAttribute("role", "region");
+    mirror.setAttribute("aria-label", "Text of the Mosaic view");
+    mirror.style.cssText = "position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%);white-space:pre-line;pointer-events:none";
+    canvas.after(ime, mirror);
+    const oldAttributes = ["tabindex", "role"].map(name => [name, canvas.getAttribute(name)]);
     canvas.tabIndex = 0;
+    if (!canvas.getAttribute("role")) canvas.setAttribute("role", "application");
 
     let dpr = 1, raf = 0, timer = 0, last = performance.now(), route = "/", composing = false, mediaDpr;
+    let mirrored = "", mirroredAt = -Infinity;
     const routes = new RouteHistory((path, index) => app.send("sync_route", path, index));
     const schedule = () => { if (!raf && !signal.aborted) raf = requestAnimationFrame(draw); };
+    const fontReady = fontGate(document.fonts, schedule);
+    const raster = request => fontReady(request) ? rasterTextMask(request) : null;
 
     const effects = event => drainEffects(event, app, (id, ok) => {
         if (signal.aborted) return;
@@ -254,14 +294,19 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
         let meta = app.tick(Math.max(0, now - last) / 1000);
         last = Math.max(last, now);
         for (let round = 0; meta.unmeasured && round < MEASURE_ROUNDS; round++) {
-            app.measure(runs => measureRuns(ruler, runs, segmenter));
+            app.measure(runs => measureRuns(ruler, runs, segmenter), raster);
             meta = app.tick(0);
         }
         const { words, pool, pixels } = app.frame(meta);
-        renderer.draw(words, pool, pixels, dpr);
+        const text = renderer.draw(words, pool, pixels, dpr).filter(s => s.trim()).join("\n");
         canvas.style.cursor = decoder.decode(pool.subarray(meta.cursor, meta.route));
         route = decoder.decode(pool.subarray(meta.route));
+        // Only a frame that was drawn. One that was only measured keeps its uploads for the next.
         app.call("commit_frame");
+        if (text !== mirrored && (!meta.redraw || now - mirroredAt >= MIRROR_INTERVAL)) {
+            mirror.textContent = mirrored = text;
+            mirroredAt = now;
+        }
         routes.settle(route, meta.routeIndex);
         if (meta.wantsText) {
             const rect = canvas.getBoundingClientRect(), [x, y, w, h] = meta.caret;
@@ -327,7 +372,6 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
             app.call("push_pointer_down", ...pos(ev), ev.button + 1, ev.timeStamp / 1000);
         // The virtual keyboard of iOS only opens within the gesture.
         (wants ? ime : canvas).focus({ preventScroll: true });
-        effects(ev);
         schedule();
     }
     function lose(ev) {
@@ -357,6 +401,8 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
         effects(ev);
         schedule();
     });
+    // Some browsers count the end of a touch as a gesture, but not the pointer that it lifts.
+    on(canvas, "touchend", effects);
     on(canvas, "pointercancel", lose);
     on(canvas, "lostpointercapture", lose);
     on(canvas, "pointerleave", ev => {
@@ -471,8 +517,11 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
             cancelAnimationFrame(raf);
             clearTimeout(timer);
             ime.remove();
-            if (oldTabIndex === null) canvas.removeAttribute("tabindex");
-            else canvas.setAttribute("tabindex", oldTabIndex);
+            mirror.remove();
+            for (const [name, value] of oldAttributes) {
+                if (value === null) canvas.removeAttribute(name);
+                else canvas.setAttribute(name, value);
+            }
             renderer.destroy();
             app.close();
         },
