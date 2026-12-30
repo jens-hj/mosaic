@@ -38,24 +38,37 @@ pub fn write_copy(mut ui: mosaic_widgets.UiTree, view: ViewBindings, mut links: 
     ], mut links)
 }
 
-/// A drop that shows how far a platform has come.
-@derive(Copy)
+/// A drop that shows how far a platform has come. Its box lies in the text and holds the bed. The
+/// glass lies over the whole section, see `DropShape.bed`.
 pub struct Gauge {
     pub id: mosaic_widgets.ElementId
+    pub glass: mosaic_widgets.ElementId
     pub progress: Progress
     pub height: f32
-    painted: Option<Facing>
+    placed: Option<mosaic_core.Point>
+    painted: Option<(Facing, mosaic_core.Point)>
 }
 
-priv fn Gauge.mount(mut ui: mosaic_widgets.UiTree, progress: Progress, height: f32) -> Gauge {
+priv fn Gauge.mount(mut ui: mosaic_widgets.UiTree, over: mosaic_widgets.ElementId, progress: Progress, height: f32) -> Gauge {
     let id = ui.container(mosaic_layout.Style { width: .Px(height * 0.8), height: .Px(height), shrink: 0.0 })
-    Gauge { id, progress, height, painted: .None }
+    let glass = ui.container(placed(mosaic_core.POINT_ZERO, height * 0.8, height))
+    ui.append_child(over, glass)
+    Gauge { id, glass, progress, height, placed: .None, painted: .None }
 }
 
-pub fn Gauge.relight(mut g: Gauge, mut ui: mosaic_widgets.UiTree, drop: DropShape, f: Facing) {
-    if g.painted == .Some(f) { return }
-    g.painted = .Some(f)
-    ui.set_visual(g.id, mosaic_widgets.Visual { custom_shapes: drop.shapes(g.height, g.progress.level(), f) })
+/// Lays the glass over its box, and turns both to the lamp.
+pub fn Gauge.relight(mut g: Gauge, mut ui: mosaic_widgets.UiTree, drop: DropShape, over: mosaic_core.Rect, lamp: Lamp) {
+    let r = ui.layout_rect(g.id)
+    let place = at(r.x - over.x, r.y - over.y)
+    if g.placed != .Some(place) {
+        g.placed = .Some(place)
+        ui.set_style(g.glass, placed(place, g.height * 0.8, g.height))
+    }
+    let look = (lamp.facing(r), lamp.at)
+    if g.painted == .Some(look) { return }
+    g.painted = .Some(look)
+    ui.set_visual(g.id, drop.bed(r, lamp))
+    ui.set_visual(g.glass, drop.glass(g.height, drop.level(g.progress), [lamp.over(r, 1.0)]))
 }
 
 pub struct Platform {
@@ -100,7 +113,7 @@ pub fn mount_platforms(
     let legend: Vec<mosaic_widgets.ElementId> = []
     let steps: [Progress; 3] = [.Tested, .Builds, .InProgress]
     for p in steps {
-        let g = Gauge.mount(mut ui, p, 22.5)
+        let g = Gauge.mount(mut ui, slot(view, "run_drops"), p, 22.5)
         let pair = ui.container(hug(.Row, 7.0))
         ui.set_children(pair, [g.id, label(mut ui, p.name())])
         legend.push(pair)
@@ -109,7 +122,7 @@ pub fn mount_platforms(
     ui.replace_children(slot(view, "legend"), move legend)
     let rows: Vec<mosaic_widgets.ElementId> = [rule(mut ui)]
     for p in platforms() {
-        let g = Gauge.mount(mut ui, p.progress, 27.5)
+        let g = Gauge.mount(mut ui, slot(view, "run_drops"), p.progress, 27.5)
         ui.set_accessibility(g.id, .Image, p.progress.name())
         let name = ui.mount_label(p.name, mosaic_layout.Style { width: .Px(104.0), height: .Auto, shrink: 0.0 }, mosaic_widgets.InheritedTextStyle { font_weight: .Some(720) })
         let state = ui.container(mosaic_layout.Style {})

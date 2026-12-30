@@ -12,7 +12,7 @@ pub enum Dialect {
 // `{{name}}` stands for a value, `{{t:name}}` for its Blood type, `{{f:name}}` for the conversion
 // that a whole number needs, and `{{H}}` for the height of the stage.
 
-priv const MOSAIC_SOURCE: [str; 19] = [
+priv const MOSAIC_SOURCE: [str; 20] = [
     r"$state bezel = {{bezel}}",
     r"$state thickness = {{thickness}}",
     r"$state dispersion = {{dispersion}}",
@@ -24,7 +24,8 @@ priv const MOSAIC_SOURCE: [str; 19] = [
     r"@component Glass(w, h, x, y) {",
     r"    el w: $w h: $h inset_x: $x inset_y: $y radius: 60 blur: 0 scale: 1.2 gloss: $gloss",
     r"        refract: (profile: dome, bezel: $bezel, thickness: $thickness, ior: 1.5, dispersion: $dispersion)",
-    r"        light: (angle: $light_angle, elevation: $light_elevation, color: $light_color, intensity: 0.5)",
+    r"        light: (angle: $light_angle, elevation: $light_elevation, color: $light_color, intensity: 0.5,",
+    r"            spill: (intensity: 0.18, reach: 22))",
     r"}",
     r"",
     r"stack w: fill h: {{H}}px bg: {{bg}} {",
@@ -35,7 +36,7 @@ priv const MOSAIC_SOURCE: [str; 19] = [
 ]
 
 /// The parts of the compiler's output that hold these values, with line breaks added.
-priv const BLOOD_SOURCE: [str; 23] = [
+priv const BLOOD_SOURCE: [str; 24] = [
     r"// From view_gen.blood",
     r"pub struct ViewState {",
     r"    pub bezel: i64 = {{bezel}}",
@@ -58,7 +59,8 @@ priv const BLOOD_SOURCE: [str; 23] = [
     r"lights: [mosaic_render.Light { kind: .Directional {",
     r"    angle: state.light_angle{{f:light_angle}},",
     r"    elevation: state.light_elevation{{f:light_elevation}} },",
-    r"    color: state.light_color, intensity: 0.5, wrap: 0.45 }]",
+    r"    color: state.light_color, intensity: 0.5, wrap: 0.45,",
+    r"    spill: .Some(mosaic_render.LightSpill { intensity: 0.18, reach: 22.0 }) }]",
 ]
 
 /// A run of source text, or something that follows a value.
@@ -168,6 +170,7 @@ pub struct Chip {
     pub id: mosaic_widgets.ElementId
     pub knob: Knob
     painted: Option<(Optics, bool)>
+    lit: Option<(Lamp, mosaic_core.Rect, bool)>
 }
 
 pub struct Source {
@@ -248,7 +251,7 @@ priv fn Source.add_word(mut s: Source, mut ui: mosaic_widgets.UiTree, word: str,
             ui.set_cursor(id, if k.is_choice() { .Pointer } else { .ResizeH })
             ui.set_key(id, "chip_${k.name()}")
             parts.push(id)
-            s.chips.push(Chip { id, knob: k, painted: .None })
+            s.chips.push(Chip { id, knob: k, painted: .None, lit: .None })
         } else {
             let id = ui.mount_label(text, echo_style(text), mosaic_widgets.InheritedTextStyle { font_color: .Some(color), line_height: .Some(1.6) })
             parts.push(id)
@@ -287,6 +290,7 @@ pub fn Source.sync(mut s: Source, mut ui: mosaic_widgets.UiTree, o: Optics, hot:
         if ui.text_of(c.id) != .Some(text.clone()) { ui.set_text(c.id, text) }
         ui.set_accessibility(c.id, .Button, "${c.knob.name()} $text")
         ui.set_visual(c.id, chip_visual(o, c.knob, lit))
+        c.lit = .None
     }
     if !moved { return changed }
     for (id, bit) in s.echoes {
@@ -300,18 +304,24 @@ pub fn Source.sync(mut s: Source, mut ui: mosaic_widgets.UiTree, o: Optics, hot:
     changed
 }
 
+/// Turns the wells of the values to the lamp, a place on the screen.
+pub fn Source.relight(mut s: Source, mut ui: mosaic_widgets.UiTree, lamp: Lamp) {
+    for c in mut s.chips {
+        let r = ui.layout_rect(c.id)
+        let hot = c.painted is .Some(look) && look.1
+        if c.lit == .Some((lamp, r, hot)) { continue }
+        c.lit = .Some((lamp, r, hot))
+        ui.update_visual_lights(c.id, [lamp.over(r, if hot { 1.5 } else { 1.0 })])
+    }
+}
+
+/// A well in the line. A choice shows its color on the floor of the well.
 priv fn chip_visual(o: Optics, k: Knob, lit: bool) -> mosaic_widgets.Visual {
-    let paint = tone(0xffa894, veil(if lit { 0.5 } else { 0.26 }))
-    let strokes: Vec<mosaic_render.Stroke> = []
-    if k.is_choice() {
-        let c = hex(if k is .Ground { GROUNDS[o.ground].hex } else { JEWELS[o.light_color].hex })
-        paint = c.with_alpha(if k is .Ground { 0.9 } else { veil(if lit { 0.6 } else { 0.42 }) })
-        strokes.push(mosaic_render.Stroke.inset(mosaic_core.Color.mix_oklab(c, hex(SKIN), 0.3).with_alpha(if lit { 0.95 } else { 0.55 }), 1.0))
-    } else if lit {
-        strokes.push(mosaic_render.Stroke.inset(tone(0xffd6c4, 0.5), 1.0))
+    let floor = if !k.is_choice() { hex(if lit { 0x7a2c34 } else { 0x4e1a22 }) } else {
+        mosaic_core.Color.mix_oklab(hex(if k is .Ground { GROUNDS[o.ground].hex } else { JEWELS[o.light_color].hex }), hex(WINE), if k is .Ground { 0.1 } else if lit { 0.55 } else { 0.68 })
     }
     mosaic_widgets.Visual {
-        fill: .Some(.Solid(paint)), radii: mosaic_render.CornerRadii.all(5.0), strokes: move strokes, focus_stroke: focus_ring(),
+        fill: .Some(.Solid(floor)), surface: .Some(well(4.0, 2.2)), radii: mosaic_render.CornerRadii.all(5.0), focus_stroke: focus_ring(),
         text_padding: mosaic_core.Edges { left: 5.0, right: 5.0, ..mosaic_core.EDGES_ZERO },
     }
 }

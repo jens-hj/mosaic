@@ -142,26 +142,23 @@ priv fn ease_in_out(u: f32) -> f32 {
 /// Part of the way to go this frame, when `rate` of it is gone after a sixtieth of a second.
 priv fn follow(rate: f32, dt: f32) -> f32 { 1.0 - std.f32.pow(1.0 - rate, dt * 60.0) }
 
-/// The glass itself. `light` is the lamp's place on the screen.
-pub fn lens_visual(size: f32, f: Facing) -> mosaic_widgets.Visual {
-    let away = f.toward.length()
-    let angle = if away > 0.01 { std.f32.atan2(-f.toward.y, -f.toward.x) } else { 0.9 }
+/// The glass itself. It lets all light through, so the tiles in it are as bright as those around it.
+/// `light` is the lamp as the glass sees it on the screen.
+pub fn lens_visual(size: f32, f: Facing, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
     mosaic_widgets.Visual {
         clip_children: true, radii: mosaic_render.CornerRadii.all(size * 0.5),
-        strokes: [f.edge(0.34, 0.06, 0.2)],
-        shadows: [
-            f.shadow(14.0, 34.0, 0.5),
-        ],
+        shadows: [f.shadow(14.0, 34.0, 0.5)],
         focus_stroke: focus_ring(),
+        surface: .Some(mosaic_render.Surface {
+            profile: .Dome, bevel: size * 0.285, depth: size * 0.4, ease_px: 2.4, gloss: 0.62, specular: 2.0,
+        }),
+        glass: .Some(mosaic_render.GlassOptics { fresnel_strength: 0.6 }),
+        lights: [spilling(move light, 0.16, 22.0, 460.0, 0.0)],
         backdrop: .Some(mosaic_render.BackdropFilter {
-            rect: mosaic_core.RECT_ZERO, scale: 1.24, blur_sigma: 0.0, gloss: 0.34,
+            rect: mosaic_core.RECT_ZERO, scale: 1.24, blur_sigma: 0.0,
             refraction: .Some(mosaic_render.Refraction {
-                ease_px: 2.4, profile: .Dome, bezel: size * 0.285, thickness: size * 0.4, index: 1.52, dispersion: 0.7,
+                profile: .Dome, bezel: size * 0.285, thickness: size * 0.4, index: 1.52, dispersion: 0.4,
             }),
-            lights: [mosaic_render.Light {
-                kind: .Directional { angle, elevation: std.f32.acos(std.f32.clamp(away, 0.05, 0.97)) },
-                color: f.color, intensity: 0.5 * f.amount, wrap: 0.45,
-            }],
         }),
     }
 }

@@ -1,9 +1,19 @@
 /// A drop of glass with blood in it. It is the thumb of every slider and the gauge of every platform.
+/// Two surfaces make it: a bed of porcelain, and the glass that bends the bed and holds the blood.
+/// Neither has any shine painted on it. What shines is the lamp.
 namespace landing_ui
 
-/// Outside and inside of the glass, 24 units wide and 30 high.
-priv const HULL: str = "M12 1.1C15.7 7.3 21.6 12.5 21.6 18.9a9.6 9.6 0 0 1-19.2 0C2.4 12.5 8.3 7.3 12 1.1Z"
-priv const HOLLOW: str = "M12 4.1C15 9.2 20 13.6 20 18.9a8 8 0 0 1-16 0C4 13.6 9 9.2 12 4.1Z"
+/// Size of the outlines, which every drop is scaled from.
+priv const DROP_W: f32 = 24.0
+priv const DROP_H: f32 = 30.0
+/// Straight steps on half the nose, on each side and on the bowl. At the largest thumb on a screen
+/// with three pixels to a unit of length, every step stays within a twentieth of a pixel of the curve.
+priv const NOSE_STEPS: u64 = 6
+priv const SIDE_STEPS: u64 = 28
+priv const BOWL_STEPS: u64 = 56
+
+priv const HULL_ID: u64 = 0x6d6f7361_00000001
+priv const HOLLOW_ID: u64 = 0x6d6f7361_00000002
 
 /// How far a platform has come.
 @derive(Copy, Eq)
@@ -22,82 +32,114 @@ pub fn Progress.percent(p: Progress) -> u32 {
     match p { .Tested => 100, .Builds => 55, .InProgress => 15 }
 }
 
-/// Height of the surface that leaves this much of the hollow filled.
-pub fn Progress.level(p: Progress) -> f32 {
-    match p { .Tested => 0.0, .Builds => 16.85, .InProgress => 23.12 }
-}
-
-/// The outlines, flattened once.
+/// The outside and the inside of the glass, with the heights that the blood stands at.
 pub struct DropShape {
-    hull: Vec<mosaic_core.Point>
-    hollow: Vec<mosaic_core.Point>
+    pub hull: mosaic_render.Contour
+    pub hollow: mosaic_render.Contour
+    levels: [f32; 3]
 }
 
-pub fn DropShape.new() -> DropShape { DropShape { hull: outline(HULL), hollow: outline(HOLLOW) } }
-
-/// The part of a closed outline below `level`.
-pub fn below(points: Vec<mosaic_core.Point>, level: f32) -> Vec<mosaic_core.Point> {
-    let out: Vec<mosaic_core.Point> = []
-    let n = points.len()
-    for i in 0..n {
-        let a = points[i]
-        let b = points[(i + 1) % n]
-        if a.y >= level { out.push(a) }
-        if (a.y >= level) != (b.y >= level) { out.push(mosaic_core.Point.lerp(a, b, (level - a.y) / (b.y - a.y))) }
-    }
-    out
+/// Measures of a drop around the line x = 12. A sharp tip would have a crease under it that glints
+/// from everywhere, so the drop ends in a round nose, as water does.
+@derive(Copy)
+priv struct Drop {
+    tip: f32
+    nose: f32
+    /// Angle between the line and the sides below the nose, and how far they keep to it.
+    slant: f32
+    run: f32
+    /// Where the sides turn down into the bowl, which has its center at (12, 18.9).
+    shoulder: f32
+    bowl: f32
 }
 
-/// The drop in a box 24 by 30 units large, scaled to `height`. The shine and the bright wall sit
-/// toward the light, and the light it lets through gathers across from it.
-pub fn DropShape.shapes(d: DropShape, height: f32, level: f32, f: Facing) -> Vec<mosaic_render.Shape> {
-    let k = height / 30.0
-    let hull = [at(p.x * k, p.y * k) for p in d.hull]
-    let full = level < 4.0
-    let blood = if full { d.hollow.clone() } else { below(d.hollow, level) }
-    let out: Vec<mosaic_render.Shape> = [
-        cut(hull, .Some(.LinearGradientAngle { angle_deg: 90.0, stops: [
-            stop(0.0, hex(0xfffaf7)), stop(0.55, hex(0xffeee8)), stop(1.0, hex(0xf3b9b0)),
-        ] }), []),
-        cut([at(p.x * k, p.y * k) for p in blood], .Some(.LinearGradientAngle { angle_deg: 90.0, stops: [
-            stop(0.0, hex(0xcf1f34)), stop(0.45, hex(0xa11124)), stop(1.0, hex(0x5a0613)),
-        ] }), []),
-    ]
-    if !full {
-        let half = blood_width(d.hollow, level) * 0.5
-        out.push(spot(at(12.0, level + 0.6), half, 1.5, k, hex(0xe8505c)))
+priv fn Drop.trace(d: Drop, id: u64) -> mosaic_render.Contour {
+    let path: Vec<mosaic_core.Point> = [at(12.0, d.tip)]
+    let (sn, cs) = std.f32.sin_cos(d.slant)
+    for i in 1..=NOSE_STEPS {
+        let (x, y) = std.f32.sin_cos((std.f32.PI * 0.5 - d.slant) * i.to_f32() / NOSE_STEPS.to_f32())
+        path.push(at(12.0 + d.nose * x, d.tip + d.nose * (1.0 - y)))
     }
-    // Light gathers across from the lamp, below the surface.
-    let deep = std.f32.max(18.9 - f.toward.y * 4.4, level + 4.0)
-    if deep < 25.0 {
-        for i in 0..3 {
-            let r = 6.0 - i.to_f32() * 1.7
-            out.push(spot(at(12.0 - f.toward.x * 2.6, deep), r, r * 0.9, k, tone(0xff5f4c, 0.16 + 0.1 * f.amount)))
-        }
+    let from = path[NOSE_STEPS]
+    let side = [from, at(from.x + d.run * sn, from.y + d.run * cs), at(12.0 + d.bowl, d.shoulder), at(12.0 + d.bowl, 18.9)]
+    for i in 1..=SIDE_STEPS { path.push(cubic(side, i.to_f32() / SIDE_STEPS.to_f32())) }
+    for i in 1..BOWL_STEPS {
+        let (y, x) = std.f32.sin_cos(std.f32.PI * i.to_f32() / BOWL_STEPS.to_f32())
+        path.push(at(12.0 + x * d.bowl, 18.9 + y * d.bowl))
     }
-    out.push(cut(hull, .None, [mosaic_render.Stroke { paint: .LinearGradientAngle { angle_deg: f.angle(), stops: [
-        stop(0.0, f.key(0.95)), stop(0.35, hex(0x8c1220)), stop(1.0, hex(0x6a0c18)),
-    ] }, width: 1.5 * k, offset: 0.0 }]))
-    let shine = at(12.0 + f.toward.x * 4.3, 17.6 + f.toward.y * 4.6)
-    out.push(spot(shine, 2.6, 2.9, k, f.key(0.3)))
-    out.push(spot(shine, 1.7, 1.9, k, f.key(0.55)))
-    out.push(spot(shine, 0.9, 1.0, k, mosaic_core.COLOR_WHITE))
-    out
+    // The left side is the right one in a mirror, all the way back to the tip.
+    let half = NOSE_STEPS + SIDE_STEPS
+    for i in 0..=half {
+        let p = path[half - i]
+        path.push(at(24.0 - p.x, p.y))
+    }
+    mosaic_render.Contour {
+        id: mosaic_render.ContourId { raw: id }, revision: 1, view_box: mosaic_core.Rect.new(0.0, 0.0, DROP_W, DROP_H), contours: [move path],
+    }
 }
 
-priv fn spot(c: mosaic_core.Point, rx: f32, ry: f32, k: f32, color: mosaic_core.Color) -> mosaic_render.Shape {
-    mosaic_render.Shape.ellipse(mosaic_core.Rect.new((c.x - rx) * k, (c.y - ry) * k, rx * 2.0 * k, ry * 2.0 * k), .Solid(color))
+priv fn cubic(p: [mosaic_core.Point; 4], t: f32) -> mosaic_core.Point {
+    let mid = p[1].lerp(p[2], t)
+    p[0].lerp(p[1], t).lerp(mid, t).lerp(mid.lerp(p[2].lerp(p[3], t), t), t)
 }
 
-/// Width of an outline at a height.
-priv fn blood_width(points: Vec<mosaic_core.Point>, level: f32) -> f32 {
-    let lo: f32 = 1.0e9
-    let hi: f32 = -1.0e9
-    for p in below(points, level) {
-        if std.f32.abs(p.y - level) < 0.01 {
-            lo = std.f32.min(lo, p.x)
-            hi = std.f32.max(hi, p.x)
-        }
+pub fn DropShape.new() -> DropShape {
+    let hull = Drop { tip: 1.1, nose: 1.5, slant: 0.5, run: 6.4, shoulder: 12.5, bowl: 9.6 }
+    let hollow = Drop { tip: 2.0, nose: 1.0, slant: 0.44, run: 6.6, shoulder: 13.6, bowl: 8.0 }.trace(HOLLOW_ID)
+    let steps: [Progress; 3] = [.Tested, .Builds, .InProgress]
+    let levels: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3 { levels[i] = mosaic_render.contour_area_level(hollow, steps[i].percent().to_f32() / 100.0) ?? 0.0 }
+    DropShape { hull: hull.trace(HULL_ID), hollow: move hollow, levels }
+}
+
+/// Height in the outline at which the blood fills its share of the hollow. A full drop has no surface.
+pub fn DropShape.level(d: DropShape, p: Progress) -> f32 {
+    match p { .Tested => d.levels[0], .Builds => d.levels[1], .InProgress => d.levels[2] }
+}
+
+/// Gives both outlines to the scene, which keeps them.
+pub fn DropShape.sync(d: DropShape, mut scene: mosaic_render.Scene) {
+    for c in scene.contours { if c.handle() == d.hollow.handle() { return } }
+    let _ = scene.upload_contour(d.hull.clone())
+    let _ = scene.upload_contour(d.hollow.clone())
+}
+
+/// What is under the glass: porcelain in the shape of the drop, with its shadow and the red light
+/// that the blood lets out around it. `r` is its place on the screen. All beds are drawn before the
+/// first drop, so that one picture serves every glass.
+pub fn DropShape.bed(d: DropShape, r: mosaic_core.Rect, lamp: Lamp) -> mosaic_widgets.Visual {
+    let k = r.height / DROP_H
+    let direct = lamp.over(r, 0.22)
+    mosaic_widgets.Visual {
+        contour: .Some(d.hull.handle()), fill: .Some(.Solid(hex(0xfff1ea))),
+        surface: .Some(mosaic_render.Surface { profile: .Carved, bevel: 2.2 * k, depth: 1.2 * k, ambient: 0.48, diffuse: 0.9, specular: 0.0 }),
+        lights: [direct.clone(), lamp.through(at(r.x + 12.0 * k, r.y + 18.9 * k), 9.6 * k, 1.35)],
+        spills: [mosaic_render.LightSpillDraw {
+            light: move direct, settings: mosaic_render.LightSpill { intensity: 0.2, reach: 10.0 * k, radius: 1600.0, tint: 1.0 },
+            paint: .Solid(hex(0xc02634)), edge_slope: 1.0, has_profile: true,
+        }],
+        shadows: [mosaic_render.Shadow { color: tone(WINE, 0.34), ..lamp.facing(r).shadow(2.2 * k, 5.0 * k, 0.0) }],
     }
-    std.f32.max(hi - lo, 0.0)
+}
+
+/// The glass, full of blood up to `level`.
+pub fn DropShape.glass(d: DropShape, height: f32, level: f32, move lights: Vec<mosaic_render.Light>) -> mosaic_widgets.Visual {
+    let k = height / DROP_H
+    let thickness = 3.4 * k
+    mosaic_widgets.Visual {
+        contour: .Some(d.hull.handle()),
+        surface: .Some(mosaic_render.Surface { profile: .Dome, bevel: 9.0 * k, depth: 13.0 * k, gloss: 0.66, ease_px: 0.8, specular: 1.9 }),
+        glass: .Some(mosaic_render.GlassOptics {
+            transmittance: hex(0xffeae4), reference_thickness: thickness, fresnel_strength: 0.25,
+        }),
+        medium: .Some(mosaic_render.Medium {
+            inner: .Some(d.hollow.handle()), plane_offset: level, transmittance: mosaic_core.Color.rgb(0.5, 0.005, 0.016), reference_thickness: thickness,
+        }),
+        backdrop: .Some(mosaic_render.BackdropFilter {
+            rect: mosaic_core.RECT_ZERO, blur_sigma: 0.0, refraction: .Some(mosaic_render.Refraction {
+                profile: .Dome, bezel: 9.0 * k, thickness, index: 1.5, dispersion: 0.3,
+            }),
+        }),
+        lights: [mosaic_render.Light { spread: 0.16, ..l } for l in lights],
+    }
 }

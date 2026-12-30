@@ -109,7 +109,7 @@ pub struct LandingApp {
     /// Pointer on the screen while the lens is held.
     lens_pointer: Option<mosaic_core.Point>
     placed_lens: Option<(mosaic_core.Point, f32, bool, f32)> = .None
-    lens_lit: Option<(Facing, mosaic_core.Point, f32, bool)>
+    lens_lit: Option<(Facing, mosaic_core.Point, mosaic_core.Point, f32)>
     show_lens: bool
     pub back: mosaic_widgets.ElementId
 
@@ -351,8 +351,9 @@ pub fn LandingApp.next_wake_ms(a: LandingApp) -> Option<f64> {
     if a.settle > 0 { .Some(0.0) } else { wait }
 }
 
-/// Gives finished floors to the scene that keeps them. Call before painting into `scene`.
+/// Gives the outlines of the drops and the finished floors to the scene that keeps them. Call before painting into `scene`.
 pub fn LandingApp.sync_scene(mut a: LandingApp, mut scene: mosaic_render.Scene) {
+    a.drop.sync(mut scene)
     a.wall.sync(mut scene)
     a.lab.floor.sync(mut scene)
     for p in mut a.pieces { p.floor.sync(mut scene) }
@@ -664,7 +665,7 @@ pub fn LandingApp.tick(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, now_ms:
     if fit { a.fit_floors(ui) }
     let revealing = !(a.wall.reveal is .Rest)
     let floors = a.step_floors(ui, step)
-    let lab = a.sync_lab(mut ui)
+    let lab = a.sync_lab(mut ui, step)
     // A cut in progress does not change the light. Publication and reveal
     // change the draw, even when the pointer and all boxes stayed put.
     let published = a.wall.upload.is_some() || a.ripple.upload.is_some()
@@ -768,7 +769,7 @@ priv fn LandingApp.move_lens(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, d
     moving
 }
 
-/// The light follows the pointer, a slider in use, or the lens in hand.
+/// The light follows the pointer, also over a slider in use, or the lens in hand.
 priv fn LandingApp.move_lamp(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt: f32) -> bool {
     let p = ui.pointer_pos()
     if p != a.pointer {
@@ -778,9 +779,6 @@ priv fn LandingApp.move_lamp(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, d
     if a.moved { a.goal = at(p.x - a.page_rect.x, p.y - a.page_rect.y) }
     if a.lens_pointer is .Some(held) {
         a.goal = at(held.x - a.page_rect.x - a.lens.size * 0.85, held.y - a.page_rect.y - a.lens.size * 0.72)
-    }
-    for d in a.lab.dials {
-        if ui.is_pressed(d.slider) && ui.slider_thumb_center(d.slider) is .Some(c) { a.goal = at(c.x - a.page_rect.x, c.y - a.page_rect.y) }
     }
     a.lamp.color = hex(JEWELS[a.lab.optics.light_color].hex)
     if a.lamp.at == a.goal { return false }
@@ -849,7 +847,7 @@ priv fn step_floor(
 }
 
 /// Keeps the sliders, the readouts and the source on the values of the lab.
-priv fn LandingApp.sync_lab(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) -> bool {
+priv fn LandingApp.sync_lab(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt: f32) -> bool {
     let o = a.lab.optics
     let hot: Option<Knob> = .None
     for d in a.lab.dials {
@@ -864,7 +862,7 @@ priv fn LandingApp.sync_lab(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) ->
         a.state.gloss_text = readout(o, .Gloss)
         a.state.hue_text = JEWELS[o.light_color].text.clone()
     }
-    let changed = a.lab.relight(mut ui, a.drop)
+    let changed = a.lab.relight(mut ui, a.drop, a.screen_lamp(), a.seen(), dt, a.still)
     a.source.sync(mut ui, o, hot) || changed
 }
 
@@ -879,24 +877,35 @@ priv fn near(view: mosaic_core.Rect, r: mosaic_core.Rect) -> bool {
     r.x < view.max_x() && r.max_x() > view.x && r.y < view.max_y() && r.max_y() > view.y
 }
 
+/// The screen and a little around it, which is lit before it scrolls into view.
+priv fn LandingApp.seen(a: LandingApp) -> mosaic_core.Rect {
+    mosaic_core.Rect.new(-80.0, -120.0, a.size.width + 160.0, a.size.height + 240.0)
+}
+
+/// The lamp's place on the screen, where the engine's lights are.
+priv fn LandingApp.screen_lamp(a: LandingApp) -> Lamp {
+    Lamp { at: at(a.lamp.at.x + a.page_rect.x, a.lamp.at.y + a.page_rect.y), color: a.lamp.color }
+}
+
 /// Points the light at everything that is on the screen.
 priv fn LandingApp.relight(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt: f32) -> bool {
     let moving = false
-    let screen = Lamp { at: at(a.lamp.at.x + a.page_rect.x, a.lamp.at.y + a.page_rect.y), color: a.lamp.color }
+    let screen = a.screen_lamp()
     let bench = ui.layout_rect(a.lab.floor.id)
     let hung = a.lab.stage.lamp(a.lab.optics)
     let stage_lamp = if a.moved { screen } else { Lamp { at: at(bench.x + hung.x, bench.y + hung.y), color: a.lamp.color } }
-    let seen = mosaic_core.Rect.new(-80.0, -120.0, a.size.width + 160.0, a.size.height + 240.0)
+    let seen = a.seen()
     for s in mut a.surfaces {
         if s.warm(ui, dt, a.still) { moving = true }
         let r = ui.layout_rect(s.id)
         if !near(seen, r) && s.painted is .Some(_) { continue }
         s.relight(mut ui, if s.lab { stage_lamp } else { screen }, r)
     }
+    let over = ui.layout_rect(slot(a.view, "run_drops"))
     for g in mut a.gauges {
-        let r = ui.layout_rect(g.id)
-        if near(seen, r) || g.painted is .None { g.relight(mut ui, a.drop, screen.facing(r)) }
+        if near(seen, ui.layout_rect(g.id)) || g.painted is .None { g.relight(mut ui, a.drop, over, screen) }
     }
+    if near(seen, ui.layout_rect(slot(a.view, "source"))) { a.source.relight(mut ui, stage_lamp) }
 
     let brand = slot(a.view, "brand")
     a.brand.set_hot(ui.is_hovered(brand) || ui.focus_visible(brand))
@@ -939,7 +948,8 @@ priv fn LandingApp.place_lens(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) 
     let y = l.at.y + l.size + 12.0
     // The way back goes above the glass where the page or the viewport ends below it.
     let above = y + 48.0 > std.f32.min(a.page_rect.height, a.size.height - a.page_rect.y)
-    let look = (f, l.at, l.size, above)
+    let screen = a.screen_lamp()
+    let look = (f, screen.at, l.at, l.size)
     if a.placed_lens != .Some((l.at, l.size, above, a.page_rect.width)) {
         a.placed_lens = .Some((l.at, l.size, above, a.page_rect.width))
         ui.set_style(l.id, mosaic_layout.Style { z_index: 20, ..placed(l.at, l.size, l.size) })
@@ -950,7 +960,8 @@ priv fn LandingApp.place_lens(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) 
     }
     if a.lens_lit is .Some(old) && old == look { return }
     a.lens_lit = .Some(look)
-    ui.set_visual(l.id, lens_visual(l.size, f))
+    let seen = mosaic_core.Rect.new(l.at.x + a.page_rect.x, l.at.y + a.page_rect.y, l.size, l.size)
+    ui.set_visual(l.id, lens_visual(l.size, f, screen.over(seen, 0.6 * f.amount)))
 }
 
 /// The mortar of the wall, which the tiles thin out into.

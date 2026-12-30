@@ -10,7 +10,10 @@ pub enum Finish {
     Raised
     /// A wide pane that the light barely warms.
     Sheet
+    /// Sunk into the ground.
     Carved
+    /// A well with text to edit. Its shape and padding belong to the view, and only its light changes.
+    Field
     /// Shows only under the pointer.
     Quiet
     /// Shows once chosen, and a little under the pointer.
@@ -58,10 +61,13 @@ pub fn mount_surfaces(view: ViewBindings) -> Vec<Surface> {
     for name in ["nav_optics", "nav_language", "nav_start", "nav_docs", "nav_github"] {
         out.push(surface(slot(view, name), .Quiet, 17.0))
     }
-    out.push(surface(slot(view, "word"), .Carved, 18.0))
+    out.push(surface(slot(view, "word"), .Field, 18.0))
     out.push(surface(slot(view, "hint"), .Raised, 18.0))
     let dock = Pane { radius: 34.0, bezel: 22.0, thickness: 24.0, blur: 8.0, tint: tone(0x1e050a, 0.62), power: 0.42, dispersion: 0.4, gloss: 0.5 }
     out.push(Surface { lab: true, ..surface(slot(view, "dock"), .Glass(dock), 34.0) })
+    for name in ["well_bezel", "well_thickness", "well_dispersion", "well_gloss", "well_hue"] {
+        out.push(Surface { lab: true, ..surface(slot(view, name), .Carved, 9.0) })
+    }
     out.push(Surface { lab: true, clip: true, ..surface(slot(view, "source"), .Sheet, 30.0) })
     out.push(Surface { lab: true, ..surface(slot(view, "source_tabs"), .Carved, 19.0) })
     out.push(Surface { lab: true, ..surface(slot(view, "tab_mosaic"), .Tab, 16.0) })
@@ -93,21 +99,29 @@ pub fn Surface.warm(mut s: Surface, ui: mosaic_widgets.UiTree, dt: f32, still: b
 /// Paints the surface for a light at `lamp` on the screen.
 pub fn Surface.relight(mut s: Surface, mut ui: mosaic_widgets.UiTree, lamp: Lamp, rect: mosaic_core.Rect) {
     let f = lamp.facing(rect)
-    // Only a backdrop looks at the screen, so nothing else is painted again when the page scrolls.
-    let look = Look { facing: f, light: if s.finish is .Glass(_) { lamp.at } else { mosaic_core.POINT_ZERO }, heat: s.heat }
+    // What shows nothing at rest has nothing to light.
+    let bare = s.heat <= 0.0 && (s.finish is .Quiet || s.finish is .Tab)
+    let look = Look { facing: f, light: lamp.at, heat: s.heat }
+    if bare { look = Look { facing: Facing { toward: mosaic_core.VEC2_ZERO, at: mosaic_core.POINT_ZERO, amount: 0.0, color: f.color }, light: mosaic_core.POINT_ZERO, heat: 0.0 } }
     if s.painted is .Some(old) && old == look { return }
+    let fresh = s.painted is .None
     s.painted = .Some(look)
+    let light = lamp.over(rect, f.amount)
+    if s.finish is .Field || (s.finish is .Carved && !fresh) {
+        light.intensity *= 1.0 + 0.4 * s.heat
+        ui.update_visual_lights(s.id, [move light])
+        return
+    }
     let visual = match s.finish {
-        .Glass(p) => glass(p, f, lamp.at, s.heat),
-        .Raised => raised(f, s.radius, 1.0 + 0.55 * s.heat),
-        .Sheet => sheet(f, s.radius),
-        .Carved => carved(f, s.radius, 1.0 + 0.5 * s.heat),
-        .Quiet => glow(f, s.radius, s.heat),
-        .Tab => if s.heat > 0.0 { raised(f, s.radius, 1.45 * s.heat) } else { mosaic_widgets.Visual { focus_stroke: focus_ring() } },
+        .Glass(p) => glass(p, f, s.heat, move light),
+        .Raised => raised(f, s.radius, 1.0 + 0.55 * s.heat, move light),
+        .Sheet => sheet(s.radius, move light),
+        .Carved | .Field => carved(s.radius, std.f32.min(s.radius * 0.5, 6.0), move light),
+        .Quiet => glow(f, s.radius, s.heat, move light),
+        .Tab => if s.heat > 0.0 { raised(f, s.radius, 1.2 * s.heat, move light) } else { mosaic_widgets.Visual { focus_stroke: focus_ring() } },
         .Float => {
-            let v = raised(f, s.radius, 1.2 + 0.5 * s.heat)
+            let v = raised(f, s.radius, 1.1 + 0.5 * s.heat, move light)
             v.shadows = [f.shadow(9.0, 24.0, 0.6)]
-            v.fill = stacked([.Solid(tone(0x2a070e, 0.92)), f.pool(200.0, 0.2 * f.amount)])
             v
         }
     }
@@ -115,26 +129,26 @@ pub fn Surface.relight(mut s: Surface, mut ui: mosaic_widgets.UiTree, lamp: Lamp
     ui.set_visual(s.id, move visual)
 }
 
-priv fn sheet(f: Facing, radius: f32) -> mosaic_widgets.Visual {
+/// A thin pane over the ground, which the lamp brightens around itself.
+priv fn sheet(radius: f32, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
     mosaic_widgets.Visual {
-        fill: stacked([
-            .LinearGradientAngle { angle_deg: f.angle(), stops: [
-                stop(0.0, white(0.058)), stop(0.55, white(0.036)), stop(1.0, white(0.044)),
-            ] },
-            f.pool(760.0, 0.06 * f.amount),
-        ]),
+        fill: .Some(.Solid(tone(0x6e3038, 0.42))),
+        surface: .Some(mosaic_render.Surface {
+            profile: .Dome, bevel: 9.0, depth: 4.5, gloss: 0.5, ambient: 0.34, diffuse: 0.5, specular: 0.5, fresnel: 0.6,
+        }),
+        lights: [move light],
         radii: mosaic_render.CornerRadii.all(radius),
-        strokes: [f.edge(0.2 + 0.14 * f.amount, 0.09, 0.14)],
-        shadows: [],
     }
 }
 
-priv fn glow(f: Facing, radius: f32, heat: f32) -> mosaic_widgets.Visual {
+/// What a link in the bar shows under the pointer.
+priv fn glow(f: Facing, radius: f32, heat: f32, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
     if heat <= 0.0 { return mosaic_widgets.Visual { radii: mosaic_render.CornerRadii.all(radius), focus_stroke: focus_ring() } }
     mosaic_widgets.Visual {
-        fill: stacked([.Solid(f.key(0.07 * heat)), f.pool(110.0, 0.2 * heat)]),
+        fill: .Some(.Solid(f.key(0.24 * heat))),
+        surface: .Some(mosaic_render.Surface { profile: .Dome, bevel: 7.0, depth: 3.0, gloss: 0.5, ambient: 0.5, diffuse: 0.6 }),
+        lights: [move light],
         radii: mosaic_render.CornerRadii.all(radius),
-        strokes: [f.edge(0.34 * heat, 0.1 * heat, 0.08 * heat)],
         focus_stroke: focus_ring(),
     }
 }

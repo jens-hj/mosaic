@@ -11,6 +11,8 @@ priv const SKIN: u32 = 0xffe8e0
 priv const INK: u32 = 0x3d0a11
 priv const ROSE: u32 = 0xf0b5a8
 priv const FOCUS: u32 = 0xffb09d
+/// The floor of a well.
+priv const WELL: u32 = 0x3a1118
 
 priv fn hex(c: u32) -> mosaic_core.Color { mosaic_core.Color.from_hex(c) }
 
@@ -80,6 +82,35 @@ pub fn Lamp.key(l: Lamp) -> mosaic_core.Color {
     mosaic_core.Color.rgb((c.r / m * 0.9 + 0.1) * k, (c.g / m * 0.9 + 0.1) * k, (c.b / m * 0.9 + 0.1) * k)
 }
 
+/// The lamp as a light of the engine over `rect`. Both are places on the screen. Over what is far
+/// away it hangs higher, so that it never sets. Over what is near it swings up and to the left, as in
+/// the hand of someone who looks: light from right above would fill a well with glare.
+pub fn Lamp.over(l: Lamp, rect: mosaic_core.Rect, power: f32) -> mosaic_render.Light {
+    let gap = l.at.distance_to(rect.center())
+    let swing = 96.0 / (1.0 + (gap * gap) / 14000.0)
+    mosaic_render.Light {
+        kind: .Point { pos: at(l.at.x - swing * 0.5, l.at.y - swing), height: 110.0 + 0.45 * gap }, color: l.color, intensity: power,
+        spread: 0.05,
+    }
+}
+
+/// The light that a ball of glass gathers from the lamp, on what the ball lies on: across from the
+/// lamp, and closer to the middle the higher the lamp stands.
+pub fn Lamp.through(l: Lamp, center: mosaic_core.Point, radius: f32, power: f32) -> mosaic_render.Light {
+    let away = center.sub(l.at)
+    mosaic_render.Light {
+        kind: .Point { pos: center.add(away.scale(radius * 0.55 / (away.length() + 40.0))), height: radius * 0.55 },
+        color: l.color, intensity: power, reach: radius * 1.7,
+    }
+}
+
+/// The same light, thrown on by the edge of what it falls on. Edges further than `radius` from the
+/// lamp throw nothing.
+priv fn spilling(move light: mosaic_render.Light, intensity: f32, reach: f32, radius: f32, tint: f32) -> mosaic_render.Light {
+    light.spill = .Some(mosaic_render.LightSpill { intensity, reach, radius, falloff: 1.0, tint })
+    move light
+}
+
 /// The light as one box on the page sees it.
 @derive(Copy, Eq)
 pub struct Facing {
@@ -104,24 +135,11 @@ pub fn Lamp.facing(l: Lamp, rect: mosaic_core.Rect) -> Facing {
 
 pub fn Facing.key(f: Facing, alpha: f32) -> mosaic_core.Color { f.color.with_alpha(veil(alpha)) }
 
-/// Degrees of a gradient that starts on the lit side.
-pub fn Facing.angle(f: Facing) -> f32 { std.f32.atan2(-f.toward.y, -f.toward.x) * 180.0 / std.f32.PI }
-
 /// A soft pool of light, for the fill of the box it falls on.
 pub fn Facing.pool(f: Facing, radius: f32, alpha: f32) -> mosaic_render.Paint {
     .RadialGradient {
         center: f.at, radius: mosaic_core.Vec2.new(radius, radius),
         stops: [stop(0.0, f.key(alpha)), stop(0.35, f.key(alpha * 0.5)), stop(0.7, f.key(alpha * 0.12)), stop(1.0, f.key(0.0))],
-    }
-}
-
-pub fn Facing.edge(f: Facing, near: f32, middle: f32, far: f32) -> mosaic_render.Stroke {
-    mosaic_render.Stroke {
-        paint: .LinearGradientAngle {
-            angle_deg: f.angle(),
-            stops: [stop(0.0, f.key(near)), stop(0.45, f.key(middle)), stop(0.7, f.key(middle * 0.8)), stop(1.0, f.key(far))],
-        },
-        width: 1.0, offset: -0.5,
     }
 }
 
@@ -143,41 +161,34 @@ priv fn focus_ring() -> Option<mosaic_render.Stroke> {
     .Some(mosaic_render.Stroke { paint: .Solid(hex(FOCUS)), width: 2.5, offset: 3.0 })
 }
 
-/// Raised glass over a flat ground. `gain` is 1 at rest and higher under the pointer.
-priv fn raised(f: Facing, radius: f32, gain: f32) -> mosaic_widgets.Visual {
-    let k = f.amount * gain
+/// Enamel that swells out of the ground. `gain` is 1 at rest and higher under the pointer.
+priv fn raised(f: Facing, radius: f32, gain: f32, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
+    light.intensity *= 0.8 + 0.35 * gain
     mosaic_widgets.Visual {
-        fill: stacked([
-            .LinearGradientAngle { angle_deg: f.angle(), stops: [
-                stop(0.0, white(0.1 * gain)), stop(0.52, white(0.035)), stop(1.0, white(0.06)),
-            ] },
-            f.pool(260.0, 0.17 * k),
-        ]),
+        fill: .Some(.Solid(tone(0x6b2430, std.f32.min(0.92 * gain, 0.92)))),
+        surface: .Some(mosaic_render.Surface {
+            profile: .Dome, bevel: 8.0, depth: 3.4, gloss: 0.5, ambient: 0.42, diffuse: 0.72, specular: 0.34, fresnel: 0.5,
+        }),
+        lights: [spilling(move light, 0.08 * std.f32.min(gain, 1.6), 12.0, 520.0, 0.6)],
         radii: mosaic_render.CornerRadii.all(radius),
-        strokes: [f.edge(0.27 * gain + 0.2 * k, 0.08, 0.16 * gain)],
-        shadows: [f.shadow(5.0, 16.0, 0.4)],
+        shadows: [f.shadow(4.0, 13.0, 0.42 * std.f32.min(gain, 1.0))],
         focus_stroke: focus_ring(),
     }
 }
 
-/// Carved glass: the wall nearest the light is dark, and the wall across from it gleams.
-priv fn carved(f: Facing, radius: f32, gain: f32) -> mosaic_widgets.Visual {
-    let k = f.amount * gain
+/// The bevel of a well. The lip next to the lamp hides it from the floor, and the wall across from
+/// the lamp faces it.
+priv fn well(bevel: f32, depth: f32) -> mosaic_render.Surface {
+    mosaic_render.Surface {
+        profile: .Carved, bevel, depth, gloss: 0.4, ambient: 0.32, diffuse: 1.0, specular: 0.7, fresnel: 0.1, recess_shadow: 0.85,
+    }
+}
+
+/// A well sunk into the ground.
+priv fn carved(radius: f32, bevel: f32, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
     mosaic_widgets.Visual {
-        fill: stacked([
-            .Solid(tone(0x0e0204, 0.58)),
-            .LinearGradientAngle { angle_deg: f.angle(), stops: [
-                stop(0.0, tone(0x060002, 0.5)), stop(0.3, tone(0x060002, 0.0)), stop(0.75, f.key(0.0)), stop(1.0, f.key(0.09 * k)),
-            ] },
-        ]),
-        radii: mosaic_render.CornerRadii.all(radius),
-        strokes: [mosaic_render.Stroke {
-            paint: .LinearGradientAngle { angle_deg: f.angle(), stops: [
-                stop(0.0, tone(0x060002, 0.6)), stop(0.4, tone(0x060002, 0.05)), stop(0.58, f.key(0.06)), stop(1.0, f.key(0.5 * k)),
-            ] },
-            width: 1.0, offset: -0.5,
-        }],
-        focus_stroke: focus_ring(),
+        fill: .Some(.Solid(hex(WELL))), surface: .Some(well(bevel, bevel * 0.5)), lights: [move light],
+        radii: mosaic_render.CornerRadii.all(radius), focus_stroke: focus_ring(),
     }
 }
 
@@ -192,23 +203,23 @@ pub struct Pane {
     pub power: f32 = 0.4
     pub dispersion: f32 = 0.36
     pub gloss: f32 = 0.56
+    pub spill: f32 = 0.16
 }
 
-/// `light` is the light's place on the screen, which is where a backdrop samples it.
-priv fn glass(p: Pane, f: Facing, light: mosaic_core.Point, heat: f32) -> mosaic_widgets.Visual {
+/// Its edge has no paint of its own: the lamp shines on the bezel and spills onto the tiles around it.
+priv fn glass(p: Pane, f: Facing, heat: f32, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
+    light.intensity = p.power * (1.0 + 0.6 * heat)
     mosaic_widgets.Visual {
         radii: mosaic_render.CornerRadii.all(p.radius),
-        strokes: [f.edge(0.24 + 0.2 * heat, 0.05, 0.12)],
         shadows: [f.shadow(9.0, 30.0, 0.5)],
         focus_stroke: focus_ring(),
+        fill: .Some(.Solid(p.tint)),
+        lights: [spilling(move light, p.spill * (1.0 + 0.5 * heat), 20.0, 460.0, 0.0)],
         backdrop: .Some(mosaic_render.BackdropFilter {
-            rect: mosaic_core.RECT_ZERO, blur_sigma: p.blur, gloss: p.gloss, tint: .Some(p.tint),
+            rect: mosaic_core.RECT_ZERO, blur_sigma: p.blur, gloss: p.gloss,
             refraction: .Some(mosaic_render.Refraction {
                 ease_px: 1.6, bezel: p.bezel, thickness: p.thickness, index: 1.5, dispersion: p.dispersion,
             }),
-            lights: [mosaic_render.Light {
-                kind: .Point { pos: light, height: 190.0 }, color: f.color, intensity: p.power * (1.0 + 0.6 * heat), wrap: 0.45,
-            }],
         }),
     }
 }

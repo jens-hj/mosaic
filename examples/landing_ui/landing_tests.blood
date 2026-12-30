@@ -99,6 +99,41 @@ priv fn boxes(key: u64, w: u32, h: u32, letters: u64) -> mosaic_render.TextMaskR
 
 priv fn close(a: f32, b: f32, within: f32) -> bool { std.f32.abs(a - b) <= within }
 
+/// Paints the whole page, also what is not on the screen.
+priv fn Bench.paint(mut b: Bench) {
+    b.scene.clear(mosaic_core.COLOR_BLACK)
+    b.app.sync_scene(mut b.scene)
+    b.ui.compute_layout(b.app.root, b.app.size)
+    b.ui.paint(b.app.root, mut b.scene)
+}
+
+/// The surfaces of the last painting, in the order they are drawn, each with its command.
+priv fn Bench.surfaces(b: Bench) -> Vec<(u64, mosaic_render.SurfaceDraw)> {
+    let out: Vec<(u64, mosaic_render.SurfaceDraw)> = []
+    for i in 0..b.scene.commands.len() {
+        if b.scene.commands[i] is .DrawSurface(d) { out.push((i, d.clone())) }
+    }
+    out
+}
+
+/// The surface that an element painted.
+priv fn Bench.surface_of(b: Bench, id: mosaic_widgets.ElementId) -> Option<mosaic_render.SurfaceDraw> {
+    let rect = b.ui.layout_rect(id)
+    for s in b.surfaces() { if s.1.outline.rect == rect { return .Some(s.1.clone()) } }
+    .None
+}
+
+/// Strokes that can be seen.
+priv fn seen_strokes(d: mosaic_render.SurfaceDraw) -> Vec<mosaic_render.Stroke> {
+    [s.clone() for s in d.strokes if !(s.paint is .Solid(c) && c.a == 0.0)]
+}
+
+/// Goes to a part of the page and rests there.
+priv fn Bench.visit(mut b: Bench, name: str) {
+    b.click(name)
+    let _ = b.settle()
+}
+
 // ---------------------------------------------------------------------------
 // Tiles
 // ---------------------------------------------------------------------------
@@ -213,11 +248,45 @@ test "the light side of the flower is brighter, and its light has the lamp's col
 
 test "a drop holds as much blood as its platform has come along" {
     let d = DropShape.new()
-    let whole = area(d.hollow)
+    let whole = area(d.hollow.contours[0])
     for p in [Progress.Tested, Progress.Builds, Progress.InProgress] {
-        let share = area(below(d.hollow, p.level())) / whole
-        assert close(share * 100.0, p.percent().to_f32(), 2.5)
+        let share = area(below(d.hollow.contours[0], d.level(p))) / whole
+        assert close(share * 100.0, p.percent().to_f32(), 0.1)
     }
+    // The surface of a full drop lies above the glass, where no line shows.
+    assert d.level(.Tested) < 0.0
+}
+
+test "the outlines of a drop are smooth, and the blood lies inside the glass" {
+    let d = DropShape.new()
+    for path in [d.hull.contours[0].clone(), d.hollow.contours[0].clone()] {
+        assert path.len() >= 96 && path.len() <= 128 && path[0] == path[path.len() - 1]
+        // A step leaves the curve by a quarter of what two steps leave it by. The largest thumb has
+        // about three pixels to a unit on a dense screen.
+        for i in 1..path.len() - 1 {
+            let chord = path[i + 1].sub(path[i - 1])
+            let off = path[i].sub(path[i - 1])
+            let bend = std.f32.abs(chord.x * off.y - chord.y * off.x) / chord.length()
+            assert bend * 0.25 * 3.2 < 0.05
+        }
+    }
+    for p in d.hollow.contours[0] {
+        let wall: f32 = 1.0e9
+        for q in d.hull.contours[0] { wall = std.f32.min(wall, p.distance_to(q)) }
+        assert wall > 0.3 && p.y > 1.1 && p.y < 28.5
+    }
+}
+
+/// The part of a closed outline below `level`.
+priv fn below(points: Vec<mosaic_core.Point>, level: f32) -> Vec<mosaic_core.Point> {
+    let out: Vec<mosaic_core.Point> = []
+    for i in 1..points.len() {
+        let a = points[i - 1]
+        let b = points[i]
+        if a.y >= level { out.push(a) }
+        if (a.y >= level) != (b.y >= level) { out.push(a.lerp(b, (level - a.y) / (b.y - a.y))) }
+    }
+    out
 }
 
 priv fn area(points: Vec<mosaic_core.Point>) -> f32 {
@@ -295,8 +364,10 @@ test "both views are written from the same values" {
     let mosaic = source_text(.Mosaic, o, 584.0)
     assert mosaic.contains("state bezel = 46\n") && mosaic.contains("state light_color = #ffe8e0")
     assert mosaic.contains("h: 584px bg: #7c0f1c") && !mosaic.contains("{{")
+    assert mosaic.contains("spill: (intensity: 0.18, reach: 22)")
     let blood = source_text(.Blood, o, 584.0)
     assert blood.contains("pub bezel: i64 = 46") && blood.contains("pub gloss: f32 = 0.55")
+    assert blood.contains("mosaic_render.LightSpill { intensity: 0.18, reach: 22.0 }")
     assert blood.contains("from_hex(0xffe8e0)") && !blood.contains("{{") && !blood.contains("gloss.to_f32()")
     // The compiler gives a whole number the type i64, and converts it where it is used.
     o.set(.Gloss, 0.95)
@@ -509,13 +580,21 @@ test "a word that lay before is not asked for again" {
 test "the lens is glass above the page that lets the wheel through" {
     let b = still_bench(1440.0, 900.0)
     assert b.ui.is_overlay(b.app.lens.id)
-    let v = lens_visual(236.0, Lamp { at: at(0.0, 0.0), color: hex(0xffe8e0) }.facing(mosaic_core.Rect.new(300.0, 200.0, 236.0, 236.0)))
+    let lamp = Lamp { at: at(0.0, 0.0), color: hex(0xffe8e0) }
+    let box = mosaic_core.Rect.new(300.0, 200.0, 236.0, 236.0)
+    let v = lens_visual(236.0, lamp.facing(box), lamp.over(box, 0.6))
     assert v.clip_children && v.radii == mosaic_render.CornerRadii.all(118.0)
     let .Some(glass) = v.backdrop else { assert false }
-    assert glass.scale == 1.24 && glass.gloss == 0.34 && glass.blur_sigma == 0.0 && glass.lights.len() == 1
+    assert glass.scale == 1.24 && glass.blur_sigma == 0.0
     let .Some(r) = glass.refraction else { assert false }
-    assert r.profile is .Dome && r.ease_px == 2.4 && r.index == 1.52 && r.dispersion == 0.7
+    assert r.profile is .Dome && r.index == 1.52 && r.dispersion == 0.4
     assert close(r.bezel, 0.285 * 236.0, 0.01) && close(r.thickness, 0.4 * 236.0, 0.01)
+    // The glass takes no light from what lies under it. Its rim is the lamp and what it mirrors, not paint.
+    let .Some(optics) = v.glass else { assert false }
+    assert optics.transmittance == mosaic_core.COLOR_WHITE && optics.fresnel_strength > 0.0
+    assert v.surface is .Some(s) && s.profile is .Dome && s.specular > 0.0 && s.ease_px == 2.4
+    assert v.fill is .None && v.strokes.is_empty() && v.shadows.len() == 1
+    assert v.lights.len() == 1 && v.lights[0].spill is .Some(spill) && spill.intensity == 0.16 && spill.reach == 22.0
 
     let l = b.ui.layout_rect(b.app.lens.id)
     b.send(.MouseWheel { pos: at(l.x + 118.0, l.y + 118.0), delta_x: 0.0, delta_y: -3.0 })
@@ -903,4 +982,202 @@ test "replacing a word mid-cut discards the obsolete revision and perch while wa
     let _ = b.answer_masks()
     let _ = b.settle()
     assert b.app.wall.revision == 2 && b.app.word == "new"
+}
+
+// ---------------------------------------------------------------------------
+// Light and glass
+// ---------------------------------------------------------------------------
+
+/// The painted glass of every drop, with its command.
+priv fn Bench.drops(b: Bench) -> Vec<(u64, mosaic_render.SurfaceDraw)> {
+    let out: Vec<(u64, mosaic_render.SurfaceDraw)> = []
+    for (i, d) in b.surfaces() { if d.medium.is_some() { out.push((i, d.clone())) } }
+    out
+}
+
+test "every thumb and gauge is one glass drop with blood in it, and paints no shine" {
+    let b = still_bench(1440.0, 900.0)
+    b.paint()
+    // Both outlines go to the scene once, and stay.
+    b.paint()
+    assert b.scene.contours.len() == 2
+    let hull = b.app.drop.hull.handle()
+    let hollow = b.app.drop.hollow.handle()
+    let drops = b.drops()
+    assert drops.len() == 4 + b.app.gauges.len() && b.app.gauges.len() == 9
+    let beds: u64 = 0
+    let last_bed: u64 = 0
+    for (i, d) in b.surfaces() {
+        let .Contour(c) = d.outline.geometry else { continue }
+        assert c == hull
+        if d.medium.is_some() { continue }
+        beds += 1
+        if beds == 4 { assert i < drops[0].0 }
+        last_bed = i
+        assert d.surface is .Some(s) && s.profile is .Carved && s.specular == 0.0
+        assert d.fill is .Some(.Solid(_)) && d.strokes.is_empty() && d.lights.len() == 2
+        assert d.spills.len() == 1 && d.spills[0].settings.intensity >= 0.14 && d.spills[0].settings.intensity <= 0.22
+    }
+    assert beds == drops.len() && last_bed < drops[4].0
+    for i in 0..drops.len() {
+        let d = drops[i].1.clone()
+        assert d.outline.geometry == .Contour(hull) && d.glass.is_some()
+        assert d.surface is .Some(s) && s.profile is .Dome && s.specular > 0.0
+        assert d.backdrop is .Some(g) && g.blur_sigma == 0.0 && g.refraction is .Some(r) && r.thickness > 0.0 && r.index == 1.5
+        // Nothing but light, glass and blood: no fill, no stroke, no shadow.
+        assert d.fill is .None && d.strokes.is_empty() && d.shadows.is_empty() && d.spills.is_empty() && !d.lights.is_empty()
+        let .Some(m) = d.medium else { assert false }
+        let p = if i < 4 { Progress.Tested } else { b.app.gauges[i - 4].progress }
+        assert m.inner == .Some(hollow) && m.plane_offset == b.app.drop.level(p)
+        assert m.transmittance.r > 0.4 && m.transmittance.g < 0.05 && m.transmittance.b < 0.05
+        // Nothing is drawn on a drop after its glass, and all glass of a group is drawn in a row.
+        if i > 0 && i != 4 {
+            for j in drops[i - 1].0 + 1..drops[i].0 {
+                assert !(b.scene.commands[j] is .Shape(_)) && !(b.scene.commands[j] is .DrawSurface(_))
+            }
+        }
+    }
+}
+
+test "the jewels are balls of colored glass that share one picture" {
+    let b = still_bench(1440.0, 900.0)
+    b.paint()
+    let balls: Vec<(u64, mosaic_render.SurfaceDraw)> = []
+    let bowls: Vec<(u64, mosaic_render.SurfaceDraw)> = []
+    for (i, d) in b.surfaces() {
+        if d.outline.rect.width != 26.0 || d.outline.rect.height != 26.0 { continue }
+        if d.glass.is_some() { balls.push((i, d.clone())) } else { bowls.push((i, d.clone())) }
+    }
+    assert balls.len() == 5 && bowls.len() == 5
+    // All bowls lie under the first ball, and nothing is drawn between the balls.
+    assert bowls[4].0 < balls[0].0
+    for j in balls[0].0..balls[4].0 {
+        assert !(b.scene.commands[j] is .Shape(_))
+        if b.scene.commands[j] is .DrawSurface(d) { assert d.glass.is_some() }
+    }
+    for i in 0..5 {
+        let ball = balls[i].1.clone()
+        let bowl = bowls[i].1.clone()
+        assert ball.outline.rect == bowl.outline.rect
+        let .Some(g) = ball.glass else { assert false }
+        assert g.transmittance == hex(JEWELS[i].hex) && g.fresnel_strength > 0.0
+        assert ball.surface is .Some(s) && s.profile is .Dome && s.bevel == 13.0
+        assert ball.backdrop is .Some(f) && f.blur_sigma == 0.0 && f.refraction is .Some(r) && r.thickness == 11.0 && r.index == 1.5
+        assert ball.lights.len() == 2 && ball.fill is .None && ball.strokes.is_empty() && ball.shadows.is_empty()
+        // The bowl holds the shadow, the ring of the chosen one and the light that spills over the edge.
+        assert bowl.fill is .Some(.Solid(_)) && bowl.surface is .Some(s) && s.profile is .Carved
+        assert bowl.spills.len() == 1 && bowl.shadows.len() == 1
+        assert bowl.strokes.len() == (if i == b.app.lab.optics.light_color { 1u64 } else { 0 })
+    }
+}
+
+test "panes and lens throw light on the tiles around them" {
+    let b = still_bench(1440.0, 900.0)
+    b.paint()
+    for id in [b.app.lab.card, b.app.lab.orb] {
+        let .Some(d) = b.surface_of(id) else { assert false }
+        assert d.backdrop is .Some(g) && g.refraction.is_some() && d.lights.len() == 1
+        assert d.spills.len() == 1 && d.spills[0].settings.intensity == 0.18 && d.spills[0].settings.reach == 22.0
+    }
+    let v = pane_visual(Optics {}, 60.0, b.app.lab.facing(mosaic_core.Rect.new(0.0, 0.0, 300.0, 190.0), hex(0xffe8e0)))
+    assert v.fill is .None && v.strokes.is_empty()
+}
+
+test "wells and tracks are carved, and the lamp moves the light in them" {
+    let b = still_bench(1440.0, 900.0)
+    b.visit("nav_start")
+    b.visit("nav_optics")
+    b.paint()
+    let lit: Vec<Vec<mosaic_render.Light>> = []
+    for name in ["word", "well_bezel", "well_thickness", "well_dispersion", "well_gloss", "source_tabs", "way_tabs"] {
+        let .Some(d) = b.surface_of(slot(b.app.view, name)) else { assert false }
+        assert d.surface is .Some(s) && s.profile is .Carved && s.recess_shadow > 0.5 && s.specular > 0.0
+        assert d.surface is .Some(s) && s.bevel >= 4.0 && s.depth >= 2.0
+        assert d.fill is .Some(.Solid(_))
+        assert d.lights.len() == 1
+        assert seen_strokes(d).is_empty()
+        if name.starts_with("well_") { lit.push(d.lights.clone()) }
+    }
+    let tracks: u64 = 0
+    for s in b.surfaces() {
+        if s.1.outline.rect.height == 10.0 && s.1.surface is .Some(m) && m.profile is .Carved && m.recess_shadow > 0.5 && s.1.lights.len() == 2 { tracks += 1 }
+    }
+    assert tracks == 4
+    let well = b.ui.layout_rect(slot(b.app.view, "well_bezel"))
+    b.send(.PointerMove(at(well.x - 90.0, well.y + 60.0)))
+    let _ = b.settle()
+    b.paint()
+    let moved: u64 = 0
+    for name in ["well_bezel", "well_thickness", "well_dispersion", "well_gloss"] {
+        let .Some(d) = b.surface_of(slot(b.app.view, name)) else { assert false }
+        assert d.lights != lit[moved]
+        moved += 1
+    }
+    assert moved == 4
+}
+
+test "light moves over a thumb with the pointer, and stays with it through a drag" {
+    let b = still_bench(1440.0, 900.0)
+    b.visit("nav_optics")
+    let slider = b.app.lab.dials[0].slider
+    let .Some(from) = b.ui.slider_thumb_center(slider) else { assert false }
+    b.send(.PointerMove(at(from.x - 60.0, from.y - 50.0)))
+    let _ = b.settle()
+    b.paint()
+    let rest = b.drops()[0].1.clone()
+    assert rest.lights.len() == 2 && close(rest.outline.rect.height, 28.0, 0.01)
+    // The bowl of the drop is over the value.
+    assert close(rest.outline.rect.center().x, from.x, 0.6)
+    b.send(.PointerMove(at(from.x + 60.0, from.y - 50.0)))
+    let _ = b.settle()
+    b.paint()
+    let other = b.drops()[0].1.clone()
+    assert other.lights[0] != rest.lights[0] && other.lights[1] == rest.lights[1]
+    b.send(.PointerMove(from))
+    b.send(.PointerDown { pos: from, button: 1 })
+    let _ = b.settle()
+    b.paint()
+    let held = b.drops()[0].1.clone()
+    assert close(held.outline.rect.height, 28.0 * 1.12, 0.05) && close(held.outline.rect.center().x, from.x, 1.0)
+    b.send(.PointerMove(at(from.x + 40.0, from.y)))
+    let _ = b.settle()
+    b.paint()
+    let dragged = b.drops()[0].1.clone()
+    assert b.app.lab.optics.bezel > 46.0 && dragged.outline.rect.x > held.outline.rect.x + 30.0
+    // The other drops see the lamp go by.
+    assert dragged.lights[0] != held.lights[0] && b.drops()[1].1.lights[0] != other.lights[0]
+    b.send(.PointerUp { pos: at(from.x + 40.0, from.y), button: 1 })
+}
+
+test "the word stays in the middle of its well, whatever the light does, and has one ring" {
+    let b = still_bench(1440.0, 900.0)
+    let id = slot(b.app.view, "word")
+    b.ui.set_focused(.Some(id))
+    let well = b.ui.layout_rect(id)
+    for (word, width) in [("Mosaic", 88.0f32), ("hi", 21.0), ("", 0.0)] {
+        b.ui.set_text_input_str(id, word)
+        for x in [100.0f32, 700.0, 1300.0] {
+            b.send(.PointerMove(at(x, well.y + 10.0)))
+            let _ = b.settle()
+            let reqs: Vec<mosaic_widgets.TextInputMetricReq> = []
+            b.ui.collect_text_input_metric_reqs(b.app.root, mut reqs)
+            assert reqs.len() == 1 && reqs[0].align is .Center && reqs[0].inner_width == well.width - 28.0
+            b.ui.place_single_line(reqs[0], width, width, 22.0, [])
+            assert b.ui.focused_text_input_hit_info() is .Some(info)
+                && close(info.origin.x + width * 0.5, well.center().x, 1.0)
+        }
+    }
+    b.paint()
+    let .Some(d) = b.surface_of(id) else { assert false }
+    let rings = seen_strokes(d)
+    assert d.outline.radii == mosaic_render.CornerRadii.all(18.0) && rings.len() == 1
+    assert rings[0].paint == .Solid(hex(FOCUS)) && rings[0].width == 2.5 && rings[0].offset == 3.0
+    // Nothing else on the page is outlined, and the caret keeps its gold.
+    let caret = false
+    for cmd in b.scene.commands {
+        let .Shape(s) = cmd else { continue }
+        for k in s.strokes { assert k.paint != .Solid(hex(FOCUS)) }
+        if s.fill == .Some(.Solid(hex(0xffd98c))) && s.rect.width == 1.5 { caret = true }
+    }
+    assert caret
 }
