@@ -13,6 +13,12 @@ priv struct TouchState {
     /// Where a single finger went down, while it acts as the pointer.
     start: Option<mosaic_core.Point> = .None
     pinching: bool = false
+    pan: Option<mosaic_widgets.ElementId> = .None
+    pending: Option<mosaic_core.Point> = .None
+    previous: mosaic_core.Point = mosaic_core.POINT_ZERO
+    time: f64 = 0.0
+    speed: mosaic_core.Vec2 = mosaic_core.VEC2_ZERO
+    fling: Option<(mosaic_widgets.ElementId, f32)> = .None
 }
 
 /// What happened to a finger.
@@ -37,6 +43,60 @@ priv fn TouchState.pinch(t: TouchState, phase: mosaic_widgets.PinchPhase, scale:
     .Pinch { center: mosaic_core.Point.new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5), scale, phase }
 }
 
+priv const PAN_STOP: f32 = 8.0
+priv const SAMPLE_EXPIRY: f64 = 0.09
+
+/// Velocity uses every timed sample even when only the last position
+/// reaches the view. Ignore duplicate timestamps and stale intervals.
+priv fn TouchState.sample(mut t: TouchState, now: f64, pos: mosaic_core.Point) {
+    let elapsed = now - t.time
+    if elapsed <= 0.0 { return }
+    if elapsed > SAMPLE_EXPIRY {
+        t.speed = mosaic_core.VEC2_ZERO
+    } else {
+        let dt = elapsed.to_f32()
+        let v = t.previous.sub(pos).scale(1.0 / dt)
+        let weight = if t.speed == mosaic_core.VEC2_ZERO { 1.0 } else { dt / (dt + 0.025) }
+        t.speed = t.speed.scale(1.0 - weight).add(v.scale(weight))
+    }
+    t.time = now
+    t.previous = pos
+}
+
+priv fn flush_pan(mut h: WebAppHost) {
+    let .Some(pos) = std.mem.replace(mut h.touch.pending, .None) else { return }
+    let .Some(start) = h.touch.start else { return }
+    if h.ui.drag_scroll_touch(start, pos) is .Some(event) { apply_events(mut h, [event]) }
+}
+
+priv fn release_pan(mut h: WebAppHost) {
+    let .Some(id) = h.touch.pan else { return }
+    if h.services.reduced_motion || h.ui.input_time() - h.touch.time > SAMPLE_EXPIRY { return }
+    let .Some((horizontal, at, limit)) = h.ui.pan_range(id) else { return }
+    let v = std.f32.clamp(if horizontal { h.touch.speed.x } else { h.touch.speed.y }, -6000.0, 6000.0)
+    if (v > PAN_STOP && at < limit) || (v < -PAN_STOP && at > 0.0) { h.touch.fling = .Some((id, v)) }
+}
+
+priv fn advance_touch(mut h: WebAppHost, dt: f32) -> bool {
+    flush_pan(mut h)
+    let .Some((id, v)) = std.mem.replace(mut h.touch.fling, .None) else { return false }
+    if h.services.reduced_motion || dt > 0.25 || h.ui.captured_element().is_some() { return false }
+    let .Some((horizontal, at, limit)) = h.ui.pan_range(id) else { return false }
+    let (distance, speed) = mosaic_widgets.pan_step(v, std.f32.max(dt, 0.0))
+    let next = std.f32.clamp(at + distance, 0.0, limit)
+    if next != at {
+        if horizontal {
+            h.ui.set_scroll_offset(id, next, h.ui.scroll_offset_y(id))
+        } else {
+            h.ui.set_scroll_offset(id, h.ui.scroll_offset_x(id), next)
+        }
+        apply_events(mut h, [.Scrolled { id, offset_y: next }])
+    }
+    if std.f32.abs(speed) < PAN_STOP || (speed > 0.0 && next >= limit) || (speed < 0.0 && next <= 0.0) { return false }
+    h.touch.fling = .Some((id, speed))
+    true
+}
+
 /// Follows a finger. One finger presses, pans, and clicks like a pointer, two pinch.
 pub fn WebAppHost.push_touch(
     mut h: WebAppHost, id: u32, phase: TouchPhase, x: f32, y: f32,
@@ -45,6 +105,12 @@ pub fn WebAppHost.push_touch(
     let known = h.touch.index(id)
     if phase is .Down {
         if known.is_some() { return false }
+        flush_pan(mut h)
+        h.touch.fling = .None
+        h.touch.pan = .None
+        h.touch.time = h.ui.input_time()
+        h.touch.previous = pos
+        h.touch.speed = mosaic_core.VEC2_ZERO
         h.touch.fingers.push(Contact { id, pos })
         if h.touch.fingers.len() == 1 {
             h.touch.start = .Some(pos)
@@ -62,7 +128,13 @@ pub fn WebAppHost.push_touch(
     if phase is .Move {
         if h.touch.start is .Some(start) {
             h.touch.fingers[i].pos = pos
+            h.touch.sample(h.ui.input_time(), pos)
+            if h.touch.pan.is_some() {
+                h.touch.pending = .Some(pos)
+                return true
+            }
             if h.ui.drag_scroll_touch(start, pos) is .Some(scrolled) {
+                if scrolled is .Scrolled { id: target, .. } { h.touch.pan = .Some(target) }
                 apply_events(mut h, [scrolled])
                 return true
             }
@@ -79,6 +151,13 @@ pub fn WebAppHost.push_touch(
     }
     let used = false
     if h.touch.start.is_some() {
+        if phase is .Up && h.touch.pan.is_some() && pos != h.touch.fingers[i].pos {
+            h.touch.sample(h.ui.input_time(), pos)
+            h.touch.pending = .Some(pos)
+        }
+        flush_pan(mut h)
+        if phase is .Up { release_pan(mut h) }
+        h.touch.pan = .None
         h.touch.start = .None
         used = if phase is .Up { h.push_pointer_up(x, y, 1) } else { undo_press(mut h) }
     } else if h.touch.pinching && i < 2 {

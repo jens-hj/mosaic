@@ -36,6 +36,7 @@ pub struct WebAppHost {
     /// What is wrong with the last source, one problem per line, or an empty string.
     pub problems: str = ""
     pub problems_changed: bool = false
+    priv cache: FrameCache = FrameCache {}
     priv encoder: WebSceneEncoder
     /// Last place of the pointer. The tree does not follow it while a widget drag holds it.
     priv pointer: mosaic_core.Point = mosaic_core.Point { x: -1.0, y: -1.0 }
@@ -156,6 +157,7 @@ pub fn WebAppHost.push_pointer_move(mut h: WebAppHost, x: f32, y: f32) -> bool {
 }
 
 pub fn WebAppHost.push_pointer_down(mut h: WebAppHost, x: f32, y: f32, button: u32) -> bool {
+    h.touch.fling = .None
     let pos = mosaic_core.Point.new(x, y)
     h.pointer = pos
     let consumed = dispatch(mut h, .PointerDown { pos, button })
@@ -191,10 +193,12 @@ pub fn WebAppHost.blur(mut h: WebAppHost) {
 
 /// Wheel deltas use the same signed line units as UiInput.
 pub fn WebAppHost.push_wheel(mut h: WebAppHost, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+    h.touch.fling = .None
     dispatch(mut h, .MouseWheel { pos: mosaic_core.Point.new(x, y), delta_x: dx, delta_y: dy })
 }
 
 pub fn WebAppHost.push_key_down(mut h: WebAppHost, keycode: u32, mods: u32) -> bool {
+    h.touch.fling = .None
     let repeat = !h.held_keys.insert(keycode)
     dispatch(mut h, .KeyDown { keycode, mods, repeat })
 }
@@ -251,6 +255,7 @@ priv fn hash_path(hash: str) -> str {
 
 /// Goes to a new route from inside the app, which adds a history entry.
 pub fn WebAppHost.push_route(mut h: WebAppHost, hash: str) {
+    h.touch.fling = .None
     h.router.navigate(hash_path(hash))
     update_demo(mut h)
 }
@@ -258,6 +263,7 @@ pub fn WebAppHost.push_route(mut h: WebAppHost, hash: str) {
 /// Follows a navigation that the browser already made, such as Back. `index` is the entry the
 /// page stored for it, if any.
 pub fn WebAppHost.sync_route(mut h: WebAppHost, hash: str, index: Option<u64>) {
+    h.touch.fling = .None
     h.router.sync_external(hash_path(hash), index)
     update_demo(mut h)
 }
@@ -295,7 +301,8 @@ pub fn WebAppHost.tick_and_encode(mut h: WebAppHost, dt: f32) -> WebFrameOutput 
 pub fn WebAppHost.begin_frame(mut h: WebAppHost, dt: f32) -> (f32, bool) {
     let step = std.f32.clamp(dt, 0.0, MAX_STEP_S)
     h.ui.advance_idle(dt - step)
-    let active = h.ui.tick(step)
+    let inertial = advance_touch(mut h, dt)
+    let active = h.ui.tick(step) || inertial
     if h.proof is .Some(proof) {
         proof.update(mut h.ui, if h.services.reduced_motion { 0.0 } else { h.services.time.to_f32() })
         if !h.services.reduced_motion { active = true }
@@ -306,7 +313,7 @@ pub fn WebAppHost.begin_frame(mut h: WebAppHost, dt: f32) -> (f32, bool) {
 /// Paint the retained scene after the application has synchronized its resources.
 pub fn WebAppHost.finish_frame(mut h: WebAppHost, active: bool) -> WebFrameOutput {
     let base = h.design.color_token("base")
-    h.scene.clear(h.design.resolve_color(base))
+    h.cache.paint.clear_scene(mut h.scene, h.design.resolve_color(base))
     layout_and_paint(mut h)
     let area = h.ui.focused_text_input_area()
     let caret = match area {
@@ -316,11 +323,18 @@ pub fn WebAppHost.finish_frame(mut h: WebAppHost, active: bool) -> WebFrameOutpu
     let _ = h.ui.take_dirty()
     report_layout(mut h)
     WebFrameOutput {
-        stream: h.encoder.encode(h.scene), cursor: css_cursor(h.ui),
+        stream: encode_frame(h.encoder, h.scene, h.cache.paint.skipped, std.mem.replace(mut h.cache.stream, WebCommandStream {})),
+        cursor: css_cursor(h.ui),
         wants_text_input: area.is_some(), ime_caret: caret, route: h.router.current(),
         route_index: h.router.position(), needs_redraw: active, next_wake_ms: h.services.next_wake(h.ui.next_wake_ms()),
         unmeasured: h.measures.requests().len + h.services.requests.len(),
     }
+}
+
+/// The previous frame remains copyable until the next tick. Reclaim its
+/// storage only then, including when a measurement response replaced it.
+pub fn WebAppHost.recycle(mut h: WebAppHost, move stream: WebCommandStream) {
+    h.cache.stream = move stream
 }
 
 /// Call after drawing the final tick, before modifying scene resources.

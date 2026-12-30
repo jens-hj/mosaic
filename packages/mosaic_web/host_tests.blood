@@ -264,3 +264,127 @@ test "R-WEB-08 two fingers pinch, and lifting one does not click" {
     let _ = h.push_touch(5, .Up, 50.0, 100.0)
     assert h.events.contains(.Click(pad))
 }
+
+priv fn pan_host() -> WebAppHost {
+    let ui = mosaic_widgets.UiTree.new()
+    let view = ui.mount_scroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(200.0, 100.0))
+    let body = ui.button(mosaic_layout.Style.fixed(200.0, 900.0), mosaic_widgets.Visual.none())
+    ui.set_children(view, [body])
+    WebAppHost.from_tree(move ui, view, 200.0, 100.0)
+}
+
+priv fn finger(mut h: WebAppHost, phase: TouchPhase, y: f32, seconds: f64) {
+    h.ui.set_input_time(seconds)
+    let _ = h.push_touch(1, phase, 60.0, y)
+}
+
+priv fn swipe(mut h: WebAppHost) {
+    finger(mut h, .Down, 90.0, 1.0)
+    finger(mut h, .Move, 70.0, 1.02)
+    finger(mut h, .Move, 50.0, 1.04)
+    finger(mut h, .Move, 30.0, 1.06)
+    assert h.ui.scroll_offset_y(h.root) == 20.0
+    finger(mut h, .Up, 20.0, 1.07)
+    assert h.ui.scroll_offset_y(h.root) == 70.0
+}
+
+test "confirmed pan coalesces moves and integrates the same distance at 60 and 120 Hz" {
+    let a = pan_host()
+    let b = pan_host()
+    swipe(mut a)
+    swipe(mut b)
+    for _ in 0..15 {
+        assert a.tick_and_encode(1.0 / 60.0).needs_redraw
+        for _ in 0..2 { assert b.tick_and_encode(1.0 / 120.0).needs_redraw }
+    }
+    let y = a.ui.scroll_offset_y(a.root)
+    assert y > 235.0 && y < 250.0 && std.f32.abs(y - b.ui.scroll_offset_y(b.root)) < 0.01
+    for _ in 0..220 { let _ = a.tick_and_encode(0.02) }
+    let rest = a.tick_and_encode(0.02)
+    assert !rest.needs_redraw && rest.next_wake_ms == -1
+}
+
+test "new touch, cancellation, reduced motion and edges stop pan momentum" {
+    let h = pan_host()
+    swipe(mut h)
+    let _ = h.tick_and_encode(0.016)
+    let y = h.ui.scroll_offset_y(h.root)
+    finger(mut h, .Down, 85.0, 1.1)
+    let _ = h.tick_and_encode(0.016)
+    assert h.ui.scroll_offset_y(h.root) == y
+    finger(mut h, .Move, 45.0, 1.14)
+    finger(mut h, .Cancel, 45.0, 1.15)
+    assert h.touch.fling.is_none()
+    let still = pan_host()
+    still.services.reduced_motion = true
+    swipe(mut still)
+    let _ = still.tick_and_encode(0.016)
+    assert still.ui.scroll_offset_y(still.root) == 70.0 && still.touch.fling.is_none()
+    let edge = pan_host()
+    swipe(mut edge)
+    edge.ui.set_scroll_offset(edge.root, 0.0, 797.0)
+    let _ = edge.tick_and_encode(0.016)
+    assert edge.ui.scroll_offset_y(edge.root) == 800.0 && edge.touch.fling.is_none()
+}
+
+test "scroll and drag paint match forced settlement across slider, resize, font and word changes" {
+    let h = pan_host()
+    let body = h.ui.children_of(h.root)[0]
+    let word = h.ui.mount_label("a word", mosaic_layout.Style.fixed(130.0, 30.0), mosaic_widgets.InheritedTextStyle {})
+    h.ui.set_text_options(word, mosaic_widgets.TextOptions { wrap: true })
+    let slider = h.ui.mount_slider(0.0, 10.0, 1.0, 2.0, mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(160.0, 24.0))
+    let lens = h.ui.button(mosaic_layout.Style.fixed(50.0, 50.0), mosaic_widgets.Visual.card(.Solid(mosaic_core.COLOR_WHITE), 10.0))
+    h.ui.set_overlay(lens, true)
+    h.ui.set_draggable(lens, .InPlace)
+    h.ui.set_children(body, [word, slider, lens])
+    let _ = settled(mut h)
+    for step in 0..7 {
+        let before = layout_key(h)
+        match step {
+            0 => h.ui.set_scroll_offset(h.root, 0.0, 16.0),
+            1 => {
+                let p = h.ui.layout_rect(lens).center()
+                let _ = h.push_pointer_down(p.x, p.y, 1)
+                let _ = h.push_pointer_move(p.x + 12.0, p.y + 8.0)
+                h.ui.set_style(lens, mosaic_layout.Style { translate: mosaic_core.Vec2.new(12.0, 8.0), ..mosaic_layout.Style.fixed(50.0, 50.0) })
+                let _ = h.push_pointer_up(p.x + 12.0, p.y + 8.0, 1)
+            }
+            2 => h.ui.set_slider_value(slider, 8.0),
+            3 => h.push_resize(180.0, 120.0, 2.0),
+            4 => h.ui.set_text(word, "a different and longer word"),
+            5 => h.measures.reset(),
+            _ => h.ui.set_scroll_offset(h.root, 0.0, 400.0),
+        }
+        assert (layout_key(h) == before) == (step < 3 || step == 6)
+        let fast = settled(mut h)
+        h.cache.settled = .None
+        let full = settled(mut h)
+        assert fast.stream.words == full.stream.words && fast.stream.text_pool == full.stream.text_pool
+        assert fast.ime_caret == full.ime_caret && fast.cursor == full.cursor
+    }
+}
+
+test "culled text stays in reading order and retained batches survive remeasurement and reset" {
+    let h = pan_host()
+    let body = h.ui.children_of(h.root)[0]
+    let gap = h.ui.container(mosaic_layout.Style.fixed(180.0, 450.0))
+    let a = h.ui.mount_label("first", mosaic_layout.Style.fixed(180.0, 24.0), mosaic_widgets.InheritedTextStyle {})
+    let b = h.ui.mount_label("second", mosaic_layout.Style.fixed(180.0, 24.0), mosaic_widgets.InheritedTextStyle {})
+    let floor = h.ui.add_element(mosaic_layout.Style.fixed(180.0, 50.0), mosaic_widgets.Visual { clip_children: true }, mosaic_widgets.INTERACTION_NONE)
+    h.ui.set_children(body, [gap, a, b, floor])
+    let id = mosaic_render.QuadBatchId { raw: 7 }
+    h.ui.set_quad_batch(floor, .Some(mosaic_render.QuadBatchDraw { batch_id: id, revision: 1 }))
+    h.scene.upload_quad_batch(mosaic_render.QuadBatch { id, revision: 1, instances: [] })
+    let hidden = settled(mut h)
+    assert pool(hidden).contains("first\nsecond")
+    assert opcodes(hidden.stream).contains(OP_UPLOAD_QUAD_BATCH) && !opcodes(hidden.stream).contains(OP_DRAW_QUAD_BATCH)
+    h.commit_frame()
+    h.ui.set_text(b, "updated")
+    let fresh = settled(mut h)
+    assert pool(fresh).contains("first\nupdated") && !opcodes(fresh.stream).contains(OP_RELEASE_QUAD_BATCH)
+    h.ui.set_scroll_offset(h.root, 0.0, 450.0)
+    let visible = settled(mut h)
+    assert opcodes(visible.stream).contains(OP_DRAW_QUAD_BATCH) && !opcodes(visible.stream).contains(OP_UPLOAD_QUAD_BATCH)
+    h.reset_quad_batches()
+    assert opcodes(settled(mut h).stream).contains(OP_UPLOAD_QUAD_BATCH)
+}

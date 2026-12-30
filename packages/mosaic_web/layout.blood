@@ -64,10 +64,16 @@ priv fn apply_labels(mut h: WebAppHost, requests: Vec<mosaic_widgets.TextShapeRe
                 decorations.push(mosaic_core.Rect.new(f.x, f.y + f.ascent * 0.66, f.width, thickness))
             }
         }
+        let ink = mosaic_core.Rect.from_origin_size(mosaic_core.POINT_ZERO, l.size)
+        for f in l.fragments {
+            ink = ink.union(mosaic_core.Rect.new(f.x, f.y, f.width, f.ascent))
+        }
+        for r in decorations { ink = ink.union(r) }
         let run = h.encoder.text_run(text_key(req.id.index.to_u64(), 0), mosaic_core.POINT_ZERO, WebText {
             font: style_font(req.style), color: req.style.font_color, lines: web_lines(l), size: l.size,
         })
         h.ui.set_shaped_text_decorated(req.id, move run, move decorations, l.size, req.max_width, epoch)
+        h.ui.set_text_ink(req.id, ink.expand(2.0 * req.style.font_size + 3.0))
     }
 }
 
@@ -241,13 +247,29 @@ priv fn settle_layout(mut h: WebAppHost) {
     if apply_rich_text(mut h, true) || !post.is_empty() { h.ui.compute_layout(h.root, h.viewport) }
 }
 
+priv struct FrameCache {
+    settled: Option<(mosaic_widgets.ElementId, mosaic_core.Size, u32, u64)> = .None
+    composite_labels: bool = false
+    paint: mosaic_widgets.ViewportPaint = mosaic_widgets.ViewportPaint.new()
+    stream: WebCommandStream = WebCommandStream {}
+}
+
+priv fn layout_key(h: WebAppHost) -> (mosaic_widgets.ElementId, mosaic_core.Size, u32, u64) {
+    (h.root, h.viewport, h.measures.epoch, h.ui.layout_revision())
+}
+
 priv fn layout_and_paint(mut h: WebAppHost) {
-    settle_layout(mut h)
-    sync_metrics(mut h)
-    h.ui.clear_widget_text_runs(h.root)
+    let dirty = h.cache.settled != .Some(layout_key(h))
+    if dirty {
+        settle_layout(mut h)
+        h.cache.settled = .Some(layout_key(h))
+        h.cache.composite_labels = h.ui.has_widget_labels()
+    }
+    if dirty || h.ui.focused_is_text_input() { sync_metrics(mut h) }
+    if h.cache.composite_labels { h.ui.clear_widget_text_runs(h.root) }
     let scale = h.dpr
     let labels: Vec<mosaic_widgets.WidgetTextDraw> = []
-    h.ui.collect_widget_text_draws(h.root, h.viewport, mut labels)
+    if h.cache.composite_labels { h.ui.collect_widget_text_draws(h.root, h.viewport, mut labels) }
     let overlays: Vec<mosaic_widgets.ClippedTextRun> = []
     for i in 0..labels.len() {
         let w = labels[i]
@@ -265,8 +287,8 @@ priv fn layout_and_paint(mut h: WebAppHost) {
         let item = mosaic_widgets.ClippedTextRun { run: move run, clip_rect: w.clip_rect }
         if w.overlay { overlays.push(move item) } else { h.ui.push_widget_text_run(w.id, move item) }
     }
-    let _ = h.ui.refresh_shape_cache()
-    h.ui.paint(h.root, mut h.scene)
+    let viewport = mosaic_core.Rect.from_origin_size(mosaic_core.POINT_ZERO, h.viewport)
+    h.ui.paint_in_viewport(h.root, mut h.scene, viewport, mut h.cache.paint)
     h.ui.paint_overlays(h.root, h.viewport, mut h.scene)
     for item in overlays {
         if item.clip_rect is .Some(r) { h.scene.push_clip(mosaic_render.ClipShape { rect: r }) }

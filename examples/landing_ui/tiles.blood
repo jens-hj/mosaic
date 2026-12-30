@@ -234,70 +234,112 @@ priv const SCAN: u64 = 3
 /// Sizes of the pieces that fill what the rows left, as parts of the pitch.
 priv const FILLERS: [f32; 2] = [0.7, 0.45]
 
-/// Work units of one line of the distance transform, where one scanned row of pixels is a unit.
-priv const LINE_WORK: u64 = 3
+/// Scratch is passed to the next floor after publication. Only an actively
+/// cutting floor needs full-sized distance fields and occupancy storage.
+priv struct TileScratch {
+    room: u64 = 0
+    rows: Vec<u64> = []
+    field: Vec<f32> = []
+    inside: Vec<f32> = []
+    envelope: Envelope = Envelope { value: [], apex: [], edge: [] }
+    taken: Vec<u8> = []
+    pixels: Vec<u64> = []
+}
 
-/// A floor being laid. `step` does part of the work, so that a long floor does not hold up a frame.
+/// A floor being laid. All cursors advance in the same order for every budget.
 pub struct Tiler {
-    pub tiles: Vec<Tile>
+    pub tiles: Vec<Tile> = []
     w: u64
     h: u64
     pitch: f32
-    /// Distance to the edge of the figure once measured, negative inside.
-    field: Vec<f32>
-    inside: Vec<f32>
-    scratch: Envelope
-    /// Lines of both distance transforms done so far.
-    measured: u64
-    taken: Vec<u8>
-    seed: u64
-    orders: Vec<i32>
-    order: u64
-    filler: u64
-    /// Next pixel row to scan.
-    y: u64
+    mask: Vec<u8>
+    scratch: TileScratch
+    measured: u64 = 0
+    combined: u64 = 0
+    lo: f32 = 0.0
+    hi: f32 = 0.0
+    seed: u64 = 7
+    orders: Vec<i32> = []
+    order: u64 = 0
+    filler: u64 = 0
+    y: u64 = 1
+    x: u64 = 1
+    spent: u64 = 0
 }
 
 pub fn Tiler.new(figure: Figure, pitch: f32) -> Tiler {
+    start_tiler(figure.clone(), pitch, TileScratch {})
+}
+
+priv fn start_tiler(move figure: Figure, pitch: f32, move scratch: TileScratch) -> Tiler {
     let n = figure.on.len()
-    let field = Vec.with_capacity<f32>(n)
-    let inside = Vec.with_capacity<f32>(n)
-    for v in figure.on {
-        field.push(if v != 0 { 0.0 } else { FAR })
-        inside.push(if v != 0 { FAR } else { 0.0 })
+    let longest = std.num.max(figure.w, figure.h)
+    if scratch.envelope.value.len() < longest { scratch.envelope = Envelope.new(longest) }
+    // A checked u64 multiply in the inner loop lowers to a wide integer
+    // helper on wasm32. Compute the offsets once for all scans and footprints.
+    if scratch.rows.len() < figure.h { scratch.rows = Vec.filled(figure.h, 0) }
+    for y in 0..figure.h { scratch.rows[y] = y * figure.w }
+    if scratch.room < n {
+        scratch.room = n
+        scratch.field = Vec.with_capacity(n)
+        scratch.inside = Vec.with_capacity(n)
+        scratch.taken = Vec.with_capacity(n)
     }
-    Tiler {
-        tiles: [],
-        w: figure.w, h: figure.h, pitch,
-        field: move field, inside: move inside, scratch: Envelope.new(std.num.max(figure.w, figure.h)), measured: 0,
-        taken: Vec.filled<u8>(n, 0),
-        seed: 7, orders: [], order: 0, filler: 0, y: 1,
+    scratch.field.clear()
+    scratch.inside.clear()
+    scratch.taken.clear()
+    let pitch2 = std.f32.max(pitch * pitch, 1.0)
+    let estimate = std.num.min(n, (1.5 * n.to_f32() / pitch2).to_u64())
+    Tiler { w: figure.w, h: figure.h, pitch, mask: move figure.on, scratch: move scratch, tiles: Vec.with_capacity(estimate) }
+}
+
+/// The first EDT pass has binary inputs. The nearest zero above or below
+/// gives exactly the same squared distance as the lower envelope. A column
+/// without a zero stays FAR. Keep the general f64 envelope for the rows.
+priv fn Tiler.column(mut t: Tiler, x: u64) {
+    for direction in 0..2 {
+        let on: u64 = 0
+        let off: u64 = 0
+        for j in 0..t.h {
+            let y = if direction == 0 { j } else { t.h - 1 - j }
+            let i = t.scratch.rows[y] + x
+            if t.mask[i] != 0 { on = j + 1 } else { off = j + 1 }
+            let a = (j + 1 - on).to_f64()
+            let b = (j + 1 - off).to_f64()
+            if on > 0 { t.scratch.field[i] = std.f32.min(t.scratch.field[i], (a * a).to_f32()) }
+            if off > 0 { t.scratch.inside[i] = std.f32.min(t.scratch.inside[i], (b * b).to_f32()) }
+        }
     }
 }
 
-/// Measures the next line. The last one also lists the rows to lay: the figure first, from its edge in.
 priv fn Tiler.measure(mut t: Tiler) {
-    let lines = t.w + t.h
-    if t.measured < lines {
-        t.scratch.line(mut t.field, t.w, t.h, t.measured)
+    if t.measured < t.w {
+        t.column(t.measured)
+        t.spent += t.h + t.h / 3
     } else {
-        t.scratch.line(mut t.inside, t.w, t.h, t.measured - lines)
+        let row = t.measured - t.w
+        if row < t.h {
+            t.scratch.envelope.run(mut t.scratch.field, row * t.w, 1, t.w)
+        } else {
+            t.scratch.envelope.run(mut t.scratch.inside, (row - t.h) * t.w, 1, t.w)
+        }
+        t.spent += t.w
     }
     t.measured += 1
-    if t.measured < lines * 2 { return }
-    let lo: f32 = 0.0
-    let hi: f32 = 0.0
-    for i in 0..t.field.len() {
-        let d = std.f32.min(std.f32.sqrt(t.field[i]), 4000.0) - std.f32.min(std.f32.sqrt(t.inside[i]), 4000.0)
-        t.field[i] = d
-        lo = std.f32.min(lo, d)
-        hi = std.f32.max(hi, d)
+}
+
+priv fn Tiler.combine(mut t: Tiler, end: u64) {
+    for i in t.combined..end {
+        let d = std.f32.min(std.f32.sqrt(t.scratch.field[i]), 4000.0) - std.f32.min(std.f32.sqrt(t.scratch.inside[i]), 4000.0)
+        t.scratch.field[i] = d
+        t.lo = std.f32.min(t.lo, d)
+        t.hi = std.f32.max(t.hi, d)
     }
-    t.inside = []
-    // Without an edge there is nothing to follow, and the fillers cover the floor alone.
-    if lo <= -4000.0 || hi >= 4000.0 { return }
-    for k in 0..std.f32.ceil(-lo / t.pitch).to_u64() { t.orders.push(-k.to_i32() - 1) }
-    for k in 0..std.f32.ceil(hi / t.pitch).to_u64() { t.orders.push(k.to_i32()) }
+    t.spent += (end - t.combined) / 3 + 1
+    t.combined = end
+    if end < t.mask.len() || t.lo <= -4000.0 || t.hi >= 4000.0 { return }
+    for k in 0..std.f32.ceil(-t.lo / t.pitch).to_u64() { t.orders.push(-k.to_i32() - 1) }
+    for k in 0..std.f32.ceil(t.hi / t.pitch).to_u64() { t.orders.push(k.to_i32()) }
 }
 
 priv fn Tiler.random(mut t: Tiler) -> f32 {
@@ -308,7 +350,7 @@ priv fn Tiler.random(mut t: Tiler) -> f32 {
 priv fn Tiler.distance(t: Tiler, x: f32, y: f32) -> f32 {
     let cx = std.f32.clamp(x, 0.0, (t.w - 1).to_f32()).to_u64()
     let cy = std.f32.clamp(y, 0.0, (t.h - 1).to_f32()).to_u64()
-    t.field[cy * t.w + cx]
+    t.scratch.field[t.scratch.rows[cy] + cx]
 }
 
 /// Unit vector away from the figure.
@@ -320,30 +362,41 @@ priv fn Tiler.normal(t: Tiler, x: f32, y: f32) -> mosaic_core.Vec2 {
 }
 
 /// Pixels under a tile as an index each, and how many of them another tile covers.
-priv fn Tiler.footprint(t: Tiler, at: mosaic_core.Point, n: mosaic_core.Vec2, w: f32, h: f32, mut out: Vec<u64>) -> u64 {
+priv fn Tiler.footprint(mut t: Tiler, at: mosaic_core.Point, n: mosaic_core.Vec2, w: f32, h: f32) -> bool {
+    let count: u64 = 0
     let hit: u64 = 0
     let across = std.f32.max(std.f32.ceil(w), 1.0).to_u64()
     let down = std.f32.max(std.f32.ceil(h), 1.0).to_u64()
+    // Even counting every remaining sample, more than this many hits
+    // cannot pass the original 10% test. Rejection consumes no randomness.
+    let limit = across * down / 10
+    if t.scratch.pixels.len() < across * down {
+        t.scratch.pixels = Vec.filled(std.num.max(across * down, 256), 0)
+    }
     for i in 0..across {
+        t.spent += down
         let u = i.to_f32() + 0.5 - w * 0.5
         for j in 0..down {
             let v = j.to_f32() + 0.5 - h * 0.5
             let x = std.f32.round(at.x - n.y * u + n.x * v)
             let y = std.f32.round(at.y + n.x * u + n.y * v)
             if x < 0.0 || y < 0.0 || x >= t.w.to_f32() || y >= t.h.to_f32() { continue }
-            let i = y.to_u64() * t.w + x.to_u64()
-            out.push(i)
-            if t.taken[i] != 0 { hit += 1 }
+            let i = t.scratch.rows[y.to_u64()] + x.to_u64()
+            t.scratch.pixels[count] = i
+            count += 1
+            if t.scratch.taken[i] != 0 {
+                hit += 1
+                if hit > limit { return false }
+            }
         }
     }
-    hit
+    if count == 0 || hit * 10 > count { return false }
+    for i in 0..count { t.scratch.taken[t.scratch.pixels[i]] = 1 }
+    true
 }
 
 priv fn Tiler.put(mut t: Tiler, at: mosaic_core.Point, n: mosaic_core.Vec2, w: f32, h: f32, row: i32) -> bool {
-    let pixels = Vec.with_capacity<u64>(256)
-    let hit = t.footprint(at, n, w, h, mut pixels)
-    if pixels.is_empty() || hit * 10 > pixels.len() { return false }
-    for i in pixels { t.taken[i] = 1 }
+    if !t.footprint(at, n, w, h) { return false }
     let sides: [(f32, f32); 4] = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
     let corners: [mosaic_core.Point; 4] = [at, at, at, at]
     for i in 0..4 {
@@ -377,25 +430,33 @@ priv fn Tiler.run(mut t: Tiler, start: mosaic_core.Point, level: f32, row: i32, 
     }
 }
 
-priv fn Tiler.scan_row(mut t: Tiler, row: i32) {
+priv fn Tiler.scan_row(mut t: Tiler, row: i32, budget: u64) -> bool {
     let level = (row.to_f32() + 0.5) * t.pitch
-    let x: u64 = 1
+    let offset = t.scratch.rows[t.y]
+    let x = t.x
     while x < t.w {
-        let i = t.y * t.w + x
-        if t.taken[i] == 0 && std.f32.abs(t.field[i] - level) <= 1.2 {
+        let i = offset + x
+        if t.scratch.taken[i] == 0 && std.f32.abs(t.scratch.field[i] - level) <= 1.2 {
             let start = mosaic_core.Point.new(x.to_f32(), t.y.to_f32())
             t.run(start, level, row, 1.0)
             t.run(start, level, row, -1.0)
+            if t.spent >= budget {
+                t.x = x + SCAN
+                return false
+            }
         }
         x += SCAN
     }
+    t.x = 1
+    true
 }
 
 priv fn Tiler.fill_row(mut t: Tiler, part: f32) {
     let size = t.pitch * part
+    let offset = t.scratch.rows[t.y]
     let x: u64 = 2
     while x < t.w {
-        if t.taken[t.y * t.w + x] == 0 {
+        if t.scratch.taken[offset + x] == 0 {
             let px = x.to_f32()
             let py = t.y.to_f32()
             let row = std.f32.floor(t.distance(px, py) / t.pitch).to_i32()
@@ -407,19 +468,33 @@ priv fn Tiler.fill_row(mut t: Tiler, part: f32) {
 
 /// Does up to `work` units. Returns whether the floor is finished.
 pub fn Tiler.step(mut t: Tiler, work: u64) -> bool {
-    let left = work
-    while left > 0 {
-        if t.measured < (t.w + t.h) * 2 {
-            t.measure()
-            left -= std.num.min(left, t.w * LINE_WORK)
+    t.spent = 0
+    while t.spent < work {
+        let n = t.mask.len()
+        if t.scratch.field.len() < n {
+            let start = t.scratch.field.len()
+            let end = std.num.min(n, start + 4096)
+            for _ in start..end {
+                t.scratch.field.push(FAR)
+                t.scratch.inside.push(FAR)
+                t.scratch.taken.push(0)
+            }
+            t.spent += (end - start) / 3 + 1
             continue
         }
-        left -= std.num.min(left, t.w)
+        if t.measured < t.w + 2 * t.h {
+            t.measure()
+            continue
+        }
+        if t.combined < n {
+            t.combine(std.num.min(n, t.combined + 4096))
+            continue
+        }
+        t.spent += t.w / 12 + 1
         if t.order < t.orders.len() {
             if t.y < t.h {
                 let row = t.orders[t.order]
-                t.scan_row(row)
-                t.y += SCAN
+                if t.scan_row(row, work) { t.y += SCAN }
             } else {
                 t.order += 1
                 t.y = if t.order < t.orders.len() { 1 } else { 2 }
@@ -506,14 +581,16 @@ priv fn landing_time(t: Tile) -> f32 {
 pub fn tile_quads(tiles: Vec<Tile>, ground: mosaic_core.Color) -> Vec<mosaic_render.QuadInstance> {
     let last: f32 = 0.001
     for t in tiles { last = std.f32.max(last, landing_time(t)) }
-    [{
-        let (color, gold) = stone(t, ground)
-        mosaic_render.QuadInstance {
-            p0: t.corners[0], p1: t.corners[1], p2: t.corners[2], p3: t.corners[3],
-            tilt_x: t.tilt_x, tilt_y: t.tilt_y,
-            phase: landing_time(t) / last,
-            mix_factor: if gold { 1.0 } else { 0.0 },
-            color,
-        }
-    } for t in tiles]
+    [tile_quad(t, ground, last) for t in tiles]
+}
+
+priv fn tile_quad(t: Tile, ground: mosaic_core.Color, last: f32) -> mosaic_render.QuadInstance {
+    let (color, gold) = stone(t, ground)
+    mosaic_render.QuadInstance {
+        p0: t.corners[0], p1: t.corners[1], p2: t.corners[2], p3: t.corners[3],
+        tilt_x: t.tilt_x, tilt_y: t.tilt_y,
+        phase: landing_time(t) / last,
+        mix_factor: if gold { 1.0 } else { 0.0 },
+        color,
+    }
 }

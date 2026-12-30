@@ -51,6 +51,7 @@ pub struct WebText {
     pub font: WebFont
     pub color: mosaic_core.Color
     pub lines: Vec<WebLine> = []
+    priv mirror: str = ""
     /// Box that gradients of the run cover.
     pub size: mosaic_core.Size = mosaic_core.SIZE_ZERO
 }
@@ -70,6 +71,12 @@ pub fn WebSceneEncoder.text_run(
     mut e: WebSceneEncoder, key: u64, origin: mosaic_core.Point, move label: WebText,
 ) -> mosaic_render.TextRun {
     let color = label.color
+    // Match the reader's baseline joining and whitespace-only run filter.
+    for i in 0..label.lines.len() {
+        if i > 0 && label.lines[i].baseline != label.lines[i - 1].baseline { label.mirror.push(" ") }
+        label.mirror.push(label.lines[i].text)
+    }
+    if label.mirror.trim().is_empty() { label.mirror = "" }
     e.labels.insert(key, move label)
     mosaic_render.TextRun {
         origin, paint: .Solid(color),
@@ -362,11 +369,18 @@ priv fn WebCommandStream.font(mut s: WebCommandStream, font: WebFont) {
 
 priv fn WebCommandStream.text(mut s: WebCommandStream, e: WebSceneEncoder, run: mosaic_render.TextRun) {
     let start = s.begin(OP_TEXT)
-    let label: Option<WebText> = if run.glyphs.len() == 1 && run.glyphs[0].rect.width == -1.0 {
-        e.labels.lookup(run.glyphs[0].key)
-    } else { .None }
-    let is_glyph_run = label.is_none()
-    let spec = label ?? WebText { font: WebFont {}, color: mosaic_core.COLOR_TRANSPARENT }
+    if run.glyphs.len() == 1 && run.glyphs[0].rect.width == -1.0 {
+        if e.labels.get_view(run.glyphs[0].key) is .Some(spec) {
+            s.write_run(run, spec, false)
+            s.finish(start)
+            return
+        }
+    }
+    s.write_run(run, WebText { font: WebFont {}, color: mosaic_core.COLOR_TRANSPARENT }, true)
+    s.finish(start)
+}
+
+priv fn WebCommandStream.write_run(mut s: WebCommandStream, run: mosaic_render.TextRun, spec: WebText, is_glyph_run: bool) {
     s.words.push(run.origin.x)
     s.words.push(run.origin.y)
     s.words.push(run.rotation)
@@ -388,6 +402,36 @@ priv fn WebCommandStream.text(mut s: WebCommandStream, e: WebSceneEncoder, run: 
             s.rect(g.rect)
         }
     }
+}
+
+/// ABI v5 mirrors the strings of painted runs in order. Compact consecutive
+/// skipped labels into one transparent, off-canvas line between visible runs.
+/// Write directly into the retained pool, without joining a page-sized string.
+priv fn WebCommandStream.mirror(mut s: WebCommandStream, e: WebSceneEncoder, skipped: [mosaic_widgets.SkippedText]) {
+    let offset = s.text_pool.len()
+    for entry in skipped {
+        if e.labels.get_view(entry.key) is .Some(label) && !label.mirror.is_empty() {
+            if s.text_pool.len() != offset { s.text_pool.push(10) }
+            for i in 0..label.mirror.len() { s.text_pool.push(label.mirror.byte(i)) }
+        }
+    }
+    let count = s.text_pool.len() - offset
+    if count == 0 { return }
+    let start = s.begin(OP_TEXT)
+    s.words.push(0.0)
+    s.words.push(-10000.0)
+    s.words.push(0.0)
+    s.font(WebFont { size: 1.0 })
+    s.words.push(0.0)
+    s.words.push(0.0)
+    s.paint(.Solid(mosaic_core.COLOR_TRANSPARENT))
+    s.size(1)
+    s.size(offset)
+    s.size(count)
+    s.words.push(0.0)
+    s.words.push(0.0)
+    s.words.push(0.0)
+    s.size(0)
     s.finish(start)
 }
 
@@ -481,7 +525,15 @@ priv fn has_batch(scene: mosaic_render.Scene, id: u64) -> bool {
 }
 
 pub fn WebSceneEncoder.encode(e: WebSceneEncoder, scene: mosaic_render.Scene) -> WebCommandStream {
-    let s = WebCommandStream {}
+    encode_frame(e, scene, [], WebCommandStream {})
+}
+
+priv fn encode_frame(
+    e: WebSceneEncoder, scene: mosaic_render.Scene, skipped: Vec<mosaic_widgets.SkippedText>, move s: WebCommandStream,
+) -> WebCommandStream {
+    s.words.clear()
+    s.text_pool.clear()
+    s.pixels.clear()
     if scene.load is .Clear(c) {
         let start = s.begin(OP_CLEAR)
         s.color(c)
@@ -499,7 +551,15 @@ pub fn WebSceneEncoder.encode(e: WebSceneEncoder, scene: mosaic_render.Scene) ->
     }
     for img in scene.image_uploads { s.upload(OP_IMAGE_UPLOAD, img.key, img.width, img.height, img.rgba) }
     for g in scene.glyph_uploads { s.upload(OP_GLYPH_UPLOAD, g.key, g.width, g.height, g.pixels) }
-    for cmd in scene.commands {
+    let first: u64 = 0
+    let last: u64 = 0
+    for i in 0..scene.commands.len() {
+        let cmd = scene.commands[i]
+        if cmd is .Text(_) {
+            while last < skipped.len() && skipped[last].before <= i { last += 1 }
+            if last > first { s.mirror(e, skipped[first..last]) }
+            first = last
+        }
         match cmd {
             .Shape(sh) => s.shape(sh),
             .DrawQuadBatch(draw) => s.draw_batch(draw),
@@ -526,7 +586,8 @@ pub fn WebSceneEncoder.encode(e: WebSceneEncoder, scene: mosaic_render.Scene) ->
             }
         }
     }
-    s
+    if first < skipped.len() { s.mirror(e, skipped[first..skipped.len()]) }
+    move s
 }
 
 priv fn WebCommandStream.quiet(mut s: WebCommandStream, op: f32) {

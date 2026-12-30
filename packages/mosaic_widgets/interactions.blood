@@ -199,6 +199,7 @@ pub fn UiTree.set_overlay(mut ui: UiTree, id: ElementId, active: bool) {
     if !ui.alive(id) { return }
     let idx = id.index.to_u64()
     if ui.elements[idx].overlay == active { return }
+    ui.layout_revision += 1
     ui.elements[idx].overlay = active
     ui.dirty = true
 }
@@ -697,6 +698,7 @@ priv fn move_gesture(mut ui: UiTree, pos: mosaic_core.Point, mut events: Vec<UiE
         let idx = g.id.index.to_u64()
         change_captured(mut ui, .Some(g.id))
         if g.kind == .Reorder || ui.elements[idx].interactions.drag_mode == .Overlay {
+            ui.layout_revision += 1
             ui.elements[idx].lifted = true
             ui.elements[idx].animating = true
         }
@@ -975,4 +977,22 @@ priv fn dispatch_pinch(
     ui.elements[id.index.to_u64()].interactions.pinching = phase == .Begin || phase == .Update
     events.push(.Pinch { id, center, scale, phase })
     true
+}
+
+/// Timestamp supplied by the input host, in monotonic seconds.
+pub fn UiTree.input_time(ui: UiTree) -> f64 { ui.input_clock }
+
+/// Axis, current position and limit of a pan target. Recheck after layout
+/// changes and reject disposed, disabled, or newly captured views.
+pub fn UiTree.pan_range(ui: UiTree, id: ElementId) -> Option<(bool, f32, f32)> {
+    if !ui.alive(id) { return .None }
+    let i = id.index.to_u64()
+    if blocks_input(ui, i) { return .None }
+    if ui.elements[i].widget is .ScrollView { state, .. } && !state.dragging_thumb {
+        let rect = ui.layout_rect(id)
+        let size = ui.layout.content_size(ui.elements[i].layout_node)
+        if state.horizontal { return .Some((true, state.offset_x, std.f32.max(size.width - rect.width, 0.0))) }
+        return .Some((false, state.offset_y, std.f32.max(size.height - rect.height, 0.0)))
+    }
+    .None
 }
