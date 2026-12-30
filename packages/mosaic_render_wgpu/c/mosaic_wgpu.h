@@ -13,7 +13,8 @@ typedef enum MosaicWgpuSurfaceKind {
     MOSAIC_SURFACE_XLIB = 2,
     MOSAIC_SURFACE_METAL = 3,
     MOSAIC_SURFACE_WIN32 = 4,
-    MOSAIC_SURFACE_ANDROID = 5
+    MOSAIC_SURFACE_ANDROID = 5,
+    MOSAIC_SURFACE_HEADLESS = 6
 } MosaicWgpuSurfaceKind;
 
 typedef struct MosaicSurfaceHandle {
@@ -277,6 +278,7 @@ void mosaic_wgpu_headless_dump(uint64_t handle, int32_t inspector);
 // Borrowed texture and view, valid until resize or destruction.
 uint64_t mosaic_wgpu_headless_texture(uint64_t handle);
 void mosaic_wgpu_test_fail_alloc(int32_t nth);
+uint64_t mosaic_wgpu_test_android_window(const MosaicSurfaceHandle *surface);
 uint64_t mosaic_wgpu_headless_view(uint64_t handle);
 // Write tightly packed, top-to-bottom RGBA8 pixels. Returns 0 on failure.
 int32_t mosaic_wgpu_headless_read(uint64_t handle, uint8_t *out, uint64_t len);
@@ -306,6 +308,12 @@ void mosaic_wgpu_begin_frame(uint64_t handle, uint64_t *glyphs, uint32_t *glyph_
                              uint64_t *images, uint32_t *image_count);
 void mosaic_wgpu_set_image_budget(uint64_t handle, uint64_t bytes);
 void mosaic_wgpu_destroy(uint64_t handle);
+/* Between frames, before releasing the native window. Retains the device and all caches. */
+void mosaic_wgpu_detach_surface(uint64_t handle);
+int32_t mosaic_wgpu_recreate_surface(uint64_t handle, const MosaicSurfaceHandle *surface,
+                                     uint32_t phys_width, uint32_t phys_height);
+int32_t mosaic_wgpu_has_surface(uint64_t handle);
+int32_t mosaic_wgpu_is_detached(uint64_t handle);
 void mosaic_wgpu_resize(uint64_t handle, uint32_t phys_width, uint32_t phys_height);
 /* Compiles (or returns cached LRU slot for) a custom WGSL backdrop shader; returns 10+slot or 0 on error. */
 uint32_t mosaic_wgpu_compile_backdrop(uint64_t handle, uint64_t key_hash, const char *wgsl);

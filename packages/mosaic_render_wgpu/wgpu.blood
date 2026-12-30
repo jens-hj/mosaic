@@ -108,6 +108,12 @@ pub extern service WgpuSys {
     ) -> u64 = "mosaic_wgpu_create_from_device"
 
     fn destroy(handle: u64) = "mosaic_wgpu_destroy"
+    fn detach_surface(handle: u64) = "mosaic_wgpu_detach_surface"
+    fn recreate_surface(
+        handle: u64, surface: mosaic_platform.SurfaceHandle, phys_w: u32, phys_h: u32,
+    ) -> i32 = "mosaic_wgpu_recreate_surface"
+    fn has_surface(handle: u64) -> i32 = "mosaic_wgpu_has_surface"
+    fn is_detached(handle: u64) -> i32 = "mosaic_wgpu_is_detached"
     fn resize(handle: u64, phys_w: u32, phys_h: u32) = "mosaic_wgpu_resize"
     fn compile_backdrop(handle: u64, key_hash: u64, wgsl: std.ffi.CStr) -> u32 = "mosaic_wgpu_compile_backdrop"
     fn last_timings(handle: u64, mut out: FrameTimings) = "mosaic_wgpu_last_timings"
@@ -419,6 +425,24 @@ priv fn open_renderer(
     }
 }
 
+/// True only for an attached native window. Headless and embedded targets have no WGPUSurface.
+pub fn WgpuRenderer.has_surface(r: WgpuRenderer) -> bool needs { WgpuSys } {
+    WgpuSys.has_surface(r.raw) != 0
+}
+
+/// Suspend a window or virtual target between frames, retaining the device, pipelines and uploads.
+/// The host controls the lifetime of an embedded renderer's external targets.
+pub fn WgpuRenderer.detach_surface(mut r: WgpuRenderer) needs { WgpuSys } {
+    WgpuSys.detach_surface(r.raw)
+}
+
+/// Attach a replacement window to a suspended renderer. Failure leaves it suspended for retry.
+pub fn WgpuRenderer.recreate_surface(
+    mut r: WgpuRenderer, surface: mosaic_platform.SurfaceHandle, phys_w: u32, phys_h: u32,
+) -> bool needs { WgpuSys } {
+    WgpuSys.recreate_surface(r.raw, surface, phys_w, phys_h) != 0
+}
+
 pub fn WgpuRenderer.resize(r: WgpuRenderer, phys_w: u32, phys_h: u32) needs { WgpuSys } {
     WgpuSys.resize(r.raw, phys_w, phys_h)
 }
@@ -543,6 +567,7 @@ pub fn WgpuRenderer.present(mut r: WgpuRenderer) -> bool needs { WgpuSys } {
 
 /// Use a separate diagnostic path for each virtual target, including tool windows.
 pub fn WgpuRenderer.present_with_dump(mut r: WgpuRenderer, inspector: bool) -> bool needs { WgpuSys } {
+    if WgpuSys.is_detached(r.raw) != 0 { return false }
     let (w, h) = target_dimensions(r)
     if w == 0 { return r.submit(true, 0, 0, 0, 0) }
     let view = r.headless_view()
@@ -555,6 +580,7 @@ pub fn WgpuRenderer.present_with_dump(mut r: WgpuRenderer, inspector: bool) -> b
 pub fn WgpuRenderer.render_surface(
     mut r: WgpuRenderer, scene: mosaic_render.Scene, logical: mosaic_core.Size, scale: f32,
 ) -> bool needs { WgpuSys } {
+    if WgpuSys.is_detached(r.raw) != 0 { return false }
     let _ = r.prepare(scene, logical, scale)
     r.present()
 }
@@ -585,6 +611,7 @@ pub fn WgpuRenderer.encode_into_with_source(
     logical: mosaic_core.Size,
     scale: f32,
 ) -> bool needs { WgpuSys } {
+    if WgpuSys.is_detached(r.raw) != 0 { return false }
     // The target's own size decides what is visible, whatever `logical` the caller laid out for.
     let s = if scale > 0.0 { scale } else { 1.0 }
     let viewport = if phys_w > 0 && phys_h > 0 {

@@ -74,7 +74,10 @@ typedef enum MosaicEventKind {
     MOSAIC_EVENT_TOUCH_CANCEL = 18,
     MOSAIC_EVENT_PINCH = 19,
     MOSAIC_EVENT_SAFE_AREA_CHANGED = 20,
-    MOSAIC_EVENT_A11Y_ACTION = 21
+    MOSAIC_EVENT_A11Y_ACTION = 21,
+    MOSAIC_EV_APP_SUSPENDED = 22,
+    MOSAIC_EV_APP_RESUMED = 23,
+    MOSAIC_EV_LOW_MEMORY = 24
 } MosaicEventKind;
 
 typedef struct MosaicSurfaceHandle {
@@ -152,6 +155,7 @@ uint32_t mosaic_platform_a11y_event_type(void);
 #define MOSAIC_WINDOW_BORDERLESS  (1u << 2)
 
 int32_t mosaic_platform_is_headless(void);
+int32_t mosaic_platform_is_mobile(void);
 int32_t mosaic_platform_headless_inspect(void);
 int32_t mosaic_window_headless_event(uint64_t win, const char *directive);
 /* Advance the script after a successful frame. Return -1 to stop, 1 to request a redraw, 0 to idle. */

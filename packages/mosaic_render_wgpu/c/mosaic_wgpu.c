@@ -9,6 +9,14 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(__ANDROID__) && __has_include(<android/log.h>)
+#include <android/log.h>
+#define MOSAIC_LOG(...) __android_log_print(ANDROID_LOG_INFO, "Mosaic", __VA_ARGS__)
+#else
+/* Keep stderr for Apple device consoles, desktop hosts and SDK-less builds. */
+#define MOSAIC_LOG(...) fprintf(stderr, __VA_ARGS__)
+#endif
+
 typedef struct FrameUniformsGpu {
     float viewport[2];
     float scale;
@@ -103,6 +111,7 @@ typedef struct OpenGroup {
 typedef struct MosaicWgpuCtx {
     WGPUInstance instance;
     WGPUSurface surface;
+    int detached;
     WGPUTexture headless_tex;
     WGPUTextureView headless_view;
     WGPUAdapter adapter;
@@ -263,7 +272,7 @@ static void on_adapter(
     if (status == WGPURequestAdapterStatus_Success) {
         res->adapter = adapter;
     } else if (message.data) {
-        fprintf(stderr, "mosaic_wgpu: adapter error: %.*s\n", (int)message.length, message.data);
+        MOSAIC_LOG("mosaic_wgpu: adapter error: %.*s\n", (int)message.length, message.data);
     }
     res->done = 1;
 }
@@ -285,7 +294,7 @@ static void on_device(
     if (status == WGPURequestDeviceStatus_Success) {
         res->device = device;
     } else if (message.data) {
-        fprintf(stderr, "mosaic_wgpu: device error: %.*s\n", (int)message.length, message.data);
+        MOSAIC_LOG("mosaic_wgpu: device error: %.*s\n", (int)message.length, message.data);
     }
     res->done = 1;
 }
@@ -300,7 +309,7 @@ static void on_uncaptured_error(
     (void)device;
     (void)userdata1;
     (void)userdata2;
-    fprintf(stderr, "mosaic_wgpu: uncaptured error (%u): %.*s\n",
+    MOSAIC_LOG("mosaic_wgpu: uncaptured error (%u): %.*s\n",
             (unsigned)type, (int)message.length, message.data ? message.data : "");
 }
 
@@ -607,7 +616,7 @@ static int prepare_atlas(MosaicWgpuCtx *ctx, const MosaicFrameDesc *f) {
         uint32_t limit = ctx->limits.maxTextureDimension2D;
         if (next.dim >= limit) {
             if (!ctx->warned_atlas_full) {
-                fprintf(stderr, "mosaic_wgpu: glyph working set exceeds %u x %u atlas\n", limit, limit);
+                MOSAIC_LOG("mosaic_wgpu: glyph working set exceeds %u x %u atlas\n", limit, limit);
                 ctx->warned_atlas_full = 1;
             }
             release_atlas(&next);
@@ -1740,36 +1749,57 @@ static void configure_surface(MosaicWgpuCtx *ctx) {
     wgpuSurfaceConfigure(ctx->surface, &cfg);
 }
 
-static WGPUSurface create_surface(WGPUInstance instance, const MosaicSurfaceHandle *s) {
+static WGPUSurface create_surface(WGPUInstance instance, const MosaicSurfaceHandle *s,
+                                  WGPUProcInstanceCreateSurface create) {
     WGPUSurfaceDescriptor desc = WGPU_SURFACE_DESCRIPTOR_INIT;
+    if (s->kind == MOSAIC_SURFACE_ANDROID) {
+        if (!s->handle_a) return NULL;
+        WGPUSurfaceSourceAndroidNativeWindow android = WGPU_SURFACE_SOURCE_ANDROID_NATIVE_WINDOW_INIT;
+        android.window = (void *)(uintptr_t)s->handle_a;
+        desc.nextInChain = &android.chain;
+        return create(instance, &desc);
+    }
     if (s->kind == MOSAIC_SURFACE_WAYLAND) {
         WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
         wl.display = (void *)(uintptr_t)s->handle_a;
         wl.surface = (void *)(uintptr_t)s->handle_b;
         desc.nextInChain = &wl.chain;
-        return wgpuInstanceCreateSurface(instance, &desc);
+        return create(instance, &desc);
     }
     if (s->kind == MOSAIC_SURFACE_XLIB) {
         WGPUSurfaceSourceXlibWindow xlib = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;
         xlib.display = (void *)(uintptr_t)s->handle_a;
         xlib.window = s->handle_b;
         desc.nextInChain = &xlib.chain;
-        return wgpuInstanceCreateSurface(instance, &desc);
+        return create(instance, &desc);
     }
     if (s->kind == MOSAIC_SURFACE_METAL) {
+        if (!s->handle_a) return NULL;
         WGPUSurfaceSourceMetalLayer ml = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;
         ml.layer = (void *)(uintptr_t)s->handle_a;
         desc.nextInChain = &ml.chain;
-        return wgpuInstanceCreateSurface(instance, &desc);
+        return create(instance, &desc);
     }
     if (s->kind == MOSAIC_SURFACE_WIN32) {
         WGPUSurfaceSourceWindowsHWND hwnd = WGPU_SURFACE_SOURCE_WINDOWS_HWND_INIT;
         hwnd.hinstance = (void *)(uintptr_t)s->handle_a;
         hwnd.hwnd = (void *)(uintptr_t)s->handle_b;
         desc.nextInChain = &hwnd.chain;
-        return wgpuInstanceCreateSurface(instance, &desc);
+        return create(instance, &desc);
     }
     return NULL;
+}
+
+/* Inspect the actual descriptor on desktop without passing a fake ANativeWindow to wgpu. */
+static WGPUSurface inspect_android_window(WGPUInstance instance, const WGPUSurfaceDescriptor *desc) {
+    (void)instance;
+    if (!desc->nextInChain || desc->nextInChain->sType != WGPUSType_SurfaceSourceAndroidNativeWindow) return NULL;
+    const WGPUSurfaceSourceAndroidNativeWindow *source = (const void *)desc->nextInChain;
+    return (WGPUSurface)source->window;
+}
+
+uint64_t mosaic_wgpu_test_android_window(const MosaicSurfaceHandle *surface) {
+    return (uintptr_t)create_surface(NULL, surface, inspect_android_window);
 }
 
 // AllowProcessEvents callbacks are delivered by the thread pumping this instance.
@@ -1779,7 +1809,7 @@ static int wait_for_callback(WGPUInstance instance, const int *done) {
     while (!*done) {
         wgpuInstanceProcessEvents(instance);
         if (!*done && mosaic_wgpu_now_us() - start >= 10000000ULL) {
-            fprintf(stderr, "mosaic_wgpu: callback timed out\n");
+            MOSAIC_LOG("mosaic_wgpu: callback timed out\n");
             return 0;
         }
     }
@@ -1815,7 +1845,7 @@ static MosaicWgpuCtx *open_device(WGPUInstance instance, WGPUSurface surface) {
     if (getenv("MOSAIC_WGPU_LOG") != NULL) {
         WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
         if (wgpuAdapterGetInfo(ctx->adapter, &info) == WGPUStatus_Success) {
-            fprintf(stderr, "mosaic_wgpu: adapter=%.*s driver=%.*s backend=%u\n",
+            MOSAIC_LOG("mosaic_wgpu: adapter=%.*s driver=%.*s backend=%u\n",
                     (int)info.device.length, info.device.data ? info.device.data : "",
                     (int)info.description.length, info.description.data ? info.description.data : "",
                     (unsigned)info.backendType);
@@ -1871,7 +1901,7 @@ uint64_t mosaic_wgpu_create_for_surface(
     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
     WGPUInstance instance = wgpuCreateInstance(&idesc);
     if (!instance) return 0;
-    WGPUSurface target = create_surface(instance, surface);
+    WGPUSurface target = create_surface(instance, surface, wgpuInstanceCreateSurface);
     if (!target) {
         wgpuInstanceRelease(instance);
         return 0;
@@ -2138,9 +2168,67 @@ void mosaic_wgpu_destroy(uint64_t handle) {
     free(ctx);
 }
 
+int32_t mosaic_wgpu_has_surface(uint64_t handle) {
+    MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
+    return ctx && ctx->surface;
+}
+
+int32_t mosaic_wgpu_is_detached(uint64_t handle) {
+    MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
+    return !ctx || ctx->detached;
+}
+
+void mosaic_wgpu_detach_surface(uint64_t handle) {
+    MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
+    if (!ctx || !ctx->owns_device || ctx->detached) return;
+    ctx->detached = 1;
+    if (ctx->surface) {
+        wgpuSurfaceUnconfigure(ctx->surface);
+        wgpuSurfaceRelease(ctx->surface);
+        ctx->surface = NULL;
+    }
+}
+
+/* A different format would invalidate all of our cached render pipelines.
+ * Reject incompatible replacement surfaces before calling the void Configure API. */
+static int compatible_surface(MosaicWgpuCtx *ctx, WGPUSurface surface) {
+    WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
+    if (wgpuSurfaceGetCapabilities(surface, ctx->adapter, &caps) != WGPUStatus_Success) return 0;
+    int format = 0, alpha = 0, present = 0;
+    for (size_t i = 0; i < caps.formatCount; ++i) format |= caps.formats[i] == ctx->format;
+    for (size_t i = 0; i < caps.alphaModeCount; ++i) alpha |= caps.alphaModes[i] == ctx->alpha_mode;
+    for (size_t i = 0; i < caps.presentModeCount; ++i) present |= caps.presentModes[i] == ctx->present_mode;
+    wgpuSurfaceCapabilitiesFreeMembers(caps);
+    return format && alpha && present;
+}
+
+int32_t mosaic_wgpu_recreate_surface(uint64_t handle, const MosaicSurfaceHandle *surface,
+                                     uint32_t phys_width, uint32_t phys_height) {
+    MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
+    if (!ctx || !ctx->detached || !surface || !phys_width || !phys_height ||
+        phys_width > ctx->limits.maxTextureDimension2D || phys_height > ctx->limits.maxTextureDimension2D) return 0;
+    if (ctx->headless_tex) {
+        if (surface->kind != MOSAIC_SURFACE_HEADLESS || !resize_headless(ctx, phys_width, phys_height)) return 0;
+    } else {
+        WGPUSurface next = create_surface(ctx->instance, surface, wgpuInstanceCreateSurface);
+        if (!next) return 0;
+        if (!compatible_surface(ctx, next)) {
+            wgpuSurfaceRelease(next);
+            return 0;
+        }
+        ctx->surface = next;
+        ctx->phys_width = phys_width;
+        ctx->phys_height = phys_height;
+        configure_surface(ctx);
+    }
+    ctx->detached = 0;
+    return 1;
+}
+
 void mosaic_wgpu_resize(uint64_t handle, uint32_t phys_width, uint32_t phys_height) {
     if (handle == 0) return;
     MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
+    if (ctx->detached) return;
     if (ctx->headless_tex) {
         resize_headless(ctx, phys_width, phys_height);
         return;
@@ -2264,7 +2352,7 @@ void mosaic_wgpu_note_flatten(uint64_t handle, uint64_t start_us, uint64_t culle
     ctx->last_flatten_us = monotonic_us() - start_us;
     ctx->last_culled_count = culled_count;
     if (paint_truncated && !ctx->warned_paint_depth) {
-        fprintf(stderr, "mosaic_wgpu: skipping paint stacks deeper than 16 levels\n");
+        MOSAIC_LOG("mosaic_wgpu: skipping paint stacks deeper than 16 levels\n");
         ctx->warned_paint_depth = 1;
     }
 }
@@ -2423,7 +2511,7 @@ static int32_t encode_frame_impl(
     int copy_source = !frame->load_clear && has_backdrops;
     if (copy_source && !source_texture) {
         if (!ctx->warned_missing_source) {
-            fprintf(stderr, "mosaic_wgpu: Load with backdrops requires a CopySrc texture\n");
+            MOSAIC_LOG("mosaic_wgpu: Load with backdrops requires a CopySrc texture\n");
             ctx->warned_missing_source = 1;
         }
         return 0;
@@ -3265,7 +3353,7 @@ int32_t mosaic_wgpu_encode_into_with_source(
     const MosaicDrawBatchGpu *batches,
     uint32_t batch_count
 ) {
-    if (handle == 0 || target_view_ptr == 0) return 0;
+    if (mosaic_wgpu_is_detached(handle) || target_view_ptr == 0) return 0;
     MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
     MosaicFrameDesc frame = {0};
     frame.logical_width = logical_width;

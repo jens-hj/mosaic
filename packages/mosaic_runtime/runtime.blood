@@ -121,6 +121,9 @@ pub linear struct Runtime {
     pub zoom_shortcuts: bool = true
     pub clock: FrameClock
     pub running: bool
+    priv suspended: bool = false
+    /// The OS resumed before it could supply a usable native window.
+    priv resume_pending: bool = false
     pub dark_mode: bool
     pub theme_blend: mosaic_core.AnimatedF32
     pub needs_redraw: bool
@@ -149,6 +152,8 @@ pub linear struct Runtime {
     priv text_input_area: Option<(mosaic_core.Rect, f32)>
     priv composition: Option<Composition>
     priv touch: TouchState
+    priv input_root: Option<mosaic_widgets.ElementId> = .None
+    priv cancelled_input: Vec<mosaic_widgets.UiEvent> = []
     priv retry_ms: i32
     priv missing_images: Vec<u64>
     priv quit_seen: u64
@@ -223,6 +228,7 @@ priv fn start_runtime(
     let blend: f32 = if dark_mode { 0.0 } else { 1.0 }
     let base_theme = if dark_mode { mosaic_core.Theme.dark() } else { mosaic_core.Theme.light() }
     let now = mosaic_platform.now_ns()
+    let mobile = mosaic_platform.is_mobile()
     window.attach_accessibility()
     Runtime {
         window: move window,
@@ -243,7 +249,7 @@ priv fn start_runtime(
         theme_blend: mosaic_core.AnimatedF32.at(blend),
         needs_redraw: true,
         hud: PerfHudState {},
-        inspector: InspectorState {},
+        inspector: InspectorState { docked: mobile, dock_only: mobile },
         title: (try title.to_str()).ok() ?? "Mosaic",
         tool_windows: Vec.new_linear<InspectorWindow>(),
         tool_text: Vec.new_linear<mosaic_text.TextEngine>(),
@@ -291,6 +297,8 @@ pub fn Runtime.close(move r: Runtime) needs {
         zoom_shortcuts: _,
         clock: _,
         running: _,
+        suspended: _,
+        resume_pending: _,
         dark_mode: _,
         theme_blend: _,
         needs_redraw: _,
@@ -310,6 +318,8 @@ pub fn Runtime.close(move r: Runtime) needs {
         text_input_area: _,
         composition: _,
         touch: _,
+        input_root: _,
+        cancelled_input: _,
         retry_ms: _,
         missing_images: _,
         quit_seen: _,
@@ -854,6 +864,10 @@ pub fn Runtime.dispatch_ui_event(
     root: mosaic_widgets.ElementId,
     ev: mosaic_platform.Event,
 ) -> Vec<mosaic_widgets.UiEvent> needs { mosaic_platform.PlatformSys, mosaic_text.TextSys } {
+    // Polling already ended capture. Return any rollback events exactly once.
+    if ev is .AppSuspended { return std.mem.take(mut r.cancelled_input) }
+    if r.suspended { return [] }
+    r.input_root = .Some(root)
     let vp = r.viewport_size()
     r.inspector.now = r.monotonic_secs()
     if ev is .AccessibilityAction { index, gen, action, payload } {
@@ -1039,6 +1053,34 @@ pub fn Runtime.set_cursor(mut r: Runtime, cursor: mosaic_platform.CursorKind) ne
     }
 }
 
+priv fn suspend_app(mut r: Runtime) needs { mosaic_render_wgpu.WgpuSys } {
+    if r.suspended { return }
+    r.suspended = true
+    r.resume_pending = false
+    r.retry_ms = 0
+    r.renderer.detach_surface()
+    r.touch = TouchState {}
+    tool_release(mut r.inspector)
+    leave_app_window(mut r.inspector)
+    r.inspector.mods = 0
+    let root = if r.input_root.is_some() { r.input_root } else { r.ui.captured_element() }
+    if root is .Some(id) {
+        let vp = r.viewport_size()
+        let (_, events) = r.ui.dispatch_input(id, .PointerCancel, vp)
+        r.cancelled_input = move events
+    }
+}
+
+priv fn restore_surface(mut r: Runtime) -> bool needs {
+    mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys,
+} {
+    // Metrics include the new density, physical size and all four safe-area insets.
+    let metrics = r.window.metrics()
+    r.metrics = metrics
+    let .Ok(surface) = try r.window.surface() else { return false }
+    r.renderer.recreate_surface(surface, metrics.physical_width, metrics.physical_height)
+}
+
 priv fn handle_system_event(mut r: Runtime, e: mosaic_platform.Event) needs {
     mosaic_render_wgpu.WgpuSys,
     mosaic_platform.PlatformSys,
@@ -1047,9 +1089,21 @@ priv fn handle_system_event(mut r: Runtime, e: mosaic_platform.Event) needs {
     r.window.sync_accessibility_event(e)
     match e {
         .Quit => { r.running = false }
+        .AppSuspended => suspend_app(mut r),
+        .AppResumed => {
+            if r.suspended || r.resume_pending {
+                let ready = restore_surface(mut r)
+                r.resume_pending = !ready
+                r.suspended = false
+                r.prev_ns = mosaic_platform.now_ns()
+                r.retry_ms = 0
+            }
+        }
         .Resized { .. } | .SafeAreaChanged => {
             r.metrics = r.window.metrics()
-            r.renderer.resize(r.metrics.physical_width, r.metrics.physical_height)
+            if !r.suspended && !r.resume_pending {
+                r.renderer.resize(r.metrics.physical_width, r.metrics.physical_height)
+            }
         }
         .ThemeChanged { theme } => {
             match theme {
@@ -1060,6 +1114,21 @@ priv fn handle_system_event(mut r: Runtime, e: mosaic_platform.Event) needs {
         }
         _ => {}
     }
+}
+
+/// Callback-driven hosts can forward a platform event directly instead of polling SDL.
+/// Dispatch the returned event to the app before the next host callback, as with poll_event.
+pub fn Runtime.handle_host_event(mut r: Runtime, event: mosaic_platform.Event) -> Option<mosaic_platform.Event> needs {
+    mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys,
+} {
+    let we = mosaic_platform.WindowEvent { window_id: r.window_id, event }
+    take_window_event(mut r, we)
+}
+
+/// After draining poll_event or handling host callbacks, skip the frame while suspended.
+/// Continue receiving events so a foreground notification can resume presentation.
+pub fn Runtime.is_suspended(r: Runtime) -> bool {
+    r.suspended
 }
 
 /// Polls the next platform event and handles automatic window resize, quit, and system theme sync.
@@ -1101,7 +1170,9 @@ pub fn Runtime.wait_event_if_idle_timeout(
 } {
     sync_inspector_window(mut r)
     let busy = animating || r.needs_redraw || r.ui.is_dirty() || r.reactive.is_dirty() || r.clock.frame_count < 2
-    let received = if r.retry_ms > 0 {
+    let received = if r.suspended {
+        mosaic_platform.wait_window_event_for(r.window_ids, mut r.quit_seen, max_wait_ms)
+    } else if r.retry_ms > 0 {
         // Even a continuously animating app must back off after a failed acquisition.
         mosaic_platform.wait_window_event_for(r.window_ids, mut r.quit_seen, sooner(r.retry_ms, max_wait_ms))
     } else if busy {
@@ -1188,10 +1259,13 @@ priv struct PresentState {
     retry_ms: i32
 }
 
+priv fn next_retry_ms(delay: i32) -> i32 {
+    if delay == 0 { 16 } else { std.num.min(250, delay * 2) }
+}
+
 priv fn after_present(state: PresentState, ok: bool) -> PresentState {
     if ok { return PresentState { count: state.count + 1, redraw: false, retry_ms: 0 } }
-    let delay = if state.retry_ms == 0 { 16 } else { std.num.min(250, state.retry_ms * 2) }
-    PresentState { retry_ms: delay, ..state }
+    PresentState { retry_ms: next_retry_ms(state.retry_ms), ..state }
 }
 
 /// Presents the application and any inspector frame. Only a successful app submission
@@ -1199,6 +1273,23 @@ priv fn after_present(state: PresentState, ok: bool) -> PresentState {
 pub fn Runtime.present(mut r: Runtime, mut scene: mosaic_render.Scene) -> bool needs {
     mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys, mosaic_platform.PlatformSys,
 } {
+    if r.suspended { return false }
+    if r.resume_pending {
+        // A foreground notification can precede the replacement ANativeWindow.
+        // Retry with the normal acquisition backoff, without draining uploads.
+        let laid_out = r.metrics
+        if !restore_surface(mut r) {
+            r.retry_ms = next_retry_ms(r.retry_ms)
+            return false
+        }
+        r.resume_pending = false
+        if laid_out != r.metrics {
+            // Relayout for the new drawable and safe area before acknowledging a frame.
+            r.needs_redraw = true
+            r.retry_ms = 0
+            return false
+        }
+    }
     let size = r.viewport_size()
     let scale = r.effective_scale()
     let (ok, images) = present_frame(mut r.renderer, mut r.text, mut scene, size, scale, false)

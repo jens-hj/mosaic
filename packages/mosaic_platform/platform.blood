@@ -216,6 +216,10 @@ pub enum Event {
     SafeAreaChanged
     /// Window-owned AccessKit request. SetValue carries UTF-8 in event_text(payload).
     AccessibilityAction { index: u32, gen: u32, action: u32, payload: u32 = 0 }
+    /// Application-wide transitions. Each background/foreground pair fires once.
+    AppSuspended
+    AppResumed
+    LowMemory
 }
 
 /// Errors returned by window/surface creation.
@@ -258,6 +262,7 @@ pub extern service PlatformSys {
     fn a11y_set_bounds(handle: u64) = "mosaic_platform_a11y_set_bounds"
     fn a11y_detach(handle: u64) = "mosaic_platform_a11y_detach"
     fn headless_inspect() -> i32 = "mosaic_platform_headless_inspect"
+    fn is_mobile() -> i32 = "mosaic_platform_is_mobile"
     fn window_headless_event(win: u64, directive: std.ffi.CStr) -> i32 = "mosaic_window_headless_event"
     fn window_frame_presented(win: u64, count: u64) -> i32 = "mosaic_window_frame_presented"
     fn window_create(title: std.ffi.CStr, width: i32, height: i32, flags: u32) -> u64 = "mosaic_window_create"
@@ -296,6 +301,11 @@ pub extern service PlatformSys {
         @ptr ids: [u32], n: u64, mut quit_seen: u64, timeout_ms: i32, mut out: RawEvent,
     ) -> i32 = "mosaic_platform_wait_event_for"
     fn now_ns() -> u64 = "mosaic_platform_now_ns"
+}
+
+/// True for the Android and iOS platform builds, independent of the window driver.
+pub fn is_mobile() -> bool needs { PlatformSys } {
+    PlatformSys.is_mobile() != 0
 }
 
 /// Linear native window handle: must be closed via `Window.close(move w)`.
@@ -539,6 +549,9 @@ priv fn decode_event(raw: RawEvent) -> Option<Event> {
         }),
         20 => .Some(.SafeAreaChanged),
         21 => .Some(.AccessibilityAction { index: raw.u1, gen: raw.u32_3, action: raw.u0, payload: raw.u2 }),
+        22 => .Some(.AppSuspended),
+        23 => .Some(.AppResumed),
+        24 => .Some(.LowMemory),
         _ => .None,
     }
 }
