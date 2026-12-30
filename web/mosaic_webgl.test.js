@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { checkBackend, QUAD_FLOATS } from "./mosaic_gpu_contract.js";
-import { initWebGl } from "./mosaic_webgl.js";
+import { checkBackend, packSurface, QUAD_FLOATS, SURFACE, SURFACE_WORDS } from "./mosaic_gpu_contract.js";
+import { initWebGl, openWebGl } from "./mosaic_webgl.js";
 
 // Record the GL boundary. Derive locations from shader declarations so
 // missing uniforms, or writes to the wrong program, fail like real GL.
@@ -10,7 +10,7 @@ function scratch({ failure, float = true } = {}) {
     const canvas = new EventTarget(), calls = [], live = new Set(), programs = [];
     let current, lost = false;
     const gl = {
-        getExtension: () => float,
+        getExtension: name => name === "WEBGL_lose_context" ? { loseContext() { lost = true; } } : float,
         isContextLost: () => lost,
         getError: () => failure === "error" ? 1 : context.NO_ERROR,
         getShaderParameter: () => failure !== "compile",
@@ -39,7 +39,8 @@ function scratch({ failure, float = true } = {}) {
             if (failure !== "read") pixel.set([255, 0, 0, 255]);
         },
         checkFramebufferStatus() {
-            if (failure === "fbo" || (failure === "float" && log("texImage2D").at(-1)[2] === gl.RGBA16F)) return 0;
+            const last = calls.findLast(c => c[0] === "texImage2D" || c[0] === "texStorage2D");
+            if (failure === "fbo" || (failure === "float" && last[3] === gl.RGBA16F)) return 0;
             return context.FRAMEBUFFER_COMPLETE;
         },
     };
@@ -69,7 +70,7 @@ function scratch({ failure, float = true } = {}) {
     });
     canvas.getContext = (kind, attributes) => {
         assert.equal(kind, "webgl2");
-        assert.ok(attributes.alpha && attributes.premultipliedAlpha && attributes.preserveDrawingBuffer);
+        assert.ok(attributes.alpha && attributes.premultipliedAlpha && !attributes.preserveDrawingBuffer);
         assert.equal(attributes.antialias, false);
         return context;
     };
@@ -105,7 +106,7 @@ test("factory uses the host target and synchronous draws populate all program un
     const gpu = checkBackend(await initWebGl(canvas));
     assert.equal(gpu.kind, "webgl2");
     assert.equal(gpu.canvas, canvas);
-    assert.deepEqual(gpu.capabilities, { surfaces: false, contours: false, lightSpill: false, quadBatches: true, easedRim: true });
+    assert.deepEqual(gpu.capabilities, { surfaces: true, contours: true, lightSpill: true, quadBatches: true, easedRim: true });
     gpu.resize(1200, 750, 1.5);
     assert.deepEqual([canvas.width, canvas.height], [1200, 750]);
     assert.equal(gpu.drawBoxes(new Float32Array(32), 800, 500, 1.5), undefined);
@@ -246,5 +247,176 @@ test("context loss notifies the host, restoration recreates resources, dispose d
     canvas.dispatchEvent(new Event("webglcontextrestored"));
     assert.equal(losses, 1);
     assert.ok(gpu.isLost());
+    assert.equal(live.size, 0);
+});
+
+const ref = { id: 0xfedcba9876543211n, revision: 3n };
+const field = { rgba: new Uint8Array(64), width: 4, height: 4, viewBox: [0, 0, 2, 2], scale: 1, origin: [-1, -1] };
+const surface = {
+    rect: [4, 6, 40, 40], radii: [0, 0, 0, 0], exps: [2, 2, 2, 2], rotation: .5, geometry: 2, contour: ref,
+    flags: 7, material: [9, 8, 5, .5, .25, 1, 1, .5, .9, 1, 0, 0],
+    glass: { ...glass, behind: 0, programs: 0, transmission: [1, 1, 1, 1] },
+    medium: { plane: [1, 0, 1, 1], transmission: [.2, .5, .8, 10], inner: ref },
+    lights: [glass.lights[0]], spills: [{ slots: glass.lights[1], paint: { kind: 1, color: [1, .5, 0, 1] } }],
+    shadows: [{ props: [2, 3, 5, 0], color: [0, 0, 0, .5] }],
+    strokes: [{ width: 1, offset: 0, edges: 15, paint: { kind: 1, color: [1, 1, 1, 1] } }],
+};
+
+test("surface and clip programs compile, bind every uniform and consume the packed material spans", async () => {
+    const { canvas, log, programs, live } = scratch();
+    const gpu = await initWebGl(canvas);
+    gpu.resize(128, 128, 2);
+    gpu.uploadContour(ref.id, ref.revision, field);
+    gpu.pushContourClip({ ...surface, inverted: true });
+    const input = { width: 128, height: 128 };
+    gpu.drawSurface(surface, input, null, 64, 64, 2);
+    const validator = spawnSync("glslangValidator", ["--version"]).status === 0;
+    const added = programs.filter(p => p.shaders[1].source.includes("vec3 atlasField"));
+    assert.equal(added.length, 2);
+    for (const { names, written, shaders } of added) {
+        assert.deepEqual(names.filter(n => !written.has(n)), []);
+        if (validator) {
+            const run = spawnSync("glslangValidator", ["--stdin", "-S", "frag"], { input: shaders[1].source, encoding: "utf8" });
+            assert.equal(run.status, 0, run.stdout + run.stderr);
+        }
+    }
+    const packed = log("texSubImage2D").find(a => a[8] instanceof Float32Array)[8];
+    assert.deepEqual([...packed.slice(72, 76)], [20, 1, 24, 1]);
+    assert.deepEqual([...packed.slice(112, 116)], [29, 1, 0, 0]);
+    assert.deepEqual(log("uniform1i").filter(a => a[0].name === "mark").map(a => a[1]), [1, 2, 0, 3]);
+    gpu.popClip();
+    const checks = log("checkFramebufferStatus").length;
+    gpu.drawSurface(surface, { source: input }, 64, 64, 2);
+    assert.equal(log("checkFramebufferStatus").length, checks);
+    gpu.dispose();
+    assert.equal(live.size, 0);
+});
+
+test("resident contours are nearest, revisioned and replayable after losing a context", async () => {
+    const { canvas, log, gl, live, setLost } = scratch();
+    let losses = 0, restores = 0;
+    const factory = await openWebGl(scratch().canvas, { onLost() { losses++; }, onRestored() { restores++; } });
+    const gpu = factory.resident(canvas);
+    assert.ok(gpu.capabilities.resident && gpu.capabilities.contours && gpu.capabilities.lightSpill);
+    const start = live.size;
+    const upload = revision => gpu.uploadContour(ref.id, revision, field.rgba, 4, 4, field.viewBox, field);
+    upload(1n);
+    upload(1n);
+    assert.equal(log("texSubImage2D").length, 1);
+    assert.deepEqual(log("texStorage2D").at(-1), [gl.TEXTURE_2D, 1, gl.RGBA8, 4, 4]);
+    assert.deepEqual(log("texParameteri").slice(-4).map(c => c[2]),
+        [gl.CLAMP_TO_EDGE, gl.CLAMP_TO_EDGE, gl.NEAREST, gl.NEAREST]);
+    const texture = log("bindTexture").at(-1)[1];
+    upload(2n);
+    assert.equal(log("texSubImage2D").length, 2);
+    assert.deepEqual(log("deleteTexture").at(-1), [texture]);
+    gpu.releaseContour(ref.id);
+    gpu.releaseContour(ref.id);
+    assert.equal(live.size, start);
+    upload(ref.revision);
+    setLost(true);
+    live.clear();
+    assert.equal(canvas.dispatchEvent(new Event("webglcontextlost", { cancelable: true })), false);
+    upload(ref.revision);
+    assert.equal(log("texSubImage2D").length, 3);
+    setLost(false);
+    canvas.dispatchEvent(new Event("webglcontextrestored"));
+    assert.deepEqual([gpu.isLost(), losses, restores], [false, 1, 1]);
+    upload(ref.revision);
+    assert.equal(log("texSubImage2D").length, 4);
+    gpu.dispose();
+    assert.equal(live.size, 0);
+});
+
+test("stale contours never draw and nested inverted clips also mask legacy draws", async () => {
+    const { canvas, log } = scratch();
+    const gpu = await initWebGl(canvas);
+    gpu.resize(128, 128, 2);
+    gpu.uploadContour(ref.id, ref.revision, field);
+    gpu.pushContourClip(surface);
+    gpu.pushContourClip({ ...surface, inverted: true });
+    gpu.drawBoxes(new Float32Array(16), 64, 64, 2);
+    assert.deepEqual(log("uniform4f").filter(a => a[0].name === "turn").map(a => a[4]), [1, -1]);
+    gpu.popClip();
+    gpu.popClip();
+    gpu.releaseContour(ref.id);
+    gpu.drawSurface(surface, null, null, 64, 64, 2);
+    assert.equal(log("uniform1i").filter(a => a[0].name === "mark").length, 0);
+    gpu.dispose();
+});
+
+test("material blur pools linear RGBA8 when half float attachments are unavailable", async () => {
+    for (const options of [{ float: false }, { failure: "float" }]) {
+        const { canvas, log, gl } = scratch(options);
+        const gpu = await initWebGl(canvas);
+        gpu.resize(128, 128, 1);
+        gpu.uploadContour(ref.id, ref.revision, field);
+        const cmd = { ...surface, glass: { ...surface.glass, sigma: 8 } };
+        const draw = () => gpu.drawSurface(cmd, { width: 128, height: 128 }, null, 128, 128, 1);
+        const checks = log("checkFramebufferStatus").length;
+        for (let i = 0; i < 3; i++) draw();
+        const allocated = log("texStorage2D").length;
+        draw();
+        assert.equal(log("checkFramebufferStatus").length, checks);
+        assert.equal(log("texStorage2D").length, allocated);
+        assert.equal(log("texStorage2D").filter(c => c[2] === gl.RGBA8 && c[3] === 64 && c[4] === 64).length, 2);
+        gpu.dispose();
+    }
+});
+
+test("resident material honors absolute offsets, captures before marks and keeps the write crop separate", async () => {
+    const { canvas, log, gl, live } = scratch();
+    const gpu = (await openWebGl(scratch().canvas)).resident(canvas);
+    const atlas = gpu.uploadContour(ref.id, ref.revision, field);
+    const first = 8, span = first + SURFACE_WORDS, words = new Float32Array(4 * (span + 9));
+    const area = [1, 2, 60, 62], read = [0, 0, 80, 80];
+    packSurface(words, first, surface, { write: area, read, uv: atlas.uv, page: 0, innerPage: 0,
+        lights: [span, 1, span + 4, 1], paint: [0, 0, 4, 1], dpr: 1 });
+    words.set([24, 24, 16, 16, 0, 0, 0, 0, 2, 2, 2, 2, 1, 0, 0, 0], 16);
+    words.set(surface.lights[0], span * 4);
+    words.set(surface.spills[0].slots, (span + 4) * 4);
+    const snap = { x: 0, y: 0, width: 80, height: 80, source: null, sigma: 0, reduction: 1 };
+    const draw = { kind: SURFACE, pages: [atlas], first, area, snap, shadows: surface.shadows };
+    const frame = { width: 100, height: 100, dpr: 1, words, wordCount: words.length / 4, itemCount: 0,
+        passes: [{ clear: [.5, .5, .5, 1], snaps: [], draws: [] }, { snaps: [snap], draws: [draw] }] };
+    const checks = log("checkFramebufferStatus").length;
+    gpu.render(frame);
+    assert.deepEqual(log("scissor"), [[1, 2, 59, 60]]);
+    assert.equal(log("uniform1i").find(a => a[0].name === "first")[1], first);
+    assert.deepEqual(log("copyTexSubImage2D"), Array(2).fill([gl.TEXTURE_2D, 0, 0, 0, 1, 2, 59, 60]));
+    assert.deepEqual(log("uniform4fv").find(a => a[0].name === "region")[1], read);
+    assert.equal(log("drawArrays").length, 4); // capture, spill, shadow, face
+    assert.equal(snap.surface, null);
+    gpu.render(frame);
+    assert.equal(log("checkFramebufferStatus").length, checks);
+    gpu.dispose();
+    assert.equal(live.size, 0);
+});
+
+test("resident layers share a contour mask across coverage and linear emission", async () => {
+    const { canvas, log, gl, live } = scratch();
+    const gpu = (await openWebGl(scratch().canvas)).resident(canvas);
+    assert.ok(gpu.capabilities.emission);
+    const contour = gpu.uploadContour(ref.id, ref.revision, field);
+    const layer = { layer: true }, area = [0, 0, 64, 64];
+    const contourClips = [{ contour, rect: [8, 8, 48, 48] }];
+    const words = new Float32Array([8, 0, .5, 1, 32, 32, 1, 0, 0, 0, 1, 1, 1 / 64, 1 / 64, 1, 1]);
+    const items = new Float32Array(64);
+    const draws = [1, 5].map((kind, first) => {
+        items.set([...area, 6, 0, 0, 0], first * 32);
+        items.set([0, 1, 0, 0], first * 32 + 28);
+        return { kind, first, count: 1, area, pages: [], picture: layer, contourClips };
+    });
+    gpu.render({ width: 64, height: 64, dpr: 1, words, wordCount: 4, items, itemCount: 2, passes: [
+        { target: layer, clear: [.5, 0, 0, 0], snaps: [], draws: [] },
+        { clear: [.1, .1, .1, 1], snaps: [], draws },
+    ] });
+    const flags = name => log("uniform1i").filter(([u]) => u.name === name).map(([, value]) => value);
+    assert.deepEqual(flags("masked"), [1, 1]);
+    assert.deepEqual(flags("emitting"), [0, 1]);
+    assert.equal(log("drawArrays").length, 1); // Build the mask just once.
+    assert.deepEqual(log("copyTexSubImage2D"), [[gl.TEXTURE_2D, 0, 0, 0, ...area]]);
+    assert.equal(layer.surface, null);
+    gpu.dispose();
     assert.equal(live.size, 0);
 });
