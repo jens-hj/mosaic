@@ -1,0 +1,500 @@
+/// The optics lab: one set of values that the panes, the sliders, the light and the source all edit.
+namespace landing_ui
+
+/// A light color, by the name it is announced with.
+pub struct Jewel {
+    pub name: str
+    pub hex: u32
+    pub text: str
+}
+
+pub const JEWELS: [Jewel; 5] = [
+    Jewel { name: "Warm ivory", hex: 0xffe8e0, text: "#ffe8e0" },
+    Jewel { name: "Molten gold", hex: 0xffd27d, text: "#ffd27d" },
+    Jewel { name: "Ruby blood", hex: 0xff5c77, text: "#ff5c77" },
+    Jewel { name: "Glacier ice", hex: 0x8be9fd, text: "#8be9fd" },
+    Jewel { name: "Violet prism", hex: 0xc9a4ff, text: "#c9a4ff" },
+]
+
+pub const GROUNDS: [Jewel; 4] = [
+    Jewel { name: "Crimson", hex: 0x7c0f1c, text: "#7c0f1c" },
+    Jewel { name: "Plum", hex: 0x4a1240, text: "#4a1240" },
+    Jewel { name: "Lapis", hex: 0x1f2452, text: "#1f2452" },
+    Jewel { name: "Amber", hex: 0x6b3410, text: "#6b3410" },
+]
+
+/// One value of the lab.
+@derive(Copy, Eq)
+pub enum Knob {
+    Bezel
+    Thickness
+    Dispersion
+    Gloss
+    LightAngle
+    LightElevation
+    LightColor
+    CardX
+    CardY
+    OrbX
+    OrbY
+    Ground
+}
+
+/// Lowest value, highest value and grid of a knob.
+@derive(Copy, Eq)
+pub struct Limits {
+    pub min: f32
+    pub max: f32
+    pub step: f32
+}
+
+pub fn Knob.limits(k: Knob) -> Limits {
+    match k {
+        .Bezel => Limits { min: 8.0, max: 90.0, step: 1.0 },
+        .Thickness => Limits { min: 0.0, max: 140.0, step: 1.0 },
+        .Dispersion | .Gloss => Limits { min: 0.05, max: 0.95, step: 0.01 },
+        .LightAngle => Limits { min: 0.0, max: 6.28, step: 0.01 },
+        .LightElevation => Limits { min: 0.05, max: 1.5, step: 0.01 },
+        .LightColor => Limits { min: 0.0, max: 4.0, step: 1.0 },
+        .CardX | .OrbX => Limits { min: 0.0, max: 900.0, step: 1.0 },
+        .CardY | .OrbY => Limits { min: 0.0, max: 600.0, step: 1.0 },
+        .Ground => Limits { min: 0.0, max: 3.0, step: 1.0 },
+    }
+}
+
+pub fn Knob.name(k: Knob) -> str {
+    match k {
+        .Bezel => "Bezel", .Thickness => "Thickness", .Dispersion => "Dispersion", .Gloss => "Gloss",
+        .LightAngle => "Light angle", .LightElevation => "Light elevation", .LightColor => "Light color",
+        .CardX => "Card x", .CardY => "Card y", .OrbX => "Orb x", .OrbY => "Orb y", .Ground => "Ground color",
+    }
+}
+
+/// Whether the value is one of a list, so that stepping past the end starts over.
+pub fn Knob.is_choice(k: Knob) -> bool { k is .LightColor | .Ground }
+
+/// Change that one press of an arrow key or one click makes.
+pub fn Knob.nudge(k: Knob) -> f32 {
+    if k.is_choice() { 1.0 } else if k.limits().step < 1.0 { 0.05 } else { 2.0 }
+}
+
+@derive(Copy, Eq)
+pub struct Optics {
+    pub bezel: f32 = 46.0
+    pub thickness: f32 = 92.0
+    pub dispersion: f32 = 0.6
+    pub gloss: f32 = 0.55
+    pub light_angle: f32 = 0.9
+    pub light_elevation: f32 = 0.5
+    /// Index into `JEWELS`.
+    pub light_color: u64 = 0
+    pub card: mosaic_core.Point = mosaic_core.Point { x: 60.0, y: 110.0 }
+    pub orb: mosaic_core.Point = mosaic_core.Point { x: 480.0, y: 60.0 }
+    /// Index into `GROUNDS`.
+    pub ground: u64 = 0
+}
+
+pub fn Optics.get(o: Optics, k: Knob) -> f32 {
+    match k {
+        .Bezel => o.bezel, .Thickness => o.thickness, .Dispersion => o.dispersion, .Gloss => o.gloss,
+        .LightAngle => o.light_angle, .LightElevation => o.light_elevation, .LightColor => o.light_color.to_f32(),
+        .CardX => o.card.x, .CardY => o.card.y, .OrbX => o.orb.x, .OrbY => o.orb.y, .Ground => o.ground.to_f32(),
+    }
+}
+
+/// Sets a value, kept in range and on its grid.
+pub fn Optics.set(mut o: Optics, k: Knob, value: f32) {
+    if !std.f32.is_finite(value) { return }
+    let l = k.limits()
+    let v = std.f32.clamp(value, l.min, l.max)
+    if l.step < 1.0 { v = std.f32.round(v * 100.0) / 100.0 } else { v = std.f32.round(v) }
+    match k {
+        .Bezel => { o.bezel = v }
+        .Thickness => { o.thickness = v }
+        .Dispersion => { o.dispersion = v }
+        .Gloss => { o.gloss = v }
+        .LightAngle => { o.light_angle = v }
+        .LightElevation => { o.light_elevation = v }
+        .LightColor => { o.light_color = v.to_u64() }
+        .CardX => { o.card.x = v }
+        .CardY => { o.card.y = v }
+        .OrbX => { o.orb.x = v }
+        .OrbY => { o.orb.y = v }
+        .Ground => { o.ground = v.to_u64() }
+    }
+}
+
+/// Changes a value by `steps` nudges. Choices and the angle go around.
+pub fn Optics.step(mut o: Optics, k: Knob, steps: f32) {
+    let next = o.get(k) + k.nudge() * steps
+    let l = k.limits()
+    if k.is_choice() || k is .LightAngle {
+        let span = l.max - l.min + (if k.is_choice() { 1.0 } else { 0.0 })
+        if next > l.max + 0.001 { next -= span }
+        if next < l.min { next += span }
+    }
+    o.set(k, next)
+}
+
+/// Unit vector toward the light, with z out of the page.
+pub fn Optics.light(o: Optics) -> (f32, f32, f32) {
+    let (sa, ca) = std.f32.sin_cos(o.light_angle)
+    let (se, ce) = std.f32.sin_cos(o.light_elevation)
+    (-ca * ce, -sa * ce, se)
+}
+
+pub const CARD_W: f32 = 300.0
+pub const CARD_H: f32 = 190.0
+pub const ORB: f32 = 116.0
+priv const PUCK: f32 = 44.0
+
+/// The stage and the dome that the light rides on.
+@derive(Copy, Eq)
+pub struct Stage {
+    pub w: f32
+    pub h: f32
+}
+
+pub fn Stage.center(s: Stage) -> mosaic_core.Point { at(s.w * 0.5, 188.0) }
+
+pub fn Stage.radius(s: Stage) -> f32 { std.f32.max(std.f32.min(164.0, s.w * 0.5 - 14.0), 20.0) }
+
+/// Place of the light over the stage.
+pub fn Stage.lamp(s: Stage, o: Optics) -> mosaic_core.Point {
+    let (x, y, _) = o.light()
+    at(s.center().x + x * s.radius(), s.center().y + y * s.radius())
+}
+
+/// Turns and raises the light so that it hangs over `p`. The distance from the middle is the
+/// cosine of the elevation.
+pub fn Stage.aim(s: Stage, mut o: Optics, p: mosaic_core.Point) {
+    let d = p.sub(s.center())
+    let r = d.length()
+    if r >= 1.0 {
+        let a = std.f32.atan2(-d.y, -d.x)
+        o.set(.LightAngle, if a < 0.0 { a + std.f32.TAU } else { a })
+    }
+    o.set(.LightElevation, std.f32.acos(std.f32.clamp(r / s.radius(), 0.0, 1.0)))
+}
+
+/// Where the glass lies when the stage first opens.
+pub fn Stage.arrange(s: Stage, mut o: Optics) {
+    let half = s.w * 0.5
+    o.set(.CardX, half - std.f32.min(250.0, half - 14.0))
+    o.set(.CardY, if s.w > 560.0 { 132.0 } else { 92.0 })
+    o.set(.OrbX, std.f32.min(half + 92.0, s.w - 130.0))
+    o.set(.OrbY, 52.0)
+}
+
+/// Keeps both panes on the stage.
+pub fn Stage.hold(s: Stage, mut o: Optics) {
+    o.set(.CardX, std.f32.min(o.card.x, std.f32.max(s.w - CARD_W, 0.0)))
+    o.set(.CardY, std.f32.min(o.card.y, std.f32.max(s.h - CARD_H, 0.0)))
+    o.set(.OrbX, std.f32.min(o.orb.x, std.f32.max(s.w - ORB, 0.0)))
+    o.set(.OrbY, std.f32.min(o.orb.y, std.f32.max(s.h - ORB, 0.0)))
+}
+
+/// An eight-petal rosette in a ring, the center of many Roman floors.
+pub fn stage_figure(s: Stage) -> Figure {
+    let f = Figure.blank(s.w, s.h)
+    let c = s.center()
+    f.disc(c, 25.0)
+    let petal = outline("M0 -46C40 -78 34 -122 0 -152C-34 -122 -40 -78 0 -46Z")
+    for i in 0..8 {
+        f.polygon([at(c.x + p.x, c.y + p.y) for p in turned(petal, i.to_f32() * std.f32.PI * 0.25)])
+    }
+    f.arc(c, 224.0, 15.0, std.f32.PI)
+    f
+}
+
+/// One of the four sliders, with a drop of blood as its thumb.
+pub struct Dial {
+    pub knob: Knob
+    pub slider: mosaic_widgets.ElementId
+    pub thumb: mosaic_widgets.ElementId
+    painted: Option<(Facing, mosaic_core.Point, f32)>
+}
+
+priv const THUMB_H: f32 = 28.0
+
+priv fn Dial.mount(mut ui: mosaic_widgets.UiTree, parent: mosaic_widgets.ElementId, knob: Knob, value: f32) -> Dial {
+    let l = knob.limits()
+    let slider = ui.mount_slider_styled(
+        l.min, l.max, l.step, value, hex(0xd3303f), tone(0x0e0204, 0.62), hex(SKIN), 10.0, 11.5,
+        mosaic_layout.Style { width: .Fill, height: .Fill },
+    )
+    ui.set_slider_thumb_hidden(slider, true)
+    ui.set_accessibility(slider, .Slider, knob.name())
+    ui.set_cursor(slider, .Grab)
+    ui.set_key(slider, "slider_${knob.name()}")
+    let thumb = ui.add_element(
+        mosaic_layout.Style { width: .Px(THUMB_H * 0.8), height: .Px(THUMB_H) }, mosaic_widgets.Visual.none(), mosaic_widgets.INTERACTION_NONE,
+    )
+    ui.set_children(parent, [slider, thumb])
+    Dial { knob, slider, thumb, painted: .None }
+}
+
+/// Moves the drop to the slider's thumb and lights it.
+priv fn Dial.relight(mut d: Dial, mut ui: mosaic_widgets.UiTree, drop: DropShape, f: Facing) {
+    let .Some(center) = ui.slider_thumb_center(d.slider) else { return }
+    let rect = ui.layout_rect(d.slider)
+    let grip: f32 = if ui.is_pressed(d.slider) { 1.12 } else if ui.is_hovered(d.slider) || ui.focus_visible(d.slider) { 1.06 } else { 1.0 }
+    let place = at(center.x - rect.x - THUMB_H * 0.4, center.y - rect.y - THUMB_H * 0.6)
+    let look = (f, place, grip)
+    if d.painted is .Some(old) && old == look { return }
+    d.painted = .Some(look)
+    ui.set_style(d.thumb, mosaic_layout.Style {
+        width: .Px(THUMB_H * 0.8), height: .Px(THUMB_H), translate: mosaic_core.Vec2.new(place.x, place.y),
+    })
+    ui.set_visual(d.thumb, mosaic_widgets.Visual { custom_shapes: drop.shapes(THUMB_H * grip, 0.0, f) })
+}
+
+/// What a drag on the stage or in the source changes.
+@derive(Copy, Eq)
+pub enum Handle {
+    Card
+    Orb
+    Puck
+    Value(Knob)
+}
+
+pub struct Lab {
+    pub optics: Optics
+    pub stage: Stage
+    pub floor: Floor
+    pub card: mosaic_widgets.ElementId
+    pub orb: mosaic_widgets.ElementId
+    pub puck: mosaic_widgets.ElementId
+    dome: mosaic_widgets.ElementId
+    pub dials: Vec<Dial>
+    pub jewels: Vec<mosaic_widgets.ElementId>
+    /// Drag in progress, with the values it started from.
+    grip: Option<(Handle, Optics)>
+    /// Whether the panes have been given their first places.
+    arranged: bool
+    painted: Option<(Optics, Stage, u32)>
+}
+
+pub fn Lab.mount(mut ui: mosaic_widgets.UiTree, view: ViewBindings) -> Lab {
+    let optics = Optics {}
+    let dials: Vec<Dial> = []
+    for (name, knob) in [("dial_bezel", Knob.Bezel), ("dial_thickness", Knob.Thickness), ("dial_dispersion", Knob.Dispersion), ("dial_gloss", Knob.Gloss)] {
+        dials.push(Dial.mount(mut ui, slot(view, name), knob, optics.get(knob)))
+    }
+    let jewels: Vec<mosaic_widgets.ElementId> = []
+    for i in 0..JEWELS.len() {
+        let id = ui.button(mosaic_layout.Style { width: .Px(26.0), height: .Px(26.0), shrink: 0.0 }, mosaic_widgets.Visual.none())
+        ui.set_cursor(id, .Pointer)
+        ui.set_accessibility(id, .RadioButton, JEWELS[i].name)
+        ui.set_tooltip(id, .Some(JEWELS[i].name.clone()))
+        ui.set_key(id, "jewel_$i")
+        jewels.push(id)
+    }
+    ui.set_children(slot(view, "jewels"), jewels.clone())
+    ui.set_accessibility(slot(view, "glass_card"), .Button, "Glass card. Drag it, or move it with the arrow keys.")
+    ui.set_accessibility(slot(view, "glass_orb"), .Button, "Glass orb. Drag it, or move it with the arrow keys.")
+    ui.set_accessibility(slot(view, "puck"), .Button, "Light. Drag it over the dome, or turn and raise it with the arrow keys.")
+    ui.set_accessibility(slot(view, "bench"), .Image, "Two panes of glass over a tiled rosette")
+    let floor = Floor.new(slot(view, "bench"), 1, hex(GROUNDS[0].hex))
+    Lab {
+        optics, stage: Stage { w: 0.0, h: 0.0 }, floor: move floor,
+        card: slot(view, "glass_card"), orb: slot(view, "glass_orb"), puck: slot(view, "puck"), dome: slot(view, "dome"),
+        dials: move dials, jewels: move jewels, grip: .None, arranged: false, painted: .None,
+    }
+}
+
+/// Fits the stage. The first time, the panes take their places.
+pub fn Lab.fit(mut l: Lab, w: f32, h: f32) {
+    let stage = Stage { w, h }
+    if l.stage == stage || w < 40.0 { return }
+    l.stage = stage
+    if !l.arranged {
+        l.arranged = true
+        stage.arrange(mut l.optics)
+    }
+    stage.hold(mut l.optics)
+    l.floor.lay("stage $w $h", stage_figure(stage), 9.0, .None, false)
+}
+
+/// Sets one value and keeps the glass on the stage.
+pub fn Lab.put(mut l: Lab, k: Knob, value: f32) {
+    l.optics.set(k, value)
+    if l.arranged { l.stage.hold(mut l.optics) }
+}
+
+pub fn Lab.step_value(mut l: Lab, k: Knob, steps: f32) {
+    l.optics.step(k, steps)
+    if l.arranged { l.stage.hold(mut l.optics) }
+}
+
+pub fn Lab.grab(mut l: Lab, handle: Handle) { l.grip = .Some((handle, l.optics)) }
+
+pub fn Lab.release(mut l: Lab, cancelled: bool) {
+    if cancelled && l.grip is .Some(g) { l.optics = g.1 }
+    l.grip = .None
+}
+
+/// Continues a drag that has gone `delta` from where it started.
+pub fn Lab.drag(mut l: Lab, delta: mosaic_core.Vec2) {
+    let .Some((handle, from)) = l.grip else { return }
+    match handle {
+        .Card => {
+            l.put(.CardX, from.card.x + delta.x)
+            l.put(.CardY, from.card.y + delta.y)
+        }
+        .Orb => {
+            l.put(.OrbX, from.orb.x + delta.x)
+            l.put(.OrbY, from.orb.y + delta.y)
+        }
+        .Puck => l.stage.aim(mut l.optics, l.stage.lamp(from).add(delta)),
+        .Value(k) => {
+            if k.is_choice() {
+                let l2 = k.limits()
+                l.put(k, std.f32.clamp(from.get(k) + delta.x / 26.0, l2.min, l2.max))
+            } else {
+                l.put(k, from.get(k) + delta.x * (if k.limits().step < 1.0 { 0.006 } else { 0.6 }))
+            }
+        }
+    }
+}
+
+/// Moves a pane or the light with an arrow key.
+pub fn Lab.key(mut l: Lab, handle: Handle, by: mosaic_core.Vec2) {
+    match handle {
+        .Card => {
+            l.put(.CardX, l.optics.card.x + by.x * 16.0)
+            l.put(.CardY, l.optics.card.y + by.y * 16.0)
+        }
+        .Orb => {
+            l.put(.OrbX, l.optics.orb.x + by.x * 16.0)
+            l.put(.OrbY, l.optics.orb.y + by.y * 16.0)
+        }
+        .Puck => {
+            if by.x != 0.0 { l.optics.step(.LightAngle, by.x * 2.0) }
+            if by.y != 0.0 { l.optics.set(.LightElevation, l.optics.light_elevation - by.y * 0.08) }
+        }
+        .Value(k) => l.step_value(k, by.x - by.y),
+    }
+}
+
+/// The light on the stage as a box in it sees it.
+pub fn Lab.facing(l: Lab, local: mosaic_core.Rect, color: mosaic_core.Color) -> Facing {
+    let (x, y, _) = l.optics.light()
+    let lamp = l.stage.lamp(l.optics)
+    Facing { toward: mosaic_core.Vec2.new(x, y), at: at(lamp.x - local.x, lamp.y - local.y), amount: 1.0, color }
+}
+
+/// The glass that the source describes.
+priv fn pane_visual(o: Optics, radius: f32, f: Facing) -> mosaic_widgets.Visual {
+    mosaic_widgets.Visual {
+        radii: mosaic_render.CornerRadii.all(radius),
+        shadows: [f.shadow(13.0, 32.0, 0.55)],
+        focus_stroke: focus_ring(),
+        backdrop: .Some(mosaic_render.BackdropFilter {
+            rect: mosaic_core.RECT_ZERO, scale: 1.2, blur_sigma: 0.0, gloss: o.gloss,
+            refraction: .Some(mosaic_render.Refraction {
+                ease_px: 1.6, profile: .Dome, bezel: o.bezel, thickness: o.thickness, index: 1.5, dispersion: o.dispersion,
+            }),
+            lights: [mosaic_render.Light {
+                kind: .Directional { angle: o.light_angle, elevation: o.light_elevation }, color: f.color, intensity: 0.5, wrap: 0.45,
+            }],
+        }),
+    }
+}
+
+priv fn puck_visual(color: mosaic_core.Color) -> mosaic_widgets.Visual {
+    let c = at(PUCK * 0.5, PUCK * 0.5)
+    mosaic_widgets.Visual {
+        radii: mosaic_render.CornerRadii.all(PUCK * 0.5),
+        fill: .Some(.RadialGradient {
+            center: c, radius: mosaic_core.Vec2.new(PUCK * 0.5, PUCK * 0.5),
+            stops: [stop(0.0, color.with_alpha(0.55)), stop(0.5, color.with_alpha(0.4)), stop(1.0, color.with_alpha(0.0))],
+        }),
+        shadows: [mosaic_render.Shadow { color: color.with_alpha(0.3), offset: mosaic_core.VEC2_ZERO, blur: 46.0 }],
+        focus_stroke: focus_ring(),
+        custom_shapes: [
+            mosaic_render.Shape {
+                rect: mosaic_core.Rect.from_center_half(c, 11.0, 11.0), geometry: .Ellipse {}, fill: .Some(.Solid(color)),
+                strokes: [mosaic_render.Stroke { paint: .Solid(tone(WINE, 0.5)), width: 3.0, offset: 1.5 },
+                    mosaic_render.Stroke { paint: .Solid(color.with_alpha(0.8)), width: 1.0, offset: 3.5 }],
+            },
+            mosaic_render.Shape.ellipse(mosaic_core.Rect.from_center_half(at(c.x - 1.5, c.y - 2.0), 6.0, 6.0), .Solid(tone(0xffffff, 0.75))),
+        ],
+    }
+}
+
+/// Places and lights everything on the stage. Returns whether anything changed.
+pub fn Lab.relight(mut l: Lab, mut ui: mosaic_widgets.UiTree, drop: DropShape) -> bool {
+    let color = hex(JEWELS[l.optics.light_color].hex)
+    let heat: u32 = 0
+    for i in 0..l.jewels.len() {
+        if ui.is_hovered(l.jewels[i]) { heat = heat | (1u32 << i.to_u32()) }
+    }
+    let (_, _, z) = l.optics.light()
+    let key = Lamp { at: mosaic_core.POINT_ZERO, color }.key()
+    l.floor.set_ground(hex(GROUNDS[l.optics.ground].hex))
+    l.floor.height = 90.0 + z * 190.0
+    l.floor.relight(mut ui, l.stage.lamp(l.optics), key)
+    let origin = ui.layout_rect(l.floor.id)
+    for d in mut l.dials {
+        let r = ui.layout_rect(d.thumb)
+        d.relight(mut ui, drop, stage_light(l.optics, l.stage, mosaic_core.Rect.new(r.x - origin.x, r.y - origin.y, r.width, r.height), color))
+    }
+    let look = (l.optics, l.stage, heat)
+    if l.painted is .Some(old) && old == look { return false }
+    l.painted = .Some(look)
+    let o = l.optics
+    ui.set_style(l.card, placed(o.card, CARD_W, CARD_H))
+    ui.set_style(l.orb, placed(o.orb, ORB, ORB))
+    ui.set_visual(l.card, pane_visual(o, 60.0, l.facing(mosaic_core.Rect.new(o.card.x, o.card.y, CARD_W, CARD_H), color)))
+    ui.set_visual(l.orb, pane_visual(o, ORB * 0.5, l.facing(mosaic_core.Rect.new(o.orb.x, o.orb.y, ORB, ORB), color)))
+    let lamp = l.stage.lamp(o)
+    ui.set_style(l.puck, placed(at(lamp.x - PUCK * 0.5, lamp.y - PUCK * 0.5), PUCK, PUCK))
+    ui.set_visual(l.puck, puck_visual(color))
+    let r = l.stage.radius()
+    ui.set_style(l.dome, placed(at(l.stage.center().x - r, l.stage.center().y - r), r * 2.0, r * 2.0))
+    ui.set_visual(l.dome, mosaic_widgets.Visual {
+        radii: mosaic_render.CornerRadii.all(r), strokes: [mosaic_render.Stroke.inset(color.with_alpha(0.3), 1.0)],
+    })
+    for i in 0..l.jewels.len() {
+        let on = i == o.light_color
+        ui.set_visual(l.jewels[i], jewel_visual(hex(JEWELS[i].hex), on, (heat >> i.to_u32()) & 1 == 1, l.facing(mosaic_core.RECT_ZERO, color)))
+        ui.set_accessibility_state(l.jewels[i], mosaic_widgets.AccessibilityState { selected: on, toggled: .Some(on) })
+    }
+    true
+}
+
+priv fn stage_light(o: Optics, s: Stage, local: mosaic_core.Rect, color: mosaic_core.Color) -> Facing {
+    let (x, y, _) = o.light()
+    let lamp = s.lamp(o)
+    Facing { toward: mosaic_core.Vec2.new(x, y), at: at(lamp.x - local.x, lamp.y - local.y), amount: 1.0, color }
+}
+
+/// A cut stone, with a ring around it once chosen.
+priv fn jewel_visual(color: mosaic_core.Color, on: bool, hot: bool, f: Facing) -> mosaic_widgets.Visual {
+    let c = at(13.0, 13.0)
+    let deep = mosaic_core.Color.mix_oklab(color, hex(0x2a070e), 0.5)
+    let shine = at(c.x + f.toward.x * 6.0, c.y + f.toward.y * 6.0)
+    let rings: Vec<mosaic_render.Stroke> = if on {
+        [mosaic_render.Stroke { paint: .Solid(hex(0x2a070e)), width: 2.5, offset: 1.25 },
+            mosaic_render.Stroke { paint: .Solid(color), width: 1.5, offset: 3.25 }]
+    } else {
+        [mosaic_render.Stroke.inset(color.with_alpha(if hot { 0.95 } else { 0.4 }), 1.0)]
+    }
+    mosaic_widgets.Visual {
+        radii: mosaic_render.CornerRadii.all(13.0),
+        fill: .Some(.RadialGradient {
+            center: at(c.x - f.toward.x * 5.0, c.y - f.toward.y * 5.0), radius: mosaic_core.Vec2.new(19.0, 19.0),
+            stops: [stop(0.0, color), stop(0.55, mosaic_core.Color.mix_oklab(color, deep, if hot { 0.2 } else { 0.5 })), stop(1.0, deep)],
+        }),
+        strokes: move rings,
+        shadows: [mosaic_render.Shadow {
+            color: color.with_alpha(if on { 0.5 } else if hot { 0.35 } else { 0.12 }), offset: mosaic_core.VEC2_ZERO, blur: if on { 16.0 } else { 9.0 },
+        }],
+        focus_stroke: focus_ring(),
+        custom_shapes: [
+            mosaic_render.Shape.ellipse(mosaic_core.Rect.from_center_half(shine, 4.4, 4.0), .Solid(tone(0xffffff, 0.28))),
+            mosaic_render.Shape.ellipse(mosaic_core.Rect.from_center_half(shine, 2.0, 1.8), .Solid(tone(0xffffff, 0.85))),
+        ],
+    }
+}

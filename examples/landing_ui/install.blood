@@ -1,0 +1,124 @@
+/// The terminal card: three ways to get Mosaic, two commands each.
+namespace landing_ui
+
+@derive(Copy, Eq)
+pub enum Way {
+    Nix
+    Quick
+    Source
+}
+
+/// Link target inside the note of `Quick install`.
+pub const TO_NIX: str = "way:nix"
+
+pub struct Step {
+    pub title: str
+    pub command: str
+}
+
+priv fn step(title: str, command: str) -> Step { Step { title: title.clone(), command: command.clone() } }
+
+pub fn Way.steps(w: Way) -> Vec<Step> {
+    match w {
+        .Nix => [
+            step("Create an app, with nothing to install", "nix run github:jens-hj/mosaic -- init hello"),
+            step("Open it in the shell it comes with", "cd hello && nix develop -c mosaic run"),
+        ],
+        .Quick => [
+            step("Install the CLI", "curl -fsSL https://mosaicui.dev/install.sh | sh"),
+            step("Create an app and open it", "mosaic init hello && cd hello && mosaic run"),
+        ],
+        .Source => [
+            step("Get the source", "git clone https://github.com/jens-hj/mosaic && cd mosaic"),
+            step("Build it and open the glass demo", "nix develop -c just run"),
+        ],
+    }
+}
+
+pub fn Way.note(w: Way) -> Vec<Phrase> {
+    match w {
+        .Nix => [
+            plain("Works today with Git and "), linked("Nix", NIX_URL),
+            plain(" flakes. To reload the view while you edit it, run "), code("nix develop -c mosaic preview"), plain("."),
+        ],
+        .Quick => [
+            plain("The script fetches prebuilt binaries, which follow the first tagged release. Until then, "),
+            linked("use Nix", TO_NIX), plain(". "), code("mosaic doctor"), plain(" lists what else your system needs."),
+        ],
+        .Source => [
+            plain("Works today on Linux x86_64. The "), linked("Nix", NIX_URL), plain(" flake pins "), linked("Blood", BLOOD_URL),
+            plain(" 0.0.25 and every native library."),
+        ],
+    }
+}
+
+/// Both commands as one paste.
+pub fn Way.script(w: Way) -> str {
+    let s = w.steps()
+    if w is .Nix { "${s[0].command} && ${s[1].command}" } else { "${s[0].command}\n${s[1].command}" }
+}
+
+pub struct Install {
+    pub way: Way
+    steps: mosaic_widgets.ElementId
+    note: mosaic_widgets.ElementId
+    pub badges: Vec<mosaic_widgets.ElementId>
+    /// Links of the note, which change with the way.
+    pub links: Vec<LinkBinding>
+    pub flows: Vec<Flow>
+}
+
+pub fn Install.mount(mut ui: mosaic_widgets.UiTree, view: ViewBindings) -> Install {
+    let i = Install { way: .Nix, steps: slot(view, "steps"), note: slot(view, "note"), badges: [], links: [], flows: [] }
+    i.show(mut ui, .Nix)
+    i
+}
+
+pub fn Install.show(mut i: Install, mut ui: mosaic_widgets.UiTree, way: Way) {
+    i.way = way
+    i.badges = []
+    i.links = []
+    i.flows = []
+    let rows: Vec<mosaic_widgets.ElementId> = []
+    let steps = way.steps()
+    for n in 0..steps.len() {
+        let badge = ui.mount_label("${n + 1}", mosaic_layout.Style { width: .Px(30.0), height: .Px(30.0), align: .Center, justify: .Center, shrink: 0.0 },
+            text_style(SERIF, 15.0, 400, hex(0xffd98c)))
+        ui.set_text_options(badge, mosaic_widgets.TextOptions { align: 1 })
+        i.badges.push(badge)
+        let title = ui.mount_label(steps[n].title, mosaic_layout.Style { width: .Fill, height: .Auto }, text_style(SANS, 14.5, 400, hex(0xf3c9be)))
+        let line = ui.container(mosaic_layout.Style {})
+        i.flows.push(Flow.new(mut ui, line, wrapping(9.0)))
+        ui.set_text_style(line, text_style(MONO, 15.0, 400, hex(0xfff3ee)))
+        ui.set_children(line, command_words(mut ui, steps[n].command))
+        let col = ui.container(mosaic_layout.Style { width: .Fill, height: .Auto, gap: 2.0 })
+        ui.set_children(col, [title, line])
+        let row = ui.container(mosaic_layout.Style { direction: .Row, width: .Fill, height: .Auto, gap: 14.0, align: .Start })
+        ui.set_children(row, [badge, col])
+        rows.push(row)
+    }
+    ui.replace_children(i.steps, move rows)
+    let icon = ui.icon(16.0, mosaic_render.SvgIcon.parse(ICON_INFO), hex(0xffc9a8))
+    ui.set_style(icon, mosaic_layout.Style {
+        width: .Px(16.0), height: .Px(16.0), shrink: 0.0, margin: mosaic_core.Edges { top: 3.0, ..mosaic_core.EDGES_ZERO },
+    })
+    let text = ui.container(mosaic_layout.Style {})
+    i.flows.push(Flow.new(mut ui, text, mosaic_layout.Style { shrink: 1.0, ..wrapping(4.0) }))
+    set_phrases(mut ui, text, way.note(), mut i.links)
+    ui.replace_children(i.note, [icon, text])
+}
+
+/// A command as words: programs in gold, and what joins them in rose.
+priv fn command_words(mut ui: mosaic_widgets.UiTree, command: str) -> Vec<mosaic_widgets.ElementId> {
+    let out: Vec<mosaic_widgets.ElementId> = []
+    let program = true
+    for word in command.split(" ") {
+        let joint = word == "&&" || word == "|"
+        let color = if joint { hex(0xdc9a8c) } else if program { hex(0xffd98c) } else { hex(0xfff3ee) }
+        program = joint
+        out.push(ui.mount_label(
+            word, mosaic_layout.Style { width: .Auto, height: .Auto, shrink: 0.0 }, mosaic_widgets.InheritedTextStyle { font_color: .Some(color), line_height: .Some(1.6) },
+        ))
+    }
+    out
+}

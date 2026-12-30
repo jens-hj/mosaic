@@ -1,0 +1,103 @@
+/// A drop of glass with blood in it. It is the thumb of every slider and the gauge of every platform.
+namespace landing_ui
+
+/// Outside and inside of the glass, 24 units wide and 30 high.
+priv const HULL: str = "M12 1.1C15.7 7.3 21.6 12.5 21.6 18.9a9.6 9.6 0 0 1-19.2 0C2.4 12.5 8.3 7.3 12 1.1Z"
+priv const HOLLOW: str = "M12 4.1C15 9.2 20 13.6 20 18.9a8 8 0 0 1-16 0C4 13.6 9 9.2 12 4.1Z"
+
+/// How far a platform has come.
+@derive(Copy, Eq)
+pub enum Progress {
+    Tested
+    Builds
+    InProgress
+}
+
+pub fn Progress.name(p: Progress) -> str {
+    match p { .Tested => "Tested", .Builds => "Builds", .InProgress => "In progress" }
+}
+
+/// Percent of the hollow that is filled.
+pub fn Progress.percent(p: Progress) -> u32 {
+    match p { .Tested => 100, .Builds => 55, .InProgress => 15 }
+}
+
+/// Height of the surface that leaves this much of the hollow filled.
+pub fn Progress.level(p: Progress) -> f32 {
+    match p { .Tested => 0.0, .Builds => 16.85, .InProgress => 23.12 }
+}
+
+/// The outlines, flattened once.
+pub struct DropShape {
+    hull: Vec<mosaic_core.Point>
+    hollow: Vec<mosaic_core.Point>
+}
+
+pub fn DropShape.new() -> DropShape { DropShape { hull: outline(HULL), hollow: outline(HOLLOW) } }
+
+/// The part of a closed outline below `level`.
+pub fn below(points: Vec<mosaic_core.Point>, level: f32) -> Vec<mosaic_core.Point> {
+    let out: Vec<mosaic_core.Point> = []
+    let n = points.len()
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        if a.y >= level { out.push(a) }
+        if (a.y >= level) != (b.y >= level) { out.push(mosaic_core.Point.lerp(a, b, (level - a.y) / (b.y - a.y))) }
+    }
+    out
+}
+
+/// The drop in a box 24 by 30 units large, scaled to `height`. The shine and the bright wall sit
+/// toward the light, and the light it lets through gathers across from it.
+pub fn DropShape.shapes(d: DropShape, height: f32, level: f32, f: Facing) -> Vec<mosaic_render.Shape> {
+    let k = height / 30.0
+    let hull = [at(p.x * k, p.y * k) for p in d.hull]
+    let full = level < 4.0
+    let blood = if full { d.hollow.clone() } else { below(d.hollow, level) }
+    let out: Vec<mosaic_render.Shape> = [
+        cut(hull, .Some(.LinearGradientAngle { angle_deg: 90.0, stops: [
+            stop(0.0, hex(0xfffaf7)), stop(0.55, hex(0xffeee8)), stop(1.0, hex(0xf3b9b0)),
+        ] }), []),
+        cut([at(p.x * k, p.y * k) for p in blood], .Some(.LinearGradientAngle { angle_deg: 90.0, stops: [
+            stop(0.0, hex(0xcf1f34)), stop(0.45, hex(0xa11124)), stop(1.0, hex(0x5a0613)),
+        ] }), []),
+    ]
+    if !full {
+        let half = blood_width(d.hollow, level) * 0.5
+        out.push(spot(at(12.0, level + 0.6), half, 1.5, k, hex(0xe8505c)))
+    }
+    // Light gathers across from the lamp, below the surface.
+    let deep = std.f32.max(18.9 - f.toward.y * 4.4, level + 4.0)
+    if deep < 25.0 {
+        for i in 0..3 {
+            let r = 6.0 - i.to_f32() * 1.7
+            out.push(spot(at(12.0 - f.toward.x * 2.6, deep), r, r * 0.9, k, tone(0xff5f4c, 0.16 + 0.1 * f.amount)))
+        }
+    }
+    out.push(cut(hull, .None, [mosaic_render.Stroke { paint: .LinearGradientAngle { angle_deg: f.angle(), stops: [
+        stop(0.0, f.key(0.95)), stop(0.35, hex(0x8c1220)), stop(1.0, hex(0x6a0c18)),
+    ] }, width: 1.5 * k, offset: 0.0 }]))
+    let shine = at(12.0 + f.toward.x * 4.3, 17.6 + f.toward.y * 4.6)
+    out.push(spot(shine, 2.6, 2.9, k, f.key(0.3)))
+    out.push(spot(shine, 1.7, 1.9, k, f.key(0.55)))
+    out.push(spot(shine, 0.9, 1.0, k, mosaic_core.COLOR_WHITE))
+    out
+}
+
+priv fn spot(c: mosaic_core.Point, rx: f32, ry: f32, k: f32, color: mosaic_core.Color) -> mosaic_render.Shape {
+    mosaic_render.Shape.ellipse(mosaic_core.Rect.new((c.x - rx) * k, (c.y - ry) * k, rx * 2.0 * k, ry * 2.0 * k), .Solid(color))
+}
+
+/// Width of an outline at a height.
+priv fn blood_width(points: Vec<mosaic_core.Point>, level: f32) -> f32 {
+    let lo: f32 = 1.0e9
+    let hi: f32 = -1.0e9
+    for p in below(points, level) {
+        if std.f32.abs(p.y - level) < 0.01 {
+            lo = std.f32.min(lo, p.x)
+            hi = std.f32.max(hi, p.x)
+        }
+    }
+    std.f32.max(hi - lo, 0.0)
+}

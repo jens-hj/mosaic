@@ -1,0 +1,519 @@
+/// Lays tiles the way a mosaicist does: rows follow the contours of a signed distance field around
+/// a figure, and smaller pieces fill what is left. The same seed gives the same floor every time.
+namespace landing_ui
+
+/// Coverage of a figure, one byte per pixel: nonzero is inside.
+pub struct Figure {
+    pub w: u64
+    pub h: u64
+    pub on: Vec<u8>
+}
+
+pub fn Figure.blank(w: f32, h: f32) -> Figure {
+    let cols = std.f32.max(w, 1.0).to_u64()
+    let rows = std.f32.max(h, 1.0).to_u64()
+    Figure { w: cols, h: rows, on: Vec.filled<u8>(cols * rows, 0) }
+}
+
+/// Marks every pixel in the box around `center` whose signed distance is not positive.
+priv fn Figure.stamp(mut f: Figure, center: mosaic_core.Point, reach_x: f32, reach_y: f32, distance: mosaic_core.Point -> f32) {
+    let x0 = std.f32.max(center.x - reach_x - 1.0, 0.0).to_u64()
+    let y0 = std.f32.max(center.y - reach_y - 1.0, 0.0).to_u64()
+    let x1 = std.f32.clamp(center.x + reach_x + 2.0, 0.0, f.w.to_f32()).to_u64()
+    let y1 = std.f32.clamp(center.y + reach_y + 2.0, 0.0, f.h.to_f32()).to_u64()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = mosaic_core.Point.new(x.to_f32() + 0.5, y.to_f32() + 0.5)
+            if distance(p) <= 0.0 { f.on[y * f.w + x] = 1 }
+        }
+    }
+}
+
+pub fn Figure.disc(mut f: Figure, center: mosaic_core.Point, r: f32) {
+    f.stamp(center, r, r) { p => p.distance_to(center) - r }
+}
+
+/// A ring, or the part of it within `half` radians of the positive x axis. Ends are round.
+pub fn Figure.arc(mut f: Figure, center: mosaic_core.Point, r: f32, width: f32, half: f32) {
+    if half >= std.f32.PI {
+        f.ring(center, r, width)
+        return
+    }
+    let (s, c) = std.f32.sin_cos(half)
+    let end = mosaic_core.Point.new(center.x + c * r, center.y + s * r)
+    let reach = r + width
+    f.stamp(center, reach, reach) { p =>
+        let q = mosaic_core.Point.new(p.x, center.y + std.f32.abs(p.y - center.y))
+        let inside = std.f32.atan2(q.y - center.y, q.x - center.x) <= half
+        (if inside { std.f32.abs(q.distance_to(center) - r) } else { q.distance_to(end) }) - width * 0.5
+    }
+}
+
+/// A closed ring, filled in spans because the rings of a floor can be very large.
+priv fn Figure.ring(mut f: Figure, center: mosaic_core.Point, r: f32, width: f32) {
+    let outer = r + width * 0.5
+    let inner = r - width * 0.5
+    for y in 0..f.h {
+        let dy = y.to_f32() + 0.5 - center.y
+        if std.f32.abs(dy) > outer { continue }
+        let far = std.f32.sqrt(outer * outer - dy * dy)
+        let near = std.f32.sqrt(std.f32.max(inner * inner - dy * dy, 0.0))
+        f.span(y, center.x - far, center.x - near)
+        f.span(y, center.x + near, center.x + far)
+    }
+}
+
+/// Marks the pixels of a row whose centers lie between two places.
+priv fn Figure.span(mut f: Figure, y: u64, from: f32, to: f32) {
+    let a = std.f32.clamp(std.f32.round(from), 0.0, f.w.to_f32()).to_u64()
+    let b = std.f32.clamp(std.f32.round(to), 0.0, f.w.to_f32()).to_u64()
+    for x in a..b { f.on[y * f.w + x] = 1 }
+}
+
+/// A stroke with round ends.
+pub fn Figure.line(mut f: Figure, a: mosaic_core.Point, b: mosaic_core.Point, width: f32) {
+    let mid = mosaic_core.Point.lerp(a, b, 0.5)
+    let rx = std.f32.abs(b.x - a.x) * 0.5 + width
+    let ry = std.f32.abs(b.y - a.y) * 0.5 + width
+    f.stamp(mid, rx, ry) { p => segment_distance(p, a, b) - width * 0.5 }
+}
+
+pub fn Figure.round_box(mut f: Figure, rect: mosaic_core.Rect, r: f32) {
+    let c = rect.center()
+    f.stamp(c, rect.width * 0.5, rect.height * 0.5) { p =>
+        let qx = std.f32.abs(p.x - c.x) - rect.width * 0.5 + r
+        let qy = std.f32.abs(p.y - c.y) - rect.height * 0.5 + r
+        let out = mosaic_core.Vec2.new(std.f32.max(qx, 0.0), std.f32.max(qy, 0.0)).length()
+        out + std.f32.min(std.f32.max(qx, qy), 0.0) - r
+    }
+}
+
+/// Fills a closed outline by the even-odd rule, one pixel row at a time.
+pub fn Figure.polygon(mut f: Figure, points: Vec<mosaic_core.Point>) {
+    let n = points.len()
+    if n < 3 { return }
+    for y in 0..f.h {
+        let py = y.to_f32() + 0.5
+        let cuts: Vec<f32> = []
+        for i in 0..n {
+            let a = points[i]
+            let b = points[(i + 1) % n]
+            if (a.y <= py) != (b.y <= py) { cuts.push(a.x + (py - a.y) / (b.y - a.y) * (b.x - a.x)) }
+        }
+        cuts.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        for i in 0..cuts.len() / 2 {
+            f.span(y, cuts[i * 2], cuts[i * 2 + 1])
+        }
+    }
+}
+
+/// Stamps the ink of a text mask into `dst`, scaled to fill it.
+pub fn Figure.ink(mut f: Figure, mask: mosaic_render.TextMaskResult, dst: mosaic_core.Rect) {
+    if mask.ink_w < 1.0 || mask.ink_h < 1.0 || dst.is_empty() { return }
+    let x0 = std.f32.clamp(dst.x, 0.0, f.w.to_f32()).to_u64()
+    let x1 = std.f32.clamp(std.f32.ceil(dst.max_x()), 0.0, f.w.to_f32()).to_u64()
+    let y0 = std.f32.clamp(dst.y, 0.0, f.h.to_f32()).to_u64()
+    let y1 = std.f32.clamp(std.f32.ceil(dst.max_y()), 0.0, f.h.to_f32()).to_u64()
+    for y in y0..y1 {
+        let v = mask.ink_y + (y.to_f32() + 0.5 - dst.y) / dst.height * mask.ink_h
+        for x in x0..x1 {
+            let u = mask.ink_x + (x.to_f32() + 0.5 - dst.x) / dst.width * mask.ink_w
+            if mask_at(mask, u - 0.5, v - 0.5) >= 127.0 { f.on[y * f.w + x] = 1 }
+        }
+    }
+}
+
+/// Coverage at a point of the mask, blended between its four neighbors.
+priv fn mask_at(mask: mosaic_render.TextMaskResult, u: f32, v: f32) -> f32 {
+    let w = mask.width.to_u64()
+    let h = mask.height.to_u64()
+    if w == 0 || h == 0 || mask.alpha.len() < w * h { return 0.0 }
+    let cu = std.f32.clamp(u, 0.0, (w - 1).to_f32())
+    let cv = std.f32.clamp(v, 0.0, (h - 1).to_f32())
+    let x = cu.to_u64()
+    let y = cv.to_u64()
+    let x1 = std.num.min(x + 1, w - 1)
+    let y1 = std.num.min(y + 1, h - 1)
+    let fx = cu - x.to_f32()
+    let fy = cv - y.to_f32()
+    let top = mask.alpha[y * w + x].to_f32() * (1.0 - fx) + mask.alpha[y * w + x1].to_f32() * fx
+    let low = mask.alpha[y1 * w + x].to_f32() * (1.0 - fx) + mask.alpha[y1 * w + x1].to_f32() * fx
+    top * (1.0 - fy) + low * fy
+}
+
+priv fn segment_distance(p: mosaic_core.Point, a: mosaic_core.Point, b: mosaic_core.Point) -> f32 {
+    let ab = b.sub(a)
+    let len2 = ab.dot(ab)
+    let t = if len2 > 0.0 { std.f32.clamp(p.sub(a).dot(ab) / len2, 0.0, 1.0) } else { 0.0 }
+    p.distance_to(mosaic_core.Point.lerp(a, b, t))
+}
+
+// ---------------------------------------------------------------------------
+// Distance field
+// ---------------------------------------------------------------------------
+
+priv const FAR: f32 = 1.0e12
+
+/// Squared Euclidean distance transform in place, exact, in two passes (Felzenszwalb and
+/// Huttenlocher). Zero marks the pixels to measure from and `FAR` the others.
+pub fn distance_transform(mut f: Vec<f32>, w: u64, h: u64) {
+    let scratch = Envelope.new(std.num.max(w, h))
+    for i in 0..w + h { scratch.line(mut f, w, h, i) }
+}
+
+/// Lower envelope of parabolas for one row or column.
+priv struct Envelope {
+    value: Vec<f64>
+    apex: Vec<u64>
+    edge: Vec<f64>
+}
+
+priv fn Envelope.new(n: u64) -> Envelope {
+    Envelope { value: Vec.filled<f64>(n, 0.0), apex: Vec.filled<u64>(n, 0), edge: Vec.filled<f64>(n + 1, 0.0) }
+}
+
+/// Transforms one of the `w` columns, or one of the `h` rows after them.
+priv fn Envelope.line(mut e: Envelope, mut f: Vec<f32>, w: u64, h: u64, i: u64) {
+    if i < w { e.run(mut f, i, w, h) } else { e.run(mut f, (i - w) * w, 1, w) }
+}
+
+priv fn Envelope.run(mut e: Envelope, mut f: Vec<f32>, start: u64, stride: u64, count: u64) {
+    for i in 0..count { e.value[i] = f[start + i * stride].to_f64() }
+    let k: u64 = 0
+    e.apex[0] = 0
+    e.edge[0] = -1.0e20
+    e.edge[1] = 1.0e20
+    for q in 1..count {
+        let x = q.to_f64()
+        let cut = loop () {
+            let r = e.apex[k]
+            let at = r.to_f64()
+            let t = (e.value[q] + x * x - e.value[r] - at * at) / (2.0 * x - 2.0 * at)
+            if t > e.edge[k] || k == 0 { break t }
+            k -= 1
+            continue()
+        }
+        if cut <= e.edge[k] {
+            e.apex[k] = q
+        } else {
+            k += 1
+            e.apex[k] = q
+            e.edge[k] = cut
+        }
+        e.edge[k + 1] = 1.0e20
+    }
+    k = 0
+    for q in 0..count {
+        let x = q.to_f64()
+        while e.edge[k + 1] < x { k += 1 }
+        let gap = x - e.apex[k].to_f64()
+        f[start + q * stride] = (gap * gap + e.value[e.apex[k]]).to_f32()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Laying
+// ---------------------------------------------------------------------------
+
+/// One piece. `row` counts rows out from the edge of the figure and is negative inside it.
+@derive(Copy, Eq)
+pub struct Tile {
+    pub at: mosaic_core.Point
+    pub corners: [mosaic_core.Point; 4]
+    pub row: i32
+    pub tilt_x: f32
+    pub tilt_y: f32
+    /// From 0 to 1. Picks the stone, and whether a tile at a ragged edge stays.
+    pub chance: f32
+}
+
+/// Grout between tiles, in pixels.
+priv const GAP: f32 = 1.7
+/// Pixels between the places where a new run of tiles may start.
+priv const SCAN: u64 = 3
+/// Sizes of the pieces that fill what the rows left, as parts of the pitch.
+priv const FILLERS: [f32; 2] = [0.7, 0.45]
+
+/// Work units of one line of the distance transform, where one scanned row of pixels is a unit.
+priv const LINE_WORK: u64 = 3
+
+/// A floor being laid. `step` does part of the work, so that a long floor does not hold up a frame.
+pub struct Tiler {
+    pub tiles: Vec<Tile>
+    w: u64
+    h: u64
+    pitch: f32
+    /// Distance to the edge of the figure once measured, negative inside.
+    field: Vec<f32>
+    inside: Vec<f32>
+    scratch: Envelope
+    /// Lines of both distance transforms done so far.
+    measured: u64
+    taken: Vec<u8>
+    seed: u64
+    orders: Vec<i32>
+    order: u64
+    filler: u64
+    /// Next pixel row to scan.
+    y: u64
+}
+
+pub fn Tiler.new(figure: Figure, pitch: f32) -> Tiler {
+    let n = figure.on.len()
+    let field = Vec.with_capacity<f32>(n)
+    let inside = Vec.with_capacity<f32>(n)
+    for v in figure.on {
+        field.push(if v != 0 { 0.0 } else { FAR })
+        inside.push(if v != 0 { FAR } else { 0.0 })
+    }
+    Tiler {
+        tiles: [],
+        w: figure.w, h: figure.h, pitch,
+        field: move field, inside: move inside, scratch: Envelope.new(std.num.max(figure.w, figure.h)), measured: 0,
+        taken: Vec.filled<u8>(n, 0),
+        seed: 7, orders: [], order: 0, filler: 0, y: 1,
+    }
+}
+
+/// Measures the next line. The last one also lists the rows to lay: the figure first, from its edge in.
+priv fn Tiler.measure(mut t: Tiler) {
+    let lines = t.w + t.h
+    if t.measured < lines {
+        t.scratch.line(mut t.field, t.w, t.h, t.measured)
+    } else {
+        t.scratch.line(mut t.inside, t.w, t.h, t.measured - lines)
+    }
+    t.measured += 1
+    if t.measured < lines * 2 { return }
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    for i in 0..t.field.len() {
+        let d = std.f32.min(std.f32.sqrt(t.field[i]), 4000.0) - std.f32.min(std.f32.sqrt(t.inside[i]), 4000.0)
+        t.field[i] = d
+        lo = std.f32.min(lo, d)
+        hi = std.f32.max(hi, d)
+    }
+    t.inside = []
+    // Without an edge there is nothing to follow, and the fillers cover the floor alone.
+    if lo <= -4000.0 || hi >= 4000.0 { return }
+    for k in 0..std.f32.ceil(-lo / t.pitch).to_u64() { t.orders.push(-k.to_i32() - 1) }
+    for k in 0..std.f32.ceil(hi / t.pitch).to_u64() { t.orders.push(k.to_i32()) }
+}
+
+priv fn Tiler.random(mut t: Tiler) -> f32 {
+    t.seed = t.seed * 16807 % 2147483647
+    (t.seed.to_f64() / 2147483647.0).to_f32()
+}
+
+priv fn Tiler.distance(t: Tiler, x: f32, y: f32) -> f32 {
+    let cx = std.f32.clamp(x, 0.0, (t.w - 1).to_f32()).to_u64()
+    let cy = std.f32.clamp(y, 0.0, (t.h - 1).to_f32()).to_u64()
+    t.field[cy * t.w + cx]
+}
+
+/// Unit vector away from the figure.
+priv fn Tiler.normal(t: Tiler, x: f32, y: f32) -> mosaic_core.Vec2 {
+    let gx = t.distance(x + 3.0, y) - t.distance(x - 3.0, y)
+    let gy = t.distance(x, y + 3.0) - t.distance(x, y - 3.0)
+    let l = std.f32.sqrt(gx * gx + gy * gy)
+    if l > 0.0 { mosaic_core.Vec2.new(gx / l, gy / l) } else { mosaic_core.VEC2_ZERO }
+}
+
+/// Pixels under a tile as an index each, and how many of them another tile covers.
+priv fn Tiler.footprint(t: Tiler, at: mosaic_core.Point, n: mosaic_core.Vec2, w: f32, h: f32, mut out: Vec<u64>) -> u64 {
+    let hit: u64 = 0
+    let across = std.f32.max(std.f32.ceil(w), 1.0).to_u64()
+    let down = std.f32.max(std.f32.ceil(h), 1.0).to_u64()
+    for i in 0..across {
+        let u = i.to_f32() + 0.5 - w * 0.5
+        for j in 0..down {
+            let v = j.to_f32() + 0.5 - h * 0.5
+            let x = std.f32.round(at.x - n.y * u + n.x * v)
+            let y = std.f32.round(at.y + n.x * u + n.y * v)
+            if x < 0.0 || y < 0.0 || x >= t.w.to_f32() || y >= t.h.to_f32() { continue }
+            let i = y.to_u64() * t.w + x.to_u64()
+            out.push(i)
+            if t.taken[i] != 0 { hit += 1 }
+        }
+    }
+    hit
+}
+
+priv fn Tiler.put(mut t: Tiler, at: mosaic_core.Point, n: mosaic_core.Vec2, w: f32, h: f32, row: i32) -> bool {
+    let pixels = Vec.with_capacity<u64>(256)
+    let hit = t.footprint(at, n, w, h, mut pixels)
+    if pixels.is_empty() || hit * 10 > pixels.len() { return false }
+    for i in pixels { t.taken[i] = 1 }
+    let sides: [(f32, f32); 4] = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
+    let corners: [mosaic_core.Point; 4] = [at, at, at, at]
+    for i in 0..4 {
+        let (sx, sy) = sides[i]
+        let u = sx * (w - GAP) + (t.random() - 0.5) * t.pitch * 0.13
+        let v = sy * (h - GAP) + (t.random() - 0.5) * t.pitch * 0.13
+        corners[i] = mosaic_core.Point.new(at.x - n.y * u + n.x * v, at.y + n.x * u + n.y * v)
+    }
+    let tilt_x = t.random() - 0.5
+    let tilt_y = t.random() - 0.5
+    t.tiles.push(Tile { at, corners, row, tilt_x, tilt_y, chance: t.random() })
+    true
+}
+
+/// Lays one run along the contour at `level`, starting from a free spot.
+priv fn Tiler.run(mut t: Tiler, start: mosaic_core.Point, level: f32, row: i32, dir: f32) {
+    let s = t.pitch
+    let at = start
+    let misses: u64 = 0
+    for _ in 0..900 {
+        if misses >= 2 { return }
+        let n = t.normal(at.x, at.y)
+        let e = t.distance(at.x, at.y) - level
+        at = mosaic_core.Point.new(at.x - n.x * e, at.y - n.y * e)
+        let w = s * (0.85 + t.random() * 0.4)
+        let laid = std.f32.abs(t.distance(at.x, at.y) - level) < 2.5 && t.put(at, n, w, s, row)
+        if !laid { misses += 1 }
+        let go = dir * w * (if laid { 1.0 } else { 0.4 })
+        at = mosaic_core.Point.new(at.x - n.y * go, at.y + n.x * go)
+        if at.x < -s || at.y < -s || at.x > t.w.to_f32() + s || at.y > t.h.to_f32() + s { return }
+    }
+}
+
+priv fn Tiler.scan_row(mut t: Tiler, row: i32) {
+    let level = (row.to_f32() + 0.5) * t.pitch
+    let x: u64 = 1
+    while x < t.w {
+        let i = t.y * t.w + x
+        if t.taken[i] == 0 && std.f32.abs(t.field[i] - level) <= 1.2 {
+            let start = mosaic_core.Point.new(x.to_f32(), t.y.to_f32())
+            t.run(start, level, row, 1.0)
+            t.run(start, level, row, -1.0)
+        }
+        x += SCAN
+    }
+}
+
+priv fn Tiler.fill_row(mut t: Tiler, part: f32) {
+    let size = t.pitch * part
+    let x: u64 = 2
+    while x < t.w {
+        if t.taken[t.y * t.w + x] == 0 {
+            let px = x.to_f32()
+            let py = t.y.to_f32()
+            let row = std.f32.floor(t.distance(px, py) / t.pitch).to_i32()
+            t.put(mosaic_core.Point.new(px, py), t.normal(px, py), size, size, row)
+        }
+        x += SCAN
+    }
+}
+
+/// Does up to `work` units. Returns whether the floor is finished.
+pub fn Tiler.step(mut t: Tiler, work: u64) -> bool {
+    let left = work
+    while left > 0 {
+        if t.measured < (t.w + t.h) * 2 {
+            t.measure()
+            left -= std.num.min(left, t.w * LINE_WORK)
+            continue
+        }
+        left -= std.num.min(left, t.w)
+        if t.order < t.orders.len() {
+            if t.y < t.h {
+                let row = t.orders[t.order]
+                t.scan_row(row)
+                t.y += SCAN
+            } else {
+                t.order += 1
+                t.y = if t.order < t.orders.len() { 1 } else { 2 }
+            }
+        } else if t.filler < FILLERS.len() {
+            if t.y < t.h {
+                let part = FILLERS[t.filler]
+                t.fill_row(part)
+                t.y += SCAN
+            } else {
+                t.filler += 1
+                t.y = 2
+            }
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Lays the whole floor at once.
+pub fn lay_tiles(figure: Figure, pitch: f32) -> Vec<Tile> {
+    let t = Tiler.new(figure, pitch)
+    while !t.step(1 << 24) {}
+    std.mem.take(mut t.tiles)
+}
+
+// ---------------------------------------------------------------------------
+// Stone
+// ---------------------------------------------------------------------------
+
+priv const GOLD: [u32; 5] = [0xe8b64a, 0xd6982c, 0xf2cf78, 0xc4851f, 0xdba23a]
+priv const IVORY: [u32; 3] = [0xfff1e4, 0xf3dccb, 0xffe8e0]
+priv const SCARLET: [u32; 3] = [0xcf2437, 0xb81a2c, 0xe0404a]
+priv const BLOOD: [u32; 3] = [0x9d1a28, 0x8c1220, 0xa82031]
+priv const OX: [u32; 4] = [0x6a0c18, 0x580a14, 0x7c0f1c, 0x4a0811]
+priv const LAPIS: [u32; 4] = [0x1d2040, 0x171930, 0x252a55, 0x131427]
+
+/// Color of a tile, and whether it is gold leaf. Gold inside the figure, an ivory line around it,
+/// then blood, oxblood and near-black lapis in bands. The reds of the bands take after `ground`.
+priv fn stone(t: Tile, ground: mosaic_core.Color) -> (mosaic_core.Color, bool) {
+    let k = t.row
+    let band = if k >= 0 { (k + 3) % 8 } else { 0 }
+    let gold = k < 0 || (k > 3 && t.chance > 0.988)
+    let deep = if k > 5 && !gold { std.f32.max(0.5, 0.92 - k.to_f32() * 0.02) } else { 1.0 }
+    let i = (t.chance * 997.0).to_u64()
+    let red = false
+    let hex = if gold {
+        GOLD[i % 5]
+    } else if k == 0 {
+        IVORY[i % 3]
+    } else if k == 1 {
+        SCARLET[i % 3]
+    } else if k < 4 || (k < 12 && band > 5) {
+        red = true
+        BLOOD[i % 3]
+    } else if band < 2 {
+        LAPIS[i % 4]
+    } else {
+        red = true
+        OX[i % 4]
+    }
+    let c = mosaic_core.Color.from_srgb(
+        srgb(hex >> 16) * deep, srgb(hex >> 8) * deep, srgb(hex) * deep, 1.0,
+    )
+    if red {
+        let share = 0.12 + c.r * 4.2
+        c = mosaic_core.Color.rgb(
+            std.f32.min(ground.r * share, 1.0), std.f32.min(ground.g * share, 1.0), std.f32.min(ground.b * share, 1.0),
+        )
+    }
+    (c, gold)
+}
+
+priv fn srgb(channel: u32) -> f32 { (channel & 255).to_f32() / 255.0 }
+
+/// Seconds after the start at which a tile lands: the figure first, then the rows around it.
+priv fn landing_time(t: Tile) -> f32 {
+    let row = t.row.to_f32()
+    (if t.row < 0 { -row * 0.026 } else { (row + 4.0) * 0.024 }) + t.chance * 0.16
+}
+
+/// The tiles as they are uploaded.
+pub fn tile_quads(tiles: Vec<Tile>, ground: mosaic_core.Color) -> Vec<mosaic_render.QuadInstance> {
+    let last: f32 = 0.001
+    for t in tiles { last = std.f32.max(last, landing_time(t)) }
+    [{
+        let (color, gold) = stone(t, ground)
+        mosaic_render.QuadInstance {
+            p0: t.corners[0], p1: t.corners[1], p2: t.corners[2], p3: t.corners[3],
+            tilt_x: t.tilt_x, tilt_y: t.tilt_y,
+            phase: landing_time(t) / last,
+            mix_factor: if gold { 1.0 } else { 0.0 },
+            color,
+        }
+    } for t in tiles]
+}

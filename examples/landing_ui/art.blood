@@ -1,0 +1,104 @@
+/// The four emblems of the feature cards, each a small floor of its own.
+namespace landing_ui
+
+@derive(Copy, Eq)
+pub enum Emblem {
+    Shapes
+    Letters
+    Signal
+    Person
+}
+
+/// Key of the text mask behind the `Aa` emblem.
+pub const LETTERS_MASK: u64 = 1
+priv const LETTERS_SIZE: f32 = 140.0
+
+pub fn Emblem.slot_name(e: Emblem) -> str {
+    match e { .Shapes => "shapes", .Letters => "text", .Signal => "signal", .Person => "access" }
+}
+
+/// Draws an emblem into a box. Emblems are 230 units wide and shrink with narrower boxes.
+pub fn emblem_figure(e: Emblem, w: f32, h: f32, letters: Option<view mosaic_render.TextMaskResult>) -> Figure {
+    let f = Figure.blank(w, h)
+    let k = std.f32.min(w / 230.0, 1.0)
+    let cx = w * 0.5
+    let cy = h * 0.5
+    match e {
+        .Shapes => {
+            f.round_box(mosaic_core.Rect.new(cx - 92.0 * k, cy - 36.0 * k, 72.0 * k, 72.0 * k), 16.0 * k)
+            f.disc(at(cx + 54.0 * k, cy), 38.0 * k)
+        }
+        .Letters => {
+            let base = cy + 47.0 * k
+            if letters is .Some(m) && m.ink_w >= 1.0 {
+                let s = LETTERS_SIZE / MASK_FONT * k
+                f.ink(m, mosaic_core.Rect.new(cx - m.ink_w * s * 0.5, base - m.ink_h * s, m.ink_w * s, m.ink_h * s))
+            } else {
+                let t = 17.0 * k
+                f.line(at(cx - 74.0 * k, base - t * 0.5), at(cx - 34.0 * k, base - 96.0 * k), t)
+                f.line(at(cx - 34.0 * k, base - 96.0 * k), at(cx + 6.0 * k, base - t * 0.5), t)
+                f.line(at(cx - 56.0 * k, base - 34.0 * k), at(cx - 12.0 * k, base - 34.0 * k), t * 0.8)
+                f.arc(at(cx + 46.0 * k, base - 32.0 * k), 24.0 * k, t, std.f32.PI)
+                f.line(at(cx + 70.0 * k, base - 56.0 * k), at(cx + 70.0 * k, base - t * 0.5), t)
+            }
+        }
+        .Signal => {
+            let from = at(cx - 62.0 * k, cy)
+            f.disc(from, 16.0 * k)
+            for r in [56.0f32, 104.0] { f.arc(from, r * k, 14.0 * k, 0.66) }
+        }
+        .Person => {
+            let t = 14.0 * k
+            f.disc(at(cx, cy - 42.0 * k), 14.0 * k)
+            let limbs: [(f32, f32, f32, f32); 6] = [
+                (-42.0, -30.0, -14.0, -8.0), (-14.0, -8.0, 14.0, -8.0), (14.0, -8.0, 42.0, -30.0),
+                (0.0, -6.0, 0.0, 14.0), (0.0, 14.0, -21.0, 52.0), (0.0, 14.0, 21.0, 52.0),
+            ]
+            for (ax, ay, bx, by) in limbs {
+                f.line(at(cx + ax * k, cy + ay * k), at(cx + bx * k, cy + by * k), t)
+            }
+        }
+    }
+    f
+}
+
+/// An emblem on its card.
+pub struct Piece {
+    pub emblem: Emblem
+    pub card: mosaic_widgets.ElementId
+    pub floor: Floor
+}
+
+pub fn mount_pieces(mut ui: mosaic_widgets.UiTree, view: ViewBindings) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let all: [Emblem; 4] = [.Shapes, .Letters, .Signal, .Person]
+    for i in 0..4 {
+        let name = all[i].slot_name()
+        let art = slot(view, "art_$name")
+        ui.set_accessibility(art, .None, "")
+        let floor = Floor.new(art, 2 + i, hex(CRIMSON))
+        floor.height = 130.0
+        out.push(Piece { emblem: all[i], card: slot(view, "piece_$name"), floor: move floor })
+    }
+    out
+}
+
+/// Cuts the emblem for the size its box has now.
+pub fn Piece.fit(mut p: Piece, w: f32, h: f32, letters: Option<view mosaic_render.TextMaskResult>) {
+    if w < 8.0 || h < 8.0 { return }
+    let drawn = p.emblem is .Letters && letters is .Some(_)
+    let plan = "$w $h $drawn"
+    if p.floor.follows(plan) { return }
+    p.floor.lay(plan, emblem_figure(p.emblem, w, h, letters), 7.4, .None, false)
+}
+
+/// Rings that spread from the terminal, as if a drop had just landed on the floor.
+pub fn ripple_figure(w: f32, h: f32, center: mosaic_core.Point) -> Figure {
+    let f = Figure.blank(w, h)
+    let r: f32 = 84.0
+    while r < w {
+        f.arc(center, r, 13.0, std.f32.PI)
+        r += 112.0 + r * 0.16
+    }
+    f
+}

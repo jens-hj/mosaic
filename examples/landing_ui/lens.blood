@@ -1,0 +1,167 @@
+/// The glass that goes anywhere. It rests on the second letter of the word, follows a drag across
+/// the whole page, and glides home when asked. All places are page coordinates of its corner.
+namespace landing_ui
+
+/// A path back that eases in and out.
+@derive(Copy)
+priv struct Flight {
+    from: mosaic_core.Point
+    seconds: f32
+    elapsed: f32
+    /// Circles on the spot instead, to show that the glass can move.
+    beckon: bool
+}
+
+pub struct Lens {
+    pub id: mosaic_widgets.ElementId
+    pub size: f32
+    pub at: mosaic_core.Point
+    pub goal: mosaic_core.Point
+    /// Where it rests on the word.
+    pub home: mosaic_core.Point
+    /// Whether it belongs at `home`, and follows when the word moves.
+    pub homed: bool
+    /// Pointer to corner while held.
+    grip: Option<mosaic_core.Vec2>
+    flight: Option<Flight>
+}
+
+/// Pixels that an arrow key moves the glass.
+pub const LENS_NUDGE: f32 = 24.0
+
+pub fn Lens.mount(mut ui: mosaic_widgets.UiTree, page: mosaic_widgets.ElementId, size: f32) -> Lens {
+    let id = ui.add_element(
+        mosaic_layout.Style { width: .Px(size), height: .Px(size), z_index: 20 },
+        mosaic_widgets.Visual.none(), mosaic_widgets.INTERACTION_BUTTON,
+    )
+    ui.append_child(page, id)
+    ui.set_overlay(id, true)
+    ui.set_draggable(id, .InPlace)
+    ui.set_wheel_passthrough(id, true)
+    ui.set_cursor(id, .Grab)
+    ui.set_key(id, "lens")
+    ui.set_debug_name(id, "Lens")
+    ui.set_accessibility(id, .Button, "Glass lens. Drag it anywhere on the page, or move it with the arrow keys. Escape brings it back.")
+    Lens {
+        id, size, at: mosaic_core.POINT_ZERO, goal: mosaic_core.POINT_ZERO, home: mosaic_core.POINT_ZERO,
+        homed: true, grip: .None, flight: .None,
+    }
+}
+
+pub fn Lens.held(l: Lens) -> bool { l.grip is .Some(_) }
+
+/// Moves the resting place, and the glass with it while it rests there.
+pub fn Lens.set_home(mut l: Lens, home: mosaic_core.Point, still: bool) {
+    if l.home == home { return }
+    l.home = home
+    if !l.homed { return }
+    if still { l.put(home) } else { l.fly_home() }
+}
+
+pub fn Lens.put(mut l: Lens, to: mosaic_core.Point) {
+    l.at = to
+    l.goal = to
+    l.flight = .None
+}
+
+/// Takes hold at `pointer`, a place on the page.
+pub fn Lens.grab(mut l: Lens, pointer: mosaic_core.Point) {
+    l.flight = .None
+    l.homed = false
+    l.grip = .Some(l.at.sub(pointer))
+}
+
+pub fn Lens.drag_to(mut l: Lens, pointer: mosaic_core.Point, page: mosaic_core.Size) {
+    if l.grip is .Some(offset) {
+        l.goal = pointer.add(offset)
+        l.keep_on(page)
+    }
+}
+
+pub fn Lens.release(mut l: Lens) { l.grip = .None }
+
+pub fn Lens.nudge(mut l: Lens, by: mosaic_core.Vec2, page: mosaic_core.Size) {
+    l.flight = .None
+    l.homed = false
+    l.goal = l.goal.add(by)
+    l.keep_on(page)
+}
+
+/// A fifth of the glass may hang over the sides of the page.
+priv fn Lens.keep_on(mut l: Lens, page: mosaic_core.Size) {
+    l.goal.x = std.f32.clamp(l.goal.x, -l.size * 0.2, std.f32.max(page.width - l.size * 0.8, 0.0))
+    l.goal.y = std.f32.clamp(l.goal.y, 0.0, std.f32.max(page.height - l.size, 0.0))
+}
+
+pub fn Lens.fly_home(mut l: Lens) {
+    l.grip = .None
+    l.homed = true
+    l.flight = .Some(Flight {
+        from: l.at, seconds: std.f32.clamp(0.32 + l.home.distance_to(l.at) * 0.00045, 0.42, 1.05), elapsed: 0.0, beckon: false,
+    })
+}
+
+/// Swings the glass once around its place.
+pub fn Lens.beckon(mut l: Lens) {
+    l.homed = true
+    l.flight = .Some(Flight { from: l.home, seconds: 1.1, elapsed: 0.0, beckon: true })
+}
+
+/// Far enough from home that a way back helps.
+pub fn Lens.away(l: Lens) -> bool { !l.homed && l.at.distance_to(l.home) > l.size * 0.6 }
+
+/// Moves the glass toward its goal. Returns whether it still moves.
+pub fn Lens.step(mut l: Lens, dt: f32, still: bool) -> bool {
+    if l.flight is .Some(f) {
+        let next = Flight { elapsed: f.elapsed + dt, ..f }
+        let u = if still { 1.0 } else { std.f32.min(next.elapsed / f.seconds, 1.0) }
+        let to = if f.beckon {
+            at(l.home.x + std.f32.sin(u * std.f32.TAU) * l.size * 0.34, l.home.y - std.f32.sin(u * std.f32.PI) * 16.0)
+        } else {
+            mosaic_core.Point.lerp(f.from, l.home, ease_in_out(u))
+        }
+        l.put(if u >= 1.0 { l.home } else { to })
+        if u < 1.0 { l.flight = .Some(next) }
+        return u < 1.0
+    }
+    let left = l.at.distance_to(l.goal)
+    if left <= 0.2 || still {
+        l.at = l.goal
+        return false
+    }
+    l.at = mosaic_core.Point.lerp(l.at, l.goal, follow(0.4, dt))
+    true
+}
+
+priv fn ease_in_out(u: f32) -> f32 {
+    if u < 0.5 { return 4.0 * u * u * u }
+    let v = 2.0 - 2.0 * u
+    1.0 - v * v * v * 0.5
+}
+
+/// Part of the way to go this frame, when `rate` of it is gone after a sixtieth of a second.
+priv fn follow(rate: f32, dt: f32) -> f32 { 1.0 - std.f32.pow(1.0 - rate, dt * 60.0) }
+
+/// The glass itself. `light` is the lamp's place on the screen.
+pub fn lens_visual(size: f32, f: Facing) -> mosaic_widgets.Visual {
+    let away = f.toward.length()
+    let angle = if away > 0.01 { std.f32.atan2(-f.toward.y, -f.toward.x) } else { 0.9 }
+    mosaic_widgets.Visual {
+        clip_children: true, radii: mosaic_render.CornerRadii.all(size * 0.5),
+        strokes: [f.edge(0.34, 0.06, 0.2)],
+        shadows: [
+            f.shadow(14.0, 34.0, 0.5),
+        ],
+        focus_stroke: focus_ring(),
+        backdrop: .Some(mosaic_render.BackdropFilter {
+            rect: mosaic_core.RECT_ZERO, scale: 1.24, blur_sigma: 0.0, gloss: 0.34,
+            refraction: .Some(mosaic_render.Refraction {
+                ease_px: 2.4, profile: .Dome, bezel: size * 0.285, thickness: size * 0.4, index: 1.52, dispersion: 0.7,
+            }),
+            lights: [mosaic_render.Light {
+                kind: .Directional { angle, elevation: std.f32.acos(std.f32.clamp(away, 0.05, 0.97)) },
+                color: f.color, intensity: 0.5 * f.amount, wrap: 0.45,
+            }],
+        }),
+    }
+}

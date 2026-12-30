@@ -1,0 +1,334 @@
+/// Palette, breakpoints and the one light of the page. Every surface asks `Lamp` how it is lit.
+namespace landing_ui
+
+pub const SERIF: str = "Young Serif"
+pub const SANS: str = "Hanken Grotesk"
+pub const MONO: str = "DM Mono"
+
+priv const WINE: u32 = 0x22060a
+priv const CRIMSON: u32 = 0x7c0f1c
+priv const SKIN: u32 = 0xffe8e0
+priv const INK: u32 = 0x3d0a11
+priv const ROSE: u32 = 0xf0b5a8
+priv const FOCUS: u32 = 0xffb09d
+
+priv fn hex(c: u32) -> mosaic_core.Color { mosaic_core.Color.from_hex(c) }
+
+priv fn tone(c: u32, alpha: f32) -> mosaic_core.Color { hex(c).with_alpha(alpha) }
+
+priv fn at(x: f32, y: f32) -> mosaic_core.Point { mosaic_core.Point.new(x, y) }
+
+/// Alpha of a light layer over the dark ground of the page. The numbers of the design are for
+/// blending in sRGB, and the renderers blend in linear light, where the same alpha is much brighter.
+priv fn veil(alpha: f32) -> f32 {
+    let ground: f32 = 0.13
+    let floor = std.f32.pow(ground, 2.2)
+    std.f32.clamp((std.f32.pow(ground + alpha * (1.0 - ground), 2.2) - floor) / (1.0 - floor), 0.0, 1.0)
+}
+
+/// White over the dark ground of the page.
+priv fn white(alpha: f32) -> mosaic_core.Color { mosaic_core.COLOR_WHITE.with_alpha(veil(alpha)) }
+
+priv fn stop(offset: f32, color: mosaic_core.Color) -> mosaic_render.ColorStop {
+    mosaic_render.ColorStop.new(offset, color)
+}
+
+/// Which arrangement a viewport width gets.
+@derive(Copy, Eq)
+pub struct Breaks {
+    pub width: f32
+    /// Two columns, four cards in a row, and the large lens.
+    pub desktop: bool
+    /// Wider than a phone.
+    pub tablet: bool
+    pub gutter: f32
+}
+
+pub fn Breaks.of(width: f32) -> Breaks {
+    Breaks { width, desktop: width > 960.0, tablet: width > 560.0, gutter: if width < 820.0 { 20.0 } else { 32.0 } }
+}
+
+pub fn Breaks.tile_pitch(b: Breaks) -> f32 {
+    if b.desktop { 11.5 } else if b.tablet { 8.5 } else { 6.5 }
+}
+
+pub fn Breaks.lens_size(b: Breaks) -> f32 {
+    if b.desktop { 236.0 } else if b.tablet { 176.0 } else { 112.0 }
+}
+
+/// Columns of the feature grid.
+pub fn Breaks.cards(b: Breaks) -> u64 {
+    if b.desktop { 4 } else if b.width > 600.0 { 2 } else { 1 }
+}
+
+// ---------------------------------------------------------------------------
+// Light
+// ---------------------------------------------------------------------------
+
+/// The page's light: a place on the page and a color.
+@derive(Copy, Eq)
+pub struct Lamp {
+    pub at: mosaic_core.Point
+    pub color: mosaic_core.Color
+}
+
+/// The color a surface sends back, a little brighter and purer than the swatch it came from.
+pub fn Lamp.key(l: Lamp) -> mosaic_core.Color {
+    let c = l.color
+    let m = std.f32.max(std.f32.max(c.r, c.g), std.f32.max(c.b, 0.02))
+    let k = 0.34 + 0.66 * std.f32.sqrt(m)
+    mosaic_core.Color.rgb((c.r / m * 0.9 + 0.1) * k, (c.g / m * 0.9 + 0.1) * k, (c.b / m * 0.9 + 0.1) * k)
+}
+
+/// The light as one box on the page sees it.
+@derive(Copy, Eq)
+pub struct Facing {
+    /// Toward the light, at most one long and short when the light is overhead.
+    pub toward: mosaic_core.Vec2
+    /// The light's place in the box.
+    pub at: mosaic_core.Point
+    /// How much light arrives, from 0.42 to 1.
+    pub amount: f32
+    pub color: mosaic_core.Color
+}
+
+pub fn Lamp.facing(l: Lamp, rect: mosaic_core.Rect) -> Facing {
+    let local = at(l.at.x - rect.x, l.at.y - rect.y)
+    let d = mosaic_core.Vec2.new(local.x - rect.width * 0.5, local.y - rect.height * 0.5)
+    let toward = d.scale(1.0 / (d.length() + 26.0))
+    let gap_x = std.f32.max(std.f32.max(-local.x, local.x - rect.width), 0.0)
+    let gap_y = std.f32.max(std.f32.max(-local.y, local.y - rect.height), 0.0)
+    let amount = 0.42 + 0.58 / (1.0 + (gap_x * gap_x + gap_y * gap_y) / 78000.0)
+    Facing { toward, at: local, amount, color: l.color }
+}
+
+pub fn Facing.key(f: Facing, alpha: f32) -> mosaic_core.Color { f.color.with_alpha(veil(alpha)) }
+
+/// Degrees of a gradient that starts on the lit side.
+pub fn Facing.angle(f: Facing) -> f32 { std.f32.atan2(-f.toward.y, -f.toward.x) * 180.0 / std.f32.PI }
+
+/// A soft pool of light, for the fill of the box it falls on.
+pub fn Facing.pool(f: Facing, radius: f32, alpha: f32) -> mosaic_render.Paint {
+    .RadialGradient {
+        center: f.at, radius: mosaic_core.Vec2.new(radius, radius),
+        stops: [stop(0.0, f.key(alpha)), stop(0.35, f.key(alpha * 0.5)), stop(0.7, f.key(alpha * 0.12)), stop(1.0, f.key(0.0))],
+    }
+}
+
+pub fn Facing.edge(f: Facing, near: f32, middle: f32, far: f32) -> mosaic_render.Stroke {
+    mosaic_render.Stroke {
+        paint: .LinearGradientAngle {
+            angle_deg: f.angle(),
+            stops: [stop(0.0, f.key(near)), stop(0.45, f.key(middle)), stop(0.7, f.key(middle * 0.8)), stop(1.0, f.key(far))],
+        },
+        width: 1.0, offset: -0.5,
+    }
+}
+
+pub fn Facing.shadow(f: Facing, distance: f32, blur: f32, alpha: f32) -> mosaic_render.Shadow {
+    mosaic_render.Shadow {
+        color: tone(0x0a0103, alpha),
+        offset: mosaic_core.Vec2.new(-f.toward.x * distance, -f.toward.y * distance + distance * 0.5),
+        blur,
+    }
+}
+
+priv fn stacked(move paints: Vec<mosaic_render.Paint>) -> Option<mosaic_render.Paint> {
+    let layers: Vec<mosaic_render.PaintStackLayer> = []
+    for paint in move paints { layers.push(mosaic_render.PaintStackLayer { paint: move paint }) }
+    .Some(.Stack { layers: move layers })
+}
+
+priv fn focus_ring() -> Option<mosaic_render.Stroke> {
+    .Some(mosaic_render.Stroke { paint: .Solid(hex(FOCUS)), width: 2.5, offset: 3.0 })
+}
+
+/// Raised glass over a flat ground. `gain` is 1 at rest and higher under the pointer.
+priv fn raised(f: Facing, radius: f32, gain: f32) -> mosaic_widgets.Visual {
+    let k = f.amount * gain
+    mosaic_widgets.Visual {
+        fill: stacked([
+            .LinearGradientAngle { angle_deg: f.angle(), stops: [
+                stop(0.0, white(0.1 * gain)), stop(0.52, white(0.035)), stop(1.0, white(0.06)),
+            ] },
+            f.pool(260.0, 0.17 * k),
+        ]),
+        radii: mosaic_render.CornerRadii.all(radius),
+        strokes: [f.edge(0.27 * gain + 0.2 * k, 0.08, 0.16 * gain)],
+        shadows: [f.shadow(5.0, 16.0, 0.4)],
+        focus_stroke: focus_ring(),
+    }
+}
+
+/// Carved glass: the wall nearest the light is dark, and the wall across from it gleams.
+priv fn carved(f: Facing, radius: f32, gain: f32) -> mosaic_widgets.Visual {
+    let k = f.amount * gain
+    mosaic_widgets.Visual {
+        fill: stacked([
+            .Solid(tone(0x0e0204, 0.58)),
+            .LinearGradientAngle { angle_deg: f.angle(), stops: [
+                stop(0.0, tone(0x060002, 0.5)), stop(0.3, tone(0x060002, 0.0)), stop(0.75, f.key(0.0)), stop(1.0, f.key(0.09 * k)),
+            ] },
+        ]),
+        radii: mosaic_render.CornerRadii.all(radius),
+        strokes: [mosaic_render.Stroke {
+            paint: .LinearGradientAngle { angle_deg: f.angle(), stops: [
+                stop(0.0, tone(0x060002, 0.6)), stop(0.4, tone(0x060002, 0.05)), stop(0.58, f.key(0.06)), stop(1.0, f.key(0.5 * k)),
+            ] },
+            width: 1.0, offset: -0.5,
+        }],
+        focus_stroke: focus_ring(),
+    }
+}
+
+/// A pane that bends the tiles behind it.
+@derive(Copy, Eq)
+pub struct Pane {
+    pub radius: f32
+    pub bezel: f32
+    pub thickness: f32
+    pub blur: f32
+    pub tint: mosaic_core.Color
+    pub power: f32 = 0.4
+    pub dispersion: f32 = 0.36
+    pub gloss: f32 = 0.56
+}
+
+/// `light` is the light's place on the screen, which is where a backdrop samples it.
+priv fn glass(p: Pane, f: Facing, light: mosaic_core.Point, heat: f32) -> mosaic_widgets.Visual {
+    mosaic_widgets.Visual {
+        radii: mosaic_render.CornerRadii.all(p.radius),
+        strokes: [f.edge(0.24 + 0.2 * heat, 0.05, 0.12)],
+        shadows: [f.shadow(9.0, 30.0, 0.5)],
+        focus_stroke: focus_ring(),
+        backdrop: .Some(mosaic_render.BackdropFilter {
+            rect: mosaic_core.RECT_ZERO, blur_sigma: p.blur, gloss: p.gloss, tint: .Some(p.tint),
+            refraction: .Some(mosaic_render.Refraction {
+                ease_px: 1.6, bezel: p.bezel, thickness: p.thickness, index: 1.5, dispersion: p.dispersion,
+            }),
+            lights: [mosaic_render.Light {
+                kind: .Point { pos: light, height: 190.0 }, color: f.color, intensity: p.power * (1.0 + 0.6 * heat), wrap: 0.45,
+            }],
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small builders
+// ---------------------------------------------------------------------------
+
+priv fn text_style(family: str, size: f32, weight: u16, color: mosaic_core.Color) -> mosaic_widgets.InheritedTextStyle {
+    mosaic_widgets.InheritedTextStyle {
+        font_family: .Some(family.clone()), font_size: .Some(size), font_weight: .Some(weight), font_color: .Some(color),
+    }
+}
+
+/// A row or column that is as large as its content.
+priv fn hug(direction: mosaic_layout.Direction, gap: f32) -> mosaic_layout.Style {
+    mosaic_layout.Style { direction, width: .Auto, height: .Auto, gap, align: .Center, shrink: 0.0 }
+}
+
+priv fn label(mut ui: mosaic_widgets.UiTree, text: str) -> mosaic_widgets.ElementId {
+    ui.mount_label(text, mosaic_layout.Style { width: .Auto, height: .Auto, shrink: 0.0 }, mosaic_widgets.InheritedTextStyle { line_height: .Some(1.5) })
+}
+
+/// Part of a paragraph that may hold links.
+pub struct Phrase {
+    pub text: str
+    pub to: Option<str> = .None
+    /// Set in the monospaced face.
+    pub code: bool = false
+}
+
+priv fn plain(text: str) -> Phrase { Phrase { text: text.clone() } }
+priv fn linked(text: str, to: str) -> Phrase { Phrase { text: text.clone(), to: .Some(to.clone()) } }
+priv fn code(text: str) -> Phrase { Phrase { text: text.clone(), code: true } }
+
+/// Element that opens a page or goes to a part of this one.
+pub struct LinkBinding {
+    pub id: mosaic_widgets.ElementId
+    /// A URL, or a route that starts with `/`.
+    pub to: str
+}
+
+/// Sets words into `parent`, which must be a wrapping row. A link inside a rich text run cannot
+/// take a click or focus, so every word is an element. Words not separated by a space stay together.
+priv fn set_phrases(
+    mut ui: mosaic_widgets.UiTree, parent: mosaic_widgets.ElementId, phrases: Vec<Phrase>, mut links: Vec<LinkBinding>,
+) {
+    let words: Vec<Vec<mosaic_widgets.ElementId>> = []
+    let open = false
+    for phrase in phrases {
+        let parts = phrase.text.split(" ")
+        for i in 0..parts.len() {
+            if i > 0 { open = false }
+            if parts[i].is_empty() { continue }
+            let id = if phrase.to is .Some(to) { text_link(mut ui, parts[i], to, mut links) } else { label(mut ui, parts[i]) }
+            if phrase.code { ui.set_text_style(id, mosaic_widgets.InheritedTextStyle { font_family: .Some(MONO), line_height: .Some(1.5) }) }
+            if !open { words.push([]) }
+            let last = words.len() - 1
+            words[last].push(id)
+            open = true
+        }
+    }
+    let children: Vec<mosaic_widgets.ElementId> = []
+    for word in move words {
+        if word.len() == 1 {
+            children.push(word[0])
+        } else {
+            let joined = ui.container(hug(.Row, 0.0))
+            ui.set_children(joined, move word)
+            children.push(joined)
+        }
+    }
+    ui.replace_children(parent, move children)
+}
+
+priv fn text_link(mut ui: mosaic_widgets.UiTree, text: str, to: str, mut links: Vec<LinkBinding>) -> mosaic_widgets.ElementId {
+    let id = ui.mount_button(
+        text, mosaic_layout.Style { width: .Auto, height: .Auto, shrink: 0.0 },
+        mosaic_widgets.Visual {
+            hover_fill: .Some(.Solid(tone(0xff9a86, 0.2))), radii: mosaic_render.CornerRadii.all(4.0), focus_stroke: focus_ring(),
+        },
+        mosaic_widgets.InheritedTextStyle { line_height: .Some(1.5) },
+    )
+    ui.set_text_options(id, mosaic_widgets.TextOptions { decoration: 1 })
+    ui.set_cursor(id, .Pointer)
+    links.push(LinkBinding { id, to: to.clone() })
+    id
+}
+
+/// Flattens an SVG path into one closed outline, for shapes that are lit from Blood.
+priv fn outline(d: str) -> Vec<mosaic_core.Point> {
+    let icon = mosaic_render.SvgIcon.parse("<svg viewBox=\"0 0 24 24\" fill=\"black\" stroke=\"none\"><path d=\"$d\"/></svg>")
+    for part in icon.primitives {
+        if part is .Polyline { points, .. } { return points.clone() }
+    }
+    []
+}
+
+/// A filled outline as a shape. Paths are drawn from the center of their box.
+priv fn cut(points: Vec<mosaic_core.Point>, move fill: Option<mosaic_render.Paint>, move strokes: Vec<mosaic_render.Stroke>) -> mosaic_render.Shape {
+    let lo = at(1.0e9, 1.0e9)
+    let hi = at(-1.0e9, -1.0e9)
+    for p in points {
+        lo = at(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y))
+        hi = at(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y))
+    }
+    let rect = if points.is_empty() { mosaic_core.RECT_ZERO } else { mosaic_core.Rect.new(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y) }
+    let c = rect.center()
+    mosaic_render.Shape {
+        rect,
+        geometry: .Path { points: [at(p.x - c.x, p.y - c.y) for p in points], closed: true },
+        fill: move fill,
+        strokes: move strokes,
+    }
+}
+
+/// Element of the view behind a slot name.
+pub fn slot(view: ViewBindings, name: str) -> mosaic_widgets.ElementId { view.slots.lookup(name) ?? view.root }
+
+/// Style of a box of a fixed size, moved to `p` in its parent.
+pub fn placed(p: mosaic_core.Point, w: f32, h: f32) -> mosaic_layout.Style {
+    mosaic_layout.Style { width: .Px(w), height: .Px(h), translate: mosaic_core.Vec2.new(p.x, p.y) }
+}

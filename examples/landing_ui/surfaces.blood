@@ -1,0 +1,140 @@
+/// Every pane, button and groove that the light touches. A surface is painted again only when its
+/// view of the light or its warmth under the pointer has changed.
+namespace landing_ui
+
+/// What a surface is made of.
+@derive(Copy, Eq)
+pub enum Finish {
+    /// Bends the tiles behind it.
+    Glass(Pane)
+    Raised
+    /// A wide pane that the light barely warms.
+    Sheet
+    Carved
+    /// Shows only under the pointer.
+    Quiet
+    /// Shows once chosen, and a little under the pointer.
+    Tab
+    /// Raised over a dark backing, for a button that floats over the page.
+    Float
+}
+
+@derive(Copy, Eq)
+priv struct Look {
+    facing: Facing
+    light: mosaic_core.Point
+    heat: f32
+}
+
+pub struct Surface {
+    pub id: mosaic_widgets.ElementId
+    finish: Finish
+    radius: f32
+    /// Lit by the lamp on the stage until the pointer takes over the light.
+    lab: bool
+    clip: bool
+    pub chosen: bool
+    heat: f32
+    painted: Option<Look>
+}
+
+priv fn surface(id: mosaic_widgets.ElementId, finish: Finish, radius: f32) -> Surface {
+    Surface { id, finish, radius, lab: false, clip: false, chosen: false, heat: 0.0, painted: .None }
+}
+
+pub const HERO_PANE: Pane = Pane { radius: 23.0, bezel: 13.0, thickness: 14.0, blur: 5.0, tint: mosaic_core.COLOR_TRANSPARENT }
+
+/// Everything in the view that takes light.
+pub fn mount_surfaces(view: ViewBindings) -> Vec<Surface> {
+    let dark = Pane { tint: tone(0x22050a, 0.54), ..HERO_PANE }
+    let out: Vec<Surface> = []
+    for (name, r) in [("brand", 23.0f32), ("links", 23.0), ("relay", 27.0)] {
+        out.push(surface(slot(view, name), .Glass(Pane { radius: r, ..dark }), r))
+    }
+    out.push(surface(slot(view, "act_start"), .Glass(Pane {
+        radius: 27.0, bezel: 18.0, thickness: 20.0, blur: 3.0, tint: tone(0xffe6dd, 0.9), power: 0.06,
+    }), 27.0))
+    out.push(surface(slot(view, "act_github"), .Glass(Pane { radius: 27.0, tint: tone(0x781220, 0.5), ..HERO_PANE }), 27.0))
+    for name in ["nav_optics", "nav_language", "nav_start", "nav_docs", "nav_github"] {
+        out.push(surface(slot(view, name), .Quiet, 17.0))
+    }
+    out.push(surface(slot(view, "word"), .Carved, 18.0))
+    out.push(surface(slot(view, "hint"), .Raised, 18.0))
+    let dock = Pane { radius: 34.0, bezel: 22.0, thickness: 24.0, blur: 8.0, tint: tone(0x1e050a, 0.62), power: 0.42, dispersion: 0.4, gloss: 0.5 }
+    out.push(Surface { lab: true, ..surface(slot(view, "dock"), .Glass(dock), 34.0) })
+    out.push(Surface { lab: true, clip: true, ..surface(slot(view, "source"), .Sheet, 30.0) })
+    out.push(Surface { lab: true, ..surface(slot(view, "source_tabs"), .Carved, 19.0) })
+    out.push(Surface { lab: true, ..surface(slot(view, "tab_mosaic"), .Tab, 16.0) })
+    out.push(Surface { lab: true, ..surface(slot(view, "tab_blood"), .Tab, 16.0) })
+    out.push(Surface { lab: true, ..surface(slot(view, "source_copy"), .Raised, 18.0) })
+    for name in ["piece_shapes", "piece_text", "piece_signal", "piece_access"] {
+        out.push(surface(slot(view, name), .Sheet, 26.0))
+    }
+    let terminal = Pane { radius: 30.0, bezel: 26.0, thickness: 30.0, blur: 13.0, tint: tone(0x1e050a, 0.74), power: 0.42, dispersion: 0.45, gloss: 0.5 }
+    out.push(surface(slot(view, "terminal"), .Glass(terminal), 30.0))
+    out.push(surface(slot(view, "way_tabs"), .Carved, 19.0))
+    for name in ["way_nix", "way_quick", "way_source"] { out.push(surface(slot(view, name), .Tab, 16.0)) }
+    out.push(surface(slot(view, "install_copy"), .Raised, 18.0))
+    out
+}
+
+/// Moves the warmth toward what the pointer asks for. Returns whether it still changes.
+pub fn Surface.warm(mut s: Surface, ui: mosaic_widgets.UiTree, dt: f32, still: bool) -> bool {
+    let hot = ui.is_hovered(s.id) || ui.focus_visible(s.id)
+    let goal: f32 = if s.finish is .Tab {
+        if s.chosen { if hot { 1.25 } else { 1.0 } } else if hot { 0.35 } else { 0.0 }
+    } else if ui.is_pressed(s.id) && hot { 0.3 } else if hot { 1.0 } else { 0.0 }
+    if s.heat == goal { return false }
+    let gap = goal - s.heat
+    s.heat = if still || std.f32.abs(gap) < 0.01 { goal } else { s.heat + gap * follow(0.26, dt) }
+    true
+}
+
+/// Paints the surface for a light at `lamp` on the screen.
+pub fn Surface.relight(mut s: Surface, mut ui: mosaic_widgets.UiTree, lamp: Lamp, rect: mosaic_core.Rect) {
+    let f = lamp.facing(rect)
+    // Only a backdrop looks at the screen, so nothing else is painted again when the page scrolls.
+    let look = Look { facing: f, light: if s.finish is .Glass(_) { lamp.at } else { mosaic_core.POINT_ZERO }, heat: s.heat }
+    if s.painted is .Some(old) && old == look { return }
+    s.painted = .Some(look)
+    let visual = match s.finish {
+        .Glass(p) => glass(p, f, lamp.at, s.heat),
+        .Raised => raised(f, s.radius, 1.0 + 0.55 * s.heat),
+        .Sheet => sheet(f, s.radius),
+        .Carved => carved(f, s.radius, 1.0 + 0.5 * s.heat),
+        .Quiet => glow(f, s.radius, s.heat),
+        .Tab => if s.heat > 0.0 { raised(f, s.radius, 1.45 * s.heat) } else { mosaic_widgets.Visual { focus_stroke: focus_ring() } },
+        .Float => {
+            let v = raised(f, s.radius, 1.2 + 0.5 * s.heat)
+            v.shadows = [f.shadow(9.0, 24.0, 0.6)]
+            v.fill = stacked([.Solid(tone(0x2a070e, 0.92)), f.pool(200.0, 0.2 * f.amount)])
+            v
+        }
+    }
+    visual.clip_children = s.clip
+    ui.set_visual(s.id, move visual)
+}
+
+priv fn sheet(f: Facing, radius: f32) -> mosaic_widgets.Visual {
+    mosaic_widgets.Visual {
+        fill: stacked([
+            .LinearGradientAngle { angle_deg: f.angle(), stops: [
+                stop(0.0, white(0.058)), stop(0.55, white(0.036)), stop(1.0, white(0.044)),
+            ] },
+            f.pool(760.0, 0.06 * f.amount),
+        ]),
+        radii: mosaic_render.CornerRadii.all(radius),
+        strokes: [f.edge(0.2 + 0.14 * f.amount, 0.09, 0.14)],
+        shadows: [],
+    }
+}
+
+priv fn glow(f: Facing, radius: f32, heat: f32) -> mosaic_widgets.Visual {
+    if heat <= 0.0 { return mosaic_widgets.Visual { radii: mosaic_render.CornerRadii.all(radius), focus_stroke: focus_ring() } }
+    mosaic_widgets.Visual {
+        fill: stacked([.Solid(f.key(0.07 * heat)), f.pool(110.0, 0.2 * heat)]),
+        radii: mosaic_render.CornerRadii.all(radius),
+        strokes: [f.edge(0.34 * heat, 0.1 * heat, 0.08 * heat)],
+        focus_stroke: focus_ring(),
+    }
+}

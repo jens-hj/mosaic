@@ -1,0 +1,921 @@
+/// The landing page as one object. A host owns the tree and the window, and the page owns
+/// everything else.
+///
+///     let (app, ui) = LandingApp.new(width, height)
+///     // Each frame, after input: app.on_event(mut ui, event) for every event, then
+///     //   app.tick(mut ui, now_ms, dt), layout, app.sync_scene(mut scene), paint.
+///     // Between frames: app.take_text_mask_requests() and app.take_effects().
+namespace landing_ui
+
+/// Something that only the host can do.
+@derive(Eq)
+pub enum LandingEffect {
+    OpenUrl { url: str, new_tab: bool }
+    /// Answer with `LandingApp.on_effect_result(id, ok)`.
+    CopyText { id: u64, text: str }
+    /// The page went to another of its parts. A browser puts `path` in the address.
+    Navigate { path: str }
+}
+
+/// Fires once, `wait` milliseconds after the first tick that follows `start`. Events carry no
+/// time, and the last tick may be long ago.
+@derive(Copy)
+priv struct Timer {
+    wait: f64
+    fresh: bool = false
+    due: Option<f64> = .None
+}
+
+priv fn Timer.start(mut t: Timer) {
+    t.fresh = true
+    t.due = .None
+}
+
+priv fn Timer.stop(mut t: Timer) {
+    t.fresh = false
+    t.due = .None
+}
+
+/// Whether it fires now.
+priv fn Timer.poll(mut t: Timer, now: f64) -> bool {
+    if t.fresh {
+        t.fresh = false
+        t.due = .Some(now + t.wait)
+    }
+    let fires = t.due is .Some(due) && now >= due
+    if fires { t.due = .None }
+    fires
+}
+
+/// What a copy button copies.
+@derive(Copy, Eq)
+priv enum Copying {
+    Source
+    Commands
+}
+
+/// Key of the first word mask. Smaller keys belong to emblems.
+priv const WORD_MASKS: u64 = 100
+/// Word masks that are kept. One is about 800 KB.
+priv const KEPT_MASKS: u64 = 5
+/// Frames that follow any change, so that light and layout agree when the page comes to rest.
+priv const SETTLE: u32 = 3
+
+priv const KEY_ESCAPE: u32 = 27
+priv const KEY_RIGHT: u32 = 1073741903
+priv const KEY_LEFT: u32 = 1073741904
+priv const KEY_DOWN: u32 = 1073741905
+priv const KEY_UP: u32 = 1073741906
+
+pub struct LandingApp {
+    pub root: mosaic_widgets.ElementId
+    pub view: ViewBindings
+    state: ViewState
+    shown: ViewState
+    size: mosaic_core.Size
+    breaks: Breaks
+    still: bool
+    now: f64
+    settle: u32
+
+    /// The lamp in page coordinates, and where it is going.
+    pub lamp: Lamp
+    goal: mosaic_core.Point
+    /// Whether the pointer has taken over the light.
+    moved: bool
+    pointer: mosaic_core.Point
+    page_rect: mosaic_core.Rect
+
+    pub word: str
+    pub wall: Floor
+    word_timer: Timer
+    mask_timer: Timer
+    resize_timer: Timer
+    /// The wall has to be drawn again, and whether the lens glides to its new place.
+    relay: Option<bool>
+    /// Place of the lens once the new word lies.
+    next_home: Option<(mosaic_core.Point, bool)>
+    masks: Vec<(str, mosaic_render.TextMaskResult)>
+    asked: Vec<(u64, str)>
+    next_mask: u64
+    letters: Option<mosaic_render.TextMaskResult>
+    requests: Vec<mosaic_render.TextMaskRequest>
+
+    pub lens: Lens
+    /// Pointer on the screen while the lens is held.
+    lens_pointer: Option<mosaic_core.Point>
+    lens_lit: Option<(Facing, mosaic_core.Point, f32, bool)>
+    show_lens: bool
+    pub back: mosaic_widgets.ElementId
+
+    pub brand: Rosette
+    flower: Rosette
+    drop: DropShape
+    pub lab: Lab
+    pub source: Source
+    pub pieces: Vec<Piece>
+    pub install: Install
+    pub ripple: Floor
+    gauges: Vec<Gauge>
+    surfaces: Vec<Surface>
+    wall_lit: Option<Facing>
+    pub links: Vec<LinkBinding>
+    /// Rows of the view, and those of the platform list.
+    flows: Vec<Flow>
+    listed: Vec<Flow>
+
+    route: Option<(str, u32)>
+    effects: Vec<LandingEffect>
+    next_effect: u64
+    copies: Vec<(u64, Copying)>
+    source_timer: Timer
+    install_timer: Timer
+}
+
+/// The page in a tree of its own. The host keeps the tree, lays it out, sends it input and paints it.
+pub fn LandingApp.new(viewport_w: f32, viewport_h: f32) -> (LandingApp, mosaic_widgets.UiTree) {
+    let ui = mosaic_widgets.UiTree.new()
+    let app = LandingApp.mount(mut ui, viewport_w, viewport_h)
+    (move app, move ui)
+}
+
+/// Mounts the page into a tree that the host already has, such as `Runtime.ui`. Show `app.root`.
+pub fn LandingApp.mount(mut ui: mosaic_widgets.UiTree, viewport_w: f32, viewport_h: f32) -> LandingApp {
+    let state = ViewState {
+        icon_optics: ICON_OPTICS, icon_language: ICON_LANGUAGE, icon_start: ICON_START, icon_docs: ICON_DOCS,
+        icon_github: ICON_GITHUB, icon_spark: ICON_SPARK, icon_hint: ICON_OPTICS, icon_bezel: ICON_BEZEL,
+        icon_thickness: ICON_THICKNESS, icon_dispersion: ICON_DISPERSION, icon_gloss: ICON_GLOSS, icon_light: ICON_LIGHT,
+        icon_tiles: ICON_TILES, icon_drop: ICON_DROP, icon_source_copy: ICON_COPY, icon_install_copy: ICON_COPY,
+        icon_flake: ICON_FLAKE, icon_bolt: ICON_BOLT, icon_branch: ICON_BRANCH,
+    }
+    let view = build_view_with_state(mut ui, state)
+    let links: Vec<LinkBinding> = [
+        LinkBinding { id: slot(view, "nav_optics"), to: "/optics" }, LinkBinding { id: slot(view, "nav_language"), to: "/language" },
+        LinkBinding { id: slot(view, "nav_start"), to: "/start" }, LinkBinding { id: slot(view, "nav_docs"), to: DOCS_URL },
+        LinkBinding { id: slot(view, "nav_github"), to: REPO_URL }, LinkBinding { id: slot(view, "act_start"), to: "/start" },
+        LinkBinding { id: slot(view, "act_github"), to: REPO_URL },
+    ]
+    write_copy(mut ui, view, mut links)
+    let lab = Lab.mount(mut ui, view)
+    let source = Source.mount(slot(view, "code"))
+    let pieces = mount_pieces(mut ui, view)
+    let install = Install.mount(mut ui, view)
+    let ripple = Floor.new(slot(view, "floor"), 6, hex(0x4f0b17))
+    ripple.height = 230.0
+    ripple.bloom = 0.12
+    let listed: Vec<Flow> = []
+    let gauges = mount_platforms(mut ui, view, mut links, mut listed)
+    let flower = mount_footer(mut ui, view, mut links)
+    let breaks = Breaks.of(viewport_w)
+    let lens = Lens.mount(mut ui, slot(view, "page"), breaks.lens_size())
+    let back = mount_back(mut ui, slot(view, "page"))
+    let surfaces = mount_surfaces(view)
+    surfaces.push(surface(back, .Float, 18.0))
+    let wall = Floor.new(slot(view, "wall"), 0, hex(CRIMSON))
+    let flower_id = slot(view, "rosette")
+    name_controls(mut ui, view)
+
+    let app = LandingApp {
+        root: view.root, view: move view, shown: state.clone(), state: move state,
+        size: mosaic_core.Size.new(viewport_w, viewport_h), breaks, still: false, now: 0.0, settle: SETTLE,
+        lamp: Lamp { at: at(viewport_w * -0.25, 40.0), color: hex(JEWELS[0].hex) },
+        goal: at(viewport_w * 0.3, if breaks.desktop { 120.0 } else { 84.0 }), moved: false, pointer: ui.pointer_pos(),
+        page_rect: mosaic_core.RECT_ZERO,
+        word: "Mosaic", wall: move wall, word_timer: Timer { wait: 220.0 }, mask_timer: Timer { wait: 1200.0 },
+        resize_timer: Timer { wait: 120.0 }, relay: .None, next_home: .None, masks: [], asked: [], next_mask: WORD_MASKS,
+        letters: .None, requests: [],
+        lens: move lens, lens_pointer: .None, lens_lit: .None, show_lens: false, back,
+        brand: Rosette.new(flower_id, ON_DARK, true), flower: Rosette.new(flower, ON_LIGHT, false),
+        drop: DropShape.new(), lab: move lab, source: move source, pieces: move pieces, install: move install,
+        ripple: move ripple, gauges: move gauges, surfaces: move surfaces, wall_lit: .None, links: move links, flows: [], listed: move listed,
+        route: .None, effects: [], next_effect: 1, copies: [], source_timer: Timer { wait: 1700.0 }, install_timer: Timer { wait: 1700.0 },
+    }
+    app.source.show(mut ui, .Mosaic, breaks.stage_height(), app.lab.optics)
+    app.choose_tabs(mut ui)
+    app.requests.push(mosaic_render.TextMaskRequest { font_size: MASK_FONT, width: 1024, height: MASK_H, ..word_mask(LETTERS_MASK, "Aa") })
+    app.ask_mask()
+    app.flows = arrange(mut ui, app.view, breaks)
+    // The first frame already has a wall, drawn without the font.
+    app.lay_wall(false, true)
+    ui.compute_layout(app.root, app.size)
+    let _ = app.tick(mut ui, 0.0, 0.0)
+    app
+}
+
+priv fn mount_back(mut ui: mosaic_widgets.UiTree, page: mosaic_widgets.ElementId) -> mosaic_widgets.ElementId {
+    let id = ui.button(back_style(mosaic_core.POINT_ZERO), mosaic_widgets.Visual.none())
+    ui.set_text_style(id, text_style(SANS, 14.5, 640, hex(SKIN)))
+    ui.set_children(id, [ui.icon(15.0, mosaic_render.SvgIcon.parse(ICON_BACK), hex(SKIN)), label(mut ui, "Bring it back")])
+    ui.set_accessibility(id, .Button, "Bring it back")
+    ui.set_cursor(id, .Pointer)
+    ui.append_child(page, id)
+    ui.set_overlay(id, true)
+    ui.set_wheel_passthrough(id, true)
+    ui.set_visible(id, false)
+    id
+}
+
+priv const BACK_W: f32 = 142.0
+
+priv fn back_style(p: mosaic_core.Point) -> mosaic_layout.Style {
+    mosaic_layout.Style { direction: .Row, gap: 7.0, align: .Center, justify: .Center, z_index: 21, ..placed(p, BACK_W, 36.0) }
+}
+
+priv fn name_controls(mut ui: mosaic_widgets.UiTree, view: ViewBindings) {
+    for (name, text) in [
+        ("brand", "Mosaic, to the top"), ("nav_optics", "Optics"), ("nav_language", "Language"), ("nav_start", "Get started"),
+        ("nav_docs", "Docs"), ("nav_github", "GitHub"), ("act_start", "Get started"), ("act_github", "View on GitHub"),
+        ("hint", "Drag the glass"), ("source_copy", "Copy the source"), ("install_copy", "Copy the commands"),
+    ] { ui.set_accessibility(slot(view, name), .Button, text) }
+    for (name, text) in [
+        ("tab_mosaic", ".mosaic"), ("tab_blood", "Generated Blood"), ("way_nix", "Nix"), ("way_quick", "Quick install"), ("way_source", "From source"),
+    ] { ui.set_accessibility(slot(view, name), .Tab, text) }
+    ui.set_accessibility(slot(view, "word"), .TextInput, "Lay another word")
+    ui.set_accessibility(slot(view, "wall"), .Image, "The word Mosaic, laid in gold tiles on blood red")
+}
+
+// ---------------------------------------------------------------------------
+// Host interface
+// ---------------------------------------------------------------------------
+
+pub fn LandingApp.set_reduced_motion(mut a: LandingApp, reduced: bool) {
+    a.still = reduced
+    a.brand.still = reduced
+    a.settle = SETTLE
+}
+
+/// The viewport changed. The floors follow a moment after the last change.
+pub fn LandingApp.resize(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, w: f32, h: f32) {
+    if w < 1.0 || h < 1.0 { return }
+    let size = mosaic_core.Size.new(w, h)
+    if a.size == size { return }
+    let wider = a.size.width != w
+    a.size = size
+    a.settle = SETTLE
+    if !wider { return }
+    let old = a.breaks
+    a.breaks = Breaks.of(w)
+    a.flows = arrange(mut ui, a.view, a.breaks)
+    if old.stage_height() != a.breaks.stage_height() {
+        let dialect = a.source.dialect
+        a.source.show(mut ui, dialect, a.breaks.stage_height(), a.lab.optics)
+    }
+    a.lens.size = a.breaks.lens_size()
+    a.lens_lit = .None
+    a.resize_timer.start()
+}
+
+/// Goes to a part of the page: `/`, `/optics`, `/language` or `/start`. A leading `#` is allowed.
+pub fn LandingApp.set_route(mut a: LandingApp, path: str) {
+    let bare = path.replace("#", "").replace("/", "")
+    // Repeated while the first frames measure the text, which moves the parts of the page.
+    a.route = .Some(("/$bare", 12))
+    a.settle = SETTLE
+}
+
+/// Text whose shape the page needs. Answer each request with `supply_text_mask`.
+pub fn LandingApp.take_text_mask_requests(mut a: LandingApp) -> Vec<mosaic_render.TextMaskRequest> { std.mem.take(mut a.requests) }
+
+pub fn LandingApp.supply_text_mask(mut a: LandingApp, move res: mosaic_render.TextMaskResult) {
+    a.settle = SETTLE
+    let bytes = res.width.to_u64() * res.height.to_u64()
+    if bytes == 0 || res.alpha.len() < bytes { return }
+    if res.key == LETTERS_MASK {
+        a.letters = .Some(move res)
+        return
+    }
+    let word: Option<str> = .None
+    for (key, text) in a.asked {
+        if key == res.key { word = .Some(text.clone()) }
+    }
+    let .Some(text) = word else { return }
+    let key = res.key
+    a.asked.retain { q => q.0 != key }
+    if text == a.word && a.relay is .None {
+        a.relay = .Some(a.wall.reveal is .Leaving || a.wall.reveal is .Bare)
+        a.mask_timer.stop()
+    }
+    if a.masks.len() >= KEPT_MASKS {
+        let oldest = a.masks[0].0.clone()
+        a.masks.retain { m => m.0 != oldest }
+    }
+    a.masks.push((text, move res))
+}
+
+pub fn LandingApp.take_effects(mut a: LandingApp) -> Vec<LandingEffect> { std.mem.take(mut a.effects) }
+
+/// The host's answer to `CopyText`. Only a copy that worked is announced.
+pub fn LandingApp.on_effect_result(mut a: LandingApp, id: u64, ok: bool) {
+    let what: Option<Copying> = .None
+    for (key, c) in a.copies {
+        if key == id { what = .Some(c) }
+    }
+    a.copies.retain { c => c.0 != id }
+    a.settle = SETTLE
+    let .Some(c) = what else { return }
+    if !ok { return }
+    match c {
+        .Source => {
+            a.state.source_copy = "Copied"
+            a.state.icon_source_copy = ICON_CHECK
+            a.source_timer.start()
+        }
+        .Commands => {
+            a.state.install_copy = "Copied"
+            a.state.icon_install_copy = ICON_CHECK
+            a.install_timer.start()
+        }
+    }
+}
+
+/// Milliseconds from the last tick until the page wants another one, or nothing while it rests.
+pub fn LandingApp.next_wake_ms(a: LandingApp) -> Option<f64> {
+    let wait: Option<f64> = .None
+    for t in [
+        (a.word_timer.fresh, a.word_timer.due), (a.mask_timer.fresh, a.mask_timer.due), (a.resize_timer.fresh, a.resize_timer.due),
+        (a.source_timer.fresh, a.source_timer.due), (a.install_timer.fresh, a.install_timer.due),
+    ] {
+        if t.0 { return .Some(0.0) }
+        if t.1 is .Some(due) {
+            let left = std.f64.max(due - a.now, 0.0)
+            if wait is .None || left < (wait ?? left) { wait = .Some(left) }
+        }
+    }
+    if a.settle > 0 { .Some(0.0) } else { wait }
+}
+
+/// Gives finished floors to the scene that keeps them. Call before painting into `scene`.
+pub fn LandingApp.sync_scene(mut a: LandingApp, mut scene: mosaic_render.Scene) {
+    a.wall.sync(mut scene)
+    a.lab.floor.sync(mut scene)
+    for p in mut a.pieces { p.floor.sync(mut scene) }
+    a.ripple.sync(mut scene)
+}
+
+pub fn LandingApp.on_event(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, ev: mosaic_widgets.UiEvent) {
+    a.settle = SETTLE
+    match ev {
+        .Click(id) => a.click(mut ui, id),
+        .ChangedText { id, text } => if id == slot(a.view, "word") {
+            if letter_count(text) > WORD_MAX {
+                let kept = first_letters(text, WORD_MAX)
+                ui.set_text_input_str(id, kept)
+            }
+            a.word_timer.start()
+        },
+        .Submit { id, .. } => if id == slot(a.view, "word") {
+            a.word_timer.stop()
+            a.set_word(mut ui, ui.text_input_str(id).trim())
+        },
+        .ChangedF32 { id, value } => {
+            for d in a.lab.dials {
+                if d.slider == id { a.lab.put(d.knob, catch_quarter(d.knob, value, ui.is_pressed(id))) }
+            }
+        }
+        .DragStart { id, pos } => {
+            if id == a.lens.id {
+                a.moved = true
+                a.lens.grab(at(pos.x - a.page_rect.x, pos.y - a.page_rect.y))
+                a.lens_pointer = .Some(pos)
+            } else if a.handle_of(id) is .Some(h) {
+                a.lab.grab(h)
+            }
+        }
+        .DragMove { id, pos, delta } => {
+            if id == a.lens.id { a.lens_pointer = .Some(pos) } else { a.lab.drag(delta) }
+        }
+        .DragEnd { id, cancelled, .. } => {
+            if id == a.lens.id {
+                a.lens.release()
+                a.lens_pointer = .None
+                if cancelled { a.lens.fly_home() }
+            } else {
+                a.lab.release(cancelled)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Keys that no widget took: arrows on the glass, the light, the values and the tabs, and Escape.
+/// Returns whether the page used the key.
+pub fn LandingApp.on_key(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, keycode: u32, mods: u32) -> bool {
+    if (mods & 2) != 0 { return false }
+    if keycode == KEY_ESCAPE {
+        if a.lens.homed { return false }
+        a.settle = SETTLE
+        a.lens_pointer = .None
+        a.lens.fly_home()
+        return true
+    }
+    let by = match keycode {
+        KEY_LEFT => mosaic_core.Vec2.new(-1.0, 0.0),
+        KEY_RIGHT => mosaic_core.Vec2.new(1.0, 0.0),
+        KEY_UP => mosaic_core.Vec2.new(0.0, -1.0),
+        KEY_DOWN => mosaic_core.Vec2.new(0.0, 1.0),
+        _ => { return false }
+    }
+    let .Some(id) = ui.focused_element() else { return false }
+    a.settle = SETTLE
+    if id == a.lens.id {
+        a.lens.nudge(by.scale(LENS_NUDGE), a.page_rect.size())
+        a.show_lens = true
+        return true
+    }
+    if a.handle_of(id) is .Some(h) {
+        a.lab.key(h, by)
+        return true
+    }
+    for i in 0..a.lab.jewels.len() {
+        if a.lab.jewels[i] == id {
+            a.lab.step_value(.LightColor, by.x + by.y)
+            ui.set_focused(.Some(a.lab.jewels[a.lab.optics.light_color]))
+            return true
+        }
+    }
+    if by.y != 0.0 { return false }
+    for names in [["tab_mosaic", "tab_blood", "tab_mosaic"], ["way_nix", "way_quick", "way_source"]] {
+        for i in 0..3 {
+            if slot(a.view, names[i]) == id {
+                let next = slot(a.view, names[(i + if by.x > 0.0 { 1 } else { 2 }) % 3])
+                if next == id { return true }
+                ui.set_focused(.Some(next))
+                a.click(mut ui, next)
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Controls
+// ---------------------------------------------------------------------------
+
+priv fn first_letters(text: str, count: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n < count { std.text.push_scalar(mut out, c) }
+        n += 1
+    }
+    move out
+}
+
+/// Slider drags catch lightly on the quarter marks.
+priv fn catch_quarter(k: Knob, value: f32, held: bool) -> f32 {
+    let l = k.limits()
+    let t = (value - l.min) / (l.max - l.min)
+    let q = std.f32.round(t * 4.0) / 4.0
+    if held && std.f32.abs(t - q) < 0.013 { l.min + q * (l.max - l.min) } else { value }
+}
+
+priv fn LandingApp.handle_of(a: LandingApp, id: mosaic_widgets.ElementId) -> Option<Handle> {
+    if id == a.lab.card { return .Some(.Card) }
+    if id == a.lab.orb { return .Some(.Orb) }
+    if id == a.lab.puck { return .Some(.Puck) }
+    if a.source.chip_knob(id) is .Some(k) { .Some(.Value(k)) } else { .None }
+}
+
+priv fn LandingApp.click(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId) {
+    let view = a.view
+    if id == a.lens.id {
+        if ui.last_press_count() >= 2 { a.lens.fly_home() }
+        return
+    }
+    if id == a.back {
+        a.lens.fly_home()
+        return
+    }
+    if id == slot(view, "hint") {
+        if a.lens.away() { a.lens.fly_home() } else { a.lens.beckon() }
+        return
+    }
+    if id == slot(view, "brand") {
+        a.brand.spin_once()
+        a.follow_link("/")
+        return
+    }
+    if a.source.chip_knob(id) is .Some(k) {
+        a.lab.step_value(k, 1.0)
+        return
+    }
+    for i in 0..a.lab.jewels.len() {
+        if a.lab.jewels[i] == id { a.lab.put(.LightColor, i.to_f32()) }
+    }
+    if id == slot(view, "tab_mosaic") { a.show_dialect(mut ui, .Mosaic) }
+    if id == slot(view, "tab_blood") { a.show_dialect(mut ui, .Blood) }
+    if id == slot(view, "way_nix") { a.show_way(mut ui, .Nix) }
+    if id == slot(view, "way_quick") { a.show_way(mut ui, .Quick) }
+    if id == slot(view, "way_source") { a.show_way(mut ui, .Source) }
+    if id == slot(view, "source_copy") { a.offer_copy(.Source, a.source.text(a.lab.optics)) }
+    if id == slot(view, "install_copy") { a.offer_copy(.Commands, a.install.way.script()) }
+    let to: Option<str> = .None
+    for l in a.links { if l.id == id { to = .Some(l.to.clone()) } }
+    for l in a.install.links { if l.id == id { to = .Some(l.to.clone()) } }
+    let .Some(target) = to else { return }
+    if target == TO_NIX {
+        a.show_way(mut ui, .Nix)
+        ui.set_focused(.Some(slot(a.view, "way_nix")))
+        return
+    }
+    a.follow_link(target)
+}
+
+priv fn LandingApp.follow_link(mut a: LandingApp, to: str) {
+    if to.starts_with("/") {
+        a.set_route(to)
+        a.effects.push(.Navigate { path: to.clone() })
+    } else {
+        // The documentation belongs to this site and stays in its tab.
+        a.effects.push(.OpenUrl { url: to.clone(), new_tab: to != DOCS_URL })
+    }
+}
+
+priv fn LandingApp.offer_copy(mut a: LandingApp, what: Copying, text: str) {
+    let id = a.next_effect
+    a.next_effect += 1
+    a.copies.push((id, what))
+    a.effects.push(.CopyText { id, text: text.clone() })
+}
+
+priv fn LandingApp.show_dialect(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dialect: Dialect) {
+    if a.source.dialect == dialect { return }
+    a.source.show(mut ui, dialect, a.breaks.stage_height(), a.lab.optics)
+    ui.set_scroll_offset(slot(a.view, "code_scroll"), 0.0, 0.0)
+    a.choose_tabs(mut ui)
+}
+
+priv fn LandingApp.show_way(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, way: Way) {
+    if a.install.way == way { return }
+    a.install.show(mut ui, way)
+    a.choose_tabs(mut ui)
+}
+
+/// Marks the open tabs, and lights the numbers of the steps that just appeared.
+priv fn LandingApp.choose_tabs(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) {
+    let open = [
+        slot(a.view, if a.source.dialect is .Mosaic { "tab_mosaic" } else { "tab_blood" }),
+        slot(a.view, match a.install.way { .Nix => "way_nix", .Quick => "way_quick", .Source => "way_source" }),
+    ]
+    a.surfaces.retain { s => ui.alive(s.id) }
+    for s in mut a.surfaces {
+        if s.finish is .Tab {
+            s.chosen = s.id == open[0] || s.id == open[1]
+            ui.set_accessibility_state(s.id, mosaic_widgets.AccessibilityState { selected: s.chosen })
+        }
+    }
+    for id in a.install.badges {
+        let known = false
+        for s in a.surfaces { known = known || s.id == id }
+        if !known { a.surfaces.push(surface(id, .Carved, 15.0)) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The word
+// ---------------------------------------------------------------------------
+
+priv fn LandingApp.mask_index(a: LandingApp) -> Option<u64> {
+    for i in 0..a.masks.len() {
+        if a.masks[i].0 == a.word { return .Some(i) }
+    }
+    .None
+}
+
+/// Asks for the shape of the word unless it is known or on its way.
+priv fn LandingApp.ask_mask(mut a: LandingApp) {
+    if a.word.is_empty() || a.mask_index() is .Some(_) { return }
+    for (_, text) in a.asked { if text == a.word { return } }
+    a.requests.push(word_mask(a.next_mask, a.word))
+    a.asked.push((a.next_mask, a.word.clone()))
+    a.next_mask += 1
+}
+
+/// Lays another word: the old tiles leave first, and the new ones land once the wall is bare.
+priv fn LandingApp.set_word(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, word: str) {
+    if word == a.word { return }
+    a.word = word.clone()
+    ui.set_accessibility(slot(a.view, "wall"), .Image, if word.is_empty() {
+        "A gold disc on blood red tiles"
+    } else { "The word $word, laid in gold tiles on blood red" })
+    a.wall.leave(a.still)
+    a.mask_timer.stop()
+    if word.is_empty() || a.mask_index() is .Some(_) {
+        a.relay = .Some(true)
+        return
+    }
+    a.relay = .None
+    a.ask_mask()
+    a.mask_timer.start()
+}
+
+/// Draws the word for the present width and starts to cut the tiles.
+priv fn LandingApp.lay_wall(mut a: LandingApp, glide: bool, now: bool) {
+    let w = std.f32.floor(a.size.width)
+    let h = a.breaks.wall_height()
+    let index = a.mask_index()
+    let plan = "${a.word} $w $h ${index is .Some(_)}"
+    if a.wall.follows(plan) { return }
+    let l = if index is .Some(i) {
+        letter_wall(a.word, .Some(a.masks[i].1), w, h, a.breaks)
+    } else {
+        letter_wall(a.word, .None, w, h, a.breaks)
+    }
+    a.wall.lay(plan, l.figure, a.breaks.tile_pitch(), .Below(h), now)
+    let s = a.lens.size
+    a.next_home = .Some((at(l.perch.x - s * 0.47, std.f32.max(l.perch.y - s * 0.48, 4.0)), glide))
+}
+
+// ---------------------------------------------------------------------------
+// Frame
+// ---------------------------------------------------------------------------
+
+/// Advances the page to `now_ms` and paints what changed into the tree. Returns whether another
+/// frame is needed. Without one, `next_wake_ms` says when to come back.
+pub fn LandingApp.tick(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, now_ms: f64, dt: f32) -> bool {
+    a.now = now_ms
+    // A page that slept does not jump ahead.
+    let step = std.f32.clamp(dt, 0.0, 0.1)
+    let page = ui.layout_rect(slot(a.view, "page"))
+    if page != a.page_rect {
+        a.page_rect = page
+        a.settle = SETTLE
+    }
+    if a.fit_text(mut ui) { a.settle = SETTLE }
+    a.run_timers(mut ui)
+    a.run_route(mut ui)
+    let moving = a.move_lens(mut ui, step)
+    if a.move_lamp(mut ui, step) { moving = true }
+    a.fit_floors(ui)
+    if a.step_floors(step) { moving = true }
+    if a.sync_lab(mut ui) { moving = true }
+    if a.relight(mut ui, step) { moving = true }
+    a.sync_text(mut ui)
+    if moving { a.settle = SETTLE } else if a.settle > 0 { a.settle -= 1 }
+    moving || a.settle > 0
+}
+
+priv fn LandingApp.fit_text(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) -> bool {
+    let changed = fit_flows(mut ui, mut a.flows)
+    changed = fit_flows(mut ui, mut a.listed) || changed
+    changed = fit_flows(mut ui, mut a.source.flows) || changed
+    fit_flows(mut ui, mut a.install.flows) || changed
+}
+
+priv fn LandingApp.run_timers(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) {
+    if a.word_timer.poll(a.now) { a.set_word(mut ui, ui.text_input_str(slot(a.view, "word")).trim()) }
+    // A host without the font still gets the word, in plain strokes.
+    if a.mask_timer.poll(a.now) { a.relay = .Some(true) }
+    if a.resize_timer.poll(a.now) && a.relay is .None { a.relay = .Some(false) }
+    if a.relay is .Some(glide) {
+        a.relay = .None
+        a.lay_wall(glide, false)
+    }
+    if a.source_timer.poll(a.now) {
+        a.state.source_copy = "Copy"
+        a.state.icon_source_copy = ICON_COPY
+    }
+    if a.install_timer.poll(a.now) {
+        a.state.install_copy = "Copy"
+        a.state.icon_install_copy = ICON_COPY
+    }
+}
+
+priv fn LandingApp.run_route(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) {
+    let taken = std.mem.replace(mut a.route, .None)
+    let .Some((path, left)) = move taken else { return }
+    let target = match path {
+        "/optics" => "stage",
+        "/language" => "source",
+        "/start" | "/get-started" => "start",
+        _ => "page",
+    }
+    let id = slot(a.view, target)
+    let rect = ui.layout_rect(id)
+    // A box as high as the viewport ends up exactly in it.
+    let above: f32 = if target == "stage" || target == "source" { 24.0 } else { 0.0 }
+    let height = ui.layout_rect(slot(a.view, "scroll")).height
+    if a.still {
+        let most = std.f32.max(a.page_rect.height - height, 0.0)
+        ui.set_scroll_offset(slot(a.view, "scroll"), 0.0, std.f32.clamp(rect.y - a.page_rect.y - above, 0.0, most))
+    } else {
+        ui.reveal_rect(id, mosaic_core.Rect.new(0.0, -above, rect.width, height))
+    }
+    a.settle = SETTLE
+    if left > 1 { a.route = .Some((move path, left - 1)) }
+}
+
+/// Speed of a held lens near the top or the bottom of the viewport, in pixels per sixtieth of a second.
+priv fn haul(y: f32, height: f32) -> f32 {
+    let m = std.f32.min(96.0, height * 0.14)
+    let over = if y > height - m { (y - height + m) / m } else if y < m { (y - m) / m } else { 0.0 }
+    std.f32.clamp(over, -1.0, 1.0) * 20.0
+}
+
+priv fn LandingApp.move_lens(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt: f32) -> bool {
+    let moving = false
+    if a.next_home is .Some((home, glide)) && !a.wall.cutting() {
+        a.next_home = .None
+        a.lens.set_home(home, a.still || !glide)
+        moving = true
+    }
+    if a.lens_pointer is .Some(p) {
+        let scroll = slot(a.view, "scroll")
+        let by = haul(p.y, a.size.height) * dt * 60.0
+        if by != 0.0 {
+            let y = ui.scroll_offset_y(scroll)
+            let next = std.f32.clamp(y + by, 0.0, std.f32.max(a.page_rect.height - a.size.height, 0.0))
+            if next != y { ui.set_scroll_offset(scroll, 0.0, next) }
+            moving = true
+        }
+        a.lens.drag_to(at(p.x - a.page_rect.x, p.y - a.page_rect.y), a.page_rect.size())
+    }
+    if a.lens.step(dt, a.still) { moving = true }
+    let away = a.lens.away()
+    a.state.hint_label = if away { "Bring it back" } else { "Drag the glass" }
+    a.state.icon_hint = if away { ICON_BACK } else { ICON_OPTICS }
+    // The way back floats below the glass wherever the one in the hero is out of reach.
+    let far = away && !a.lens.held() && (a.breaks.phone() || a.page_rect.y + a.breaks.wall_height() < 20.0 || a.lens.at.y > a.size.height * 0.9)
+    ui.set_visible(a.back, far)
+    if a.show_lens {
+        a.show_lens = false
+        ui.reveal_element(a.lens.id)
+    }
+    moving
+}
+
+/// The light follows the pointer, a slider in use, or the lens in hand.
+priv fn LandingApp.move_lamp(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt: f32) -> bool {
+    let p = ui.pointer_pos()
+    if p != a.pointer {
+        a.pointer = p
+        a.moved = true
+    }
+    if a.moved { a.goal = at(p.x - a.page_rect.x, p.y - a.page_rect.y) }
+    if a.lens_pointer is .Some(held) {
+        a.goal = at(held.x - a.page_rect.x - a.lens.size * 0.85, held.y - a.page_rect.y - a.lens.size * 0.72)
+    }
+    for d in a.lab.dials {
+        if ui.is_pressed(d.slider) && ui.slider_thumb_center(d.slider) is .Some(c) { a.goal = at(c.x - a.page_rect.x, c.y - a.page_rect.y) }
+    }
+    a.lamp.color = hex(JEWELS[a.lab.optics.light_color].hex)
+    if a.lamp.at == a.goal { return false }
+    if a.still || a.lamp.at.distance_to(a.goal) < 0.3 {
+        a.lamp.at = a.goal
+    } else {
+        a.lamp.at = mosaic_core.Point.lerp(a.lamp.at, a.goal, follow(if a.moved { 0.16 } else { 0.045 }, dt))
+    }
+    true
+}
+
+/// Cuts the floors again whose boxes have a new size.
+priv fn LandingApp.fit_floors(mut a: LandingApp, ui: mosaic_widgets.UiTree) {
+    let stage = ui.layout_rect(a.lab.floor.id)
+    a.lab.fit(std.f32.floor(stage.width), std.f32.floor(stage.height))
+    for p in mut a.pieces {
+        let r = ui.layout_rect(p.floor.id)
+        if a.letters is .Some(m) {
+            p.fit(std.f32.floor(r.width), std.f32.floor(r.height), .Some(m))
+        } else {
+            p.fit(std.f32.floor(r.width), std.f32.floor(r.height), .None)
+        }
+    }
+    let r = ui.layout_rect(a.ripple.id)
+    let t = ui.layout_rect(slot(a.view, "terminal"))
+    if r.width < 40.0 || r.height < 40.0 { return }
+    let w = std.f32.floor(r.width)
+    let h = std.f32.floor(r.height)
+    let x = std.f32.round(t.x - r.x)
+    let y = std.f32.round(t.y - r.y)
+    let plan = "$w $h $x $y ${std.f32.round(t.height)}"
+    if a.ripple.follows(plan) { return }
+    let figure = ripple_figure(w, h, at(x + t.width - 40.0, y + t.height + 30.0))
+    let trim: Trim = if a.breaks.desktop { .LeftOf { x: x - 4.0, reach: 64.0 } } else { .Above { y: y - 2.0, reach: 34.0 } }
+    a.ripple.lay(plan, figure, 10.5, trim, false)
+}
+
+/// Steps every floor. One is cut at a time, the wall first.
+priv fn LandingApp.step_floors(mut a: LandingApp, dt: f32) -> bool {
+    let work = CUT_WORK
+    let moving = false
+    moving = step_floor(mut a.wall, dt, mut work) || moving
+    moving = step_floor(mut a.lab.floor, dt, mut work) || moving
+    for p in mut a.pieces { moving = step_floor(mut p.floor, dt, mut work) || moving }
+    step_floor(mut a.ripple, dt, mut work) || moving
+}
+
+priv fn step_floor(mut f: Floor, dt: f32, mut work: u64) -> bool {
+    let spend = if f.cutting() { work } else { 0 }
+    work -= spend
+    f.step(dt, spend)
+}
+
+/// Keeps the sliders, the readouts and the source on the values of the lab.
+priv fn LandingApp.sync_lab(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) -> bool {
+    let o = a.lab.optics
+    let hot: Option<Knob> = .None
+    for d in a.lab.dials {
+        if ui.is_hovered(d.slider) || ui.is_pressed(d.slider) || ui.focus_visible(d.slider) { hot = .Some(d.knob) }
+        if ui.slider_value(d.slider) != o.get(d.knob) { ui.set_slider_value(d.slider, o.get(d.knob)) }
+    }
+    a.state.bezel_text = readout(o, .Bezel)
+    a.state.thickness_text = readout(o, .Thickness)
+    a.state.dispersion_text = readout(o, .Dispersion)
+    a.state.gloss_text = readout(o, .Gloss)
+    a.state.hue_text = JEWELS[o.light_color].text.clone()
+    let changed = a.lab.relight(mut ui, a.drop)
+    a.source.sync(mut ui, o, hot) || changed
+}
+
+priv fn LandingApp.sync_text(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) {
+    if a.shown == a.state { return }
+    let _ = patch_view(mut ui, a.view, a.shown, a.state)
+    a.settle = SETTLE
+    a.shown = a.state.clone()
+}
+
+priv fn near(view: mosaic_core.Rect, r: mosaic_core.Rect) -> bool {
+    r.x < view.max_x() && r.max_x() > view.x && r.y < view.max_y() && r.max_y() > view.y
+}
+
+/// Points the light at everything that is on the screen.
+priv fn LandingApp.relight(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt: f32) -> bool {
+    let moving = false
+    let screen = Lamp { at: at(a.lamp.at.x + a.page_rect.x, a.lamp.at.y + a.page_rect.y), color: a.lamp.color }
+    let bench = ui.layout_rect(a.lab.floor.id)
+    let hung = a.lab.stage.lamp(a.lab.optics)
+    let stage_lamp = if a.moved { screen } else { Lamp { at: at(bench.x + hung.x, bench.y + hung.y), color: a.lamp.color } }
+    let seen = mosaic_core.Rect.new(-80.0, -120.0, a.size.width + 160.0, a.size.height + 240.0)
+    for s in mut a.surfaces {
+        if s.warm(ui, dt, a.still) { moving = true }
+        let r = ui.layout_rect(s.id)
+        if !near(seen, r) && s.painted is .Some(_) { continue }
+        s.relight(mut ui, if s.lab { stage_lamp } else { screen }, r)
+    }
+    for g in mut a.gauges {
+        let r = ui.layout_rect(g.id)
+        if near(seen, r) || g.painted is .None { g.relight(mut ui, a.drop, screen.facing(r)) }
+    }
+
+    let brand = slot(a.view, "brand")
+    a.brand.set_hot(ui.is_hovered(brand) || ui.focus_visible(brand))
+    if a.brand.step(dt) { moving = true }
+    if a.flower.step(dt) { moving = true }
+    let r = ui.layout_rect(a.brand.id)
+    if near(seen, r) { a.brand.relight(mut ui, screen.facing(r), 30.0) }
+    let r = ui.layout_rect(a.flower.id)
+    if near(seen, r) || a.flower.painted is .None { a.flower.relight(mut ui, screen.facing(r), 17.0) }
+
+    let key = screen.key()
+    let wall = ui.layout_rect(a.wall.id)
+    if near(seen, wall) {
+        a.wall.relight(mut ui, at(screen.at.x - wall.x, screen.at.y - wall.y), key)
+        let f = screen.facing(wall)
+        if a.wall_lit != .Some(f) {
+            a.wall_lit = .Some(f)
+            ui.set_visual(a.wall.id, plaster(f))
+        }
+    }
+    for p in mut a.pieces {
+        let r = ui.layout_rect(p.floor.id)
+        if near(seen, r) {
+            p.floor.relight(mut ui, at(
+                std.f32.clamp(screen.at.x - r.x, -40.0, r.width + 40.0), std.f32.clamp(screen.at.y - r.y, -34.0, r.height + 34.0),
+            ), key)
+        }
+    }
+    let r = ui.layout_rect(a.ripple.id)
+    if near(seen, r) {
+        a.ripple.relight(mut ui, at(std.f32.clamp(screen.at.x - r.x, 0.0, r.width), std.f32.clamp(screen.at.y - r.y, -60.0, r.height + 60.0)), key)
+    }
+    a.place_lens(mut ui)
+    moving
+}
+
+priv fn LandingApp.place_lens(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) {
+    let l = a.lens
+    let f = a.lamp.facing(mosaic_core.Rect.new(l.at.x, l.at.y, l.size, l.size))
+    let y = l.at.y + l.size + 12.0
+    // The way back goes above the glass where the page or the viewport ends below it.
+    let above = y + 48.0 > std.f32.min(a.page_rect.height, a.size.height - a.page_rect.y)
+    let look = (f, l.at, l.size, above)
+    if a.lens_lit is .Some(old) && old == look { return }
+    a.lens_lit = .Some(look)
+    ui.set_style(l.id, mosaic_layout.Style { z_index: 20, ..placed(l.at, l.size, l.size) })
+    ui.set_visual(l.id, lens_visual(l.size, f))
+    ui.set_style(a.back, back_style(at(
+        std.f32.clamp(l.at.x + (l.size - BACK_W) * 0.5, 12.0, std.f32.max(a.page_rect.width - BACK_W - 12.0, 12.0)),
+        if above { l.at.y - 48.0 } else { y },
+    )))
+}
+
+/// The mortar of the wall, which the tiles thin out into.
+priv fn plaster(f: Facing) -> mosaic_widgets.Visual {
+    mosaic_widgets.Visual { fill: stacked([
+        .LinearGradientAngle { angle_deg: 90.0, stops: [
+            stop(0.0, hex(0x1a0408)), stop(0.6, hex(0x1a0408)), stop(0.8, hex(0x4a0a14)), stop(1.0, hex(CRIMSON)),
+        ] },
+        f.pool(420.0, 0.1),
+    ]) }
+}

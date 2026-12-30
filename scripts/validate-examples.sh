@@ -41,7 +41,7 @@ fi
 gpu=
 if [[ ${1:-} == --gpu ]]; then gpu=1; shift; fi
 if [[ $# == 0 ]]; then
-    for path in examples/*/; do set -- "$@" "$(basename "$path")"; done
+    for path in examples/*/main.blood; do set -- "$@" "$(basename "$(dirname "$path")")"; done
 fi
 
 export MOSAIC_FRAMES=${MOSAIC_FRAMES:-5} MOSAIC_WGPU_LOG=1

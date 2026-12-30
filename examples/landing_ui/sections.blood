@@ -1,0 +1,170 @@
+/// Copy with links, the platform gauges and the footer.
+namespace landing_ui
+
+pub const DOCS_URL: str = "https://docs.mosaicui.dev"
+pub const REPO_URL: str = "https://github.com/jens-hj/mosaic"
+pub const BLOOD_URL: str = "https://github.com/anomalyco/blood"
+pub const NIX_URL: str = "https://nixos.org/"
+priv const WGPU_URL: str = "https://github.com/gfx-rs/wgpu-native"
+priv const ACCESSKIT_URL: str = "https://accesskit.dev/"
+
+/// Fills the paragraphs of the page that hold links.
+pub fn write_copy(mut ui: mosaic_widgets.UiTree, view: ViewBindings, mut links: Vec<LinkBinding>) {
+    set_phrases(mut ui, slot(view, "pitch"), [
+        plain("Mosaic is a reactive, GPU-accelerated GUI framework for the "), linked("Blood", BLOOD_URL),
+        plain(" language. It opens native windows and runs in the browser."),
+    ], mut links)
+    set_phrases(mut ui, slot(view, "lab_copy"), [
+        plain("The panes, the sliders and the highlighted values all edit one "), code(".mosaic"),
+        plain(" view. The compiler turns it into plain Blood that you can read and commit."),
+    ], mut links)
+    set_phrases(mut ui, slot(view, "copy_shapes"), [
+        plain("Signed-distance shapes, shadows and refracting glass in 16 "), linked("WGSL", "https://www.w3.org/TR/WGSL/"),
+        plain(" shaders on "), linked("wgpu-native", WGPU_URL), plain("."),
+    ], mut links)
+    set_phrases(mut ui, slot(view, "copy_text"), [
+        linked("HarfBuzz", "https://harfbuzz.github.io/"), plain(" shapes it, "), linked("FreeType", "https://freetype.org/"),
+        plain(" draws it and "), linked("FriBidi", "https://github.com/fribidi/fribidi"), plain(" orders both directions."),
+    ], mut links)
+    set_phrases(mut ui, slot(view, "copy_signal"), [
+        plain("A change reaches only what reads it. The event loop sleeps when nothing changes."),
+    ], mut links)
+    set_phrases(mut ui, slot(view, "copy_access"), [
+        linked("AccessKit", ACCESSKIT_URL), plain(" publishes the widget tree to screen readers, tested live over "),
+        linked("AT-SPI", "https://www.freedesktop.org/wiki/Accessibility/AT-SPI2/"), plain(" on Linux."),
+    ], mut links)
+    set_phrases(mut ui, slot(view, "start_copy"), [
+        plain("The "), code("mosaic"), plain(" CLI is itself written in Blood. It creates your app, runs it on the desktop or in the browser, and reloads the view while you edit it."),
+    ], mut links)
+}
+
+/// A drop that shows how far a platform has come.
+@derive(Copy)
+pub struct Gauge {
+    pub id: mosaic_widgets.ElementId
+    pub progress: Progress
+    pub height: f32
+    painted: Option<Facing>
+}
+
+priv fn Gauge.mount(mut ui: mosaic_widgets.UiTree, progress: Progress, height: f32) -> Gauge {
+    let id = ui.container(mosaic_layout.Style { width: .Px(height * 0.8), height: .Px(height), shrink: 0.0 })
+    Gauge { id, progress, height, painted: .None }
+}
+
+pub fn Gauge.relight(mut g: Gauge, mut ui: mosaic_widgets.UiTree, drop: DropShape, f: Facing) {
+    if g.painted == .Some(f) { return }
+    g.painted = .Some(f)
+    ui.set_visual(g.id, mosaic_widgets.Visual { custom_shapes: drop.shapes(g.height, g.progress.level(), f) })
+}
+
+pub struct Platform {
+    pub name: str
+    pub progress: Progress
+    pub state: Vec<Phrase>
+}
+
+/// What the README's support table says, in the same order.
+pub fn platforms() -> Vec<Platform> {
+    [
+        Platform { name: "Linux", progress: .Tested, state: [
+            plain("x86_64. Full test gate with "), linked("ASan", "https://clang.llvm.org/docs/AddressSanitizer.html"), plain(" and "),
+            linked("UBSan", "https://clang.llvm.org/docs/UndefinedBehaviorSanitizer.html"), plain(" in "),
+            linked("CI", "https://github.com/jens-hj/mosaic/actions"), plain(". AT-SPI is tested live"),
+        ] },
+        Platform { name: "macOS", progress: .Builds, state: [
+            plain("arm64. Builds in CI with native "), linked("CoreText", "https://developer.apple.com/documentation/coretext"),
+            plain(". Not run there yet"),
+        ] },
+        Platform { name: "Web (WASM)", progress: .Tested, state: [
+            linked("WebAssembly", "https://webassembly.org/"), plain(" with "), linked("WebGPU", "https://www.w3.org/TR/webgpu/"),
+            plain(" glass, tested with "), linked("Node", "https://nodejs.org/"), plain(" in CI"),
+        ] },
+        Platform { name: "Android", progress: .Builds, state: [
+            plain("Signed arm64-v8a APK, cross-built with the "), linked("NDK", "https://developer.android.com/ndk"),
+            plain(". Device run pending"),
+        ] },
+        Platform { name: "iOS", progress: .InProgress, state: [
+            plain("CoreText, "), linked("Metal", "https://developer.apple.com/metal/"), plain(" and the bundle packager are ready. "),
+            linked("Xcode", "https://developer.apple.com/xcode/"), plain(" link pending"),
+        ] },
+        Platform { name: "Windows", progress: .InProgress, state: [plain("C sources cross-compile. Linking pending")] },
+    ]
+}
+
+/// Mounts the legend and the platform rows.
+pub fn mount_platforms(
+    mut ui: mosaic_widgets.UiTree, view: ViewBindings, mut links: Vec<LinkBinding>, mut flows: Vec<Flow>,
+) -> Vec<Gauge> {
+    let gauges: Vec<Gauge> = []
+    let legend: Vec<mosaic_widgets.ElementId> = []
+    let steps: [Progress; 3] = [.Tested, .Builds, .InProgress]
+    for p in steps {
+        let g = Gauge.mount(mut ui, p, 22.5)
+        let pair = ui.container(hug(.Row, 7.0))
+        ui.set_children(pair, [g.id, label(mut ui, p.name())])
+        legend.push(pair)
+        gauges.push(move g)
+    }
+    ui.replace_children(slot(view, "legend"), move legend)
+    let rows: Vec<mosaic_widgets.ElementId> = [rule(mut ui)]
+    for p in platforms() {
+        let g = Gauge.mount(mut ui, p.progress, 27.5)
+        ui.set_accessibility(g.id, .Image, p.progress.name())
+        let name = ui.mount_label(p.name, mosaic_layout.Style { width: .Px(104.0), height: .Auto, shrink: 0.0 }, mosaic_widgets.InheritedTextStyle { font_weight: .Some(720) })
+        let state = ui.container(mosaic_layout.Style {})
+        flows.push(Flow.new(mut ui, state, mosaic_layout.Style { shrink: 1.0, ..wrapping(4.5) }))
+        set_phrases(mut ui, state, p.state, mut links)
+        let row = ui.container(mosaic_layout.Style {
+            direction: .Row, width: .Fill, height: .Auto, gap: 12.0, align: .Center,
+            padding: mosaic_core.Edges { top: 6.0, bottom: 6.0, ..mosaic_core.EDGES_ZERO },
+        })
+        ui.set_text_style(row, mosaic_widgets.InheritedTextStyle { font_size: .Some(16.0) })
+        ui.set_children(row, [g.id, name, state])
+        ui.set_accessibility(row, .ListItem, "${p.name}: ${p.progress.name()}")
+        rows.push(row)
+        rows.push(rule(mut ui))
+        gauges.push(move g)
+    }
+    ui.replace_children(slot(view, "runs"), move rows)
+    ui.set_accessibility(slot(view, "runs"), .List, "Platforms")
+    gauges
+}
+
+priv fn rule(mut ui: mosaic_widgets.UiTree) -> mosaic_widgets.ElementId {
+    ui.add_element(
+        mosaic_layout.Style { width: .Fill, height: .Px(1.0), shrink: 0.0 },
+        mosaic_widgets.Visual { fill: .Some(.Solid(tone(INK, 0.15))) }, mosaic_widgets.INTERACTION_NONE,
+    )
+}
+
+/// Mounts the last line of the page. Returns the box of its small flower.
+pub fn mount_footer(mut ui: mosaic_widgets.UiTree, view: ViewBindings, mut links: Vec<LinkBinding>) -> mosaic_widgets.ElementId {
+    let flower = ui.container(mosaic_layout.Style { width: .Px(17.0), height: .Px(17.0), shrink: 0.0 })
+    let signed = ui.container(hug(.Row, 5.0))
+    let blood = icon_link(mut ui, ICON_BLOOD, hex(0xa11627), "Blood", BLOOD_URL, mut links)
+    ui.set_children(signed, [flower, label(mut ui, "Mosaic, written in"), blood])
+    let space = ui.container(mosaic_layout.Style { width: .Fill, height: .Px(1.0) })
+    let children: Vec<mosaic_widgets.ElementId> = [signed, space]
+    for (icon, name, to) in [
+        (ICON_GPU, "wgpu-native", WGPU_URL), (ICON_PAD, "SDL3", "https://www.libsdl.org/"), (ICON_ACCESS, "AccessKit", ACCESSKIT_URL),
+        (ICON_FLAKE, "Nix", NIX_URL), (ICON_DOCS, "Docs", DOCS_URL), (ICON_GITHUB, "GitHub", REPO_URL),
+    ] {
+        children.push(icon_link(mut ui, icon, tone(INK, 0.78), name, to, mut links))
+    }
+    ui.replace_children(slot(view, "end"), move children)
+    flower
+}
+
+priv fn icon_link(
+    mut ui: mosaic_widgets.UiTree, icon: str, color: mosaic_core.Color, name: str, to: str, mut links: Vec<LinkBinding>,
+) -> mosaic_widgets.ElementId {
+    let id = ui.button(hug(.Row, 6.0), mosaic_widgets.Visual { radii: mosaic_render.CornerRadii.all(4.0), focus_stroke: focus_ring() })
+    let text = label(mut ui, name)
+    ui.set_text_options(text, mosaic_widgets.TextOptions { decoration: 1 })
+    ui.set_children(id, [ui.icon(14.0, mosaic_render.SvgIcon.parse(icon), color), text])
+    ui.set_accessibility(id, .Button, name)
+    ui.set_cursor(id, .Pointer)
+    links.push(LinkBinding { id, to: to.clone() })
+    id
+}

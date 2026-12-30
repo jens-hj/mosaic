@@ -1,0 +1,43 @@
+/// Rows of words that wrap. The layout engine gives such a row the height of its items on one line
+/// each, so the page measures the lines after layout and sets the height itself.
+namespace landing_ui
+
+pub struct Flow {
+    pub id: mosaic_widgets.ElementId
+    style: mosaic_layout.Style
+    pub height: f32
+}
+
+/// Turns `id` into a wrapping row. It keeps its present height until the next layout is measured.
+pub fn Flow.new(mut ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId, move style: mosaic_layout.Style) -> Flow {
+    let now = ui.layout_rect(id).height
+    let f = Flow { id, style: move style, height: if now > 0.0 { now } else { 24.0 } }
+    f.apply(mut ui)
+    f
+}
+
+/// A wrapping row with `gap` between words.
+pub fn wrapping(gap: f32) -> mosaic_layout.Style {
+    mosaic_layout.Style { direction: .Row, width: .Fill, wrap: true, align: .Center, shrink: 0.0, col_gap: .Some(gap), row_gap: .Some(0.0) }
+}
+
+priv fn Flow.apply(f: Flow, mut ui: mosaic_widgets.UiTree) {
+    ui.set_style(f.id, mosaic_layout.Style { height: .Px(f.height), ..f.style.clone() })
+}
+
+/// Gives every row the height that its lines take. Returns whether any changed.
+pub fn fit_flows(mut ui: mosaic_widgets.UiTree, mut flows: Vec<Flow>) -> bool {
+    let changed = false
+    for f in mut flows {
+        let r = ui.layout_rect(f.id)
+        if r.width <= 0.0 { continue }
+        let low = r.y
+        for kid in ui.children_of(f.id) { low = std.f32.max(low, ui.layout_rect(kid).max_y()) }
+        let height = std.f32.max(low - r.y + f.style.padding.bottom, f.style.min_height)
+        if std.f32.abs(height - f.height) < 0.25 { continue }
+        f.height = height
+        f.apply(mut ui)
+        changed = true
+    }
+    changed
+}

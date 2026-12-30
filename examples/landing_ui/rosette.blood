@@ -1,0 +1,196 @@
+/// The Mosaic Rosette: four gold petals and four corner stones, cut along their ridges. Every facet
+/// knows which way it leans and where it lies, so the light finds it even while the flower turns.
+namespace landing_ui
+
+/// One facet in a 48 unit square around the origin.
+pub struct Facet {
+    outline: Vec<mosaic_core.Point>
+    stone: Stone
+    /// Radians, with y down.
+    lean: f32
+    bearing: f32
+    /// Distance from the center, where 1 is the rim.
+    reach: f32
+}
+
+@derive(Copy, Eq)
+priv enum Stone {
+    Gold
+    Ivory
+    Red
+}
+
+priv const PETAL_R: f32 = 11.36
+priv const PETAL_Y: f32 = -12.05
+/// Where a petal is cut, from its tip to the heart of the flower.
+priv const CUTS: [f32; 3] = [-21.87, -12.05, -2.23]
+priv const CORNER_OUTER: str = "M6.08-21.09A21.95 21.95 0 0 1 15.52-15.52L8.79-8.79A14.86 14.86 0 0 0 6.08-21.09Z"
+priv const CORNER_INNER: str = "M15.52-15.52A21.95 21.95 0 0 1 21.09-6.08A14.86 14.86 0 0 0 8.79-8.79Z"
+
+/// Half of a petal between two cuts, on the right for `side` 1 and on the left for -1.
+priv fn petal_slice(from: f32, to: f32, side: f32) -> Vec<mosaic_core.Point> {
+    let points: Vec<mosaic_core.Point> = [at(0.0, from)]
+    for i in 0..9 {
+        let y = from + (to - from) * i.to_f32() / 8.0
+        let up = y - PETAL_Y
+        points.push(at(side * std.f32.max(std.f32.sqrt(std.f32.max(PETAL_R * PETAL_R - up * up, 0.0)) - 5.71, 0.0), y))
+    }
+    points.push(at(0.0, to))
+    points
+}
+
+priv fn turned(points: Vec<mosaic_core.Point>, angle: f32) -> Vec<mosaic_core.Point> {
+    let (s, c) = std.f32.sin_cos(angle)
+    [at(p.x * c - p.y * s, p.x * s + p.y * c) for p in points]
+}
+
+priv fn radians(degrees: f32) -> f32 { degrees * std.f32.PI / 180.0 }
+
+/// The facets of the flower: 24 when `fine`, or 16 for small sizes, where a petal has no middle cut.
+pub fn rosette_facets(fine: bool) -> Vec<Facet> {
+    let out: Vec<Facet> = []
+    for quarter in 0..4 {
+        let turn = quarter.to_f32() * 90.0
+        for side in [1.0f32, -1.0] {
+            // A lean or bearing on the left half mirrors the one on the right.
+            let mirror = if side > 0.0 { 0.0 } else { 180.0 }
+            let slices: Vec<(f32, f32, f32, f32, f32)> = if fine {
+                [(CUTS[0], CUTS[1], -34.0, -83.0, 0.7), (CUTS[1], CUTS[2], 34.0, -74.0, 0.3)]
+            } else {
+                [(CUTS[0], CUTS[2], -8.0, -81.0, 0.5)]
+            }
+            for (from, to, lean, bearing, reach) in slices {
+                out.push(Facet {
+                    outline: turned(petal_slice(from, to, side), radians(turn)), stone: .Gold,
+                    lean: radians(mirror + side * lean + turn), bearing: radians(mirror + side * bearing + turn), reach,
+                })
+            }
+        }
+        let stone: Stone = if quarter % 2 == 0 { .Ivory } else { .Red }
+        out.push(Facet {
+            outline: turned(outline(CORNER_OUTER), radians(turn)), stone,
+            lean: radians(turn - 100.0), bearing: radians(turn - 58.0), reach: 0.82,
+        })
+        out.push(Facet {
+            outline: turned(outline(CORNER_INNER), radians(turn)), stone,
+            lean: radians(turn + 10.0), bearing: radians(turn - 32.0), reach: 0.82,
+        })
+    }
+    out
+}
+
+/// Colors of a flower for the ground it lies on.
+@derive(Copy)
+pub struct RosettePalette {
+    pub gold: u32
+    pub ivory: u32
+    pub red: u32
+    pub grout: u32
+    /// The most light a facet takes up.
+    pub cap: f32
+}
+
+pub const ON_DARK: RosettePalette = RosettePalette { gold: 0xeeb648, ivory: 0xffe8e0, red: 0xdc3344, grout: 0x22060a, cap: 0.9 }
+pub const ON_LIGHT: RosettePalette = RosettePalette { gold: 0xcf8a22, ivory: 0x7c0f1c, red: 0xc22436, grout: 0xffe8e0, cap: 0.34 }
+
+/// Seconds that a glint takes to cross the flower.
+priv const GLINT_S: f32 = 0.95
+
+pub struct Rosette {
+    pub id: mosaic_widgets.ElementId
+    facets: Vec<Facet>
+    palette: RosettePalette
+    /// Quarter-turned and slightly larger under the pointer.
+    turn: mosaic_core.AnimatedF32
+    open: mosaic_core.AnimatedF32
+    spin: mosaic_core.AnimatedF32
+    /// Seconds since the glint started, or past its end.
+    glint: f32
+    spins: u32
+    hot: bool
+    /// Goes to the end of every motion at once.
+    pub still: bool
+    painted: Option<Facing>
+}
+
+pub fn Rosette.new(id: mosaic_widgets.ElementId, palette: RosettePalette, fine: bool) -> Rosette {
+    Rosette {
+        id, facets: rosette_facets(fine), palette,
+        turn: mosaic_core.AnimatedF32.at(0.0), open: mosaic_core.AnimatedF32.at(0.0), spin: mosaic_core.AnimatedF32.at(0.0),
+        glint: 9.0, spins: 0, hot: false, still: false, painted: .None,
+    }
+}
+
+/// Opens the flower while the pointer or the keyboard is on it.
+pub fn Rosette.set_hot(mut r: Rosette, hot: bool) {
+    if r.hot == hot { return }
+    r.hot = hot
+    let goal: f32 = if hot { 1.0 } else { 0.0 }
+    if r.still {
+        r.open = mosaic_core.AnimatedF32.at(goal)
+        return
+    }
+    if hot { r.glint = 0.0 }
+    r.turn.set_target(goal * std.f32.PI * 0.25, mosaic_core.Transition.spring(mosaic_core.Spring.with(0.6, 0.72)))
+    r.open.set_target(goal, mosaic_core.Transition.spring(mosaic_core.Spring.with(0.35, 0.7)))
+}
+
+/// Half a turn, with a glint that runs from tile to tile.
+pub fn Rosette.spin_once(mut r: Rosette) {
+    r.spins += 1
+    let goal = r.spins.to_f32() * std.f32.PI
+    if r.still {
+        r.spin = mosaic_core.AnimatedF32.at(goal)
+        r.painted = .None
+        return
+    }
+    r.glint = 0.0
+    r.spin.set_target(goal, mosaic_core.Transition.timed(1.0, .EaseInOut))
+}
+
+/// Advances the flower. Returns whether it still moves.
+pub fn Rosette.step(mut r: Rosette, dt: f32) -> bool {
+    let turning = r.turn.step(dt)
+    let opening = r.open.step(dt)
+    let spinning = r.spin.step(dt)
+    let glinting = r.glint < GLINT_S
+    if glinting { r.glint += dt }
+    let moving = turning || opening || spinning || glinting
+    if moving { r.painted = .None }
+    moving
+}
+
+/// Color of a facet under `f`, once the flower has turned by `angle`.
+pub fn Rosette.facet_color(r: Rosette, facet: Facet, f: Facing, angle: f32) -> mosaic_core.Color {
+    let base = hex(match facet.stone { .Gold => r.palette.gold, .Ivory => r.palette.ivory, .Red => r.palette.red })
+    let lean = facet.lean + angle
+    let to = std.f32.cos(lean) * f.toward.x + std.f32.sin(lean) * f.toward.y
+    let away = std.f32.atan2(-f.toward.x, f.toward.y)
+    let across = facet.reach * std.f32.sin(away - facet.bearing - angle)
+    let open = std.f32.clamp(r.open.current, 0.0, 1.0)
+    let facing = std.f32.max(to, 0.0)
+    let shine = std.f32.clamp(
+        facing * facing * (0.3 + 0.5 * f.amount + 0.2 * open) + 0.24 * f.amount * std.f32.max(-across, 0.0) + 0.08 * open,
+        0.0, r.palette.cap,
+    )
+    let shaded = mosaic_core.Color.mix_oklab(hex(0x2a0409), base, 1.0 - 0.46 * std.f32.max(-to, 0.0))
+    let lit = mosaic_core.Color.mix_oklab(shaded, f.color, shine)
+    let sweep = -1.45 + 2.9 * std.f32.clamp(r.glint / GLINT_S, 0.0, 1.0)
+    let glint = std.f32.max(1.0 - 2.3 * std.f32.abs(across - sweep), 0.0)
+    mosaic_core.Color.mix_oklab(lit, mosaic_core.Color.mix_oklab(f.color, mosaic_core.COLOR_WHITE, 0.45), 0.96 * glint)
+}
+
+/// Draws the flower into its element, unless it already looks like this.
+pub fn Rosette.relight(mut r: Rosette, mut ui: mosaic_widgets.UiTree, f: Facing, size: f32) {
+    if r.painted == .Some(f) { return }
+    r.painted = .Some(f)
+    let angle = r.turn.current + r.spin.current
+    let scale = size / 48.0 * (1.0 + 0.08 * r.open.current)
+    let grout = hex(r.palette.grout)
+    let shapes: Vec<mosaic_render.Shape> = []
+    for facet in r.facets {
+        let points = [at(p.x * scale + size * 0.5, p.y * scale + size * 0.5) for p in turned(facet.outline, angle)]
+        shapes.push(cut(points, .Some(.Solid(r.facet_color(facet, f, angle))), [mosaic_render.Stroke.solid(grout, 0.95 * scale)]))
+    }
+    ui.set_visual(r.id, mosaic_widgets.Visual { custom_shapes: move shapes })
+}

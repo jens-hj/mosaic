@@ -1,0 +1,848 @@
+/// Tests of the landing page: the tiler, the flower, the lab and its source, and the whole page
+/// driven the way a host drives it. No font is loaded, so masks are boxes and labels have no width.
+namespace landing_ui
+
+priv const FRAME_MS: f64 = 16.0
+
+/// The page with a stand-in host.
+priv struct Bench {
+    app: LandingApp
+    ui: mosaic_widgets.UiTree
+    scene: mosaic_render.Scene
+    now: f64 = 0.0
+}
+
+priv fn bench(w: f32, h: f32) -> Bench {
+    let (app, ui) = LandingApp.new(w, h)
+    Bench { app: move app, ui: move ui, scene: mosaic_render.Scene.new(mosaic_core.COLOR_BLACK) }
+}
+
+/// A page without motion, at rest.
+priv fn still_bench(w: f32, h: f32) -> Bench {
+    let b = bench(w, h)
+    b.app.set_reduced_motion(true)
+    b.settle()
+    b
+}
+
+/// One frame of a host. Returns whether the page wants another.
+priv fn Bench.frame(mut b: Bench) -> bool {
+    b.now += FRAME_MS
+    let _ = b.ui.tick(0.016)
+    let more = b.app.tick(mut b.ui, b.now, 0.016)
+    b.scene.clear(mosaic_core.COLOR_BLACK)
+    b.app.sync_scene(mut b.scene)
+    b.ui.compute_layout(b.app.root, b.app.size)
+    more
+}
+
+priv fn Bench.frames(mut b: Bench, count: u64) {
+    for _ in 0..count { let _ = b.frame() }
+}
+
+/// Runs until the page rests, and returns how many frames that took.
+priv fn Bench.settle(mut b: Bench) -> u64 {
+    for i in 0..1500 {
+        if !b.frame() { return i }
+    }
+    assert false
+    0
+}
+
+priv fn Bench.send(mut b: Bench, input: mosaic_widgets.UiInput) {
+    let (_, events) = b.ui.dispatch_input(b.app.root, input, b.app.size)
+    for ev in events { b.app.on_event(mut b.ui, ev) }
+}
+
+/// Presses and releases what the view calls `name`.
+priv fn Bench.click(mut b: Bench, name: str) {
+    b.app.on_event(mut b.ui, .Click(slot(b.app.view, name)))
+}
+
+priv fn Bench.type_word(mut b: Bench, word: str) {
+    let id = slot(b.app.view, "word")
+    b.ui.set_text_input_str(id, word)
+    b.app.on_event(mut b.ui, .ChangedText { id, text: word.clone() })
+}
+
+priv fn Bench.enter(mut b: Bench) {
+    let id = slot(b.app.view, "word")
+    b.app.on_event(mut b.ui, .Submit { id, text: b.ui.text_input_str(id) })
+}
+
+priv fn Bench.scroll_y(b: Bench) -> f32 { b.ui.scroll_offset_y(slot(b.app.view, "scroll")) }
+
+priv fn Bench.label(b: Bench, id: mosaic_widgets.ElementId) -> str {
+    for n in b.ui.build_accessibility_tree(b.app.root).nodes { if n.id == id { return n.label.clone() } }
+    ""
+}
+
+/// Answers every request with a box per letter.
+priv fn Bench.answer_masks(mut b: Bench) -> u64 {
+    let requests = b.app.take_text_mask_requests()
+    for r in requests { b.app.supply_text_mask(boxes(r.key, r.width, r.height, letter_count(r.text))) }
+    requests.len()
+}
+
+/// A mask in which letter `i` is a box 60 wide and 100 high, 80 apart, from (20, 30).
+priv fn boxes(key: u64, w: u32, h: u32, letters: u64) -> mosaic_render.TextMaskResult {
+    let alpha = Vec.filled<u8>(w.to_u64() * h.to_u64(), 0)
+    for i in 0..letters {
+        for y in 30..130 {
+            for x in 20 + i * 80..80 + i * 80 { alpha[y * w.to_u64() + x] = 255 }
+        }
+    }
+    mosaic_render.TextMaskResult {
+        key, width: w, height: h, ink_x: 20.0, ink_y: 30.0, ink_w: letters.to_f32() * 80.0 - 20.0, ink_h: 100.0, alpha: move alpha,
+    }
+}
+
+priv fn close(a: f32, b: f32, within: f32) -> bool { std.f32.abs(a - b) <= within }
+
+// ---------------------------------------------------------------------------
+// Tiles
+// ---------------------------------------------------------------------------
+
+test "the distance transform finds the nearest marked pixel" {
+    let f = Vec.filled<f32>(9 * 7, FAR)
+    f[3 * 9 + 4] = 0.0
+    f[0] = 0.0
+    distance_transform(mut f, 9, 7)
+    for y in 0..7 {
+        for x in 0..9 {
+            let dx = x.to_f32() - 4.0
+            let dy = y.to_f32() - 3.0
+            let near_one = std.f32.min(dx * dx + dy * dy, (x * x + y * y).to_f32())
+            assert f[y * 9 + x] == near_one
+        }
+    }
+}
+
+test "the same figure gives the same floor, with rows along its edge" {
+    let f = Figure.blank(220.0, 160.0)
+    f.disc(at(110.0, 80.0), 40.0)
+    let a = lay_tiles(f, 10.0)
+    let b = lay_tiles(f, 10.0)
+    assert a == b && a.len() > 200
+    let inside: u64 = 0
+    for t in a {
+        let d = t.at.distance_to(at(110.0, 80.0)) - 40.0
+        if t.row < 0 { inside += 1 }
+        // The fillers sit anywhere, but no tile is on the wrong side of the edge by a whole row.
+        assert if t.row < 0 { d < 10.0 } else { d > -10.0 }
+        assert t.chance >= 0.0 && t.chance <= 1.0
+    }
+    assert inside > 20
+}
+
+test "a floor laid in small steps is the floor laid at once" {
+    let f = Figure.blank(180.0, 90.0)
+    f.round_box(mosaic_core.Rect.new(40.0, 20.0, 90.0, 50.0), 12.0)
+    let t = Tiler.new(f, 8.5)
+    let steps: u64 = 0
+    while !t.step(2000) { steps += 1 }
+    assert steps > 10
+    assert t.tiles == lay_tiles(f, 8.5)
+}
+
+test "tiles stay apart" {
+    let f = Figure.blank(160.0, 120.0)
+    f.disc(at(80.0, 60.0), 30.0)
+    let tiles = lay_tiles(f, 10.0)
+    for i in 0..tiles.len() {
+        for j in i + 1..tiles.len() { assert tiles[i].at.distance_to(tiles[j].at) > 3.0 }
+    }
+}
+
+test "gold fills the figure, ivory lines it, and the ground dyes only the reds" {
+    let make = Tile { at: at(0.0, 0.0), corners: [at(0.0, 0.0), at(1.0, 0.0), at(1.0, 1.0), at(0.0, 1.0)], row: -1, tilt_x: 0.0, tilt_y: 0.0, chance: 0.5 }
+    let rows: [i32; 4] = [-1, 0, 2, 6]
+    let tiles = [Tile { row: r, ..make } for r in rows]
+    let red = tile_quads(tiles, hex(GROUNDS[0].hex))
+    let blue = tile_quads(tiles, hex(GROUNDS[2].hex))
+    assert red[0].mix_factor == 1.0 && red[1].mix_factor == 0.0
+    assert red[0].color == blue[0].color && red[1].color == blue[1].color
+    assert red[2].color != blue[2].color
+    assert red[1].color.r > 0.8 && red[1].color.b > 0.6
+    for q in red { assert q.phase >= 0.0 && q.phase <= 1.0 }
+}
+
+test "an empty figure is still covered" {
+    let tiles = lay_tiles(Figure.blank(80.0, 60.0), 10.0)
+    assert tiles.len() > 20
+}
+
+// ---------------------------------------------------------------------------
+// Flower and drops
+// ---------------------------------------------------------------------------
+
+test "the flower has 24 facets, and 16 when small" {
+    assert rosette_facets(true).len() == 24
+    assert rosette_facets(false).len() == 16
+    for f in rosette_facets(true) {
+        assert f.outline.len() >= 3
+        for p in f.outline { assert p.distance_to(at(0.0, 0.0)) < 24.5 }
+    }
+}
+
+test "a click turns the flower by half a turn, and less motion skips the way there" {
+    let r = Rosette.new(mosaic_widgets.ElementId { index: 0, gen: 0 }, ON_DARK, true)
+    assert !r.step(0.016)
+    r.spin_once()
+    assert r.step(0.5)
+    assert r.spin.current > 0.1 && r.spin.current < std.f32.PI
+    for _ in 0..80 { let _ = r.step(0.016) }
+    assert close(r.spin.current, std.f32.PI, 0.001) && !r.step(0.016)
+    r.still = true
+    r.spin_once()
+    assert close(r.spin.current, 2.0 * std.f32.PI, 0.001) && !r.step(0.016)
+}
+
+test "the light side of the flower is brighter, and its light has the lamp's color" {
+    let r = Rosette.new(mosaic_widgets.ElementId { index: 0, gen: 0 }, ON_DARK, true)
+    let right = Facing { toward: mosaic_core.Vec2.new(0.9, 0.0), at: at(400.0, 15.0), amount: 1.0, color: hex(0xffe8e0) }
+    let left = Facing { toward: mosaic_core.Vec2.new(-0.9, 0.0), at: at(-400.0, 15.0), ..right }
+    let changed: u64 = 0
+    for f in r.facets { if r.facet_color(f, right, 0.0) != r.facet_color(f, left, 0.0) { changed += 1 } }
+    assert changed >= 20
+    let blue = Facing { color: hex(0x8be9fd), ..right }
+    let dyed: u64 = 0
+    for f in r.facets { if r.facet_color(f, right, 0.0) != r.facet_color(f, blue, 0.0) { dyed += 1 } }
+    assert dyed >= 8
+}
+
+test "a drop holds as much blood as its platform has come along" {
+    let d = DropShape.new()
+    let whole = area(d.hollow)
+    for p in [Progress.Tested, Progress.Builds, Progress.InProgress] {
+        let share = area(below(d.hollow, p.level())) / whole
+        assert close(share * 100.0, p.percent().to_f32(), 2.5)
+    }
+}
+
+priv fn area(points: Vec<mosaic_core.Point>) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..points.len() {
+        let a = points[i]
+        let b = points[(i + 1) % points.len()]
+        sum += a.x * b.y - b.x * a.y
+    }
+    std.f32.abs(sum) * 0.5
+}
+
+// ---------------------------------------------------------------------------
+// Lab and source
+// ---------------------------------------------------------------------------
+
+test "the lab starts from the published values and keeps every value in range" {
+    let o = Optics {}
+    assert (o.bezel, o.thickness, o.dispersion, o.gloss) == (46.0f32, 92.0f32, 0.6f32, 0.55f32)
+    assert (o.light_angle, o.light_elevation) == (0.9f32, 0.5f32)
+    assert literal(.Mosaic, o, .LightColor) == "#ffe8e0"
+    for k in [Knob.Bezel, Knob.Thickness, Knob.Dispersion, Knob.Gloss, Knob.LightAngle, Knob.LightElevation, Knob.LightColor, Knob.Ground] {
+        let l = k.limits()
+        o.set(k, -50.0)
+        assert o.get(k) == l.min
+        o.set(k, 5000.0)
+        assert o.get(k) == l.max
+        o.set(k, std.f32.NAN)
+        assert o.get(k) == l.max
+    }
+}
+
+test "choices and the angle go around, and other values stop at their ends" {
+    let o = Optics {}
+    for _ in 0..JEWELS.len() { o.step(.LightColor, 1.0) }
+    assert o.light_color == 0
+    o.step(.LightColor, -1.0)
+    assert o.light_color == JEWELS.len() - 1
+    o.set(.LightAngle, 6.26)
+    o.step(.LightAngle, 1.0)
+    assert o.light_angle < 0.1
+    o.set(.Bezel, 89.0)
+    o.step(.Bezel, 1.0)
+    assert o.bezel == 90.0
+}
+
+test "the light goes where the puck is put" {
+    let s = Stage { w: 640.0, h: 584.0 }
+    let o = Optics {}
+    for p in [at(400.0, 120.0), at(250.0, 260.0), at(320.0, 60.0)] {
+        s.aim(mut o, p)
+        assert s.lamp(o).distance_to(p) < 2.0
+    }
+    // Outside the dome the light lies as low as it can.
+    s.aim(mut o, at(5000.0, 188.0))
+    assert o.light_elevation == Knob.LightElevation.limits().min
+}
+
+test "numbers are written the way a person writes them" {
+    assert number(46.0) == "46" && number(0.6) == "0.6" && number(0.55) == "0.55" && number(0.05) == "0.05"
+    assert number(-1.5) == "-1.5" && number(-0.001) == "0"
+    let o = Optics {}
+    assert readout(o, .Dispersion) == "0.60" && readout(o, .Bezel) == "46"
+}
+
+test "a word splits at its placeholders" {
+    assert word_bits("{{bezel}},") == [.Value(.Bezel), .Text(",")]
+    assert word_bits("state.gloss{{f:gloss}}") == [.Text("state.gloss"), .Cast(.Gloss)]
+    assert word_bits("plain") == [.Text("plain")]
+    assert word_bits("{{nothing}}") == [.Text("{{nothing}}")] || word_bits("{{nothing}}").len() == 1
+}
+
+test "both views are written from the same values" {
+    let o = Optics {}
+    let mosaic = source_text(.Mosaic, o, 584.0)
+    assert mosaic.contains("state bezel = 46\n") && mosaic.contains("state light_color = #ffe8e0")
+    assert mosaic.contains("h: 584px bg: #7c0f1c") && !mosaic.contains("{{")
+    let blood = source_text(.Blood, o, 584.0)
+    assert blood.contains("pub bezel: i64 = 46") && blood.contains("pub gloss: f32 = 0.55")
+    assert blood.contains("from_hex(0xffe8e0)") && !blood.contains("{{") && !blood.contains("gloss.to_f32()")
+    // The compiler gives a whole number the type i64, and converts it where it is used.
+    o.set(.Gloss, 0.95)
+    o.set(.LightAngle, 2.0)
+    let blood = source_text(.Blood, o, 584.0)
+    assert blood.contains("pub light_angle: i64 = 2") && blood.contains("angle: state.light_angle.to_f32()")
+    assert source_text(.Mosaic, o, 584.0).contains("state gloss = 0.95")
+}
+
+// ---------------------------------------------------------------------------
+// The page
+// ---------------------------------------------------------------------------
+
+test "the first frame has a wall before any font answers" {
+    let b = bench(1440.0, 900.0)
+    assert b.app.wall.tiles.len() > 3000 && b.app.wall.tiles.len() < 5000
+    b.app.sync_scene(mut b.scene)
+    let wall: u64 = 0
+    for q in b.scene.quad_batches { if q.id == b.app.wall.batch { wall = q.instances.len() } }
+    assert wall == b.app.wall.tiles.len()
+    // The emblem and the word are asked for in the display face.
+    let asked = b.app.take_text_mask_requests()
+    assert asked.len() == 2 && asked[0].text == "Aa" && asked[1].text == "Mosaic"
+    for r in asked { assert r.font_family == "Young Serif" }
+    assert b.app.take_text_mask_requests().is_empty()
+}
+
+test "pitch, lens and columns follow the width" {
+    for (w, pitch, lens, cards) in [(1440.0f32, 11.5f32, 236.0f32, 4u64), (820.0, 8.5, 176.0, 2), (375.0, 6.5, 112.0, 1)] {
+        let b = Breaks.of(w)
+        assert b.tile_pitch() == pitch && b.lens_size() == lens && b.cards() == cards
+    }
+    assert Breaks.of(819.0).gutter == 20.0 && Breaks.of(820.0).gutter == 32.0
+    assert Breaks.of(961.0).desktop && !Breaks.of(960.0).desktop
+}
+
+test "the wide page has two columns, and a narrow one stacks them" {
+    let wide = still_bench(1440.0, 900.0)
+    let stage = wide.ui.layout_rect(slot(wide.app.view, "stage"))
+    let source = wide.ui.layout_rect(slot(wide.app.view, "source"))
+    assert close(stage.y, source.y, 1.0) && source.x >= stage.max_x()
+    // The page is 1160 wide with a gutter of 32 on both sides.
+    assert close(source.max_x() - stage.x, 1096.0, 1.0) || close(source.max_x() - stage.x, 1160.0, 1.0)
+    let cards = [wide.ui.layout_rect(p.card) for p in wide.app.pieces]
+    assert cards.len() == 4 && close(cards[0].y, cards[3].y, 0.5)
+
+    let narrow = still_bench(820.0, 900.0)
+    let stage = narrow.ui.layout_rect(slot(narrow.app.view, "stage"))
+    let source = narrow.ui.layout_rect(slot(narrow.app.view, "source"))
+    assert source.y >= stage.max_y() && close(source.x, stage.x, 1.0)
+    let cards = [narrow.ui.layout_rect(p.card) for p in narrow.app.pieces]
+    assert close(cards[0].y, cards[1].y, 0.5) && cards[2].y > cards[0].y && close(cards[2].x, cards[0].x, 0.5)
+}
+
+test "a phone gets one column that fits its width" {
+    let b = still_bench(375.0, 812.0)
+    let cards = [b.ui.layout_rect(p.card) for p in b.app.pieces]
+    for i in 1..4 { assert cards[i].y >= cards[i - 1].max_y() }
+    for name in ["stage", "source", "terminal"] {
+        let r = b.ui.layout_rect(slot(b.app.view, name))
+        assert r.x >= 0.0 && r.max_x() <= 375.5
+    }
+}
+
+test "the page comes to rest and then asks for nothing" {
+    let b = still_bench(375.0, 812.0)
+    assert b.answer_masks() == 2
+    let _ = b.settle()
+    assert b.app.next_wake_ms() is .None
+    assert !b.frame()
+    let floors = [q.revision for q in b.scene.quad_batches]
+    // Moving light repaints the draw, and uploads nothing.
+    b.send(.PointerMove(at(200.0, 300.0)))
+    assert b.frame()
+    let _ = b.settle()
+    assert b.app.lamp.at.distance_to(at(200.0, 300.0)) < 1.0
+    assert [q.revision for q in b.scene.quad_batches] == floors
+}
+
+test "every floor is uploaded once per layout" {
+    let b = still_bench(1440.0, 900.0)
+    // The wall, the stage, the ripple and four emblems.
+    assert b.scene.quad_batches.len() == 7
+    for q in b.scene.quad_batches { assert q.revision == 1 && !q.instances.is_empty() }
+    for i in 0..7 { for j in i + 1..7 { assert b.scene.quad_batches[i].id != b.scene.quad_batches[j].id } }
+}
+
+test "the mask replaces the plain letters and moves the lens to the second letter" {
+    let b = still_bench(1440.0, 900.0)
+    let before = b.app.wall.tiles.len()
+    let old = b.app.wall.tiles.clone()
+    let _ = b.answer_masks()
+    let _ = b.settle()
+    assert b.app.wall.tiles != old && b.app.wall.revision == 2 && before > 0
+    // Six boxes 60 wide and 80 apart: the second one is 130 from the middle of the word.
+    let k = std.f32.min(1440.0f32 * 0.84 / 460.0, 487.0f32 * 0.8 / MASK_FONT)
+    let middle = b.app.lens.at.x + b.app.lens.size * 0.47
+    assert close(middle, 720.0 - 120.0 * k, 2.0)
+}
+
+test "a mask that nobody asked for is ignored" {
+    let b = still_bench(375.0, 812.0)
+    b.app.supply_text_mask(boxes(9999, 600, 200, 6))
+    b.app.supply_text_mask(mosaic_render.TextMaskResult { alpha: [], ..boxes(WORD_MASKS, 600, 200, 6) })
+    let _ = b.settle()
+    assert b.app.wall.revision == 1
+}
+
+test "typing waits for a pause, and Enter does not" {
+    let b = still_bench(375.0, 812.0)
+    let _ = b.answer_masks()
+    let _ = b.settle()
+    b.type_word("Tile")
+    assert b.app.next_wake_ms() == .Some(0.0)
+    b.frames(10)
+    assert b.app.word == "Mosaic"
+    // More typing starts the wait over.
+    b.type_word("Tiles")
+    b.frames(10)
+    assert b.app.word == "Mosaic"
+    b.frames(6)
+    assert b.app.word == "Tiles"
+    b.type_word("Gold")
+    b.enter()
+    assert b.app.word == "Gold"
+}
+
+test "the old tiles leave before the new word lands" {
+    let b = bench(375.0, 812.0)
+    let _ = b.answer_masks()
+    let _ = b.settle()
+    let old = b.app.wall.revision
+    b.type_word("Blood")
+    b.enter()
+    assert b.app.wall.reveal is .Leaving
+    let last: f32 = 1.0
+    while b.app.wall.reveal is .Leaving {
+        assert b.app.wall.revision == old && b.app.wall.progress <= last
+        last = b.app.wall.progress
+        let _ = b.answer_masks()
+        let _ = b.frame()
+    }
+    while b.app.wall.reveal is .Bare { let _ = b.frame() }
+    assert b.app.wall.reveal is .Landing && b.app.wall.revision == old + 1
+    let from = b.app.wall.progress
+    b.frames(10)
+    assert b.app.wall.progress > from
+    let _ = b.settle()
+    assert b.app.wall.reveal is .Rest && b.app.wall.progress == 1.0 && b.app.wall.revision == old + 1
+}
+
+test "less motion lays the word without leaving or landing" {
+    let b = still_bench(375.0, 812.0)
+    let _ = b.answer_masks()
+    let _ = b.settle()
+    b.type_word("Blood")
+    b.enter()
+    for _ in 0..60 {
+        let _ = b.answer_masks()
+        let _ = b.frame()
+        assert b.app.wall.reveal is .Rest
+    }
+    assert b.app.wall.revision == 3
+}
+
+test "a host without the font gets the word in plain strokes after a while" {
+    let b = still_bench(375.0, 812.0)
+    b.type_word("Mia")
+    b.enter()
+    b.frames(20)
+    assert b.app.wall.revision == 1
+    b.frames(100)
+    assert b.app.wall.revision == 2
+}
+
+test "a word is at most nine letters, and none leaves a disc" {
+    let b = still_bench(375.0, 812.0)
+    let _ = b.answer_masks()
+    b.type_word("Mosaicists")
+    assert b.ui.text_input_str(slot(b.app.view, "word")) == "Mosaicist"
+    b.enter()
+    assert b.app.word == "Mosaicist"
+    b.type_word("  ")
+    b.enter()
+    assert b.app.word.is_empty()
+    let _ = b.settle()
+    assert !b.app.wall.tiles.is_empty()
+    assert b.label(slot(b.app.view, "wall")).contains("disc")
+}
+
+test "a word that lay before is not asked for again" {
+    let b = still_bench(375.0, 812.0)
+    let _ = b.answer_masks()
+    let _ = b.settle()
+    b.type_word("Tile")
+    b.enter()
+    assert b.answer_masks() == 1
+    let _ = b.settle()
+    b.type_word("Mosaic")
+    b.enter()
+    assert b.answer_masks() == 0
+    let _ = b.settle()
+    assert b.app.word == "Mosaic" && b.app.wall.plan.starts_with("Mosaic ")
+}
+
+// ---------------------------------------------------------------------------
+// Lens
+// ---------------------------------------------------------------------------
+
+test "the lens is glass above the page that lets the wheel through" {
+    let b = still_bench(1440.0, 900.0)
+    assert b.ui.is_overlay(b.app.lens.id)
+    let v = lens_visual(236.0, Lamp { at: at(0.0, 0.0), color: hex(0xffe8e0) }.facing(mosaic_core.Rect.new(300.0, 200.0, 236.0, 236.0)))
+    assert v.clip_children && v.radii == mosaic_render.CornerRadii.all(118.0)
+    let .Some(glass) = v.backdrop else { assert false }
+    assert glass.scale == 1.24 && glass.gloss == 0.34 && glass.blur_sigma == 0.0 && glass.lights.len() == 1
+    let .Some(r) = glass.refraction else { assert false }
+    assert r.profile is .Dome && r.ease_px == 2.4 && r.index == 1.52 && r.dispersion == 0.7
+    assert close(r.bezel, 0.285 * 236.0, 0.01) && close(r.thickness, 0.4 * 236.0, 0.01)
+
+    let l = b.ui.layout_rect(b.app.lens.id)
+    b.send(.MouseWheel { pos: at(l.x + 118.0, l.y + 118.0), delta_x: 0.0, delta_y: -3.0 })
+    b.frames(60)
+    assert b.scroll_y() > 0.0
+}
+
+test "a drag carries the lens, and the back button brings it home" {
+    let b = still_bench(1440.0, 900.0)
+    let home = b.app.lens.at
+    let from = at(home.x + 118.0, home.y + 118.0)
+    b.send(.PointerMove(from))
+    b.send(.PointerDown { pos: from, button: 1 })
+    b.send(.PointerMove(at(from.x + 200.0, from.y + 100.0)))
+    b.send(.PointerMove(at(from.x + 400.0, from.y + 150.0)))
+    b.frames(4)
+    assert b.app.lens.held() && !b.app.lens.homed
+    assert b.app.lens.at.distance_to(at(home.x + 400.0, home.y + 150.0)) < 12.0
+    b.send(.PointerUp { pos: at(from.x + 400.0, from.y + 150.0), button: 1 })
+    let _ = b.settle()
+    assert !b.app.lens.held() && b.app.lens.away()
+    assert b.app.state.hint_label == "Bring it back"
+    b.app.on_event(mut b.ui, .Click(b.app.back))
+    let _ = b.settle()
+    assert b.app.lens.at == home && b.app.lens.homed && b.app.state.hint_label == "Drag the glass"
+}
+
+test "holding the lens at the bottom scrolls the page under it" {
+    let b = still_bench(1440.0, 900.0)
+    let l = b.app.lens.at
+    let from = at(l.x + 118.0, l.y + 118.0)
+    b.send(.PointerDown { pos: from, button: 1 })
+    b.send(.PointerMove(at(600.0, 700.0)))
+    b.send(.PointerMove(at(600.0, 890.0)))
+    b.frames(30)
+    let y = b.scroll_y()
+    assert y > 200.0
+    // The glass stays under the pointer.
+    assert close(b.app.lens.at.y + 118.0 - y, 890.0, 25.0)
+    b.send(.PointerMove(at(600.0, 10.0)))
+    b.frames(30)
+    assert b.scroll_y() < y
+    // Reaches the end of the page and stops there.
+    b.send(.PointerMove(at(600.0, 899.0)))
+    b.frames(300)
+    assert b.app.lens.at.y <= b.app.page_rect.height - 236.0 && b.scroll_y() <= b.app.page_rect.height - 900.0 + 0.5
+}
+
+test "the way back stays on the screen when the lens rests at the bottom" {
+    let b = still_bench(1440.0, 900.0)
+    let l = b.app.lens.at
+    b.send(.PointerDown { pos: at(l.x + 118.0, l.y + 118.0), button: 1 })
+    b.send(.PointerMove(at(600.0, 700.0)))
+    b.send(.PointerMove(at(600.0, 890.0)))
+    b.frames(20)
+    b.send(.PointerUp { pos: at(600.0, 890.0), button: 1 })
+    let _ = b.settle()
+    let r = b.ui.layout_rect(b.app.back)
+    assert r.y > 0.0 && r.max_y() <= 900.0 && r.max_y() <= b.ui.layout_rect(b.app.lens.id).y
+}
+
+test "arrows move the lens by 24, and Escape or a double click returns it" {
+    let b = still_bench(1440.0, 900.0)
+    let home = b.app.lens.at
+    assert !b.app.on_key(mut b.ui, KEY_RIGHT, 0)
+    b.ui.set_focused(.Some(b.app.lens.id))
+    assert b.app.on_key(mut b.ui, KEY_RIGHT, 0) && b.app.on_key(mut b.ui, KEY_DOWN, 0)
+    b.frames(3)
+    assert b.app.lens.at.distance_to(at(home.x + 24.0, home.y + 24.0)) < 0.01
+    assert b.app.on_key(mut b.ui, KEY_ESCAPE, 0)
+    let _ = b.settle()
+    assert b.app.lens.at == home && !b.app.on_key(mut b.ui, KEY_ESCAPE, 0)
+
+    for _ in 0..12 { let _ = b.app.on_key(mut b.ui, KEY_RIGHT, 0) }
+    let _ = b.settle()
+    let p = at(b.app.lens.at.x + 100.0, b.app.lens.at.y + 100.0)
+    for _ in 0..2 {
+        b.send(.PointerDown { pos: p, button: 1 })
+        b.send(.PointerUp { pos: p, button: 1 })
+    }
+    let _ = b.settle()
+    assert b.app.lens.at == home
+}
+
+test "the lens glides home instead of jumping" {
+    let l = Lens { id: mosaic_widgets.ElementId { index: 0, gen: 0 }, size: 100.0, at: at(500.0, 0.0), goal: at(500.0, 0.0), home: at(0.0, 0.0), homed: false, grip: .None, flight: .None }
+    l.fly_home()
+    let last = l.at.x
+    let frames: u64 = 0
+    while l.step(0.016, false) {
+        assert l.at.x <= last
+        last = l.at.x
+        frames += 1
+    }
+    assert frames > 20 && frames < 80 && l.at == l.home
+}
+
+// ---------------------------------------------------------------------------
+// Lab on the page
+// ---------------------------------------------------------------------------
+
+test "a slider, the panes and the source all show one value" {
+    let b = still_bench(1440.0, 900.0)
+    assert b.app.lab.dials.len() == 4
+    for d in b.app.lab.dials { assert b.ui.slider_value(d.slider) == b.app.lab.optics.get(d.knob) }
+    b.app.on_event(mut b.ui, .ChangedF32 { id: b.app.lab.dials[0].slider, value: 70.0 })
+    let _ = b.settle()
+    assert b.app.lab.optics.bezel == 70.0 && b.app.state.bezel_text == "70"
+    assert b.ui.slider_value(b.app.lab.dials[0].slider) == 70.0
+    assert b.app.source.text(b.app.lab.optics).contains("state bezel = 70")
+    let shown = false
+    for c in b.app.source.chips { if c.knob is .Bezel { shown = b.ui.text_of(c.id) == .Some("70") } }
+    assert shown
+}
+
+test "a value in the source writes back to the lab" {
+    let b = still_bench(1440.0, 900.0)
+    let bezel: Option<mosaic_widgets.ElementId> = .None
+    let color: Option<mosaic_widgets.ElementId> = .None
+    for c in b.app.source.chips {
+        if c.knob is .Bezel { bezel = .Some(c.id) }
+        if c.knob is .LightColor { color = .Some(c.id) }
+    }
+    let .Some(chip) = bezel else { assert false }
+    let .Some(hue) = color else { assert false }
+    b.app.on_event(mut b.ui, .Click(chip))
+    b.app.on_event(mut b.ui, .Click(hue))
+    let _ = b.settle()
+    assert b.app.lab.optics.bezel == 48.0 && b.ui.slider_value(b.app.lab.dials[0].slider) == 48.0
+    assert b.app.lab.optics.light_color == 1 && b.app.state.hue_text == "#ffd27d"
+    assert b.app.lamp.color == hex(0xffd27d)
+    b.ui.set_focused(.Some(chip))
+    assert b.app.on_key(mut b.ui, KEY_LEFT, 0) && b.app.lab.optics.bezel == 46.0
+    assert b.label(chip).starts_with("Bezel")
+}
+
+test "a drag moves one pane, stays on the stage, and a cancelled one is undone" {
+    let b = still_bench(1440.0, 900.0)
+    let card = b.app.lab.optics.card
+    let orb = b.app.lab.optics.orb
+    b.app.lab.grab(.Card)
+    b.app.lab.drag(mosaic_core.Vec2.new(30.0, 20.0))
+    assert b.app.lab.optics.card == at(card.x + 30.0, card.y + 20.0) && b.app.lab.optics.orb == orb
+    b.app.lab.drag(mosaic_core.Vec2.new(9000.0, 9000.0))
+    let s = b.app.lab.stage
+    assert b.app.lab.optics.card.x <= s.w - CARD_W && b.app.lab.optics.card.y <= s.h - CARD_H
+    b.app.lab.release(true)
+    assert b.app.lab.optics.card == card
+    b.app.lab.grab(.Orb)
+    b.app.lab.drag(mosaic_core.Vec2.new(-10.0, 5.0))
+    b.app.lab.release(false)
+    assert b.app.lab.optics.orb == at(orb.x - 10.0, orb.y + 5.0) && b.app.lab.optics.card == card
+}
+
+test "the other view of the source opens from its tab or with an arrow" {
+    let b = still_bench(1440.0, 900.0)
+    b.click("tab_blood")
+    let _ = b.settle()
+    assert b.app.source.dialect is .Blood && b.app.source.chips.len() == 10
+    b.ui.set_focused(.Some(slot(b.app.view, "tab_blood")))
+    assert b.app.on_key(mut b.ui, KEY_LEFT, 0)
+    assert b.app.source.dialect is .Mosaic && b.app.source.chips.len() == 12
+    assert b.ui.is_focused(slot(b.app.view, "tab_mosaic"))
+}
+
+test "another ground dyes the stage without cutting it again" {
+    let b = still_bench(1440.0, 900.0)
+    let tiles = b.app.lab.floor.tiles.clone()
+    let revision = b.app.lab.floor.revision
+    b.app.lab.put(.Ground, 2.0)
+    b.app.settle = 1
+    let _ = b.settle()
+    assert b.app.lab.floor.tiles == tiles && b.app.lab.floor.revision == revision + 1
+}
+
+// ---------------------------------------------------------------------------
+// Copying, links and routes
+// ---------------------------------------------------------------------------
+
+test "Copied appears only once the host says so, and goes away" {
+    let b = still_bench(375.0, 812.0)
+    b.click("source_copy")
+    let effects = b.app.take_effects()
+    assert effects.len() == 1
+    let .CopyText { id, text } = effects[0] else { assert false }
+    assert text == b.app.source.text(b.app.lab.optics)
+    b.frames(3)
+    assert b.app.state.source_copy == "Copy"
+    b.app.on_effect_result(id, false)
+    b.frames(3)
+    assert b.app.state.source_copy == "Copy"
+
+    b.click("install_copy")
+    let effects = b.app.take_effects()
+    let .CopyText { id: second, text } = effects[0] else { assert false }
+    assert second != id && text == "nix run github:jens-hj/mosaic -- init hello && cd hello && nix develop -c mosaic run"
+    b.app.on_effect_result(second, true)
+    // The same answer twice does nothing.
+    b.app.on_effect_result(second, true)
+    assert b.app.state.install_copy == "Copied" && b.app.state.source_copy == "Copy"
+    let _ = b.settle()
+    let .Some(wait) = b.app.next_wake_ms() else { assert false }
+    assert wait > 1000.0 && wait <= 1700.0
+    b.now += wait
+    b.frames(2)
+    assert b.app.state.install_copy == "Copy"
+}
+
+test "each way to install has its two commands and an honest note" {
+    assert Way.Nix.steps()[0].command == "nix run github:jens-hj/mosaic -- init hello"
+    assert Way.Quick.script() == "curl -fsSL https://mosaicui.dev/install.sh | sh\nmosaic init hello && cd hello && mosaic run"
+    assert Way.Source.script() == "git clone https://github.com/jens-hj/mosaic && cd mosaic\nnix develop -c just run"
+    let note = ""
+    for p in Way.Quick.note() { note = "$note${p.text}" }
+    assert note.contains("follow the first tagged release")
+    let note = ""
+    for p in Way.Nix.note() { note = "$note${p.text}" }
+    assert note.contains("nix develop -c mosaic preview")
+}
+
+test "the install tabs switch, and the quick note leads back to Nix" {
+    let b = still_bench(375.0, 812.0)
+    assert b.app.install.way is .Nix && b.app.install.badges.len() == 2
+    b.click("way_quick")
+    let _ = b.settle()
+    assert b.app.install.way is .Quick
+    let back: Option<mosaic_widgets.ElementId> = .None
+    for l in b.app.install.links { if l.to == TO_NIX { back = .Some(l.id) } }
+    let .Some(id) = back else { assert false }
+    b.app.on_event(mut b.ui, .Click(id))
+    assert b.app.install.way is .Nix && b.app.take_effects().is_empty()
+    b.ui.set_focused(.Some(slot(b.app.view, "way_nix")))
+    assert b.app.on_key(mut b.ui, KEY_LEFT, 0) && b.app.install.way is .Source
+}
+
+test "links open pages, and parts of the page change the address" {
+    let b = still_bench(1440.0, 900.0)
+    b.click("nav_docs")
+    b.click("nav_github")
+    b.click("nav_start")
+    assert b.app.take_effects() == [
+        .OpenUrl { url: "https://docs.mosaicui.dev", new_tab: false },
+        .OpenUrl { url: "https://github.com/jens-hj/mosaic", new_tab: true },
+        .Navigate { path: "/start" },
+    ]
+    assert b.app.take_effects().is_empty()
+    let _ = b.settle()
+    let start = b.ui.layout_rect(slot(b.app.view, "start"))
+    assert b.scroll_y() > 1000.0 && start.y < 900.0
+    b.app.set_route("#optics")
+    let _ = b.settle()
+    assert close(b.ui.layout_rect(slot(b.app.view, "stage")).y, 24.0, 1.0)
+    b.click("brand")
+    let _ = b.settle()
+    assert b.scroll_y() == 0.0
+}
+
+test "every link of the page leads somewhere" {
+    let b = bench(375.0, 812.0)
+    let wanted = [
+        "https://github.com/anomalyco/blood", "https://www.w3.org/TR/WGSL/", "https://github.com/gfx-rs/wgpu-native", "https://harfbuzz.github.io/",
+        "https://freetype.org/", "https://github.com/fribidi/fribidi", "https://accesskit.dev/",
+        "https://www.freedesktop.org/wiki/Accessibility/AT-SPI2/", "https://www.libsdl.org/", "https://nixos.org/",
+    ]
+    for url in wanted {
+        let found = false
+        for l in b.app.links { if l.to == url { found = true } }
+        assert found
+    }
+    for l in b.app.links { assert b.ui.alive(l.id) && (l.to.starts_with("/") || l.to.starts_with("https://")) }
+}
+
+test "the platforms say what the README says" {
+    let listed = platforms()
+    let names = ["Linux", "macOS", "Web (WASM)", "Android", "iOS", "Windows"]
+    let percents: [u32; 6] = [100, 55, 100, 55, 15, 15]
+    assert listed.len() == 6
+    for i in 0..6 { assert listed[i].name == names[i] && listed[i].progress.percent() == percents[i] }
+}
+
+// ---------------------------------------------------------------------------
+// Host
+// ---------------------------------------------------------------------------
+
+test "a new width lays everything again once it stops changing" {
+    let b = still_bench(1440.0, 900.0)
+    let desktop = b.app.wall.tiles.len()
+    for w in [1200.0f32, 1000.0, 820.0] {
+        b.app.resize(mut b.ui, w, 900.0)
+        b.frames(2)
+        assert b.app.wall.revision == 1
+    }
+    // The page rests until its timer is due, as a host that sleeps would let it.
+    for _ in 0..4 {
+        let _ = b.settle()
+        if b.app.next_wake_ms() is .Some(wait) { b.now += wait }
+    }
+    let _ = b.settle()
+    assert b.app.wall.revision == 2 && b.app.wall.tiles.len() != desktop
+    assert b.app.lens.size == 176.0 && b.ui.layout_rect(b.app.lens.id).width == 176.0
+    // A new height alone keeps the floors.
+    b.app.resize(mut b.ui, 820.0, 700.0)
+    let _ = b.settle()
+    assert b.app.wall.revision == 2
+    b.app.resize(mut b.ui, 0.0, 0.0)
+    assert b.app.size == mosaic_core.Size.new(820.0, 700.0)
+}
+
+test "the page mounts into a tree that a host already has" {
+    let ui = mosaic_widgets.UiTree.new()
+    let app = LandingApp.mount(mut ui, 375.0, 812.0)
+    assert ui.alive(app.root) && ui.layout_rect(app.root).width == 375.0
+}
+
+test "controls have names for assistive technology" {
+    let b = still_bench(1440.0, 900.0)
+    let tree = b.ui.build_accessibility_tree(b.app.root)
+    let names = [
+        "Optics", "Language", "Get started", "Docs", "GitHub", "View on GitHub", "Lay another word", "Copy the source", "Copy the commands",
+        "Nix", "Quick install", "From source", "Bezel", "Thickness", "Dispersion", "Gloss", "Warm ivory",
+        "Linux: Tested", "macOS: Builds", "Windows: In progress",
+    ]
+    for name in names {
+        let found = false
+        for n in tree.nodes { if n.label.starts_with(name) { found = true } }
+        assert found
+    }
+    // Everything that takes focus can be told apart.
+    for n in tree.nodes { if n.role is .Button | .Tab | .Slider | .TextInput { assert !n.label.is_empty() } }
+}

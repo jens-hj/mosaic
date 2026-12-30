@@ -56,7 +56,7 @@ Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25),
 
 ## Packages
 
-The workspace has 29 members: 13 packages, 3 tools and 13 examples.
+The workspace has 30 members: 13 packages, 3 tools and 14 examples.
 
 ### Pure Blood
 
@@ -98,6 +98,7 @@ Each has a small C seam behind a Mosaic-owned header.
 - **`examples/a2ui_demo`**: a scripted A2UI stream with working actions.
 - **`examples/counter_mosaic`** and **`examples/glass_mosaic`**: small apps with a view in `.mosaic`.
 - **`examples/dashboard_app`**, **`examples/mail_app`**, **`examples/music_app`**, **`examples/settings_app`** and **`examples/text_editor_app`**: larger apps with a shell in `.mosaic`.
+- **`examples/landing_ui`**: the landing page as a library without FFI, for a native or browser host.
 
 The examples show user interfaces, not finished products, and all their data is built in:
 

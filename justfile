@@ -108,7 +108,7 @@ build: check-generated
     blood build components_demo.main -o build/components_demo
     blood build markdown_demo.main -o build/markdown_demo
     blood build a2ui_demo.main -o build/a2ui_demo
-    while read -r app _; do blood build "$app.main" -o "build/$app"; done < scripts/views.txt
+    while read -r app _; do [[ ! -f "examples/$app/main.blood" ]] || blood build "$app.main" -o "build/$app"; done < scripts/views.txt
     blood build mosaic_preview.main -o build/mosaic_preview
     blood build mosaic_cli.main -o build/mosaic
 
@@ -133,7 +133,7 @@ test-headless: build
 # Native X11 and AT-SPI smoke tests on llvmpipe. They depend on timing, so run them one at a time.
 smoke-window:
     mkdir -p build
-    for path in examples/*/; do app=$(basename "$path"); blood build "$app.main" -o "build/$app"; done
+    for path in examples/*/main.blood; do app=$(basename "$(dirname "$path")"); blood build "$app.main" -o "build/$app"; done
     blood build mosaic_preview.main -o build/mosaic_preview
     scripts/window-smoke.sh
     python3 tools/mosaic_compile/window_smoke.py build

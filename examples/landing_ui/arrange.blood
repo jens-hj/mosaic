@@ -1,0 +1,142 @@
+/// The page at each width. The view holds the desktop arrangement, and this rewrites what changes.
+namespace landing_ui
+
+/// Height of the wall and of the gap that shows it, above the word field.
+pub fn Breaks.wall_height(b: Breaks) -> f32 { if b.desktop { 487.0 } else { 367.0 } }
+priv fn Breaks.wall_gap(b: Breaks) -> f32 { if b.desktop { 358.0 } else { 238.0 } }
+
+pub fn Breaks.phone(b: Breaks) -> bool { b.width <= 600.0 }
+
+/// Height of the optics stage. On a phone the sliders stack, which takes more room.
+pub fn Breaks.stage_height(b: Breaks) -> f32 { if b.phone() { 700.0 } else { 584.0 } }
+
+pub fn Breaks.headline(b: Breaks) -> f32 {
+    if b.desktop { std.f32.clamp(b.width * 0.066, 44.0, 86.0) } else { std.f32.clamp(b.width * 0.094, 34.0, 76.0) }
+}
+
+priv fn across(x: f32, y: f32) -> mosaic_core.Edges { mosaic_core.Edges.xy(x, y) }
+
+/// A row on wide pages and a column on narrow ones.
+priv fn flow(wide: bool, gap: f32, narrow_gap: f32) -> mosaic_layout.Style {
+    mosaic_layout.Style {
+        direction: if wide { .Row } else { .Col }, width: .Fill, height: .Auto, gap: if wide { gap } else { narrow_gap },
+        align: if wide { .Start } else { .Stretch },
+    }
+}
+
+/// Column `share` of a row, or the full width of a column.
+priv fn part(wide: bool, share: f32) -> mosaic_layout.Dimension { if wide { .Fr(share) } else { .Fill } }
+
+priv fn columns(count: u64) -> Vec<mosaic_layout.TrackSize> {
+    let out: Vec<mosaic_layout.TrackSize> = []
+    for _ in 0..count { out.push(.Fr(1.0)) }
+    out
+}
+
+/// Returns the rows of the view whose words wrap.
+pub fn arrange(mut ui: mosaic_widgets.UiTree, view: ViewBindings, b: Breaks) -> Vec<Flow> {
+    let flows: Vec<Flow> = []
+    let two = b.desktop
+    for name in ["hero_gutter", "lab", "pieces", "start_gutter", "foot"] {
+        ui.set_style(slot(view, name), mosaic_layout.Style {
+            width: .Fill, height: .Auto, shrink: 0.0, align: .Center, padding: across(b.gutter, 0.0),
+        })
+    }
+    ui.set_style(slot(view, "wall"), mosaic_layout.Style { width: .Fill, height: .Px(b.wall_height()) })
+    ui.set_style(slot(view, "wall_gap"), mosaic_layout.Style { width: .Fill, height: .Px(b.wall_gap()), shrink: 0.0 })
+
+    // Narrow pages keep the ways out and drop the ways down.
+    let links: Vec<mosaic_widgets.ElementId> = []
+    if b.width > 740.0 { for name in ["nav_optics", "nav_language", "nav_start"] { links.push(slot(view, name)) } }
+    links.push(slot(view, "nav_docs"))
+    if b.width > 380.0 { links.push(slot(view, "nav_github")) }
+    ui.set_children(slot(view, "links"), move links)
+
+    ui.set_visible(slot(view, "hint"), !b.phone())
+    ui.set_style(slot(view, "hint"), mosaic_layout.Style {
+        width: if b.phone() { .Px(1.0) } else { .Auto }, height: .Px(36.0), shrink: 0.0, justify: .Center,
+    })
+    ui.set_style(slot(view, "word"), mosaic_layout.Style { width: .Px(if b.phone() { 134.0 } else { 168.0 }), height: .Px(36.0), shrink: 0.0 })
+
+    let size = b.headline()
+    ui.set_text_style(slot(view, "headline"), mosaic_widgets.InheritedTextStyle {
+        font_family: .Some(SERIF), font_size: .Some(size), letter_spacing: .Some(size * -0.025), line_height: .Some(1.04),
+    })
+    let side = b.width > 1120.0
+    ui.set_style(slot(view, "intro"), mosaic_layout.Style {
+        align: if side { .Center } else { .Start }, justify: .SpaceBetween, padding: across(0.0, 22.0), ..flow(side, 40.0, 24.0),
+    })
+    flows.push(Flow.new(mut ui, slot(view, "pitch"), mosaic_layout.Style { max_width: 610.0, shrink: 1.0, ..wrapping(5.0) }))
+    if side {
+        ui.set_style(slot(view, "acts"), hug(.Row, 14.0))
+    } else {
+        flows.push(Flow.new(mut ui, slot(view, "acts"), mosaic_layout.Style { row_gap: .Some(10.0), ..wrapping(if b.phone() { 10.0 } else { 14.0 }) }))
+    }
+
+    let title = if b.width < 820.0 { 34.0 } else { 38.0f32 }
+    for name in ["lab_title", "runs_title"] { heading(mut ui, slot(view, name), title) }
+    heading(mut ui, slot(view, "start_title"), if b.width < 820.0 { 40.0 } else { 46.0 })
+
+    ui.set_visual(slot(view, "lab"), mosaic_widgets.Visual { fill: .Some(.RadialGradient {
+        center: at(b.width * 0.3, 0.0), radius: mosaic_core.Vec2.new(900.0, 520.0),
+        stops: [stop(0.0, hex(0x450c15)), stop(0.6, hex(0x2c070d)), stop(1.0, hex(WINE))],
+    }) })
+    ui.set_style(slot(view, "lab_head"), mosaic_layout.Style { align: if two { .End } else { .Stretch }, ..flow(two, 48.0, 14.0) })
+    ui.set_style(slot(view, "lab_title"), mosaic_layout.Style { width: part(two, 1.0), height: .Auto })
+    flows.push(Flow.new(mut ui, slot(view, "lab_copy"), mosaic_layout.Style { width: part(two, 1.0), ..wrapping(4.8) }))
+    ui.set_style(slot(view, "pair"), flow(two, 20.0, 20.0))
+    ui.set_style(slot(view, "stage"), mosaic_layout.Style { direction: .Stack, width: part(two, 11.0), height: .Px(b.stage_height()), shrink: 0.0 })
+    ui.set_style(slot(view, "source"), mosaic_layout.Style { width: part(two, 10.0), height: .Px(584.0), shrink: 0.0 })
+    flows.push(Flow.new(mut ui, slot(view, "source_tools"), tools(if b.phone() { 12.0 } else { 16.0 }, 14.0, 10.0)))
+    ui.set_style(slot(view, "dock"), mosaic_layout.Style {
+        width: .Fill, height: .Auto, padding: across(if b.phone() { 16.0 } else if b.width < 1180.0 { 18.0 } else { 24.0 }, 16.0),
+        gap: if b.phone() { 5.0 } else { 9.0 },
+    })
+    ui.set_style(slot(view, "dials"), mosaic_layout.Style {
+        direction: .Grid, width: .Fill, height: .Auto, row_gap: .Some(if b.phone() { 4.0 } else { 9.0 }),
+        col_gap: .Some(if b.width < 1180.0 { 22.0 } else { 34.0 }), grid_cols: columns(if b.phone() { 1 } else { 2 }),
+    })
+    // The jewels need the room that the words beside them take.
+    let words = !b.phone() && !(two && b.width < 1120.0)
+    ui.set_visible(slot(view, "light_label"), words)
+    ui.set_style(slot(view, "light_label"), mosaic_layout.Style { width: if words { .Auto } else { .Px(0.0) }, height: .Auto, shrink: 0.0 })
+
+    ui.set_style(slot(view, "grid"), mosaic_layout.Style {
+        direction: .Grid, width: .Fill, height: .Auto, gap: 18.0, grid_cols: columns(b.cards()),
+    })
+    for name in ["shapes", "text", "signal", "access"] {
+        ui.set_style(slot(view, "art_$name"), mosaic_layout.Style {
+            width: .Fill, height: .Px(if b.width < 820.0 { 132.0 } else { 150.0 }), shrink: 0.0,
+        })
+        flows.push(Flow.new(mut ui, slot(view, "copy_$name"), mosaic_layout.Style { padding: across(12.0, 0.0), ..wrapping(4.2) }))
+    }
+
+    ui.set_style(slot(view, "start_pair"), mosaic_layout.Style {
+        max_width: 1160.0, padding: across(0.0, if two { 64.0 } else { 52.0 }), align: if two { .Center } else { .Stretch }, ..flow(two, 56.0, 32.0),
+    })
+    ui.set_style(slot(view, "lead"), mosaic_layout.Style { width: part(two, 4.0), height: .Auto, gap: 14.0 })
+    flows.push(Flow.new(mut ui, slot(view, "start_copy"), mosaic_layout.Style { max_width: if two { 376.0 } else { 560.0 }, ..wrapping(4.8) }))
+    flows.push(Flow.new(mut ui, slot(view, "way_tools"), tools(0.0, 0.0, 0.0)))
+    ui.set_style(slot(view, "terminal"), mosaic_layout.Style {
+        width: part(two, 7.0), height: .Auto, padding: if b.phone() { across(14.0, 14.0) } else { across(20.0, 18.0) },
+    })
+    ui.set_style(slot(view, "runs_pair"), flow(two, 56.0, 20.0))
+    ui.set_style(slot(view, "runs_lead"), mosaic_layout.Style { width: part(two, 4.0), height: .Auto, gap: 12.0 })
+    ui.set_style(slot(view, "runs"), mosaic_layout.Style { width: part(two, 7.0), height: .Auto })
+    flows.push(Flow.new(mut ui, slot(view, "legend"), mosaic_layout.Style { row_gap: .Some(6.0), ..wrapping(18.0) }))
+    flows.push(Flow.new(mut ui, slot(view, "end"), mosaic_layout.Style { row_gap: .Some(6.0), ..wrapping(20.0) }))
+    flows
+}
+
+/// Tabs on one side and a button on the other, or on the next line where they do not fit.
+priv fn tools(x: f32, top: f32, bottom: f32) -> mosaic_layout.Style {
+    mosaic_layout.Style {
+        justify: .SpaceBetween, row_gap: .Some(10.0), padding: mosaic_core.Edges { left: x, right: x, top, bottom }, ..wrapping(10.0)
+    }
+}
+
+priv fn heading(mut ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId, size: f32) {
+    ui.set_text_style(id, mosaic_widgets.InheritedTextStyle {
+        font_family: .Some(SERIF), font_size: .Some(size), letter_spacing: .Some(size * -0.015), line_height: .Some(1.1),
+    })
+}

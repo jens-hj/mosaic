@@ -1,0 +1,365 @@
+/// The word wall of the hero, and the floors of the other sections. A `Floor` owns one retained
+/// batch: it is cut a little per frame, uploaded once, and after that only its light moves.
+namespace landing_ui
+
+/// Reveal of a laid floor.
+@derive(Copy, Eq)
+pub enum Reveal {
+    /// Every tile lies still.
+    Rest
+    /// Old tiles leave, the last laid first.
+    Leaving
+    /// The ground is bare until the next floor is cut.
+    Bare
+    /// Tiles land, each after its own delay.
+    Landing
+}
+
+/// Seconds that the old tiles need to leave and the new ones to land.
+priv const LEAVE_S: f32 = 0.28
+priv const LAND_S: f32 = 1.3
+/// Work that one frame may spend on cutting: about 8 ms of a desktop core.
+pub const CUT_WORK: u64 = 800000
+
+pub struct Floor {
+    pub id: mosaic_widgets.ElementId
+    batch: mosaic_render.QuadBatchId
+    revision: u64
+    cutter: Option<Tiler>
+    /// A finished floor that waits for the old tiles to leave.
+    ready: Option<Vec<Tile>>
+    /// Tiles on the floor, kept to color them again when the ground changes.
+    pub tiles: Vec<Tile>
+    pub ground: mosaic_core.Color
+    upload: Option<Vec<mosaic_render.QuadInstance>>
+    /// Which figure lies here or is being cut, so that the same one is not cut twice.
+    plan: str
+    pub reveal: Reveal
+    progress: f32
+    clock: f32
+    /// Whether the next floor lands tile by tile.
+    show_landing: bool
+    trim: Trim
+    pub height: f32
+    pub gloss: f32
+    pub bloom: f32
+    pub ambient: f32
+    painted: Option<mosaic_render.QuadBatchDraw>
+}
+
+/// Where the tiles thin out.
+@derive(Copy, Eq)
+pub enum Trim {
+    None
+    /// Toward the lower edge of a wall this high, except for the word.
+    Below(f32)
+    /// Left of this place, over `reach` pixels.
+    LeftOf { x: f32, reach: f32 }
+    /// Above this place, over `reach` pixels.
+    Above { y: f32, reach: f32 }
+}
+
+priv fn Trim.keeps(t: Trim, tile: Tile) -> bool {
+    match t {
+        .None => true,
+        .Below(edge) => {
+            let f = (tile.at.y - edge + 118.0) / 112.0
+            tile.row < 1 || f <= 0.0 || tile.chance > f * f
+        }
+        .LeftOf { x, reach } => tile.chance < 1.0 + (tile.at.x - x) / reach,
+        .Above { y, reach } => tile.chance < 1.0 + (tile.at.y - y) / reach,
+    }
+}
+
+pub fn Floor.new(id: mosaic_widgets.ElementId, index: u64, ground: mosaic_core.Color) -> Floor {
+    Floor {
+        id, batch: mosaic_render.QuadBatchId { raw: 0x6d6f73616963_0000 + index }, revision: 0, cutter: .None, ready: .None, tiles: [],
+        ground, upload: .None, plan: "", reveal: .Rest, progress: 1.0, clock: 0.0, show_landing: false, trim: .None,
+        height: 190.0, gloss: 0.5, bloom: 0.35, ambient: 0.35, painted: .None,
+    }
+}
+
+/// Whether the floor named `plan` already lies here or is on its way.
+pub fn Floor.follows(f: Floor, plan: str) -> bool { f.plan == plan }
+
+/// Whether a floor is being cut.
+pub fn Floor.cutting(f: Floor) -> bool { f.cutter is .Some(_) }
+
+/// Starts to cut a floor. With `now`, it is finished before this returns.
+pub fn Floor.lay(mut f: Floor, plan: str, figure: Figure, pitch: f32, trim: Trim, now: bool) {
+    f.plan = plan.clone()
+    f.trim = trim
+    f.ready = .None
+    f.cutter = .Some(Tiler.new(figure, pitch))
+    if now {
+        while f.cutting() { f.cut_some(1 << 24) }
+        f.publish()
+    }
+}
+
+/// Continues cutting.
+priv fn Floor.cut_some(mut f: Floor, work: u64) {
+    let taken = std.mem.replace(mut f.cutter, .None)
+    let .Some(t) = move taken else { return }
+    if t.step(work) {
+        f.ready = .Some([tile for tile in t.tiles if f.trim.keeps(tile)])
+    } else {
+        f.cutter = .Some(move t)
+    }
+}
+
+/// Puts the finished floor down.
+priv fn Floor.publish(mut f: Floor) {
+    let taken = std.mem.replace(mut f.ready, .None)
+    let .Some(tiles) = move taken else { return }
+    f.tiles = move tiles
+    f.dye()
+    if f.show_landing {
+        f.show_landing = false
+        f.reveal = .Landing
+        f.progress = 0.0
+    }
+}
+
+/// Colors the tiles for the ground they lie on.
+priv fn Floor.dye(mut f: Floor) {
+    f.upload = .Some(tile_quads(f.tiles, f.ground))
+    f.revision += 1
+    f.painted = .None
+}
+
+pub fn Floor.set_ground(mut f: Floor, ground: mosaic_core.Color) {
+    if f.ground == ground { return }
+    f.ground = ground
+    if !f.tiles.is_empty() { f.dye() }
+}
+
+/// Takes the old tiles out. The next floor lands once it is cut and the ground is bare.
+pub fn Floor.leave(mut f: Floor, still: bool) {
+    f.plan = ""
+    if still { return }
+    f.show_landing = true
+    if f.reveal is .Rest || f.reveal is .Landing { f.reveal = .Leaving }
+}
+
+/// Spends up to `work` on cutting and advances the reveal. Returns whether another frame is needed.
+pub fn Floor.step(mut f: Floor, dt: f32, work: u64) -> bool {
+    if work > 0 { f.cut_some(work) }
+    // The old tiles are still in the batch, so the new ones wait until those are gone.
+    if f.reveal is .Rest || f.reveal is .Bare { f.publish() }
+    match f.reveal {
+        .Rest => f.cutting(),
+        .Bare => f.cutting(),
+        .Leaving => {
+            f.clock += dt
+            f.progress -= std.f32.min(dt, 0.07) / LEAVE_S
+            if f.progress <= 0.0 {
+                f.progress = 0.0
+                f.reveal = .Bare
+            }
+            true
+        }
+        .Landing => {
+            f.clock += dt
+            f.progress += std.f32.min(dt, 0.12) / LAND_S
+            if f.progress >= 1.0 {
+                f.progress = 1.0
+                f.reveal = .Rest
+            }
+            true
+        }
+    }
+}
+
+/// Hands finished tiles to the scene that keeps them.
+pub fn Floor.sync(mut f: Floor, mut scene: mosaic_render.Scene) {
+    let ready = std.mem.replace(mut f.upload, .None)
+    if move ready is .Some(instances) {
+        scene.upload_quad_batch(mosaic_render.QuadBatch { id: f.batch, revision: f.revision, instances: move instances })
+    }
+}
+
+/// Points the light at the floor. `local` is its place in the element.
+pub fn Floor.relight(mut f: Floor, mut ui: mosaic_widgets.UiTree, local: mosaic_core.Point, key: mosaic_core.Color) {
+    if f.revision == 0 { return }
+    let away = mosaic_core.Vec2.new(ui.layout_rect(f.id).width * 0.5 - local.x, ui.layout_rect(f.id).height * 0.5 - local.y)
+    let cast = away.scale(1.9 / (away.length() + 60.0))
+    let draw = mosaic_render.QuadBatchDraw {
+        batch_id: f.batch, revision: f.revision, light_pos: local, light_height: f.height, light_color: key,
+        ambient: f.ambient, time: f.clock, progress: f.progress, gloss: f.gloss, bloom: f.bloom,
+        shadow_offset: mosaic_core.Vec2.new(cast.x, cast.y + 0.6),
+    }
+    if f.painted is .Some(old) && old == draw { return }
+    f.painted = .Some(draw.clone())
+    ui.set_quad_batch(f.id, .Some(move draw))
+}
+
+// ---------------------------------------------------------------------------
+// The word
+// ---------------------------------------------------------------------------
+
+/// Longest word that the wall takes.
+pub const WORD_MAX: u64 = 9
+priv const MASK_FONT: f32 = 220.0
+priv const MASK_W: u32 = 2400
+priv const MASK_H: u32 = 340
+
+/// Request for the shape of `text` in the display face, large enough to scale up without steps.
+pub fn word_mask(key: u64, text: str) -> mosaic_render.TextMaskRequest {
+    mosaic_render.TextMaskRequest {
+        key, text: text.clone(), font_family: SERIF, font_weight: 400, font_size: MASK_FONT, width: MASK_W, height: MASK_H,
+    }
+}
+
+/// A word drawn on the wall, and the letter that the lens rests on.
+pub struct Lettering {
+    pub figure: Figure
+    pub perch: mosaic_core.Point
+}
+
+/// Draws `word` across a wall. Without its mask yet, plain strokes stand in for the font.
+pub fn letter_wall(word: str, mask: Option<view mosaic_render.TextMaskResult>, w: f32, h: f32, b: Breaks) -> Lettering {
+    let figure = Figure.blank(w, h)
+    let mid = at(w * 0.5, h * (if b.desktop { 0.485 } else { 0.49 }))
+    if word.is_empty() {
+        figure.disc(mid, 40.0)
+        return Lettering { figure: move figure, perch: mid }
+    }
+    let wide = w * (if b.desktop { 0.84 } else { 0.9 })
+    let tall = h * (if b.desktop { 0.8 } else { 0.74 })
+    if mask is .Some(m) && m.ink_w >= 1.0 && m.ink_h >= 1.0 {
+        let k = std.f32.min(wide / m.ink_w, tall / MASK_FONT)
+        let ink = mosaic_core.Rect.from_center_half(mid, m.ink_w * k * 0.5, m.ink_h * k * 0.5)
+        figure.ink(m, ink)
+        let letter = second_letter(m, letter_count(word))
+        return Lettering {
+            figure: move figure,
+            perch: at(ink.x + (letter.x - m.ink_x) * k, ink.y + (letter.y - m.ink_y) * k),
+        }
+    }
+    let perch = draw_fallback(mut figure, word, mid, wide, tall)
+    Lettering { figure: move figure, perch }
+}
+
+pub fn letter_count(word: str) -> u64 {
+    let n: u64 = 0
+    for _ in word.chars() { n += 1 }
+    n
+}
+
+/// Middle of the ink of the second letter, found by the gaps between letters.
+priv fn second_letter(m: mosaic_render.TextMaskResult, letters: u64) -> mosaic_core.Point {
+    let w = m.width.to_u64()
+    let x0 = m.ink_x.to_u64()
+    let x1 = std.num.min((m.ink_x + m.ink_w).to_u64(), w)
+    let y0 = m.ink_y.to_u64()
+    let y1 = std.num.min((m.ink_y + m.ink_h).to_u64(), m.height.to_u64())
+    let runs: Vec<(u64, u64)> = []
+    let start: Option<u64> = .None
+    for x in x0..x1 + 1 {
+        let ink = x < x1 && column_has_ink(m, x, y0, y1)
+        if ink && start is .None { start = .Some(x) }
+        if !ink && start is .Some(s) {
+            runs.push((s, x))
+            start = .None
+        }
+    }
+    let center = at(m.ink_x + m.ink_w * 0.5, m.ink_y + m.ink_h * 0.5)
+    if letters < 2 { return center }
+    if runs.len() < 2 { return at(m.ink_x + m.ink_w * 1.5 / letters.to_f32(), center.y) }
+    let (from, to) = runs[1]
+    let lo = y1
+    let hi = y0
+    for y in y0..y1 {
+        for x in from..to {
+            if m.alpha[y * w + x] > 127 {
+                lo = std.num.min(lo, y)
+                hi = std.num.max(hi, y)
+            }
+        }
+    }
+    at((from + to).to_f32() * 0.5, (lo + hi).to_f32() * 0.5)
+}
+
+priv fn column_has_ink(m: mosaic_render.TextMaskResult, x: u64, y0: u64, y1: u64) -> bool {
+    for y in y0..y1 {
+        if m.alpha[y * m.width.to_u64() + x] > 127 { return true }
+    }
+    false
+}
+
+/// Draws letters from strokes. The page's own name has real letterforms, and any other letter is a
+/// rounded stone, which holds the wall together until the font answers. Returns the second letter.
+priv fn draw_fallback(mut f: Figure, word: str, mid: mosaic_core.Point, wide: f32, tall: f32) -> mosaic_core.Point {
+    let total: f32 = 0.0
+    for c in word.chars() { total += letter_width(c) + 0.1 }
+    let em = std.f32.min(wide / std.f32.max(total - 0.1, 0.1), tall)
+    let cap = em * 0.7
+    let x = mid.x - (total - 0.1) * em * 0.5
+    let base = mid.y + cap * 0.5
+    let perch = mid
+    let i: u64 = 0
+    for c in word.chars() {
+        let w = letter_width(c) * em
+        draw_letter(mut f, c, x, base, w, em)
+        if i == 1 { perch = at(x + w * 0.5, base - em * 0.24) }
+        x += w + em * 0.1
+        i += 1
+    }
+    perch
+}
+
+priv fn letter_width(c: u32) -> f32 {
+    match c { 'M' => 0.86, 'o' => 0.5, 's' => 0.4, 'a' => 0.46, 'i' => 0.16, 'c' => 0.44, _ => 0.48 }
+}
+
+/// Strokes of one letter with its left end at `x`, on the line `base`.
+priv fn draw_letter(mut f: Figure, c: u32, x: f32, base: f32, w: f32, em: f32) {
+    let t = em * 0.13
+    let low = em * 0.48
+    let l = x + t * 0.5
+    let r = x + w - t * 0.5
+    let mid = base - low * 0.5
+    let bow = low * 0.5 - t * 0.5
+    let c0 = at(x + w * 0.5, mid)
+    match c {
+        'M' => {
+            let top = base - em * 0.7 + t * 0.5
+            f.line(at(l, base - t * 0.5), at(l, top), t)
+            f.line(at(l, top), at(x + w * 0.5, base - t), t)
+            f.line(at(x + w * 0.5, base - t), at(r, top), t)
+            f.line(at(r, top), at(r, base - t * 0.5), t)
+        }
+        'o' => f.arc(c0, bow, t, std.f32.PI),
+        'a' => {
+            f.arc(c0, bow, t, std.f32.PI)
+            f.line(at(r, base - t * 0.5), at(r, base - low + t * 0.5), t)
+        }
+        'i' => {
+            f.line(at(c0.x, base - t * 0.5), at(c0.x, base - low + t * 0.5), t)
+            f.disc(at(c0.x, base - em * 0.66), t * 0.6)
+        }
+        's' => {
+            let points: [(f32, f32); 7] = [(0.95, 0.86), (0.5, 1.0), (0.08, 0.76), (0.5, 0.52), (0.92, 0.26), (0.5, 0.0), (0.05, 0.14)]
+            for i in 0..6 {
+                let (ax, ay) = points[i]
+                let (bx, by) = points[i + 1]
+                let span = low - t
+                f.line(at(l + ax * (r - l), base - t * 0.5 - ay * span), at(l + bx * (r - l), base - t * 0.5 - by * span), t)
+            }
+        }
+        'c' => {
+            // A ring that is open to the right.
+            for i in 0..18 {
+                let a0 = 0.75 + i.to_f32() * (std.f32.TAU - 1.5) / 18.0
+                let a1 = 0.75 + (i + 1).to_f32() * (std.f32.TAU - 1.5) / 18.0
+                f.line(
+                    at(c0.x + std.f32.cos(a0) * bow, c0.y + std.f32.sin(a0) * bow),
+                    at(c0.x + std.f32.cos(a1) * bow, c0.y + std.f32.sin(a1) * bow), t,
+                )
+            }
+        }
+        ' ' => {}
+        _ => f.round_box(mosaic_core.Rect.new(x, base - em * 0.6, w, em * 0.6), w * 0.35),
+    }
+}

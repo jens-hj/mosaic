@@ -32,13 +32,15 @@ def same(what: str, *places: tuple[str, str]) -> str:
 
 
 def binaries() -> int:
-    """`just build` runs `_generate` first. The build in a loop runs once per line of views.txt."""
+    """`just build` runs `_generate` first. The build in a loop runs once per app in views.txt. Libraries have no main."""
+    views = [line.split()[0] for line in read("scripts/views.txt").splitlines()]
+    apps = sum((ROOT / "examples" / name / "main.blood").exists() for name in views)
     count = 0
     for recipe in ("_generate", "build"):
         body = re.search(rf"^{recipe}:.*\n((?:[ \t]+.*\n)+)", read("justfile"), re.M)[1]
         for line in body.splitlines():
             if "blood build" in line:
-                count += len(read("scripts/views.txt").splitlines()) if "scripts/views.txt" in line else 1
+                count += apps if "scripts/views.txt" in line else 1
     return count
 
 
