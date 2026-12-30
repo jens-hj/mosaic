@@ -407,7 +407,7 @@ fn incident(a: vec4f, b: vec4f, world: vec2f, spill: bool) -> vec4f {
 
 // Plane lives in the contour view box (rect-local coordinates for analytic
 // geometry). Inset and AA remain logical distances, independent of the fit.
-fn liquid_mask(id: u32, p: vec2f, half_size: vec2f, radii: vec4f, exps: vec4f, aa: f32) -> vec2f {
+fn liquid_distances(id: u32, p: vec2f, half_size: vec2f, radii: vec4f, exps: vec4f) -> vec2f {
     let surface = materials[id].local;
     let plane = materials[id].plane;
     let fit = materials[id].mapping.w;
@@ -425,9 +425,22 @@ fn liquid_mask(id: u32, p: vec2f, half_size: vec2f, radii: vec4f, exps: vec4f, a
         wall = material_field(id, p, half_size, radii, exps).x + materials[id].liquid.w;
     }
     let level = (dot(position, plane.xy) - plane.z) * fit / max(length(plane.xy), 1e-6);
-    let fill = clamp(0.5 - max(wall, -level) / aa, 0.0, 1.0);
-    let rim = (1.0 - smoothstep(0.0, 1.5 * aa, abs(level))) * clamp(0.5 - wall / aa, 0.0, 1.0);
-    return vec2f(fill, rim);
+    return vec2f(wall, -level);
+}
+
+// Both distances must be available to the whole quad, including helper
+// fragments outside the silhouette. Refraction stretches each independently.
+fn liquid_mask(id: u32, p: vec2f, half_size: vec2f, radii: vec4f, exps: vec4f, aa: f32) -> vec2f {
+    var dist = vec2f(0);
+    if (id > 0u && materials[id].liquid.w >= 0.0) {
+        dist = liquid_distances(id, p, half_size, radii, exps);
+    }
+    let dx = dpdxFine(dist);
+    let dy = dpdyFine(dist);
+    let width = max(vec2f(0.75 * aa), sqrt(dx * dx + dy * dy));
+    let cover = smoothstep(-width, width, -dist);
+    return vec2f(cover.x * cover.y,
+        (1.0 - smoothstep(0.0, 1.5 * width.y, abs(dist.y))) * cover.x);
 }
 
 fn meniscus(id: u32, rot: vec2f, l: vec3f) -> f32 {
@@ -614,7 +627,7 @@ fn sd_path(p: vec2<f32>, a: vec4<f32>, b: vec4<f32>, mode: f32, stroke: vec2<f32
     return vec2<f32>(select(nearest, -nearest, inside && !stroking), 1.0);
 }
 
-fn opaque_face(id: u32, input: VsOut, d: f32, outward: vec2f, albedo: vec4f, aa: f32) -> vec4f {
+fn opaque_face(id: u32, input: VsOut, d: f32, outward: vec2f, albedo: vec4f, aa: f32, mask: vec2f) -> vec4f {
     let profile = materials[id].profile;
     let gain = materials[id].response;
     let bevel = profile.y;
@@ -632,7 +645,6 @@ fn opaque_face(id: u32, input: VsOut, d: f32, outward: vec2f, albedo: vec4f, aa:
     var base = albedo.rgb;
     var rim = 0.0;
     if (materials[id].liquid.w >= 0.0) {
-        let mask = liquid_mask(id, input.local, input.half_size, input.radii, input.exps, aa);
         base *= mix(vec3f(1), exp(materials[id].liquid.xyz * max(profile.z, 1.0)), mask.x);
         rim = mask.y;
     }
@@ -679,11 +691,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let outward = vec2f(rot.x*field.y - rot.y*field.z, rot.y*field.y + rot.x*field.z);
     let aa = 1.0 / max(u.scale, 1e-4);
     let mode = in.rot_misc.z;
+    let face = u32(select(0.0, in.params.x, mode == 0.0));
+    let liquid = liquid_mask(face, in.local, in.half_size, in.radii, in.exps, aa);
 
     var cov: f32;
     if (mode < 0.5) {
         // Fill.
         cov = clamp(0.5 - d / aa, 0.0, 1.0);
+        if (kind == 3.0) {
+            let width = select(0.75 * aa, aa, in.rot_misc.w < 0.0);
+            cov = smoothstep(-width, width, -d);
+        }
     } else if (mode < 1.5) {
         // Stroke: a band of uniform width around the `offset` isoline (logical px).
         let band = select(abs(d - in.params.x) - in.params.y * 0.5, d, kind == KIND_PATH);
@@ -742,7 +760,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let reach = max(in.params.x, 0.0);
         let fade = clamp(in.params.y, 0.0, 1.0);
         let core = reach * (1.0 - fade);
-        var outward = select(1.0, 0.0, d < 0.0 || d > reach);
+        // Deferred glass composites its covered fraction over this spill.
+        let limit = select(0.0, -aa, in.rot_misc.w < 0.0 && kind == 3.0);
+        var outward = select(1.0, 0.0, d < limit || d > reach);
         if (fade * reach > 1e-6 && d > core) {
             let radius = max(reach - core, 1e-6);
             let x = clamp(1.0 - ((d - core) * (d - core)) / (radius * radius), 0.0, 1.0);
@@ -799,8 +819,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(filtered * response * cov, 0.0);
     }
 
-    if (mode == 0.0 && in.params.x > 0.0) {
-        color = opaque_face(u32(in.params.x), in, d, outward, color, aa);
+    if (face > 0u) {
+        color = opaque_face(face, in, d, outward, color, aa, liquid);
     }
     // Color is premultiplied; scaling by coverage keeps it premultiplied.
     return color * cov;

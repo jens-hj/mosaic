@@ -1025,7 +1025,7 @@ void main() {
     vec4 outline = header(S_outline), rect = header(S_rect), atlas = header(S_inner);
     ivec4 spans = ivec4(header(S_lights)), paint = ivec4(header(S_paint));
     float clip = clippedBy(paint.z, paint.w) * contourCoverage();
-    if (clip <= 0.) discard;
+    if (mark != 0 && clip <= 0.) discard;
     float aa = 1. / atlas.w;
     vec2 world = gl_FragCoord.xy * aa, h = .5 * rect.zw, center = rect.xy + h;
     float c = cos(outline.x), s = sin(outline.x);
@@ -1033,8 +1033,18 @@ void main() {
     vec2 p = (world - center) * turn;
     int geometry = int(outline.y), flags = int(outline.z);
     vec3 field = outlineField(p, h, geometry);
-    vec2 o = turn * field.yz;
-    float d = field.x, face = clamp(.5 - d / aa, 0., 1.);
+    float d = field.x, faceWidth = (flags & 2) != 0 ? aa : .75 * aa;
+    float face = geometry == 2 ? smoothstep(-faceWidth, faceWidth, -d) : clamp(.5 - d / aa, 0., 1.);
+    vec2 n = field.yz;
+    if (mark == 0 && geometry == 2 && (flags & 6) == 6 && abs(d) < 6.) {
+        // Average the tangent slope across shallow contour joins.
+        vec2 t = vec2(-n.y, n.x);
+        float a = outlineField(p - 2. * t, h, geometry).x - d;
+        float b = outlineField(p + 2. * t, h, geometry).x - d;
+        float weight = (1. - smoothstep(.25, .5, max(abs(a), abs(b)))) * (1. - smoothstep(3., 6., abs(d)));
+        n = normalize(n + t * (.25 * (b - a) * weight));
+    }
+    vec2 o = turn * n;
     if (mark == 1) {
         // A partially covered edge still sees the light underneath the face.
         if (d < -aa) discard;
@@ -1061,7 +1071,6 @@ void main() {
                * (clip * clamp(.5 - band / aa, 0., 1.));
         return;
     }
-    if (face <= 0.) discard;
     bool glass = (flags & 2) != 0;
     vec4 mat = header(S_material), gains = header(S_material + 1), aux = header(S_material + 2);
     vec4 g = header(S_glass), ray = header(S_glass + 1), disp = header(S_glass + 2);
@@ -1118,7 +1127,8 @@ void main() {
         if (rim && ray.y > 0. && mat.x != 0.) {
             float t = abs(slope), a = t * inversesqrt(1. + t*t);
             float fade = smoothstep(0., aa, d + bezel);
-            if (easePx <= 0.) fade *= smoothstep(0., aa, -d);
+            // Fade liquid by face coverage alone, without sweeping the ray back across the wall.
+            if (easePx <= 0. && (flags & 4) == 0) fade *= smoothstep(0., aa, -d);
             float delta = (ray.z - 1.) * clamp(ray.w, 0., 1.) * .25;
             float travel = ray.y * sign(slope) * fade;
             bend = -o * travel * deflection(t, a, ray.z);
@@ -1140,10 +1150,15 @@ void main() {
         float wall = atlas.x >= 0. ? atlasField(innerAtlas, local * innerUV.xy + innerUV.zw).x / (atlas.z * localFit.x)
                                    : outlineField(at, h, geometry).x + plane.x;
         float level = (plane.w - dot(local, plane.yz)) / max(length(plane.yz) * localFit.x, 1e-6);
-        float liquid = clamp(.5 - max(wall, level) / aa, 0., 1.);
+        // Filter each refracted boundary in screen space, before rejecting uncovered fragments.
+        vec2 dist = vec2(wall, level), dx = dFdx(dist), dy = dFdy(dist);
+        vec2 width = max(vec2(.75 * aa), sqrt(dx * dx + dy * dy));
+        vec2 cover = smoothstep(-width, width, -dist);
+        float liquid = cover.x * cover.y;
         color.rgb *= mix(vec3(1), transmission(header(S_medium + 1), path), liquid);
-        meniscus *= .12 * (1. - smoothstep(0., 1.5 * aa, abs(level))) * clamp(.5 - wall / aa, 0., 1.);
+        meniscus *= .12 * (1. - smoothstep(0., 1.5 * width.y, abs(level))) * cover.x;
     } else meniscus = vec3(0);
+    if (clip * face <= 0.) discard;
     if (glass) {
         float F = gains.w * schlick(ray.z, N.z);
         // The unbent source is the environment proxy. A neutral field
