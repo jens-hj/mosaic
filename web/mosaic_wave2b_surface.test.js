@@ -133,7 +133,7 @@ function browser(t, gpu = null) {
 function fakeGpu(t) {
     setGlobals(t, {
         GPUBufferUsage: { COPY_DST: 1, UNIFORM: 2, STORAGE: 4, VERTEX: 8 },
-        GPUTextureUsage: { TEXTURE_BINDING: 1, COPY_DST: 2, RENDER_ATTACHMENT: 4 },
+        GPUTextureUsage: { TEXTURE_BINDING: 1, COPY_DST: 2, RENDER_ATTACHMENT: 4, COPY_SRC: 8 },
         GPUShaderStage: { VERTEX: 1, FRAGMENT: 2 },
     });
     const devices = [];
@@ -157,11 +157,19 @@ function fakeGpu(t) {
                 createCommandEncoder() {
                     log("encoder");
                     return {
+                        copyTextureToTexture(src, dst, size) {
+                            assert.ok(src.texture.usage & GPUTextureUsage.COPY_SRC);
+                            assert.ok(dst.texture.usage & GPUTextureUsage.COPY_DST);
+                            log("save", { origin: src.origin, size });
+                        },
                         beginRenderPass({ colorAttachments: [{ view, loadOp }] }) {
                             const entries = [];
                             let entry;
                             log("pass", { entries, loadOp, screen: Boolean(view.screen) });
-                            return { setPipeline(p) { entry = p.fragment.entryPoint; }, draw() { entries.push(entry); },
+                            return { setPipeline(p) {
+                                    entry = p.fragment.entryPoint;
+                                    if (entry.startsWith("fs_shadow")) log(entry, p.fragment.targets[0]);
+                                }, draw() { entries.push(entry); },
                                 setBindGroup(index, group, offsets) {
                                     if (entry === "fs_face" && index === 1) log("face", { offset: offsets[0] / 4 });
                                 },
@@ -678,6 +686,22 @@ test("WebGPU passes the liquid branch flags uniformly to every fragment of each 
     renderer.destroy();
 });
 
+test("surface shadows blend on the sRGB page or over a cropped premultiplied layer", async t => {
+    const gpu = fakeGpu(t), renderer = await createRenderer(browser(t, gpu)), [device] = gpu.devices;
+    const box = { rect: [100, 100, 60, 40], geometry: 1, material: mat(), fill: solid(1, 1, 1, 0.5), shadows: [SHADOW] };
+    renderer.draw(new Frame().clear().surface(box).layer().surface(box).popLayer().done(), NOTHING, NOTHING, 1);
+    const page = device.calls.find(c => c.op === "fs_shadow");
+    assert.equal(page.format, "rgba8unorm-srgb");
+    assert.equal(page.blend.color.dstFactor, "one-minus-src-alpha");
+    assert.equal(device.count("save"), 1);
+    const { origin, size } = device.calls.find(c => c.op === "save");
+    assert.ok(origin.every(v => v > 0) && size.every(v => v < 150));
+    const layer = device.calls.find(c => c.op === "fs_shadow_layer");
+    assert.equal(layer.format, "rgba8unorm");
+    assert.equal(layer.blend, undefined);
+    renderer.destroy();
+});
+
 test("WebGPU draws warm surfaces with one submit, and makes and copies nothing for them", async t => {
     const gpu = fakeGpu(t), renderer = await createRenderer(browser(t, gpu)), [device] = gpu.devices;
     const draw = x => {
@@ -729,7 +753,7 @@ test("one surface at a time goes through the calls that both drivers share", asy
         return device.entries.slice(from).flat().filter(name => /^fs_(spill|shadow|face|stroke)/.test(name));
     };
     // On a canvas with holes the light is apart from the colors, and what is drawn later dims it there too.
-    const all = ["fs_shadow", "fs_face", "fs_stroke", "fs_spill", "fs_shadow", "fs_face_light", "fs_stroke"];
+    const all = ["fs_shadow_layer", "fs_face", "fs_stroke", "fs_spill", "fs_shadow", "fs_face_light", "fs_stroke"];
     assert.deepEqual(drawn(), all);
     assert.equal(device.calls.filter(c => c.op === "copy").at(-1).source, source);
     engine.pushContourClip({ ...outline, rect: [0, 0, 48, 60], contour, inverted: 1 });

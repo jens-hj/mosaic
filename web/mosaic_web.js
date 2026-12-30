@@ -1,7 +1,7 @@
 // WebGPU renderers. The resident engine draws whole frames on the canvas of the page, see
 // mosaic_gpu_contract.js. The blitting driver only has batched boxes, retained batches of lit quads,
 // and the glass of backdrops, which a canvas cannot bend. It draws them to a transparent canvas that
-// the renderer lays over its own. Everything blends premultiplied, encoded sRGB.
+// the renderer lays over its own. Pages store premultiplied sRGB. Light and surface shadows blend in linear space.
 
 import {
     BOX_FLOATS, CLIP_WORDS, COVER, GLASS, ITEMS, ITEM_WORDS, LIGHT_WORDS, MAX_BOXES, PAGE_HEIGHT, PAGE_SLOTS,
@@ -1530,12 +1530,24 @@ fn fs_spill(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     return vec4f(light * it.clip, 0.0);
 }
 
-@fragment
-fn fs_shadow(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+fn surface_shadow(pos: vec4f) -> vec4f {
     let it = spot(pos.xy, false);
     let d = surface_field(it.p - turned(place.detail.xy, it.turn), it.half).x;
     let dark = 1.0 - smoothstep(0.0, max(place.detail.z, 0.001), d - place.detail.w);
-    return vec4f(encode(place.ink.rgb), 1.0) * (place.ink.a * dark * (1.0 - face_cover(it.d)) * it.clip);
+    return vec4f(place.ink.rgb, 1.0) * (place.ink.a * dark * (1.0 - face_cover(it.d)) * it.clip);
+}
+// On an opaque page the sRGB attachment decodes the destination before blending.
+@fragment
+fn fs_shadow(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    return surface_shadow(pos);
+}
+// A layer stores alpha * encode(rgb). Unpremultiply before decoding, as in WebGL2.
+@fragment
+fn fs_shadow_layer(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let top = surface_shadow(pos);
+    if (top.a <= 0.0) { discard; }
+    let dst = textureLoad(source, vec2i(pos.xy - slot(S_write).xy), 0);
+    return stored(top + linear(dst) * (1.0 - top.a));
 }
 
 @fragment
@@ -1870,7 +1882,7 @@ function residentParts(device, format) {
         layouts,
         linear: device.createSampler({ magFilter: "linear", minFilter: "linear" }),
         ...Object.fromEntries(Object.entries(marks).map(([name, [module, groups, vertex, fragment, buffers]]) =>
-            [name, pipeline(module, groups, vertex, fragment, page, { blend: OVER }, buffers)])),
+            [name, pipeline(module, groups, vertex, fragment, name === "surfaceShadow" ? DECODED : page, { blend: OVER }, buffers)])),
         /** What the mark `name` does to the light below it: it hides it, and a face can add some of its own. */
         veil(name) {
             if (!veils.has(name)) {
@@ -1880,6 +1892,7 @@ function residentParts(device, format) {
             }
             return veils.get(name);
         },
+        layerShadow: pipeline(...surface("shadow_layer"), page, {}),
         // Light adds up decoded, and leaves alpha alone.
         spill: additive(DECODED, ...surface("spill")), layerSpill: additive(GLOW, ...surface("spill")),
         emit: additive(DECODED, ...emit), layerEmit: additive(GLOW, ...emit),
@@ -1924,7 +1937,9 @@ function createEngine(device, context, parts) {
         stats.surfaceBytes -= old.width * old.height * SIZES[old.format];
         drop(old);
     }
-    const pool = new SurfacePool((format, width, height) => surface(format, width, height), discard);
+    // Only the page and transparent layers can be the destination of a shadow.
+    const pool = new SurfacePool((format, width, height) => surface(format, width, height,
+        format === "rgba8unorm" ? GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST : 0), discard);
     const pages = new Map(), nothing = texture("rgba8unorm", 1, 1, GPUTextureUsage.COPY_DST);
 
     /** Buffers that every frame fills anew. They grow, and the groups with an older one are made again. */
@@ -2216,9 +2231,25 @@ function createEngine(device, context, parts) {
         }
         const face = (flags || word("paint", 1)) && (snap || !(flags & 2));
         if (!shadows.length && !face && !strokes.length) return;
-        if (!veil) enter(target, false);
-        for (const { props, color } of shadows)
-            mark(use("surfaceShadow"), nothing, Math.max(0, props[2] + props[3]) + aa, props, color, props[0], props[1]);
+        for (const { props, color } of shadows) {
+            const pad = Math.max(0, props[2] + props[3]) + aa;
+            if (holes && !veil) {
+                // Capture only the affected pixels, after any earlier shadows. The veil
+                // pass attenuates the layer's separate light with the same coverage.
+                pass?.end();
+                pass = null;
+                const size = [right - left, bottom - top];
+                const saved = pool.borrow("rgba8unorm", ...size);
+                encoder.copyTextureToTexture({ texture: target.texture, origin: [left, top] }, { texture: saved.texture }, size);
+                enter(target, false);
+                mark(parts.layerShadow, saved, pad, props, color, props[0], props[1]);
+                pool.give(saved);
+            } else {
+                if (!veil) enter(target, true);
+                mark(use("surfaceShadow"), nothing, pad, props, color, props[0], props[1]);
+            }
+        }
+        if (!veil && (face || strokes.length)) enter(target, false);
         if (face) mark(use("surfaceFace"), snap?.surface ?? nothing, aa);
         if (face && apart && !holes) {
             enter(target, true);
@@ -2325,7 +2356,7 @@ function createEngine(device, context, parts) {
         const { width, height, passes } = frame;
         if (main?.width !== width || main.height !== height) {
             if (main) discard(main);
-            main = surface("rgba8unorm", width, height, 0, [DECODED]);
+            main = surface("rgba8unorm", width, height, GPUTextureUsage.COPY_SRC, [DECODED]);
             main.decoded = main.texture.createView({ format: DECODED });
         }
         prepare(frame);
