@@ -944,8 +944,18 @@ test("WebGPU writes small mask and color sprites from one read, and stages large
         ["rgba8unorm", [2, 5], 4, [1, 2], [128, 64, 0, 128, 0, 0, 0, 0]],
     ]);
     assert.ok(!device.calls.some(c => ["copy", "submit", "encoder", "createBindGroup"].includes(c.op)));
+    // A row of many small glyphs still fits the direct path.
+    ctx.getImageData = (x, y, w, h) => {
+        reads++;
+        assert.deepEqual([x, y, w, h], [0, 0, 32, 1]);
+        return new ImageData(w, h);
+    };
+    engine.stamp(source, 32, 1, Array.from({ length: 32 }, (_, x) =>
+        ({ from: [x, 0], page: mask, x, y: 12, width: 1, height: 1 })));
+    assert.equal(writes.length, 34);
+    assert.equal(reads, 2);
     engine.stamp(source, 512, 512, [{ from: [0, 0], page: mask, x: 0, y: 0, width: 512, height: 512 }]);
-    assert.equal(reads, 1);
+    assert.equal(reads, 2);
     assert.equal(device.calls.filter(c => c.op === "copy").length, 1);
     engine.dispose();
 });

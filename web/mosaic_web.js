@@ -1421,12 +1421,12 @@ function createEngine(device, context, parts) {
                 pixels[j++] = alpha;
             }
         }
-        queue.writeTexture({ texture: page.texture, origin: [x, y] }, pixels,
+        queue.writeTexture({ texture: page.texture, origin: [x, y] }, pixels.subarray(0, j),
             { bytesPerRow: width * (color ? 4 : 1) }, [width, height]);
     }
 
     function stamp(source, width, height, moves) {
-        if (moves.length <= 8 && width * height <= pixels.length / 4) {
+        if (moves.length <= 32 && width * height <= pixels.length / 4) {
             const { data } = source.getContext("2d").getImageData(0, 0, width, height);
             for (const move of moves) writeSprite(data, width, move);
             return;
