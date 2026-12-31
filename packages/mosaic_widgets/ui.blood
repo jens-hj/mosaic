@@ -744,7 +744,7 @@ pub fn UiTree.set_text_color(mut ui: UiTree, id: ElementId, color: mosaic_core.C
     }
     ui.elements[idx].text_style.font_color = .Some(color)
     sync_font_lanes(mut ui, id)
-    mark_text_dirty(mut ui, id)
+    mark_text_recolored(mut ui, id)
     ui.dirty = true
 }
 
@@ -891,6 +891,19 @@ priv fn mark_text_dirty(mut ui: UiTree, id: ElementId) {
     for c in kids {
         mark_text_dirty(mut ui, c)
     }
+}
+
+/// Plain text follows its color when it is painted, see `displayed_text_paint`, and needs neither
+/// a new shape nor layout. Rich text and the text of widgets hold colors in their runs.
+priv fn mark_text_recolored(mut ui: UiTree, id: ElementId) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].text_content is .Some(_) && (!ui.elements[idx].rich_spans.is_empty() || !(ui.elements[idx].widget is .None)) {
+        ui.layout_revision += 1
+        ui.elements[idx].text_dirty = true
+    }
+    let kids = ui.elements[idx].children.clone()
+    for c in kids { mark_text_recolored(mut ui, c) }
 }
 
 /// Sets declarative text content on an element (auto-shaped by `Runtime.layout_and_paint`).
@@ -1662,8 +1675,11 @@ pub struct SkippedText {
     pub key: u64
 }
 
+priv fn is_clear(paint: mosaic_render.Paint) -> bool { paint is .Solid(c) && c.a <= 0.0 }
+
 priv fn skip_text(ui: UiTree, i: u64, before: u64, mut out: Vec<SkippedText>) {
-    if ui.elements[i].text_run is .Some(run) && run.glyphs.len() == 1 {
+    if ui.elements[i].text_run is .Some(run) && run.glyphs.len() == 1
+        && !is_clear(displayed_text_paint(ui, ElementId { index: i.to_u32(), gen: ui.elements[i].gen }, run)) {
         out.push(SkippedText { before, key: run.glyphs[0].key })
     }
     for child in ui.ordered_children(i) {
@@ -1966,20 +1982,22 @@ priv fn paint_branch(
         let ink = displayed_text_paint(ui, root, tr)
         let ox = origin.x + tr.origin.x
         let oy = origin.y + tr.origin.y
-        for dr in ui.elements[idx].decoration_rects {
-            scene.push_shape(mosaic_render.Shape {
-                rect: mosaic_core.Rect.new(ox + dr.x, oy + dr.y, dr.width, dr.height),
-                fill: .Some(ink.clone()),
+        // A label that has faded out keeps its place, and is neither drawn nor read.
+        if !is_clear(ink) {
+            for dr in ui.elements[idx].decoration_rects {
+                scene.push_shape(mosaic_render.Shape {
+                    rect: mosaic_core.Rect.new(ox + dr.x, oy + dr.y, dr.width, dr.height),
+                    fill: .Some(ink.clone()),
+                })
+            }
+            scene.push_text(mosaic_render.TextRun {
+                origin: mosaic_core.Point.new(ox, oy),
+                paint: ink.clone(),
+                rotation: tr.rotation,
+                ascent: tr.ascent,
+                glyphs: scratch.copy_glyphs(tr),
             })
         }
-        let positioned_run = mosaic_render.TextRun {
-            origin: mosaic_core.Point.new(ox, oy),
-            paint: ink.clone(),
-            rotation: tr.rotation,
-            ascent: tr.ascent,
-            glyphs: scratch.copy_glyphs(tr),
-        }
-        scene.push_text(move positioned_run)
     }
 
     // 4. Descendants sorted by z_index (with optional analytical SDF clip).
