@@ -38,23 +38,7 @@ nix run github:jens-hj/mosaic -- init hello && cd hello && nix develop -c mosaic
 
 Reactive state, a refracting dome with dispersion and a caustic, and a directional light that spills onto whatever lies behind it. This is all of [`docs/glass.mosaic`](docs/glass.mosaic):
 
-```ts
-$state bezel = 46
-
-stack w: fill h: fill grad_from: #dc3344 grad_to: #7c0f1c grad_angle: 60 {
-    for d in [80, 180, 280, 380, 480, 580, 680, 780, 880, 980, 1080] {
-        el w: $d h: $d radius: 540 place: center stroke: (color: #22060a, width: 32)
-    }
-    col w: 480px h: 260px place: center justify: end pad: 32 gap: 6 radius: 72 blur: 0 gloss: 0.55
-        refract: (profile: dome, ior: 1.5, bezel: $bezel, thickness: 92,
-            dispersion: 0.6, caustic: 0.75)
-        light: (angle: 0.9, elevation: 0.5, color: #ffd98c, intensity: 0.6,
-            spill: (intensity: 0.6, reach: 40, transmit: 1)) {
-        text "Bezel $bezel px" font_size: 18 font_weight: 700 color: #ffffff
-        slider min: 8 max: 90 value: $bezel accent: #ffd98c @change: set_bezel
-    }
-}
-```
+<a href="docs/glass.mosaic"><img src="docs/assets/glass-code.svg" alt="Real glass in 15 lines of .mosaic (click to view raw docs/glass.mosaic)" width="896"></a>
 
 <img src="docs/assets/glass.webp" width="100%" alt="The view above, rendered: a rounded glass pane bends concentric crimson rings, gathers golden light inside and throws it past its lower edge. A slider on the glass reads Bezel 46 px.">
 
