@@ -238,10 +238,12 @@ pub fn LandingApp.mount(mut ui: mosaic_widgets.UiTree, viewport_w: f32, viewport
     let gauges = mount_platforms(mut ui, view, mut links, mut listed)
     let flower = mount_footer(mut ui, view, mut links)
     let breaks = Breaks.of(viewport_w)
+    install.fit(mut ui, breaks)
     let lens = Lens.mount(mut ui, slot(view, "page"), breaks.lens_size())
     let back = mount_back(mut ui, slot(view, "page"))
     let surfaces = mount_surfaces(view)
     surfaces.push(surface(back, .Float, 18.0))
+    for id in install.badges { surfaces.push(surface(id, .Carved, 15.0)) }
     let covers = Covers.mount(view, pieces)
     let source_strip = Strip.mount(mut ui, slot(view, "source_tabs"), [slot(view, "tab_mosaic"), slot(view, "tab_blood")], true)
     let way_strip = Strip.mount(mut ui, slot(view, "way_tabs"), [slot(view, "way_nix"), slot(view, "way_quick"), slot(view, "way_source")], false)
@@ -336,6 +338,7 @@ pub fn LandingApp.resize(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, w: f3
     a.breaks = Breaks.of(w)
     a.fitted = .None
     a.flows = arrange(mut ui, a.view, a.breaks)
+    a.install.fit(mut ui, a.breaks)
     a.lens.size = a.breaks.lens_size()
     a.lens_lit = .None
     a.resize_timer.start()
@@ -456,16 +459,38 @@ pub fn LandingApp.on_event(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, ev:
                 a.lens_pointer = .Some(pos)
             } else if a.handle_of(id) is .Some(h) {
                 a.lab.grab(h)
+            } else {
+                a.source_strip.grab(ui, id, pos.x)
+                a.way_strip.grab(ui, id, pos.x)
             }
         }
         .DragMove { id, pos, delta } => {
-            if id == a.lens.id { a.lens_pointer = .Some(pos) } else { a.lab.drag(delta) }
+            if id == a.lens.id {
+                a.lens_pointer = .Some(pos)
+            } else if a.source_strip.held() {
+                a.source_strip.pull(pos.x)
+            } else if a.way_strip.held() {
+                a.way_strip.pull(pos.x)
+            } else {
+                a.lab.drag(delta)
+            }
         }
-        .DragEnd { id, cancelled, .. } => {
+        .DragEnd { id, pos, cancelled, .. } => {
             if id == a.lens.id {
                 a.lens.release()
                 a.lens_pointer = .None
                 if cancelled { a.lens.fly_home() }
+            } else if a.source_strip.held() || a.way_strip.held() {
+                a.lighting_active = true
+                let chosen = if a.source_strip.held() {
+                    a.source_strip.release(ui, pos.x, cancelled)
+                } else {
+                    a.way_strip.release(ui, pos.x, cancelled)
+                }
+                if chosen is .Some(tab) {
+                    ui.set_focused(.Some(tab))
+                    a.click(mut ui, tab)
+                }
             } else {
                 a.lab.release(cancelled)
             }
@@ -654,24 +679,17 @@ priv fn LandingApp.turn_pages(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, 
         a.way_fade.leaving = false
         a.install.show(mut ui, a.open_way())
         a.next_way = .None
-        a.choose_tabs(mut ui)
         if a.still { let _ = a.way_fade.step(mut ui, dt, true) }
         moving = true
     }
     moving
 }
 
-/// Marks the open tabs, and lights the numbers of the steps that just appeared.
+/// Marks the open tabs.
 priv fn LandingApp.choose_tabs(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) {
     a.lighting_active = true
     a.source_strip.choose(mut ui, if a.open_dialect() is .Mosaic { 0 } else { 1 })
     a.way_strip.choose(mut ui, match a.open_way() { .Nix => 0, .Quick => 1, .Source => 2 })
-    a.surfaces.retain { s => ui.alive(s.id) }
-    for id in a.install.badges {
-        let known = false
-        for s in a.surfaces { known = known || s.id == id }
-        if !known { a.surfaces.push(surface(id, .Carved, 15.0)) }
-    }
 }
 
 // ---------------------------------------------------------------------------

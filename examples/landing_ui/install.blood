@@ -8,6 +8,9 @@ pub enum Way {
     Source
 }
 
+/// In the order of their tabs.
+pub const WAYS: [Way; 3] = [.Nix, .Quick, .Source]
+
 /// Link target inside the note of `Quick install`.
 pub const TO_NIX: str = "way:nix"
 
@@ -58,27 +61,52 @@ pub fn Way.script(w: Way) -> str {
     if w is .Nix { "${s[0].command} && ${s[1].command}" } else { "${s[0].command}\n${s[1].command}" }
 }
 
-pub struct Install {
-    pub way: Way
+/// What one way shows: its steps, and the note below them.
+@derive(Copy)
+priv struct Guide {
+    way: Way
     steps: mosaic_widgets.ElementId
     note: mosaic_widgets.ElementId
+}
+
+/// All ways are laid out at once and only one is seen, so another way never changes the height.
+pub struct Install {
+    pub way: Way
+    guides: Vec<Guide>
     pub badges: Vec<mosaic_widgets.ElementId>
-    /// Links of the note, which change with the way.
+    commands: Vec<mosaic_widgets.ElementId>
+    /// Links of all notes. A hidden one takes no clicks.
     pub links: Vec<LinkBinding>
     pub flows: Vec<Flow>
 }
 
 pub fn Install.mount(mut ui: mosaic_widgets.UiTree, view: ViewBindings) -> Install {
-    let i = Install { way: .Nix, steps: slot(view, "steps"), note: slot(view, "note"), badges: [], links: [], flows: [] }
+    let i = Install { way: .Nix, guides: [], badges: [], commands: [], links: [], flows: [] }
+    for way in WAYS {
+        let guide = Guide { way, steps: i.mount_steps(mut ui, way), note: i.mount_note(mut ui, way) }
+        ui.append_child(slot(view, "steps"), guide.steps)
+        ui.append_child(slot(view, "note"), guide.note)
+        for id in [guide.steps, guide.note] { ui.set_keeps_room(id, true) }
+        i.guides.push(guide)
+    }
     i.show(mut ui, .Nix)
     i
 }
 
 pub fn Install.show(mut i: Install, mut ui: mosaic_widgets.UiTree, way: Way) {
     i.way = way
-    i.badges = []
-    i.links = []
-    i.flows = []
+    for g in i.guides {
+        ui.set_visible(g.steps, g.way == way)
+        ui.set_visible(g.note, g.way == way)
+    }
+}
+
+/// Sets the commands in a size at which the longest word fits into the card.
+pub fn Install.fit(i: Install, mut ui: mosaic_widgets.UiTree, b: Breaks) {
+    for id in i.commands { ui.set_text_style(id, text_style(MONO, b.command(), 400, hex(0xfff3ee))) }
+}
+
+priv fn Install.mount_steps(mut i: Install, mut ui: mosaic_widgets.UiTree, way: Way) -> mosaic_widgets.ElementId {
     let rows: Vec<mosaic_widgets.ElementId> = []
     let steps = way.steps()
     for n in 0..steps.len() {
@@ -89,7 +117,7 @@ pub fn Install.show(mut i: Install, mut ui: mosaic_widgets.UiTree, way: Way) {
         let title = ui.mount_label(steps[n].title, mosaic_layout.Style { width: .Fill, height: .Auto }, text_style(SANS, 14.5, 400, hex(0xf3c9be)))
         let line = ui.container(mosaic_layout.Style {})
         i.flows.push(Flow.new(mut ui, line, wrapping(9.0)))
-        ui.set_text_style(line, text_style(MONO, 15.0, 400, hex(0xfff3ee)))
+        i.commands.push(line)
         ui.set_children(line, command_words(mut ui, steps[n].command))
         let col = ui.container(mosaic_layout.Style { width: .Fill, height: .Auto, gap: 2.0 })
         ui.set_children(col, [title, line])
@@ -97,7 +125,12 @@ pub fn Install.show(mut i: Install, mut ui: mosaic_widgets.UiTree, way: Way) {
         ui.set_children(row, [badge, col])
         rows.push(row)
     }
-    ui.replace_children(i.steps, move rows)
+    let list = ui.container(mosaic_layout.Style { width: .Fill, height: .Auto, gap: 16.0 })
+    ui.set_children(list, move rows)
+    list
+}
+
+priv fn Install.mount_note(mut i: Install, mut ui: mosaic_widgets.UiTree, way: Way) -> mosaic_widgets.ElementId {
     let icon = ui.icon(16.0, mosaic_render.SvgIcon.parse(ICON_INFO), hex(0xffc9a8))
     ui.set_style(icon, mosaic_layout.Style {
         width: .Px(16.0), height: .Px(16.0), shrink: 0.0, margin: mosaic_core.Edges { top: 3.0, ..mosaic_core.EDGES_ZERO },
@@ -105,7 +138,9 @@ pub fn Install.show(mut i: Install, mut ui: mosaic_widgets.UiTree, way: Way) {
     let text = ui.container(mosaic_layout.Style {})
     i.flows.push(Flow.new(mut ui, text, mosaic_layout.Style { shrink: 1.0, ..wrapping(4.0) }))
     set_phrases(mut ui, text, way.note(), mut i.links)
-    ui.replace_children(i.note, [icon, text])
+    let row = ui.container(mosaic_layout.Style { direction: .Row, width: .Fill, height: .Auto, gap: 9.0, align: .Start })
+    ui.set_children(row, [icon, text])
+    row
 }
 
 /// A command as words: programs in gold, and what joins them in rose.

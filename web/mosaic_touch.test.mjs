@@ -65,3 +65,36 @@ test("the wall follows a finger before and during pan without activating a link"
     page.pass();
     assert.equal(page.history.length, 2);
 });
+
+test("a finger pulls the pill of the install card sideways without scrolling, and scrolls from it upward", async t => {
+    const page = await openPage(mountMosaicHost, new URL("../build/site/landing.wasm", import.meta.url),
+        { width: 393, height: 852, reducedMotion: false });
+    t.after(() => page.close());
+    page.app.navigate("/start");
+    page.settle();
+    let timeStamp = 0;
+    const finger = (type, x, y) => {
+        page.pointer("pointer" + type, x, y, { pointerType: "touch", pointerId: 7, timeStamp: timeStamp += 16 });
+        page.pass();
+    };
+    const find = text => page.lines.find(l => l.text === text);
+    const nix = find("Nix"), quick = find("Quick install");
+    const step = (quick.x + 30 - nix.x) / 20;
+    finger("down", nix.x, nix.y);
+    // The finger may stray up and down once it has the pill.
+    for (let i = 1; i <= 20; i++) finger("move", nix.x + step * i, nix.y - i * 2);
+    page.settle();
+    assert.equal(find("Nix").y, nix.y);
+    assert.ok(!find("Install the CLI"));
+    finger("up", quick.x + 30, nix.y - 40);
+    page.settle();
+    assert.ok(find("Install the CLI"));
+    assert.equal(find("Nix").y, nix.y);
+    assert.equal(page.busy, false);
+    finger("down", quick.x, quick.y);
+    for (let i = 1; i <= 5; i++) finger("move", quick.x + i, quick.y + i * 12);
+    assert.equal(find("Quick install").y, quick.y + 60);
+    finger("cancel", 0, 0);
+    page.settle();
+    assert.ok(find("Install the CLI"));
+});

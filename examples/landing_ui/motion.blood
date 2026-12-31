@@ -62,6 +62,19 @@ priv fn Slide.step(mut s: Slide, to: mosaic_core.Rect, dt: f32, still: bool) -> 
     glide(mut s.w, sliding(), to.width, 0.05, dt, still) || x
 }
 
+/// Goes along with the hand, and learns its speed. A frame without time teaches nothing.
+priv fn carry(mut m: mosaic_core.SpringMotion, to: f32, dt: f32) {
+    if dt > 0.0 {
+        let speed = std.f32.clamp((to - m.value) / dt, -SPEED_MAX, SPEED_MAX)
+        m.velocity += (speed - m.velocity) * (1.0 - std.f32.exp(-dt / 0.03))
+        if to == m.value && std.f32.abs(m.velocity) < 5.0 { m.velocity = 0.0 }
+    }
+    m.value = to
+}
+
+/// Pixels in a second that a hand gives to what it lets go of.
+priv const SPEED_MAX: f32 = 1200.0
+
 /// The box between the present edges, on the line of `row`.
 priv fn Slide.box(s: Slide, row: mosaic_core.Rect) -> mosaic_core.Rect {
     mosaic_core.Rect.new(s.x.value, row.y, std.f32.max(s.w.value, 1.0), row.height)
@@ -78,7 +91,52 @@ priv struct Seen {
 // Tabs
 // ---------------------------------------------------------------------------
 
-/// Tabs in a groove, with one pill that slides to the open tab.
+/// A hand on the pill.
+@derive(Copy)
+priv struct Grip {
+    /// The pointer on the screen, and from there to the middle of the pill.
+    x: f32
+    reach: f32
+    /// What a pill that was taken on its way still has to catch up with.
+    lag: Slide
+}
+
+/// Slower than this, a pill that is let go of stays with the nearest tab.
+priv const FLICK: f32 = 320.0
+/// How far a pill that is pulled against an end of the groove moves that way, how much it gives
+/// way on the other side, and the pull that gets it half as far.
+priv const END_GIVE: f32 = 1.5
+priv const END_SQUEEZE: f32 = 8.0
+priv const END_PULL: f32 = 24.0
+/// What a pill in the hand grows by on every side. The groove leaves it 3 pixels.
+priv const LIFTED: f32 = 1.0
+
+/// The pill with its middle at `x`, for tabs at `boxes`. Between two tabs its width goes over from
+/// one to the other. Past the outer ones it resists.
+priv fn pill_at(boxes: [mosaic_core.Rect], x: f32) -> mosaic_core.Rect {
+    let first = boxes[0]
+    let last = boxes[boxes.len() - 1]
+    let under = first.center().x - x
+    if under >= 0.0 {
+        let u = under / (under + END_PULL)
+        return mosaic_core.Rect.new(first.x - END_GIVE * u, first.y, first.width - (END_SQUEEZE - END_GIVE) * u, first.height)
+    }
+    let over = x - last.center().x
+    if over >= 0.0 {
+        let u = over / (over + END_PULL)
+        return mosaic_core.Rect.new(last.x + END_SQUEEZE * u, last.y, last.width - (END_SQUEEZE - END_GIVE) * u, last.height)
+    }
+    let i: u64 = 0
+    while x >= boxes[i + 1].center().x { i += 1 }
+    let a = boxes[i]
+    let b = boxes[i + 1]
+    let u = (x - a.center().x) / (b.center().x - a.center().x)
+    let w = a.width + (b.width - a.width) * u
+    mosaic_core.Rect.new(x - w * 0.5, a.y, w, a.height)
+}
+
+/// Tabs in a groove, with one pill that slides to the open tab. A hand can also take the pill and
+/// pull it to another tab, see `grab`, `pull` and `release`.
 pub struct Strip {
     pub id: mosaic_widgets.ElementId
     pub tabs: Vec<mosaic_widgets.ElementId>
@@ -88,38 +146,114 @@ pub struct Strip {
     /// Place of the pill, and where it was going.
     pill: Slide
     goal: Option<(u64, mosaic_core.Rect)>
+    grip: Option<Grip>
+    /// 1 while the pill is in the hand.
+    lift: mosaic_core.SpringMotion
+    labels: Vec<mosaic_widgets.ElementId>
     heat: Vec<mosaic_core.SpringMotion>
-    painted: Option<(Seen, Slide, Vec<mosaic_core.SpringMotion>)>
+    painted: Option<(Seen, Slide, Vec<mosaic_core.SpringMotion>, f32)>
 }
 
 pub fn Strip.mount(mut ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId, move tabs: Vec<mosaic_widgets.ElementId>, lab: bool) -> Strip {
     for t in tabs { ui.set_visual(t, mosaic_widgets.Visual { radii: mosaic_render.CornerRadii.all(16.0), focus_stroke: focus_ring() }) }
     let heat = [mosaic_core.SpringMotion {} for _ in tabs]
-    Strip { id, tabs: move tabs, lab, open: 0, pill: Slide {}, goal: .None, heat: move heat, painted: .None }
+    // A tab holds a row with an icon and a word.
+    let labels = [ui.children_of(ui.children_of(t)[0])[1] for t in tabs]
+    Strip {
+        id, tabs: move tabs, lab, open: 0, pill: Slide {}, goal: .None, grip: .None, lift: mosaic_core.SpringMotion {},
+        labels: move labels, heat: move heat, painted: .None,
+    }
 }
 
-/// Opens a tab, and tells assistive technology.
+/// Opens a tab, and tells assistive technology. Only the open tab can be dragged, because the pill
+/// lies on it.
 pub fn Strip.choose(mut s: Strip, mut ui: mosaic_widgets.UiTree, open: u64) {
     s.open = open
-    for i in 0..s.tabs.len() { ui.set_accessibility_state(s.tabs[i], mosaic_widgets.AccessibilityState { selected: i == open }) }
+    for i in 0..s.tabs.len() {
+        ui.set_accessibility_state(s.tabs[i], mosaic_widgets.AccessibilityState { selected: i == open })
+        ui.set_draggable(s.tabs[i], if i == open { .Horizontal } else { .Disabled })
+        ui.set_cursor(s.tabs[i], if i == open { .Grab } else { .Pointer })
+    }
+}
+
+/// The tabs as the groove sees them.
+priv fn Strip.boxes(s: Strip, ui: mosaic_widgets.UiTree) -> Vec<mosaic_core.Rect> {
+    let groove = ui.layout_rect(s.id)
+    [within(ui.layout_rect(t), groove) for t in s.tabs]
+}
+
+pub fn Strip.held(s: Strip) -> bool { s.grip is .Some(_) }
+
+/// A hand at `x` on the screen takes the pill, if `id` is the open tab.
+pub fn Strip.grab(mut s: Strip, ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId, x: f32) {
+    if s.tabs[s.open] != id { return }
+    let tab = ui.layout_rect(id)
+    let to = within(tab, ui.layout_rect(s.id))
+    let lag = s.pill
+    lag.x.value -= to.x
+    lag.w.value -= to.width
+    s.grip = .Some(Grip { x, reach: tab.center().x - x, lag })
+}
+
+pub fn Strip.pull(mut s: Strip, x: f32) {
+    if s.grip is .Some(g) { s.grip = .Some(Grip { x, ..g }) }
+}
+
+/// Lets go of the pill at `x`. Returns the tab that it goes to: the nearest one, or the next one in
+/// the direction of a flick. The pill springs back if that is the open tab.
+pub fn Strip.release(mut s: Strip, ui: mosaic_widgets.UiTree, x: f32, cancelled: bool) -> Option<mosaic_widgets.ElementId> {
+    let .Some(g) = s.grip else { return .None }
+    s.grip = .None
+    if cancelled { return .None }
+    let middle = x + g.reach - ui.layout_rect(s.id).x
+    let boxes = s.boxes(ui)
+    let to: u64 = 0
+    for i in 1..boxes.len() {
+        if middle > (boxes[i - 1].center().x + boxes[i].center().x) * 0.5 { to = i }
+    }
+    let speed = s.pill.x.velocity + s.pill.w.velocity * 0.5
+    if to == s.open && speed > FLICK && to + 1 < boxes.len() { to += 1 } else if to == s.open && speed < -FLICK && to > 0 { to -= 1 }
+    if to == s.open { return .None }
+    // The warmth goes with the pill.
+    s.heat[to] = s.heat[s.open]
+    s.heat[s.open] = mosaic_core.SpringMotion {}
+    .Some(s.tabs[to])
 }
 
 /// Moves the pill and paints the groove. Returns whether anything still moves.
 pub fn Strip.step(mut s: Strip, mut ui: mosaic_widgets.UiTree, lamp: Lamp, dt: f32, still: bool) -> bool {
     let groove = ui.layout_rect(s.id)
-    let to = within(ui.layout_rect(s.tabs[s.open]), groove)
+    let boxes = s.boxes(ui)
+    let to = boxes[s.open]
     // Only another tab makes the pill travel. When the row itself changes, the pill keeps to its tab.
     let travels = s.goal is .Some((open, _)) && open != s.open
     let resting = s.goal is .Some((_, old)) && s.pill.x == mosaic_core.SpringMotion.at(old.x) && s.pill.w == mosaic_core.SpringMotion.at(old.width)
     if s.goal is .None || (resting && !travels) { s.pill.put(to) }
     s.goal = .Some((s.open, to))
-    let moving = s.pill.step(to, dt, still)
+    let moving = false
+    if s.grip is .Some(g) {
+        let lag = g.lag
+        moving = lag.step(mosaic_core.RECT_ZERO, dt, still)
+        s.grip = .Some(Grip { lag, ..g })
+        let hand = pill_at(boxes, g.x + g.reach - groove.x)
+        let old = s.pill
+        carry(mut s.pill.x, hand.x + lag.x.value, dt)
+        carry(mut s.pill.w, hand.width + lag.w.value, dt)
+        // Also until the speed of a hand that stopped is forgotten.
+        if s.pill != old { moving = true }
+    } else {
+        moving = s.pill.step(to, dt, still)
+    }
+    if glide(mut s.lift, swift(), if s.held() && !still { 1.0 } else { 0.0 }, 0.004, dt, still) { moving = true }
     for i in 0..s.tabs.len() {
-        if glide(mut s.heat[i], swift(), warmth(ui, s.tabs[i]), 0.004, dt, still) { moving = true }
+        // A pill in the hand is warm, not pressed.
+        let warm = if s.held() && i == s.open { 1.0 } else { warmth(ui, s.tabs[i]) }
+        if glide(mut s.heat[i], swift(), warm, 0.004, dt, still) { moving = true }
     }
     let seen = Seen { lamp, rect: groove }
-    if s.painted is .Some(old) && old.0 == seen && old.1 == s.pill && old.2 == s.heat { return moving }
-    s.painted = .Some((seen, s.pill, s.heat.clone()))
+    let lift = std.f32.max(s.lift.value, 0.0)
+    if s.painted is .Some(old) && old.0 == seen && old.1 == s.pill && old.2 == s.heat && old.3 == lift { return moving }
+    s.painted = .Some((seen, s.pill, s.heat.clone(), lift))
     let v = carved(19.0, 6.0, lamp.into(groove, lamp.facing(groove).amount))
     for i in 0..s.tabs.len() {
         // The pill covers the open tab.
@@ -130,9 +264,22 @@ pub fn Strip.step(mut s: Strip, mut ui: mosaic_widgets.UiTree, lamp: Lamp, dt: f
         v.custom_shapes.push(patch(within(r, groove), raised(f, 16.0, 0.42 * std.f32.abs(heat), lamp.along(r, f.amount))))
     }
     let box = s.pill.box(to)
+    // A pill that is let go of in haste runs against the end of the groove.
+    let left = std.f32.max(box.x, boxes[0].x - END_GIVE)
+    let right = std.f32.min(box.max_x(), boxes[boxes.len() - 1].max_x() + END_GIVE)
+    box = mosaic_core.Rect.new(left, box.y, std.f32.max(right - left, 1.0), box.height)
+    for i in 0..s.tabs.len() {
+        // While the pill is in the hand, the words it leaves dim, and the one it covers lights up.
+        let shared = std.f32.min(box.max_x(), boxes[i].max_x()) - std.f32.max(box.x, boxes[i].x)
+        let covered = std.f32.clamp(shared / std.f32.max(boxes[i].width, 1.0), 0.0, 1.0)
+        let ink = mosaic_core.Color.mix_oklab(hex(0xdc9a8c), hex(0xfffaf6), covered)
+        ui.set_text_color(s.labels[i], if lift <= 0.0 { hex(SKIN) } else { mosaic_core.Color.mix_oklab(hex(SKIN), ink, std.f32.min(lift, 1.0)) })
+    }
+    let grown = LIFTED * lift
+    box = mosaic_core.Rect.new(box.x - grown, box.y - grown, box.width + grown * 2.0, box.height + grown * 2.0)
     let r = outside(box, groove)
     let f = lamp.facing(r)
-    v.custom_shapes.push(patch(box, raised(f, 16.0, 1.2 + 0.3 * s.heat[s.open].value, lamp.along(r, f.amount))))
+    v.custom_shapes.push(patch(box, raised(f, 16.0 + grown, 1.2 + 0.3 * s.heat[s.open].value + 0.4 * lift, lamp.along(r, f.amount))))
     ui.set_visual(s.id, move v)
     moving
 }

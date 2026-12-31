@@ -1148,7 +1148,7 @@ test "each way to install has its two commands and an honest note" {
 
 test "the install tabs switch, and the quick note leads back to Nix" {
     let b = still_bench(375.0, 812.0)
-    assert b.app.install.way is .Nix && b.app.install.badges.len() == 2
+    assert b.app.install.way is .Nix && b.app.install.badges.len() == 2 * WAYS.len()
     b.click("way_quick")
     let _ = b.settle()
     assert b.app.install.way is .Quick
@@ -1159,6 +1159,66 @@ test "the install tabs switch, and the quick note leads back to Nix" {
     assert b.app.install.way is .Nix && b.app.take_effects().is_empty()
     b.ui.set_focused(.Some(slot(b.app.view, "way_nix")))
     assert b.app.on_key(mut b.ui, KEY_LEFT, 0) && b.app.install.way is .Source
+}
+
+/// Gives every label the size of its text in a stand-in font, as a host with fonts does.
+priv fn Bench.shape(mut b: Bench) {
+    for post in [false, true] {
+        let reqs: Vec<mosaic_widgets.TextShapeReq> = []
+        b.ui.collect_text_reqs(b.app.root, 1.0, post, mut reqs)
+        for r in reqs {
+            let width = letter_count(r.text).to_f32() * r.style.font_size * if r.style.font_family == MONO { 0.6 } else { 0.5 }
+            let lines: f32 = if r.max_width > 0.0 { std.f32.max(std.f32.ceil(width / r.max_width), 1.0) } else { 1.0 }
+            let line = std.f32.round(r.style.font_size * if r.style.line_height > 0.0 { r.style.line_height } else { 1.3 })
+            let size = mosaic_core.Size.new(if r.max_width > 0.0 { std.f32.min(width, r.max_width) } else { width }, line * lines)
+            b.ui.set_shaped_text_decorated(r.id, mosaic_render.TextRun {}, [], size, r.max_width, 1.0)
+        }
+        b.ui.compute_layout(b.app.root, b.app.size)
+    }
+}
+
+/// Lets a page with sized text come to rest.
+priv fn Bench.settle_text(mut b: Bench) {
+    for _ in 0..8 {
+        let _ = b.settle()
+        b.shape()
+    }
+    let _ = b.settle()
+}
+
+test "the install card and what follows it stay in place whatever tab is open" {
+    for (w, h) in [(1280.0f32, 800.0f32), (393.0, 852.0), (320.0, 568.0), (700.0, 900.0), (1000.0, 800.0)] {
+        let b = still_bench(w, h)
+        b.settle_text()
+        let card = b.ui.layout_rect(slot(b.app.view, "terminal"))
+        let foot = b.ui.layout_rect(slot(b.app.view, "foot"))
+        let source = b.ui.layout_rect(slot(b.app.view, "source"))
+        let tallest: f32 = 0.0
+        for i in 0..WAYS.len() {
+            b.click(["way_nix", "way_quick", "way_source"][i])
+            b.settle_text()
+            assert b.app.install.way == WAYS[i]
+            assert b.ui.layout_rect(slot(b.app.view, "terminal")) == card && b.ui.layout_rect(slot(b.app.view, "foot")) == foot
+            // Every way fits, and only the open one is there for clicks and screen readers.
+            let steps = b.ui.layout_rect(slot(b.app.view, "steps"))
+            let own = b.ui.layout_rect(b.app.install.guides[i].steps)
+            assert own.height > 100.0 && own.max_y() <= steps.max_y() + 0.01
+            for line in b.app.install.commands {
+                for word in b.ui.children_of(line) { assert b.ui.layout_rect(word).max_x() <= card.max_x() - 14.0 }
+            }
+            tallest = std.f32.max(tallest, own.height)
+            for g in b.app.install.guides {
+                assert b.ui.element_info(g.steps) is .Some(info) && info.visible == (g.way == WAYS[i])
+                assert b.ui.element_info(g.note) is .Some(info) && info.visible == (g.way == WAYS[i])
+            }
+        }
+        assert close(b.ui.layout_rect(slot(b.app.view, "steps")).height, tallest, 0.5)
+        for name in ["tab_blood", "tab_mosaic"] {
+            b.click(name)
+            b.settle_text()
+            assert b.ui.layout_rect(slot(b.app.view, "source")) == source && b.ui.layout_rect(slot(b.app.view, "terminal")) == card
+        }
+    }
 }
 
 test "links open pages, and parts of the page change the address" {
@@ -1674,6 +1734,134 @@ test "the pill slides from tab to tab, also in width, and rests on the open one"
     b.click("tab_mosaic")
     b.frames(2)
     assert rests(b.app.source_strip.pill, from)
+}
+
+/// Presses the middle of a tab, and pulls it to `x` in steps of 6 pixels, a frame each.
+priv fn Bench.haul(mut b: Bench, tab: str, x: f32, touch: bool) {
+    let from = b.ui.layout_rect(slot(b.app.view, tab)).center()
+    let steps = std.f32.ceil(std.f32.abs(x - from.x) / 6.0)
+    for i in 0..steps.to_u64() + 1 {
+        let p = at(from.x + (x - from.x) * i.to_f32() / std.f32.max(steps, 1.0), from.y)
+        let input: mosaic_widgets.UiInput = if i == 0 { .PointerDown { pos: p, button: 1 } } else { .PointerMove(p) }
+        if touch {
+            if i > 0 { assert b.ui.drag_scroll_touch(from, p) is .None }
+            b.finger(input)
+        } else { b.send(input) }
+        let _ = b.frame()
+    }
+}
+
+priv fn Bench.drop_at(mut b: Bench, x: f32, y: f32) { b.send(.PointerUp { pos: at(x, y), button: 1 }) }
+
+test "a hand pulls the pill from tab to tab without layout, and the pill takes the width of what it covers" {
+    for (w, h, touch) in [(1280.0f32, 800.0f32, false), (393.0, 852.0, true)] {
+        let b = bench(w, h)
+        b.settle_text()
+        b.visit("nav_start")
+        for (names, strip) in [(["way_nix", "way_quick"], "way_tabs"), (["tab_mosaic", "tab_blood"], "source_tabs")] {
+            if strip == "source_tabs" { b.visit("nav_optics") }
+            let groove = b.ui.layout_rect(slot(b.app.view, strip))
+            let from = b.ui.layout_rect(slot(b.app.view, names[0]))
+            let to = b.ui.layout_rect(slot(b.app.view, names[1]))
+            assert to.width > from.width + 20.0
+            let laid = b.ui.layout_revision()
+            let scrolled = b.scroll_y()
+            let middle = (from.center().x + to.center().x) * 0.5
+            b.haul(names[0], middle, touch)
+            let pill = if strip == "way_tabs" { b.app.way_strip.pill } else { b.app.source_strip.pill }
+            // Halfway, with the middle of the pill under the pointer.
+            assert close(pill.w.value, (from.width + to.width) * 0.5, 0.1)
+            assert close(groove.x + pill.x.value + pill.w.value * 0.5, middle, 0.1)
+            assert b.ui.active_cursor() == .Grabbing
+            // A finger carries the light with it, and a mouse draws it along.
+            assert b.ui.pointer_pos() == at(middle, from.center().y) && b.app.goal == at(middle - b.app.page_rect.x, from.center().y - b.app.page_rect.y)
+            if touch { assert b.light().distance_to(at(middle, from.center().y)) < 0.01 }
+            // A hand that holds still lets the page rest.
+            let _ = b.settle()
+            assert !b.frame() && b.app.next_wake_ms() is .None
+            assert b.ui.layout_revision() == laid && b.scroll_y() == scrolled
+            let end = at(to.center().x, from.center().y)
+            b.send(.PointerMove(end))
+            let _ = b.frame()
+            assert b.ui.layout_revision() == laid
+            b.drop_at(end.x, end.y)
+            assert b.ui.focused_element() == .Some(slot(b.app.view, names[1]))
+            let _ = b.settle()
+            if strip == "way_tabs" {
+                assert b.app.install.way is .Quick && rests(b.app.way_strip.pill, within(to, groove)) && !b.app.way_strip.held()
+            } else {
+                assert b.app.source.dialect is .Blood && rests(b.app.source_strip.pill, within(to, groove))
+            }
+            assert !b.frame() && b.app.next_wake_ms() is .None
+        }
+    }
+}
+
+test "a pill that is nudged, cancelled or pulled past the end goes back, and a flick sends it on" {
+    let b = bench(1280.0, 800.0)
+    b.settle_text()
+    b.visit("nav_start")
+    let nix = b.ui.layout_rect(slot(b.app.view, "way_nix"))
+    let quick = b.ui.layout_rect(slot(b.app.view, "way_quick"))
+    let groove = b.ui.layout_rect(slot(b.app.view, "way_tabs"))
+    let y = nix.center().y
+    // Less than 4 pixels are a click on the open tab.
+    b.haul("way_nix", nix.center().x + 3.0, false)
+    assert !b.app.way_strip.held()
+    b.drop_at(nix.center().x + 3.0, y)
+    let _ = b.settle()
+    assert b.app.open_way() is .Nix && rests(b.app.way_strip.pill, within(nix, groove))
+    // A little way, held until it has no speed.
+    b.haul("way_nix", nix.center().x + 24.0, false)
+    let _ = b.settle()
+    b.drop_at(nix.center().x + 24.0, y)
+    let _ = b.settle()
+    assert b.app.open_way() is .Nix && rests(b.app.way_strip.pill, within(nix, groove))
+    // Past the end it resists, and stays in the groove.
+    b.haul("way_nix", nix.center().x - 200.0, false)
+    let pill = b.app.way_strip.pill
+    assert pill.x.value > 0.0 && pill.x.value < nix.x - groove.x && pill.w.value < nix.width && pill.w.value > nix.width - END_SQUEEZE
+    b.send(.PointerCancel)
+    let _ = b.settle()
+    assert b.app.open_way() is .Nix && rests(b.app.way_strip.pill, within(nix, groove))
+    // As far as before, but in haste.
+    b.send(.PointerDown { pos: nix.center(), button: 1 })
+    for d in [8.0f32, 16.0, 24.0] {
+        b.send(.PointerMove(at(nix.center().x + d, y)))
+        let _ = b.frame()
+    }
+    b.drop_at(nix.center().x + 24.0, y)
+    assert b.app.open_way() is .Quick
+    let _ = b.settle()
+    assert rests(b.app.way_strip.pill, within(quick, groove))
+    // A tab that is not open is no handle, and a click on it still opens it.
+    b.haul("way_nix", nix.center().x + 60.0, false)
+    assert !b.app.way_strip.held() && rests(b.app.way_strip.pill, within(quick, groove))
+    b.send(.PointerCancel)
+    b.haul("way_nix", nix.center().x, false)
+    b.drop_at(nix.center().x, y)
+    assert b.app.open_way() is .Nix
+    // Less motion still follows the hand, and then lands at once.
+    let _ = b.settle()
+    b.app.set_reduced_motion(true)
+    b.haul("way_nix", quick.center().x, false)
+    assert close(b.app.way_strip.pill.w.value, quick.width, 0.1) && b.app.way_strip.lift.value == 0.0
+    b.drop_at(quick.center().x, y)
+    b.frames(2)
+    assert b.app.install.way is .Quick && rests(b.app.way_strip.pill, within(quick, groove))
+}
+
+test "the pill of a strip has the width of a tab on it and no place outside the groove" {
+    let boxes = [mosaic_core.Rect.new(3.0, 3.0, 50.0, 32.0), mosaic_core.Rect.new(53.0, 3.0, 110.0, 32.0), mosaic_core.Rect.new(163.0, 3.0, 90.0, 32.0)]
+    for b in boxes { assert pill_at(boxes, b.center().x) == b }
+    let old = pill_at(boxes, -400.0)
+    for i in 0..1400 {
+        let x = i.to_f32() - 400.0
+        let p = pill_at(boxes, x)
+        assert p.x > 1.4 && p.max_x() < 254.6 && p.x >= old.x - 0.001 && p.max_x() >= old.max_x() - 0.001 && p.x - old.x < 1.5
+        if x > 28.0 && x < 208.0 { assert close(p.center().x, x, 0.001) }
+        old = p
+    }
 }
 
 test "Copy turns into Copied without a jump and without layout" {
