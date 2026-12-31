@@ -12,20 +12,27 @@ pub enum Dialect {
 // `{{name}}` stands for a value, `{{t:name}}` for its Blood type, `{{f:name}}` for the conversion
 // that a whole number needs, and `{{H}}` for the height of the stage.
 
-priv const MOSAIC_SOURCE: [str; 20] = [
+priv const MOSAIC_SOURCE: [str; 27] = [
     r"$state bezel = {{bezel}}",
     r"$state thickness = {{thickness}}",
     r"$state dispersion = {{dispersion}}",
     r"$state gloss = {{gloss}}",
+    r"$state caustic = {{caustic}}",
+    r"$state spill = {{spill}}",
     r"$state light_angle = {{light_angle}}",
     r"$state light_elevation = {{light_elevation}}",
     r"$state light_color = {{light_color}}",
     r"",
     r"@component Glass(w, h, x, y) {",
-    r"    el w: $w h: $h inset_x: $x inset_y: $y radius: 60 blur: 0 scale: 1.2 gloss: $gloss",
-    r"        refract: (profile: dome, bezel: $bezel, thickness: $thickness, ior: 1.5, dispersion: $dispersion)",
-    r"        light: (angle: $light_angle, elevation: $light_elevation, color: $light_color, intensity: 0.5,",
-    r"            spill: (intensity: 0.18, reach: 22))",
+    r"    el w: $w h: $h inset_x: $x inset_y: $y",
+    r"        radius: 60 blur: 0 scale: 1.2 gloss: $gloss",
+    r"        refract: (profile: dome, ior: 1.5, bezel: $bezel,",
+    r"            thickness: $thickness, dispersion: $dispersion,",
+    r"            caustic: $caustic)",
+    r"        light: (angle: $light_angle, color: $light_color,",
+    r"            elevation: $light_elevation, intensity: 0.5,",
+    r"            spill: (intensity: $spill,",
+    r"                reach: 24, transmit: 1))",
     r"}",
     r"",
     r"stack w: fill h: {{H}}px bg: {{bg}} {",
@@ -36,13 +43,15 @@ priv const MOSAIC_SOURCE: [str; 20] = [
 ]
 
 /// The parts of the compiler's output that hold these values, with line breaks added.
-priv const BLOOD_SOURCE: [str; 24] = [
+priv const BLOOD_SOURCE: [str; 29] = [
     r"// From view_gen.blood",
     r"pub struct ViewState {",
     r"    pub bezel: i64 = {{bezel}}",
     r"    pub thickness: i64 = {{thickness}}",
     r"    pub dispersion: {{t:dispersion}} = {{dispersion}}",
     r"    pub gloss: {{t:gloss}} = {{gloss}}",
+    r"    pub caustic: {{t:caustic}} = {{caustic}}",
+    r"    pub spill: {{t:spill}} = {{spill}}",
     r"    pub light_angle: {{t:light_angle}} = {{light_angle}}",
     r"    pub light_elevation: {{t:light_elevation}} = {{light_elevation}}",
     r"    pub light_color: mosaic_core.Color = mosaic_core.Color.from_hex({{light_color}})",
@@ -51,6 +60,8 @@ priv const BLOOD_SOURCE: [str; 24] = [
     r"// The ground, then the first Glass",
     r"fill: .Some(.Solid(mosaic_core.Color.from_hex({{bg}})))",
     r"inset_x: .Some({{x}}), inset_y: .Some({{y}})",
+    r"glass: .Some(mosaic_render.GlassOptics {",
+    r"    caustic: state.caustic{{f:caustic}} })",
     r"refraction: .Some(mosaic_render.Refraction {",
     r"    profile: .Dome, bezel: state.bezel.to_f32(),",
     r"    thickness: state.thickness.to_f32(),",
@@ -60,10 +71,11 @@ priv const BLOOD_SOURCE: [str; 24] = [
     r"    angle: state.light_angle{{f:light_angle}},",
     r"    elevation: state.light_elevation{{f:light_elevation}} },",
     r"    color: state.light_color, intensity: 0.5, wrap: 0.45,",
-    r"    spill: .Some(mosaic_render.LightSpill { intensity: 0.18, reach: 22.0 }) }]",
+    r"    spill: .Some(mosaic_render.LightSpill {",
+    r"        intensity: state.spill{{f:spill}}, reach: 24.0, transmit: 1.0 }) }]",
 ]
 
-/// A run of source text, or something that follows a value.
+/// A run of source text, a value, or something that follows a value.
 @derive(Eq)
 pub enum Bit {
     Text(str)
@@ -75,7 +87,7 @@ pub enum Bit {
 
 priv fn knob_named(name: str) -> Option<Knob> {
     match name {
-        "bezel" => .Some(.Bezel), "thickness" => .Some(.Thickness), "dispersion" => .Some(.Dispersion), "gloss" => .Some(.Gloss),
+        "bezel" => .Some(.Bezel), "thickness" => .Some(.Thickness), "dispersion" => .Some(.Dispersion), "gloss" => .Some(.Gloss), "caustic" => .Some(.Caustic), "spill" => .Some(.Spill),
         "light_angle" => .Some(.LightAngle), "light_elevation" => .Some(.LightElevation), "light_color" => .Some(.LightColor),
         "x" => .Some(.CardX), "y" => .Some(.CardY), "ox" => .Some(.OrbX), "oy" => .Some(.OrbY), "bg" => .Some(.Ground),
         _ => .None,
@@ -90,7 +102,7 @@ priv fn placeholder(name: str) -> Option<Bit> {
     .Some(if parts[0] == "t" { .TypeOf(k) } else { .Cast(k) })
 }
 
-/// Splits one word at its placeholders.
+/// Splits a piece of source at its placeholders.
 pub fn word_bits(word: str) -> Vec<Bit> {
     let out: Vec<Bit> = []
     let pieces = word.split("{{")
@@ -130,7 +142,7 @@ pub fn readout(o: Optics, k: Knob) -> str {
 
 /// A value as `dialect` writes it.
 pub fn literal(dialect: Dialect, o: Optics, k: Knob) -> str {
-    if k.is_choice() {
+    if k.is_color() {
         let text = if k is .Ground { GROUNDS[o.ground].text.clone() } else { JEWELS[o.light_color].text.clone() }
         return if dialect is .Blood { text.replace("#", "0x") } else { move text }
     }
@@ -205,20 +217,13 @@ pub fn Source.show(mut s: Source, mut ui: mosaic_widgets.UiTree, dialect: Dialec
     s.shown = .None
     let rows: Vec<mosaic_widgets.ElementId> = []
     for line in source_lines(dialect) {
-        let words = line.trim_start()
-        let indent = (line.len() - words.len()).to_f32() * CELL
+        let indent = (line.len() - line.trim_start().len()).to_f32() * CELL
         let row = ui.container(mosaic_layout.Style {})
         s.flows.push(Flow.new(mut ui, row, mosaic_layout.Style {
             min_height: LINE, padding: mosaic_core.Edges { left: indent, ..mosaic_core.EDGES_ZERO }, ..wrapping(CELL)
         }))
-        let note = words.starts_with("//")
         let children: Vec<mosaic_widgets.ElementId> = []
-        let parts = words.split(" ")
-        for i in 0..parts.len() {
-            if parts[i].is_empty() { continue }
-            let color = if note { hex(0xb98077) } else { word_color(parts[i], i) }
-            children.push(s.add_word(mut ui, parts[i], color, o))
-        }
+        for word in inked(dialect, line) { children.push(s.add_word(mut ui, word, o)) }
         ui.set_children(row, move children)
         rows.push(row)
     }
@@ -231,21 +236,15 @@ priv fn echo_style(text: str) -> mosaic_layout.Style {
     mosaic_layout.Style { width: if text.is_empty() { .Px(0.0) } else { .Auto }, height: .Auto, shrink: 0.0 }
 }
 
-priv fn word_color(word: str, index: u64) -> mosaic_core.Color {
-    if index == 0 && (word is "$$state" | "@component" | "stack" | "image" | "el" | "Glass" | "pub") { return hex(0xffffff) }
-    if index == 1 && word == "struct" { return hex(0xffffff) }
-    if word.starts_with("\"") { hex(0xdc9a8c) } else { hex(ROSE) }
-}
-
-priv fn Source.add_word(mut s: Source, mut ui: mosaic_widgets.UiTree, word: str, color: mosaic_core.Color, o: Optics) -> mosaic_widgets.ElementId {
+priv fn Source.add_word(mut s: Source, mut ui: mosaic_widgets.UiTree, word: Vec<(Bit, Ink)>, o: Optics) -> mosaic_widgets.ElementId {
     let parts: Vec<mosaic_widgets.ElementId> = []
-    for bit in move word_bits(word) {
+    for (bit, ink) in word {
         let text = bit_text(bit, s.dialect, o, s.stage_h)
         if bit is .Value(k) {
             let id = ui.mount_button(
                 text, mosaic_layout.Style { width: .Auto, height: .Px(LINE - 2.0), shrink: 0.0 },
-                mosaic_widgets.Visual { text_padding: mosaic_core.Edges { left: 5.0, right: 5.0, ..mosaic_core.EDGES_ZERO } },
-                mosaic_widgets.InheritedTextStyle { font_color: .Some(hex(0xffeee7)) },
+                mosaic_widgets.Visual { text_padding: chip_padding(k) },
+                mosaic_widgets.InheritedTextStyle { font_color: .Some(if k.is_color() { hex(0xfff3ee) } else { ink.color() }) },
             )
             ui.set_draggable(id, .InPlace)
             ui.set_cursor(id, if k.is_choice() { .Pointer } else { .ResizeH })
@@ -253,9 +252,9 @@ priv fn Source.add_word(mut s: Source, mut ui: mosaic_widgets.UiTree, word: str,
             parts.push(id)
             s.chips.push(Chip { id, knob: k, painted: .None, lit: .None })
         } else {
-            let id = ui.mount_label(text, echo_style(text), mosaic_widgets.InheritedTextStyle { font_color: .Some(color), line_height: .Some(1.6) })
+            let id = ui.mount_label(text, echo_style(text), mosaic_widgets.InheritedTextStyle { font_color: .Some(ink.color()), line_height: .Some(1.6) })
             parts.push(id)
-            if bit is .TypeOf(_) | .Cast(_) { s.echoes.push((id, move bit)) }
+            if bit is .TypeOf(_) | .Cast(_) { s.echoes.push((id, bit.clone())) }
         }
     }
     if parts.len() == 1 { return parts[0] }
@@ -311,17 +310,27 @@ pub fn Source.relight(mut s: Source, mut ui: mosaic_widgets.UiTree, lamp: Lamp) 
         let hot = c.painted is .Some(look) && look.1
         if c.lit == .Some((lamp, r, hot)) { continue }
         c.lit = .Some((lamp, r, hot))
-        ui.update_visual_lights(c.id, [lamp.into(r, if hot { 1.5 } else { 1.0 })])
+        ui.update_visual_lights(c.id, [lamp.into(r, if hot { 1.0 } else { 0.7 })])
     }
 }
 
-/// A well in the line. A choice shows its color on the floor of the well.
+/// Room for the value, and in front of a color for its swatch.
+priv fn chip_padding(k: Knob) -> mosaic_core.Edges {
+    mosaic_core.Edges { left: if k.is_color() { 19.0 } else { 5.0 }, right: 5.0, ..mosaic_core.EDGES_ZERO }
+}
+
+/// A well in the line. A color lies in it as a small enamel drop, beside its name.
 priv fn chip_visual(o: Optics, k: Knob, lit: bool) -> mosaic_widgets.Visual {
-    let floor = if !k.is_choice() { hex(if lit { 0x7a2c34 } else { 0x4e1a22 }) } else {
-        mosaic_core.Color.mix_oklab(hex(if k is .Ground { GROUNDS[o.ground].hex } else { JEWELS[o.light_color].hex }), hex(WINE), if k is .Ground { 0.1 } else if lit { 0.55 } else { 0.68 })
+    let v = mosaic_widgets.Visual {
+        fill: .Some(.Solid(hex(if lit { 0x742a32 } else { 0x471820 }))), surface: .Some(mosaic_render.Surface { specular: 0.2, ..well(3.0, 1.7) }),
+        radii: mosaic_render.CornerRadii.all(6.0), focus_stroke: focus_ring(), text_padding: chip_padding(k),
     }
-    mosaic_widgets.Visual {
-        fill: .Some(.Solid(floor)), surface: .Some(well(4.0, 2.2)), radii: mosaic_render.CornerRadii.all(5.0), focus_stroke: focus_ring(),
-        text_padding: mosaic_core.Edges { left: 5.0, right: 5.0, ..mosaic_core.EDGES_ZERO },
+    if k.is_color() {
+        let color = hex(if k is .Ground { GROUNDS[o.ground].hex } else { JEWELS[o.light_color].hex })
+        v.custom_shapes = [mosaic_render.Shape {
+            rect: mosaic_core.Rect.from_center_half(at(10.5, LINE * 0.5 - 1.0), 5.0, 5.0), geometry: .Ellipse {},
+            fill: .Some(.Solid(color)), strokes: [mosaic_render.Stroke { paint: .Solid(hex(0xfff3ee).with_alpha(0.75)), width: 1.0, offset: 0.5 }],
+        }]
     }
+    v
 }

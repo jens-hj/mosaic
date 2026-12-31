@@ -7,8 +7,9 @@ priv fn Breaks.wall_gap(b: Breaks) -> f32 { if b.desktop { 358.0 } else { 238.0 
 
 pub fn Breaks.phone(b: Breaks) -> bool { b.width <= 600.0 }
 
-/// Height of the optics stage. On a phone the sliders stack, which takes more room.
-pub fn Breaks.stage_height(b: Breaks) -> f32 { if b.phone() { 700.0 } else { 584.0 } }
+/// Height of the optics stage and of the source beside it. The dock ends below the dome, and the
+/// whole view fits into the source on a wide page.
+pub const STAGE_H: f32 = 648.0
 
 pub fn Breaks.headline(b: Breaks) -> f32 {
     if b.desktop { std.f32.clamp(b.width * 0.066, 44.0, 86.0) } else { std.f32.clamp(b.width * 0.094, 34.0, 76.0) }
@@ -50,7 +51,7 @@ pub fn arrange(mut ui: mosaic_widgets.UiTree, view: ViewBindings, b: Breaks) -> 
     if b.width > 740.0 { for name in ["nav_optics", "nav_language", "nav_start"] { links.push(slot(view, name)) } }
     links.push(slot(view, "nav_docs"))
     if b.width > 380.0 { links.push(slot(view, "nav_github")) }
-    ui.set_children(slot(view, "links"), move links)
+    ui.set_children(slot(view, "nav_row"), move links)
 
     ui.set_visible(slot(view, "hint"), !b.phone())
     ui.set_style(slot(view, "hint"), mosaic_layout.Style {
@@ -85,17 +86,34 @@ pub fn arrange(mut ui: mosaic_widgets.UiTree, view: ViewBindings, b: Breaks) -> 
     ui.set_style(slot(view, "lab_title"), mosaic_layout.Style { width: part(two, 1.0), height: .Auto })
     flows.push(Flow.new(mut ui, slot(view, "lab_copy"), mosaic_layout.Style { width: part(two, 1.0), ..wrapping(4.8) }))
     ui.set_style(slot(view, "pair"), flow(two, 20.0, 20.0))
-    ui.set_style(slot(view, "stage"), mosaic_layout.Style { direction: .Stack, width: part(two, 11.0), height: .Px(b.stage_height()), shrink: 0.0 })
-    ui.set_style(slot(view, "source"), mosaic_layout.Style { width: part(two, 10.0), height: .Px(584.0), shrink: 0.0 })
+    ui.set_style(slot(view, "stage"), mosaic_layout.Style { direction: .Stack, width: part(two, 11.0), height: .Px(STAGE_H), shrink: 0.0 })
+    ui.set_style(slot(view, "source"), mosaic_layout.Style { width: part(two, 10.0), height: .Px(STAGE_H), shrink: 0.0 })
     flows.push(Flow.new(mut ui, slot(view, "source_tools"), tools(if b.phone() { 12.0 } else { 16.0 }, 14.0, 10.0)))
     ui.set_style(slot(view, "dock"), mosaic_layout.Style {
         width: .Fill, height: .Auto, padding: across(if b.phone() { 16.0 } else if b.width < 1180.0 { 18.0 } else { 24.0 }, 16.0),
-        gap: if b.phone() { 5.0 } else { 9.0 },
+        gap: if b.phone() { 7.0 } else { 9.0 },
     })
     ui.set_style(slot(view, "dials"), mosaic_layout.Style {
-        direction: .Grid, width: .Fill, height: .Auto, row_gap: .Some(if b.phone() { 4.0 } else { 9.0 }),
-        col_gap: .Some(if b.width < 1180.0 { 22.0 } else { 34.0 }), grid_cols: columns(if b.phone() { 1 } else { 2 }),
+        direction: .Grid, width: .Fill, height: .Auto, row_gap: .Some(if b.phone() { 7.0 } else { 9.0 }),
+        col_gap: .Some(if b.phone() { 18.0 } else if b.width < 1180.0 { 22.0 } else { 34.0 }), grid_cols: columns(2),
     })
+    // Two columns of names and values leave a phone no room for their icons.
+    for name in ["bezel", "thickness", "dispersion", "gloss", "spill", "caustic"] {
+        ui.set_visible(slot(view, "sign_$name"), !b.phone())
+        ui.set_style(slot(view, "sign_$name"), mosaic_layout.Style {
+            width: .Px(if b.phone() { 0.0 } else { 16.0 }), height: .Px(16.0), shrink: 0.0, margin: mosaic_core.Edges { right: if b.phone() { 0.0 } else { 8.0 }, ..mosaic_core.EDGES_ZERO },
+        })
+    }
+    // A copy button on a line of its own begins where that line does.
+    for name in ["source_copy", "install_copy"] {
+        for face in ["idle", "done"] {
+            ui.set_style(slot(view, "${name}_$face"), mosaic_layout.Style {
+                direction: .Row, width: .Auto, height: .Px(36.0), shrink: 0.0, padding: across(13.0, 0.0), gap: 7.0, align: .Center,
+                place: .Some(if b.phone() { .CenterLeft } else { .CenterRight }),
+            })
+        }
+    }
+    ui.set_style(slot(view, "jewels"), mosaic_layout.Style { padding: across(if b.phone() { 2.0 } else { 12.0 }, 0.0), ..hug(.Row, if b.phone() { 6.0 } else { 9.0 }) })
     // The jewels need the room that the words beside them take.
     let words = !b.phone() && !(two && b.width < 1120.0)
     ui.set_visible(slot(view, "light_label"), words)

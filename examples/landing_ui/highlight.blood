@@ -1,0 +1,141 @@
+/// Colors of the source panel. A line is read once from left to right, and every piece of it gets the
+/// ink of what it stands for.
+namespace landing_ui
+
+/// What a piece of source stands for.
+@derive(Copy, Eq)
+pub enum Ink {
+    /// A directive or a keyword.
+    Keyword
+    /// An element, a component, a type or a variant.
+    Type
+    /// A property or a field.
+    Key
+    /// A state, a parameter, or a use of one.
+    Name
+    Quote
+    /// A number, a unit or a word that stands for a value.
+    Value
+    Note
+    Mark
+    /// A function that is called.
+    Call
+}
+
+pub fn Ink.color(i: Ink) -> mosaic_core.Color {
+    hex(match i {
+        .Keyword => 0xff7a98, .Type => 0xf6c978, .Key => 0x9ecbff, .Name => 0x7ee8d8, .Quote => 0xc5e398, .Value => 0xffb470,
+        .Note => 0x9a7982, .Mark => 0xa8858f, .Call => 0xffe8e0,
+    })
+}
+
+priv const KEYWORDS: [str; 14] = ["pub", "fn", "let", "mut", "struct", "enum", "if", "else", "match", "return", "with", "needs", "for", "in"]
+priv const ELEMENTS: [str; 8] = ["el", "stack", "row", "col", "image", "text", "button", "icon"]
+priv const PRIMITIVES: [str; 5] = ["i64", "f32", "u64", "bool", "str"]
+
+priv fn one_of(word: str, list: [str]) -> bool {
+    for w in list { if w == word { return true } }
+    false
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+priv fn is_figure(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn is_capital(word: str) -> bool { !word.is_empty() && word.byte(0) >= 65 && word.byte(0) <= 90 }
+
+/// Reads one line. What it remembers holds across the values that stand between two pieces of text.
+priv struct Reader {
+    dialect: Dialect
+    /// The words of the line, each with its pieces.
+    words: Vec<Vec<(Bit, Ink)>>
+    /// The last name or keyword.
+    last: str = ""
+    /// Whether the line declares a component, where every other name is a parameter.
+    declares: bool = false
+}
+
+/// A line as words, which are what the panel wraps. Pieces that touch and share an ink are one.
+pub fn inked(dialect: Dialect, line: str) -> Vec<Vec<(Bit, Ink)>> {
+    let r = Reader { dialect, words: [[]] }
+    let note = line.trim_start().starts_with("//")
+    for bit in word_bits(line) {
+        match bit {
+            .Text(t) => if note { r.note(t) } else { r.read(t) },
+            .TypeOf(_) => r.push(bit.clone(), .Type),
+            .Cast(_) => r.push(bit.clone(), .Call),
+            _ => r.push(bit.clone(), .Value),
+        }
+    }
+    r.words.retain { w => !w.is_empty() }
+    move r.words
+}
+
+priv fn Reader.push(mut r: Reader, move bit: Bit, ink: Ink) {
+    let w = r.words.len() - 1
+    let n = r.words[w].len()
+    if n > 0 && r.words[w][n - 1].1 == ink && r.words[w][n - 1].0 is .Text(a) && bit is .Text(b) {
+        r.words[w][n - 1] = (.Text("$a$b"), ink)
+        return
+    }
+    r.words[w].push((move bit, ink))
+}
+
+priv fn Reader.note(mut r: Reader, text: str) {
+    let parts = text.split(" ")
+    for i in 0..parts.len() {
+        if i > 0 { r.words.push([]) }
+        if !parts[i].is_empty() { r.push(.Text(parts[i].clone()), .Note) }
+    }
+}
+
+priv fn Reader.read(mut r: Reader, text: str) {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let from = i
+        let b = text.byte(i)
+        i += 1
+        if b == 32 {
+            r.words.push([])
+            continue
+        }
+        if b == 34 {
+            while i < n && text.byte(i) != 34 { i += 1 }
+            i = std.num.min(i + 1, n)
+            r.push(.Text(text[from..i].clone()), .Quote)
+            continue
+        }
+        if is_figure(b) {
+            // A point belongs to the number only when a digit follows it.
+            while i < n && (is_figure(text.byte(i)) || is_letter(text.byte(i)) || (text.byte(i) == 46 && i + 1 < n && is_figure(text.byte(i + 1)))) { i += 1 }
+            r.push(.Text(text[from..i].clone()), .Value)
+            continue
+        }
+        let sigil = b == 36 || b == 64
+        if sigil || is_letter(b) {
+            while i < n && (is_letter(text.byte(i)) || is_figure(text.byte(i))) { i += 1 }
+            let word = text[from..i].clone()
+            let before: u8 = if from > 0 { text.byte(from - 1) } else { 32 }
+            let after: u8 = if i < n { text.byte(i) } else { 32 }
+            let ink = r.name(word, before, after)
+            if word == "@component" { r.declares = true }
+            r.push(.Text(word.clone()), ink)
+            r.last = move word
+            continue
+        }
+        r.push(.Text(text[from..i].clone()), .Mark)
+    }
+}
+
+/// Ink of a word between the characters `before` and `after`.
+priv fn Reader.name(r: Reader, word: str, before: u8, after: u8) -> Ink {
+    if word.starts_with("@") || word == "$$state" { return .Keyword }
+    if word.starts_with("$$") { return .Name }
+    if after == 58 { return .Key }
+    if one_of(word, KEYWORDS) { return .Keyword }
+    if is_capital(word) { return .Type }
+    if r.dialect is .Mosaic {
+        return if r.last == "$$state" || r.declares { .Name } else if one_of(word, ELEMENTS) { .Type } else { .Value }
+    }
+    if one_of(word, PRIMITIVES) || word.starts_with("mosaic_") { return .Type }
+    if after == 40 { .Call } else if word == "state" || before == 46 { .Name } else { .Value }
+}

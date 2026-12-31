@@ -30,6 +30,8 @@ pub enum Knob {
     Thickness
     Dispersion
     Gloss
+    Spill
+    Caustic
     LightAngle
     LightElevation
     LightColor
@@ -39,6 +41,9 @@ pub enum Knob {
     OrbY
     Ground
 }
+
+/// Strength of the light that the glass gathers, while the box for it is checked.
+pub const CAUSTIC: f32 = 0.75
 
 /// Lowest value, highest value and grid of a knob.
 @derive(Copy, Eq)
@@ -53,6 +58,8 @@ pub fn Knob.limits(k: Knob) -> Limits {
         .Bezel => Limits { min: 8.0, max: 90.0, step: 1.0 },
         .Thickness => Limits { min: 0.0, max: 140.0, step: 1.0 },
         .Dispersion | .Gloss => Limits { min: 0.05, max: 0.95, step: 0.01 },
+        .Spill => Limits { min: 0.0, max: 0.35, step: 0.01 },
+        .Caustic => Limits { min: 0.0, max: CAUSTIC, step: CAUSTIC },
         .LightAngle => Limits { min: 0.0, max: 6.28, step: 0.01 },
         .LightElevation => Limits { min: 0.05, max: 1.5, step: 0.01 },
         .LightColor => Limits { min: 0.0, max: 4.0, step: 1.0 },
@@ -64,18 +71,21 @@ pub fn Knob.limits(k: Knob) -> Limits {
 
 pub fn Knob.name(k: Knob) -> str {
     match k {
-        .Bezel => "Bezel", .Thickness => "Thickness", .Dispersion => "Dispersion", .Gloss => "Gloss",
+        .Bezel => "Bezel", .Thickness => "Thickness", .Dispersion => "Dispersion", .Gloss => "Gloss", .Spill => "Spill", .Caustic => "Caustic",
         .LightAngle => "Light angle", .LightElevation => "Light elevation", .LightColor => "Light color",
         .CardX => "Card x", .CardY => "Card y", .OrbX => "Orb x", .OrbY => "Orb y", .Ground => "Ground color",
     }
 }
 
 /// Whether the value is one of a list, so that stepping past the end starts over.
-pub fn Knob.is_choice(k: Knob) -> bool { k is .LightColor | .Ground }
+pub fn Knob.is_choice(k: Knob) -> bool { k is .LightColor | .Ground | .Caustic }
+
+/// Whether the value stands for a color.
+pub fn Knob.is_color(k: Knob) -> bool { k is .LightColor | .Ground }
 
 /// Change that one press of an arrow key or one click makes.
 pub fn Knob.nudge(k: Knob) -> f32 {
-    if k.is_choice() { 1.0 } else if k.limits().step < 1.0 { 0.05 } else { 2.0 }
+    if k.is_choice() { k.limits().step } else if k is .Spill { 0.02 } else if k.limits().step < 1.0 { 0.05 } else { 2.0 }
 }
 
 @derive(Copy, Eq)
@@ -84,6 +94,10 @@ pub struct Optics {
     pub thickness: f32 = 92.0
     pub dispersion: f32 = 0.6
     pub gloss: f32 = 0.55
+    /// Light that the glass throws on what lies across from the lamp.
+    pub spill: f32 = 0.15
+    /// Light that it gathers inside, `CAUSTIC` or nothing.
+    pub caustic: f32 = CAUSTIC
     pub light_angle: f32 = 0.9
     pub light_elevation: f32 = 0.5
     /// Index into `JEWELS`.
@@ -96,7 +110,7 @@ pub struct Optics {
 
 pub fn Optics.get(o: Optics, k: Knob) -> f32 {
     match k {
-        .Bezel => o.bezel, .Thickness => o.thickness, .Dispersion => o.dispersion, .Gloss => o.gloss,
+        .Bezel => o.bezel, .Thickness => o.thickness, .Dispersion => o.dispersion, .Gloss => o.gloss, .Spill => o.spill, .Caustic => o.caustic,
         .LightAngle => o.light_angle, .LightElevation => o.light_elevation, .LightColor => o.light_color.to_f32(),
         .CardX => o.card.x, .CardY => o.card.y, .OrbX => o.orb.x, .OrbY => o.orb.y, .Ground => o.ground.to_f32(),
     }
@@ -107,12 +121,16 @@ pub fn Optics.set(mut o: Optics, k: Knob, value: f32) {
     if !std.f32.is_finite(value) { return }
     let l = k.limits()
     let v = std.f32.clamp(value, l.min, l.max)
-    if l.step < 1.0 { v = std.f32.round(v * 100.0) / 100.0 } else { v = std.f32.round(v) }
+    if k is .Caustic {
+        v = if v * 2.0 >= CAUSTIC { CAUSTIC } else { 0.0 }
+    } else if l.step < 1.0 { v = std.f32.round(v * 100.0) / 100.0 } else { v = std.f32.round(v) }
     match k {
         .Bezel => { o.bezel = v }
         .Thickness => { o.thickness = v }
         .Dispersion => { o.dispersion = v }
         .Gloss => { o.gloss = v }
+        .Spill => { o.spill = v }
+        .Caustic => { o.caustic = v }
         .LightAngle => { o.light_angle = v }
         .LightElevation => { o.light_elevation = v }
         .LightColor => { o.light_color = v.to_u64() }
@@ -129,7 +147,7 @@ pub fn Optics.step(mut o: Optics, k: Knob, steps: f32) {
     let next = o.get(k) + k.nudge() * steps
     let l = k.limits()
     if k.is_choice() || k is .LightAngle {
-        let span = l.max - l.min + (if k.is_choice() { 1.0 } else { 0.0 })
+        let span = l.max - l.min + (if k.is_choice() { l.step } else { 0.0 })
         if next > l.max + 0.001 { next -= span }
         if next < l.min { next += span }
     }
@@ -227,68 +245,135 @@ priv fn Lights.over(l: Lights, rect: mosaic_core.Rect, power: f32) -> Vec<mosaic
     ]
 }
 
-/// One of the four sliders, with a drop of blood as its thumb.
+/// Both lights over a ball of glass, see `Lamp.onto`.
+priv fn Lights.onto(l: Lights, rect: mosaic_core.Rect, power: f32) -> Vec<mosaic_render.Light> {
+    let c = rect.center()
+    // It takes over where the lamp is dim.
+    let share = 0.5 - 0.3 * aside(l.lamp.at.distance_to(c))
+    [
+        l.lamp.onto(rect, 0.85 * power),
+        mosaic_render.Light {
+            kind: .Point { pos: l.hung, height: std.f32.max(l.height, l.hung.distance_to(c) * STEEP) }, color: l.lamp.color, intensity: share * power,
+        },
+    ]
+}
+
+/// One of the sliders: a groove that fills with light up to the value, and a ruby ball on it.
 pub struct Dial {
     pub knob: Knob
     pub slider: mosaic_widgets.ElementId
-    /// The bed of the drop lies in the slider, and its glass over the whole dock.
-    pub bed: mosaic_widgets.ElementId
-    pub thumb: mosaic_widgets.ElementId
-    /// Size of the drop, which swells in the hand.
-    grip: f32
-    painted: Option<(Lights, mosaic_core.Point, f32)>
+    /// What lies under the ball. The glass of all balls lies over the whole dock, see `Lab.drops`.
+    bed: mosaic_widgets.ElementId
+    /// Size of the ball, which swells in the hand.
+    grip: mosaic_core.SpringMotion
+    /// How far a fast drag draws the ball out along the groove.
+    pull: mosaic_core.SpringMotion
+    /// Where the ball was in the last frame.
+    was: Option<mosaic_core.Point>
+    painted: Option<(Lights, mosaic_core.Rect, mosaic_core.Rect)>
+    /// The glass of the ball, on the screen.
+    pub ball: Option<mosaic_render.Shape>
 }
 
-priv const THUMB_H: f32 = 28.0
+/// Size of a ball at rest, and what a pointer and a press make of it.
+pub const BALL: f32 = 25.0
+priv const BALL_HOT: f32 = 1.06
+priv const BALL_HELD: f32 = 1.1
+/// A ball is never drawn out by more than this share of its width.
+priv const MOST_PULL: f32 = 0.1
 priv const JEWEL: f32 = 26.0
 priv const TRACK_H: f32 = 10.0
+/// How far the groove reaches past the middle of a ball at either end.
+priv const THUMB_R: f32 = 11.5
 
-priv fn Dial.mount(mut ui: mosaic_widgets.UiTree, parent: mosaic_widgets.ElementId, over: mosaic_widgets.ElementId, knob: Knob, value: f32) -> Dial {
+priv fn Dial.mount(mut ui: mosaic_widgets.UiTree, parent: mosaic_widgets.ElementId, knob: Knob, value: f32) -> Dial {
     let l = knob.limits()
     let slider = ui.mount_slider_styled(
-        l.min, l.max, l.step, value, hex(0xb01a29), hex(WELL), hex(SKIN), TRACK_H, 11.5,
+        l.min, l.max, l.step, value, hex(0xd92638), hex(0x1c060a), hex(SKIN), TRACK_H, THUMB_R,
         mosaic_layout.Style { width: .Fill, height: .Fill },
     )
     ui.set_slider_thumb_hidden(slider, true)
     ui.set_accessibility(slider, .Slider, knob.name())
     ui.set_cursor(slider, .Grab)
     ui.set_key(slider, "slider_${knob.name()}")
-    let bed = ui.container(placed(mosaic_core.POINT_ZERO, THUMB_H * 0.8, THUMB_H))
-    let thumb = ui.container(placed(mosaic_core.POINT_ZERO, THUMB_H * 0.8, THUMB_H))
+    let bed = ui.container(mosaic_layout.Style { width: .Fill, height: .Fill })
     ui.set_children(parent, [slider, bed])
-    ui.append_child(over, thumb)
-    Dial { knob, slider, bed, thumb, grip: 1.0, painted: .None }
+    Dial {
+        knob, slider, bed, grip: mosaic_core.SpringMotion.at(1.0), pull: mosaic_core.SpringMotion {}, was: .None, painted: .None, ball: .None,
+    }
 }
 
-/// Moves the drop to the slider's thumb and turns all of it to the lights. Returns whether the drop
-/// still swells or shrinks.
-priv fn Dial.relight(
-    mut d: Dial, mut ui: mosaic_widgets.UiTree, drop: DropShape, over: mosaic_core.Rect, lights: Lights, dt: f32, still: bool,
-) -> bool {
+/// Moves the ball to the value and turns all of it to the lights. Returns whether the ball still
+/// swells, shrinks or stretches.
+priv fn Dial.relight(mut d: Dial, mut ui: mosaic_widgets.UiTree, lights: Lights, dt: f32, still: bool) -> bool {
     let .Some(center) = ui.slider_thumb_center(d.slider) else { return false }
-    let goal: f32 = if ui.is_pressed(d.slider) { 1.12 } else if ui.is_hovered(d.slider) || ui.focus_visible(d.slider) { 1.06 } else { 1.0 }
-    d.grip = if still || std.f32.abs(goal - d.grip) < 0.002 { goal } else { d.grip + (goal - d.grip) * follow(0.3, dt) }
-    let look = (lights, center, d.grip)
-    if d.painted is .Some(old) && old == look { return false }
-    d.painted = .Some(look)
-    let h = THUMB_H * d.grip
+    let goal = if ui.is_pressed(d.slider) { BALL_HELD } else if ui.is_hovered(d.slider) || ui.focus_visible(d.slider) { BALL_HOT } else { 1.0 }
+    let moving = glide(mut d.grip, mosaic_core.Spring.with(0.26, 0.72), goal, 0.001, dt, still)
+    // Speed along the groove, in pixels a second. A frame without time says nothing about it.
+    if dt > 0.0 {
+        let speed = if d.was is .Some(old) && ui.is_pressed(d.slider) { std.f32.abs(center.x - old.x) / dt } else { 0.0 }
+        d.was = .Some(center)
+        if glide(mut d.pull, mosaic_core.Spring.with(0.22, 0.8), MOST_PULL * speed / (speed + 700.0), 0.001, dt, still) { moving = true }
+    }
     let rect = ui.layout_rect(d.slider)
-    // The bowl of the drop is centered on the value, whatever its size.
-    let corner = at(center.x - h * 0.4, center.y - h * 0.63)
-    ui.set_style(d.bed, placed(at(corner.x - rect.x, corner.y - rect.y), h * 0.8, h))
-    ui.set_style(d.thumb, placed(at(corner.x - over.x, corner.y - over.y), h * 0.8, h))
-    let r = mosaic_core.Rect.new(corner.x, corner.y, h * 0.8, h)
-    ui.set_visual(d.bed, drop.bed(r, lights.lamp))
-    ui.set_visual(d.thumb, drop.glass(h, drop.level(.Tested), lights.over(r, 1.0)))
-    ui.set_slider_surfaces(d.slider, mosaic_widgets.SliderSurfaces {
+    let wide = BALL * 0.5 * d.grip.value * (1.0 + d.pull.value)
+    let high = BALL * 0.5 * d.grip.value * (1.0 - 0.5 * d.pull.value)
+    let r = mosaic_core.Rect.from_center_half(center, wide, high)
+    let look = (lights, r, rect)
+    if d.painted is .Some(old) && old == look { return moving }
+    d.painted = .Some(look)
+    ui.set_visual(d.bed, mosaic_widgets.Visual { custom_shapes: ball_bed(within(r, rect), r, lights.lamp) })
+    d.ball = .Some(ruby(r, lights.onto(r, 1.0)))
+    ui.set_slider_surfaces(d.slider, groove(rect, lights))
+    moving
+}
+
+/// The groove sinks into the dock. Up to the ball it is full of light, from deep ruby to coral, and
+/// five pips mark the quarters.
+priv fn groove(rect: mosaic_core.Rect, lights: Lights) -> mosaic_widgets.SliderSurfaces {
+    mosaic_widgets.SliderSurfaces {
         track: .Some(well(TRACK_H * 0.5, 3.0)),
-        // Blood fills the well up to the value, and swells between its walls.
         filled: .Some(mosaic_render.Surface {
-            profile: .Dome, bevel: TRACK_H * 0.5, depth: 3.0, gloss: 0.5, ambient: 0.45, diffuse: 0.7, specular: 0.6, fresnel: 0.3,
+            profile: .Dome, bevel: TRACK_H * 0.5, depth: 1.6, gloss: 0.5, ambient: 0.8, diffuse: 0.34, specular: 0.4, fresnel: 0.2,
         }),
         lights: lights.over(rect, 1.0),
-    })
-    d.grip != goal
+        fill: .Some(.LinearGradientAngle { angle_deg: 0.0, stops: [
+            stop(0.0, hex(0x780a18)), stop(0.5, hex(0xd92638)), stop(1.0, hex(0xf48452)),
+        ] }),
+        overhang: THUMB_R, inset: 1.5, detents: 5, detent: tone(SKIN, 0.4), detent_r: 1.4,
+    }
+}
+
+/// What a ball lies on: its shadow, and the light that it gathers and throws through itself. The glass
+/// bends this and nothing else of its own. `r` is the ball on the screen and `rect` in the slider.
+priv fn ball_bed(rect: mosaic_core.Rect, r: mosaic_core.Rect, lamp: Lamp) -> Vec<mosaic_render.Shape> {
+    let c = r.center()
+    [mosaic_render.Shape {
+        rect, geometry: .Ellipse {}, fill: .Some(.Solid(hex(0xb8182e))),
+        surface: .Some(mosaic_render.Surface { profile: .Carved, bevel: 4.0, depth: 2.4, ambient: 0.26, diffuse: 1.0, specular: 0.0 }),
+        lights: [lamp.over(r, 0.2), lamp.through(c, r.width * 0.5, 1.7)],
+        shadows: [lamp.facing(r).shadow(3.4, 8.0, 0.62)],
+    }]
+}
+
+/// A ball of ruby glass at `rect`. Nothing is painted on it. The lamp makes its spark, and the glow
+/// across from that is the light that the ball has gathered.
+priv fn ruby(rect: mosaic_core.Rect, move lights: Vec<mosaic_render.Light>) -> mosaic_render.Shape {
+    let half = rect.height * 0.5
+    let thickness = half * 0.92
+    mosaic_render.Shape {
+        rect, geometry: .Ellipse {},
+        surface: .Some(mosaic_render.Surface { profile: .Dome, bevel: half, depth: half * 0.9, gloss: 0.58, ease_px: 0.8, specular: 1.5 }),
+        glass: .Some(mosaic_render.GlassOptics {
+            transmittance: mosaic_core.Color.rgb(0.88, 0.44, 0.34), reference_thickness: thickness, caustic: 0.85, fresnel_strength: 0.4,
+        }),
+        backdrop: .Some(mosaic_render.BackdropFilter {
+            rect: mosaic_core.RECT_ZERO, blur_sigma: 0.0, refraction: .Some(mosaic_render.Refraction {
+                profile: .Dome, bezel: half, thickness, index: 1.5, dispersion: 0.3,
+            }),
+        }),
+        lights: move lights,
+    }
 }
 
 /// What a drag on the stage or in the source changes.
@@ -309,24 +394,32 @@ pub struct Lab {
     pub puck: mosaic_widgets.ElementId
     dome: mosaic_widgets.ElementId
     pub dials: Vec<Dial>
+    pub check: Check
     pub jewels: Vec<mosaic_widgets.ElementId>
-    /// The row that the jewels lie in, and what holds the glass of the thumbs.
+    /// Warmth of each jewel, and how far its ring has come.
+    glow: Vec<(mosaic_core.SpringMotion, mosaic_core.SpringMotion)>
+    /// The row that the jewels lie in.
     pub setting: mosaic_widgets.ElementId
+    /// Paints the glass of all balls in a row, so that one picture serves them.
     pub drops: mosaic_widgets.ElementId
     /// Drag in progress, with the values it started from.
     grip: Option<(Handle, Optics)>
     /// Whether the panes have been given their first places.
     arranged: bool
     painted: Option<(Optics, Stage, mosaic_core.Point)>
-    set: Option<(Lights, mosaic_core.Rect, u64, u32)>
+    set: Option<(Lights, mosaic_core.Rect, Vec<(mosaic_core.SpringMotion, mosaic_core.SpringMotion)>)>
 }
 
 pub fn Lab.mount(mut ui: mosaic_widgets.UiTree, view: ViewBindings) -> Lab {
     let optics = Optics {}
     let dials: Vec<Dial> = []
-    for (name, knob) in [("dial_bezel", Knob.Bezel), ("dial_thickness", Knob.Thickness), ("dial_dispersion", Knob.Dispersion), ("dial_gloss", Knob.Gloss)] {
-        dials.push(Dial.mount(mut ui, slot(view, name), slot(view, "dial_drops"), knob, optics.get(knob)))
+    for (name, knob) in [
+        ("dial_bezel", Knob.Bezel), ("dial_thickness", Knob.Thickness), ("dial_dispersion", Knob.Dispersion), ("dial_gloss", Knob.Gloss),
+        ("dial_spill", Knob.Spill),
+    ] {
+        dials.push(Dial.mount(mut ui, slot(view, name), knob, optics.get(knob)))
     }
+    let check = Check.mount(mut ui, slot(view, "focus"), slot(view, "focus_box"), "Focus the light", optics.caustic > 0.0)
     let jewels: Vec<mosaic_widgets.ElementId> = []
     for i in 0..JEWELS.len() {
         let id = ui.button(mosaic_layout.Style { width: .Px(JEWEL), height: .Px(JEWEL), shrink: 0.0 }, mosaic_widgets.Visual.none())
@@ -345,7 +438,7 @@ pub fn Lab.mount(mut ui: mosaic_widgets.UiTree, view: ViewBindings) -> Lab {
     Lab {
         optics, stage: Stage { w: 0.0, h: 0.0 }, floor: move floor,
         card: slot(view, "glass_card"), orb: slot(view, "glass_orb"), puck: slot(view, "puck"), dome: slot(view, "dome"),
-        dials: move dials, jewels: move jewels, setting: slot(view, "jewels"), drops: slot(view, "dial_drops"),
+        dials: move dials, check: move check, glow: [resting_jewel(i == optics.light_color) for i in 0..jewels.len()], jewels: move jewels, setting: slot(view, "jewels"), drops: slot(view, "dial_drops"),
         grip: .None, arranged: false, painted: .None, set: .None,
     }
 }
@@ -397,7 +490,7 @@ pub fn Lab.drag(mut l: Lab, delta: mosaic_core.Vec2) {
         .Value(k) => {
             if k.is_choice() {
                 let l2 = k.limits()
-                l.put(k, std.f32.clamp(from.get(k) + delta.x / 26.0, l2.min, l2.max))
+                l.put(k, std.f32.clamp(from.get(k) + delta.x / 26.0 * l2.step, l2.min, l2.max))
             } else {
                 l.put(k, from.get(k) + delta.x * (if k.limits().step < 1.0 { 0.006 } else { 0.6 }))
             }
@@ -437,6 +530,7 @@ priv fn pane_visual(o: Optics, radius: f32, f: Facing) -> mosaic_widgets.Visual 
         radii: mosaic_render.CornerRadii.all(radius),
         shadows: [f.shadow(13.0, 32.0, 0.55)],
         focus_stroke: focus_ring(),
+        glass: .Some(mosaic_render.GlassOptics { caustic: o.caustic }),
         backdrop: .Some(mosaic_render.BackdropFilter {
             rect: mosaic_core.RECT_ZERO, scale: 1.2, blur_sigma: 0.0, gloss: o.gloss,
             refraction: .Some(mosaic_render.Refraction {
@@ -444,7 +538,7 @@ priv fn pane_visual(o: Optics, radius: f32, f: Facing) -> mosaic_widgets.Visual 
             }),
             lights: [mosaic_render.Light {
                 kind: .Directional { angle: o.light_angle, elevation: o.light_elevation }, color: f.color, intensity: 0.5, wrap: 0.45,
-                spill: .Some(mosaic_render.LightSpill { intensity: 0.18, reach: 22.0 }),
+                spill: .Some(mosaic_render.LightSpill { intensity: o.spill, reach: 24.0, transmit: 1.0 }),
             }],
         }),
     }
@@ -467,7 +561,7 @@ priv fn puck_visual(color: mosaic_core.Color, center: mosaic_core.Point) -> mosa
 
 /// Places and lights everything on the stage. `lamp` is on the screen. The dock follows it only while
 /// the stage is in `seen`. Returns whether anything changed.
-pub fn Lab.relight(mut l: Lab, mut ui: mosaic_widgets.UiTree, drop: DropShape, lamp: Lamp, seen: mosaic_core.Rect, dt: f32, still: bool) -> bool {
+pub fn Lab.relight(mut l: Lab, mut ui: mosaic_widgets.UiTree, lamp: Lamp, seen: mosaic_core.Rect, dt: f32, still: bool) -> bool {
     let color = hex(JEWELS[l.optics.light_color].hex)
     let (_, _, z) = l.optics.light()
     let key = Lamp { at: mosaic_core.POINT_ZERO, color }.key()
@@ -478,12 +572,13 @@ pub fn Lab.relight(mut l: Lab, mut ui: mosaic_widgets.UiTree, drop: DropShape, l
     let shown = near(seen, origin)
     let hung = l.stage.lamp(l.optics)
     let lights = Lights { lamp, hung: at(origin.x + hung.x, origin.y + hung.y), height: 60.0 + z * l.stage.radius() }
+    l.check.put(mut ui, l.optics.caustic > 0.0)
     let moving = false
-    let over = ui.layout_rect(l.drops)
-    for d in mut l.dials {
-        if (shown || d.painted is .None) && d.relight(mut ui, drop, over, lights, dt, still) { moving = true }
+    if shown || l.set is .None {
+        moving = l.light_dials(mut ui, lights, dt, still)
+        if l.light_jewels(mut ui, lights, dt, still) { moving = true }
+        if l.check.step(mut ui, lamp, dt, still) { moving = true }
     }
-    if (shown || l.set is .None) && l.light_jewels(mut ui, lights) { moving = true }
     let look = (l.optics, l.stage, lights.hung)
     if l.painted is .Some(old) && old == look { return moving }
     l.painted = .Some(look)
@@ -502,44 +597,69 @@ pub fn Lab.relight(mut l: Lab, mut ui: mosaic_widgets.UiTree, drop: DropShape, l
     true
 }
 
+/// Moves the balls, and paints their glass where all of the dock is already below it.
+priv fn Lab.light_dials(mut l: Lab, mut ui: mosaic_widgets.UiTree, lights: Lights, dt: f32, still: bool) -> bool {
+    let moving = false
+    let old = [d.painted for d in l.dials]
+    for d in mut l.dials { if d.relight(mut ui, lights, dt, still) { moving = true } }
+    if [d.painted for d in l.dials] == old { return moving }
+    let over = ui.layout_rect(l.drops)
+    let balls: Vec<mosaic_render.Shape> = []
+    for d in l.dials {
+        let .Some(ball) = d.ball else { continue }
+        balls.push(mosaic_render.Shape { rect: within(ball.rect, over), ..ball.clone() })
+    }
+    ui.set_visual(l.drops, mosaic_widgets.Visual { custom_shapes: move balls })
+    moving
+}
+
+priv fn resting_jewel(on: bool) -> (mosaic_core.SpringMotion, mosaic_core.SpringMotion) {
+    (mosaic_core.SpringMotion {}, mosaic_core.SpringMotion.at(if on { 1.0 } else { 0.0 }))
+}
+
 /// Five drops of colored glass in five bowls. The row paints all bowls with their shadows and the
 /// light they throw, so nothing is drawn between the jewels and one picture serves them all.
-priv fn Lab.light_jewels(mut l: Lab, mut ui: mosaic_widgets.UiTree, lights: Lights) -> bool {
-    let heat: u32 = 0
+priv fn Lab.light_jewels(mut l: Lab, mut ui: mosaic_widgets.UiTree, lights: Lights, dt: f32, still: bool) -> bool {
+    let moving = false
     for i in 0..l.jewels.len() {
-        if ui.is_hovered(l.jewels[i]) { heat = heat | (1u32 << i.to_u32()) }
+        if glide(mut l.glow[i].0, swift(), warmth(ui, l.jewels[i]), 0.004, dt, still) { moving = true }
+        let ring: f32 = if i == l.optics.light_color { 1.0 } else { 0.0 }
+        if glide(mut l.glow[i].1, mosaic_core.Spring.with(0.32, 0.78), ring, 0.004, dt, still) { moving = true }
     }
     let row = ui.layout_rect(l.setting)
-    let look = (lights, row, l.optics.light_color, heat)
-    if l.set is .Some(old) && old == look { return false }
-    l.set = .Some(look)
+    let look = (lights, row, l.glow.clone())
+    if l.set is .Some(old) && old == look { return moving }
+    l.set = .Some(move look)
     let bowls: Vec<mosaic_render.Shape> = []
     for i in 0..l.jewels.len() {
         let on = i == l.optics.light_color
-        let power: f32 = if (heat >> i.to_u32()) & 1 == 1 { 1.35 } else { 1.0 }
+        let power = 1.0 + 0.35 * l.glow[i].0.value
         let r = ui.layout_rect(l.jewels[i])
         let color = hex(JEWELS[i].hex)
-        bowls.push(bowl(mosaic_core.Rect.new(r.x - row.x, r.y - row.y, r.width, r.height), color, on, power, r, lights.lamp))
-        ui.set_visual(l.jewels[i], jewel(color, lights.over(r, power)))
+        bowls.push(bowl(within(r, row), color, l.glow[i].1.value, power, r, lights.lamp))
+        ui.set_visual(l.jewels[i], jewel(color, lights.onto(r, power)))
         ui.set_accessibility_state(l.jewels[i], mosaic_widgets.AccessibilityState { selected: on, toggled: .Some(on) })
     }
     ui.set_visual(l.setting, mosaic_widgets.Visual { custom_shapes: move bowls })
-    true
+    moving
 }
 
 /// Only the selected jewel casts its color beyond the bowl.
-/// `rect` is its place in the row, and `r` on the screen. The chosen jewel has a ring around it.
-priv fn bowl(rect: mosaic_core.Rect, color: mosaic_core.Color, on: bool, power: f32, r: mosaic_core.Rect, lamp: Lamp) -> mosaic_render.Shape {
+/// `rect` is its place in the row, and `r` on the screen. The chosen jewel has a ring around it, which
+/// opens out of the bowl as `ring` goes from 0 to 1.
+priv fn bowl(rect: mosaic_core.Rect, color: mosaic_core.Color, ring: f32, power: f32, r: mosaic_core.Rect, lamp: Lamp) -> mosaic_render.Shape {
     let direct = lamp.over(r, 0.24 * power)
+    let on = ring > 0.0
+    let there = std.f32.clamp(ring, 0.0, 1.0)
     mosaic_render.Shape {
         rect, geometry: .Ellipse {}, fill: .Some(.Solid(mosaic_core.Color.mix_oklab(color, mosaic_core.COLOR_WHITE, 0.45))),
         surface: .Some(mosaic_render.Surface { profile: .Carved, bevel: 3.0, depth: 1.6, ambient: 0.13, diffuse: 1.0, specular: 0.0 }),
         lights: [direct.clone(), lamp.through(r.center(), JEWEL * 0.5, 1.15 * power)],
         spills: if on { [mosaic_render.LightSpillDraw {
-            light: move direct, settings: mosaic_render.LightSpill { intensity: 0.26, reach: 11.0, radius: 1600.0, tint: 1.0 },
+            light: move direct, settings: mosaic_render.LightSpill { intensity: 0.26 * there, reach: 11.0, radius: 1600.0, tint: 1.0 },
             paint: .Solid(color), edge_slope: 1.0, has_profile: true,
         }] } else { [] },
-        strokes: if on { [mosaic_render.Stroke { paint: .Solid(color), width: 1.5, offset: 3.25 }] } else { [] },
+        strokes: if on { [mosaic_render.Stroke { paint: .Solid(color.with_alpha(there)), width: 1.5, offset: 3.25 * ring }] } else { [] },
         shadows: [lamp.facing(r).shadow(3.0, 7.0, 0.5)],
     }
 }

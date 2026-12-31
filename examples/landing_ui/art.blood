@@ -102,3 +102,68 @@ pub fn ripple_figure(w: f32, h: f32, center: mosaic_core.Point) -> Figure {
     }
     f
 }
+
+// ---------------------------------------------------------------------------
+// Glass over the emblems
+// ---------------------------------------------------------------------------
+
+/// The clear lens over each emblem. One element paints all four after the cards, so that they share
+/// a picture of what lies below, and nothing on a card moves for them.
+pub struct Covers {
+    pub over: mosaic_widgets.ElementId
+    windows: Vec<(mosaic_widgets.ElementId, mosaic_widgets.ElementId)>
+    heat: Vec<mosaic_core.SpringMotion>
+    painted: Option<(Lamp, Vec<mosaic_core.Rect>, Vec<mosaic_core.SpringMotion>)>
+}
+
+pub fn Covers.mount(view: ViewBindings, pieces: Vec<Piece>) -> Covers {
+    Covers {
+        over: slot(view, "covers"), windows: [(p.card, p.floor.id) for p in pieces], heat: [mosaic_core.SpringMotion {} for _ in pieces], painted: .None,
+    }
+}
+
+/// Turns the glass to the lamp. Returns whether a glint still grows or fades.
+pub fn Covers.step(mut c: Covers, mut ui: mosaic_widgets.UiTree, lamp: Lamp, dt: f32, still: bool) -> bool {
+    let moving = false
+    for i in 0..c.windows.len() {
+        let hot = ui.layout_rect(c.windows[i].0).contains(ui.pointer_pos())
+        if glide(mut c.heat[i], swift(), if hot { 1.0 } else { 0.0 }, 0.004, dt, still) { moving = true }
+    }
+    let over = ui.layout_rect(c.over)
+    let boxes = [ui.layout_rect(w.1) for w in c.windows]
+    let look = (lamp, move boxes, c.heat.clone())
+    if c.painted is .Some(old) && old == look { return moving }
+    ui.set_visual(c.over, mosaic_widgets.Visual { custom_shapes: [
+        cover(within(look.1[i], over), look.1[i], lamp, c.heat[i].value) for i in 0..c.windows.len()
+    ] })
+    c.painted = .Some(move look)
+    moving
+}
+
+/// Clear glass that only bends at its rim. It has no color, no blur and no shine on its flat middle:
+/// the light stands low outside the window, on the side of the lamp, so that only the rim meets it.
+/// `rect` is the window in the element that paints it, and `r` on the screen.
+priv fn cover(rect: mosaic_core.Rect, r: mosaic_core.Rect, lamp: Lamp, heat: f32) -> mosaic_render.Shape {
+    let f = lamp.facing(r)
+    let c = r.center()
+    let gap = std.f32.max(c.distance_to(lamp.at), 1.0)
+    let toward = lamp.at.sub(c).scale(1.0 / gap)
+    // From the middle to the rim, and on until the light is well outside.
+    let rim = std.f32.min(r.width * 0.5 / std.f32.max(std.f32.abs(toward.x), 0.001), r.height * 0.5 / std.f32.max(std.f32.abs(toward.y), 0.001))
+    let far = std.f32.max(gap, rim + 60.0)
+    mosaic_render.Shape {
+        rect, radii: mosaic_render.CornerRadii.all(COVER_R),
+        backdrop: .Some(mosaic_render.BackdropFilter {
+            rect: mosaic_core.RECT_ZERO, blur_sigma: 0.0, gloss: 0.44,
+            refraction: .Some(mosaic_render.Refraction { ease_px: 1.6, profile: .Dome, bezel: 15.0, thickness: 13.0, index: 1.5, dispersion: 0.22 }),
+            lights: [mosaic_render.Light {
+                kind: .Point { pos: c.add(toward.scale(far)), height: (far - rim) * 0.6 }, color: f.color,
+                // The glint fades along both edges. Over the very middle of the window the light has no side.
+                intensity: f.toward.length() * f.amount * (0.5 + 0.4 * heat), wrap: 0.5, falloff: 1.0,
+            }],
+        }),
+    }
+}
+
+/// Corners of the windows in the cards.
+priv const COVER_R: f32 = 18.0

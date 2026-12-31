@@ -1,0 +1,408 @@
+/// Motion of the small controls. Every lane is a spring that lands exactly on its goal and then asks
+/// for nothing. A lane only changes what is painted, never a size or a place that layout knows, so a
+/// frame in motion costs no layout.
+namespace landing_ui
+
+/// Warmth under the pointer, rings and marks.
+priv fn swift() -> mosaic_core.Spring { mosaic_core.Spring.with(0.24, 1.0) }
+
+/// Pills that travel. They pass their goal by less than a pixel.
+priv fn sliding() -> mosaic_core.Spring { mosaic_core.Spring.with(0.36, 0.84) }
+
+/// The check mark, which springs open.
+priv fn springy() -> mosaic_core.Spring { mosaic_core.Spring.with(0.36, 0.6) }
+
+/// One frame of a lane. Returns whether it changed. Within `eps` of the goal it lands there, and with
+/// less motion it lands at once.
+priv fn glide(mut m: mosaic_core.SpringMotion, spring: mosaic_core.Spring, goal: f32, eps: f32, dt: f32, still: bool) -> bool {
+    if m.value == goal && m.velocity == 0.0 { return false }
+    if !still { m.step(spring, goal, dt) }
+    if still || m.settled(goal, eps) { m = mosaic_core.SpringMotion.at(goal) }
+    true
+}
+
+/// How warm a control is: 1 under the pointer or with the keyboard on it, below 0 while pressed.
+priv fn warmth(ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId) -> f32 {
+    if ui.is_pressed(id) { PRESSED } else if ui.is_hovered(id) || ui.focus_visible(id) { 1.0 } else { 0.0 }
+}
+
+priv const PRESSED: f32 = -0.6
+
+/// The paint of a visual as a shape at `rect` in another element.
+priv fn patch(rect: mosaic_core.Rect, move v: mosaic_widgets.Visual) -> mosaic_render.Shape {
+    mosaic_render.Shape {
+        rect, radii: v.radii, fill: move v.fill, surface: move v.surface, lights: move v.lights, shadows: move v.shadows, strokes: move v.strokes,
+    }
+}
+
+/// `r` as an element at `origin` sees it.
+priv fn within(r: mosaic_core.Rect, origin: mosaic_core.Rect) -> mosaic_core.Rect {
+    mosaic_core.Rect.new(r.x - origin.x, r.y - origin.y, r.width, r.height)
+}
+
+/// `r` in `origin`, back on the screen.
+priv fn outside(r: mosaic_core.Rect, origin: mosaic_core.Rect) -> mosaic_core.Rect {
+    mosaic_core.Rect.new(r.x + origin.x, r.y + origin.y, r.width, r.height)
+}
+
+/// Left edge and width of something that slides along a row.
+@derive(Copy, Eq)
+priv struct Slide {
+    x: mosaic_core.SpringMotion = mosaic_core.SpringMotion {}
+    w: mosaic_core.SpringMotion = mosaic_core.SpringMotion {}
+}
+
+priv fn Slide.put(mut s: Slide, to: mosaic_core.Rect) {
+    s.x = mosaic_core.SpringMotion.at(to.x)
+    s.w = mosaic_core.SpringMotion.at(to.width)
+}
+
+priv fn Slide.step(mut s: Slide, to: mosaic_core.Rect, dt: f32, still: bool) -> bool {
+    let x = glide(mut s.x, sliding(), to.x, 0.05, dt, still)
+    glide(mut s.w, sliding(), to.width, 0.05, dt, still) || x
+}
+
+/// The box between the present edges, on the line of `row`.
+priv fn Slide.box(s: Slide, row: mosaic_core.Rect) -> mosaic_core.Rect {
+    mosaic_core.Rect.new(s.x.value, row.y, std.f32.max(s.w.value, 1.0), row.height)
+}
+
+/// Whether what is lit by `lamp` in `rect` has to be painted again.
+@derive(Copy, Eq)
+priv struct Seen {
+    lamp: Lamp
+    rect: mosaic_core.Rect
+}
+
+// ---------------------------------------------------------------------------
+// Tabs
+// ---------------------------------------------------------------------------
+
+/// Tabs in a groove, with one pill that slides to the open tab.
+pub struct Strip {
+    pub id: mosaic_widgets.ElementId
+    pub tabs: Vec<mosaic_widgets.ElementId>
+    /// Lit by the lamp on the stage until the pointer takes over the light.
+    pub lab: bool
+    pub open: u64
+    /// Place of the pill, and where it was going.
+    pill: Slide
+    goal: Option<(u64, mosaic_core.Rect)>
+    heat: Vec<mosaic_core.SpringMotion>
+    painted: Option<(Seen, Slide, Vec<mosaic_core.SpringMotion>)>
+}
+
+pub fn Strip.mount(mut ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId, move tabs: Vec<mosaic_widgets.ElementId>, lab: bool) -> Strip {
+    for t in tabs { ui.set_visual(t, mosaic_widgets.Visual { radii: mosaic_render.CornerRadii.all(16.0), focus_stroke: focus_ring() }) }
+    let heat = [mosaic_core.SpringMotion {} for _ in tabs]
+    Strip { id, tabs: move tabs, lab, open: 0, pill: Slide {}, goal: .None, heat: move heat, painted: .None }
+}
+
+/// Opens a tab, and tells assistive technology.
+pub fn Strip.choose(mut s: Strip, mut ui: mosaic_widgets.UiTree, open: u64) {
+    s.open = open
+    for i in 0..s.tabs.len() { ui.set_accessibility_state(s.tabs[i], mosaic_widgets.AccessibilityState { selected: i == open }) }
+}
+
+/// Moves the pill and paints the groove. Returns whether anything still moves.
+pub fn Strip.step(mut s: Strip, mut ui: mosaic_widgets.UiTree, lamp: Lamp, dt: f32, still: bool) -> bool {
+    let groove = ui.layout_rect(s.id)
+    let to = within(ui.layout_rect(s.tabs[s.open]), groove)
+    // Only another tab makes the pill travel. When the row itself changes, the pill keeps to its tab.
+    let travels = s.goal is .Some((open, _)) && open != s.open
+    let resting = s.goal is .Some((_, old)) && s.pill.x == mosaic_core.SpringMotion.at(old.x) && s.pill.w == mosaic_core.SpringMotion.at(old.width)
+    if s.goal is .None || (resting && !travels) { s.pill.put(to) }
+    s.goal = .Some((s.open, to))
+    let moving = s.pill.step(to, dt, still)
+    for i in 0..s.tabs.len() {
+        if glide(mut s.heat[i], swift(), warmth(ui, s.tabs[i]), 0.004, dt, still) { moving = true }
+    }
+    let seen = Seen { lamp, rect: groove }
+    if s.painted is .Some(old) && old.0 == seen && old.1 == s.pill && old.2 == s.heat { return moving }
+    s.painted = .Some((seen, s.pill, s.heat.clone()))
+    let v = carved(19.0, 6.0, lamp.into(groove, lamp.facing(groove).amount))
+    for i in 0..s.tabs.len() {
+        // The pill covers the open tab.
+        let heat = s.heat[i].value
+        if i == s.open || std.f32.abs(heat) < 0.004 { continue }
+        let r = ui.layout_rect(s.tabs[i])
+        let f = lamp.facing(r)
+        v.custom_shapes.push(patch(within(r, groove), raised(f, 16.0, 0.42 * std.f32.abs(heat), lamp.along(r, f.amount))))
+    }
+    let box = s.pill.box(to)
+    let r = outside(box, groove)
+    let f = lamp.facing(r)
+    v.custom_shapes.push(patch(box, raised(f, 16.0, 1.2 + 0.3 * s.heat[s.open].value, lamp.along(r, f.amount))))
+    ui.set_visual(s.id, move v)
+    moving
+}
+
+// ---------------------------------------------------------------------------
+// Links of the bar
+// ---------------------------------------------------------------------------
+
+/// One soft pill behind the links of the bar. It fades in under the pointer, glides from link to
+/// link, and fades out where it is.
+pub struct Trail {
+    pub row: mosaic_widgets.ElementId
+    pub links: Vec<mosaic_widgets.ElementId>
+    at: Option<u64>
+    pill: Slide
+    show: mosaic_core.SpringMotion
+    press: mosaic_core.SpringMotion
+    painted: Option<(Seen, Slide, f32, f32)>
+}
+
+pub fn Trail.mount(mut ui: mosaic_widgets.UiTree, row: mosaic_widgets.ElementId, move links: Vec<mosaic_widgets.ElementId>) -> Trail {
+    for l in links { ui.set_visual(l, mosaic_widgets.Visual { radii: mosaic_render.CornerRadii.all(17.0), focus_stroke: focus_ring() }) }
+    Trail { row, links: move links, at: .None, pill: Slide {}, show: mosaic_core.SpringMotion {}, press: mosaic_core.SpringMotion {}, painted: .None }
+}
+
+pub fn Trail.step(mut t: Trail, mut ui: mosaic_widgets.UiTree, lamp: Lamp, dt: f32, still: bool) -> bool {
+    let on: Option<u64> = .None
+    for i in 0..t.links.len() { if ui.focus_visible(t.links[i]) { on = .Some(i) } }
+    for i in 0..t.links.len() { if ui.is_hovered(t.links[i]) { on = .Some(i) } }
+    let hidden = t.show.value <= 0.0
+    if on is .None && hidden && t.painted is .Some((_, _, show, _)) && show <= 0.0 { return false }
+    let row = ui.layout_rect(t.row)
+    if on is .Some(i) {
+        t.at = .Some(i)
+        if hidden { t.pill.put(within(ui.layout_rect(t.links[i]), row)) }
+    }
+    let moving = glide(mut t.show, swift(), if on is .Some(_) { 1.0 } else { 0.0 }, 0.004, dt, still)
+    let held = on is .Some(i) && ui.is_pressed(t.links[i])
+    if glide(mut t.press, swift(), if held { 1.0 } else { 0.0 }, 0.004, dt, still) { moving = true }
+    let i = t.at ?? 0
+    let link = within(ui.layout_rect(t.links[i]), row)
+    if t.pill.step(link, dt, still) { moving = true }
+    let show = std.f32.clamp(t.show.value, 0.0, 1.0)
+    let look = (Seen { lamp, rect: row }, t.pill, show, t.press.value)
+    if t.painted is .Some(old) && old == look { return moving }
+    t.painted = .Some(look)
+    if show <= 0.0 {
+        ui.set_visual(t.row, mosaic_widgets.Visual.none())
+        return moving
+    }
+    // A press sinks the pill by half a pixel on every side.
+    let in: f32 = 0.9 * t.press.value
+    let box = t.pill.box(link)
+    box = mosaic_core.Rect.new(box.x + in, box.y + in * 0.6, box.width - in * 2.0, box.height - in * 1.2)
+    let r = outside(box, row)
+    let f = lamp.facing(r)
+    ui.set_visual(t.row, mosaic_widgets.Visual { custom_shapes: [patch(box, glow(f, 17.0, show * (1.0 - 0.35 * t.press.value), lamp.along(r, f.amount * show)))] })
+    moving
+}
+
+/// What a link in the bar shows under the pointer.
+priv fn glow(f: Facing, radius: f32, heat: f32, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
+    mosaic_widgets.Visual {
+        fill: .Some(.Solid(f.key(0.24 * heat))),
+        surface: .Some(mosaic_render.Surface { profile: .Dome, bevel: 7.0, depth: 3.0 * heat, gloss: 0.5, ambient: 0.5, diffuse: 0.6 }),
+        lights: [move light],
+        radii: mosaic_render.CornerRadii.all(radius),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Copy buttons
+// ---------------------------------------------------------------------------
+
+/// A button with two faces, `Copy` and `Copied`. It is as wide as the wider one, so nothing around it
+/// moves, and its pill springs between the widths of both.
+pub struct CopyButton {
+    pub id: mosaic_widgets.ElementId
+    pub lab: bool
+    /// Whether it says that the copy worked.
+    pub done: bool
+    name: str
+    idle: Face
+    copied: Face
+    /// The pill, once the words have been measured. The edge that both faces share stays.
+    pill: Option<Slide>
+    /// From the first face to the second.
+    turn: mosaic_core.SpringMotion
+    /// Size of the check mark.
+    check: mosaic_core.SpringMotion
+    heat: mosaic_core.SpringMotion
+    painted: Option<(Seen, Slide, [f32; 3], bool)>
+}
+
+/// An icon and a word.
+@derive(Copy)
+priv struct Face {
+    row: mosaic_widgets.ElementId
+    icon: mosaic_widgets.ElementId
+    word: mosaic_widgets.ElementId
+}
+
+priv fn Face.of(ui: mosaic_widgets.UiTree, row: mosaic_widgets.ElementId) -> Face {
+    let kids = ui.children_of(row)
+    Face { row, icon: kids[0], word: kids[1] }
+}
+
+/// Shows the face as strongly as `alpha`, with its icon at `scale` around its middle.
+priv fn Face.paint(f: Face, mut ui: mosaic_widgets.UiTree, svg: str, alpha: f32, scale: f32) {
+    let ink = hex(SKIN).with_alpha(alpha)
+    ui.set_text_color(f.word, ink)
+    ui.set_visual(f.icon, if alpha <= 0.0 || scale <= 0.05 { mosaic_widgets.Visual.none() } else {
+        mosaic_widgets.Visual { icon: .Some(mosaic_render.SvgIcon.parse(svg)), icon_color: .Some(ink), icon_padding: 7.5 * (1.0 - scale) }
+    })
+}
+
+pub fn CopyButton.mount(mut ui: mosaic_widgets.UiTree, view: ViewBindings, name: str, label: str, lab: bool) -> CopyButton {
+    let b = CopyButton {
+        id: slot(view, name), lab, done: false, name: label.clone(),
+        idle: Face.of(ui, slot(view, "${name}_idle")), copied: Face.of(ui, slot(view, "${name}_done")),
+        pill: .None, turn: mosaic_core.SpringMotion {}, check: mosaic_core.SpringMotion {}, heat: mosaic_core.SpringMotion {}, painted: .None,
+    }
+    for f in [b.idle, b.copied] { ui.set_accessibility(f.word, .None, "") }
+    b
+}
+
+pub fn CopyButton.step(mut b: CopyButton, mut ui: mosaic_widgets.UiTree, lamp: Lamp, dt: f32, still: bool) -> bool {
+    let box = ui.layout_rect(b.id)
+    let to = within(ui.layout_rect(if b.done { b.copied.row } else { b.idle.row }), box)
+    let on: f32 = if b.done { 1.0 } else { 0.0 }
+    // The first frames measure the words, and only a turn makes the pill travel.
+    let pill = b.pill ?? Slide {}
+    if b.pill is .None || (b.turn == mosaic_core.SpringMotion.at(on) && pill.x.velocity == 0.0 && pill.w.velocity == 0.0) { pill.put(to) }
+    let moving = pill.step(to, dt, still)
+    b.pill = .Some(pill)
+    if glide(mut b.turn, swift(), on, 0.004, dt, still) { moving = true }
+    if glide(mut b.check, if b.done { springy() } else { swift() }, on, 0.004, dt, still) { moving = true }
+    if glide(mut b.heat, swift(), warmth(ui, b.id), 0.004, dt, still) { moving = true }
+    let ringed = ui.focus_visible(b.id)
+    let look = (Seen { lamp, rect: box }, pill, [b.turn.value, b.check.value, b.heat.value], ringed)
+    if b.painted is .Some(old) && old == look { return moving }
+    let turned = if b.painted is .Some(old) { old.2[0] != look.2[0] || old.2[1] != look.2[1] } else { true }
+    b.painted = .Some(look)
+    if turned {
+        ui.set_accessibility(b.id, .Button, if b.done { "Copied" } else { b.name })
+        // One word leaves before the other is all there, so that they never blur into each other.
+        let t = std.f32.clamp(b.turn.value, 0.0, 1.0)
+        b.idle.paint(mut ui, ICON_COPY, std.f32.clamp(1.0 - t * 1.9, 0.0, 1.0), 1.0 - 0.25 * t)
+        b.copied.paint(mut ui, ICON_CHECK, std.f32.clamp(t * 1.9 - 0.9, 0.0, 1.0), std.f32.max(b.check.value, 0.0))
+    }
+    let shape = pill.box(mosaic_core.Rect.new(0.0, 0.0, box.width, box.height))
+    let r = outside(shape, box)
+    let f = lamp.facing(r)
+    let v = raised(f, 18.0, 1.0 + 0.55 * b.heat.value, lamp.along(r, f.amount))
+    if ringed { if focus_ring() is .Some(ring) { v.strokes.push(ring) } }
+    ui.set_visual(b.id, mosaic_widgets.Visual { radii: mosaic_render.CornerRadii.all(18.0), custom_shapes: [patch(shape, move v)] })
+    moving
+}
+
+// ---------------------------------------------------------------------------
+// The check box
+// ---------------------------------------------------------------------------
+
+/// A well with a ruby in it when checked. The ruby grows from the middle, and the mark is drawn in
+/// one stroke after it.
+pub struct Check {
+    pub id: mosaic_widgets.ElementId
+    box: mosaic_widgets.ElementId
+    on: mosaic_core.SpringMotion
+    heat: mosaic_core.SpringMotion
+    /// Whether it is checked.
+    set: bool
+    painted: Option<(Seen, f32, f32)>
+}
+
+priv const BOX: f32 = 22.0
+
+pub fn Check.mount(mut ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId, box: mosaic_widgets.ElementId, name: str, on: bool) -> Check {
+    ui.set_accessibility(id, .Checkbox, name)
+    ui.set_accessibility_state(id, mosaic_widgets.AccessibilityState { toggled: .Some(on) })
+    ui.set_visual(id, mosaic_widgets.Visual { radii: mosaic_render.CornerRadii.all(9.0), focus_stroke: focus_ring() })
+    Check { id, box, on: mosaic_core.SpringMotion.at(if on { 1.0 } else { 0.0 }), heat: mosaic_core.SpringMotion {}, set: on, painted: .None }
+}
+
+/// Checks or clears the box. Assistive technology hears of it at once, also while the box is off the
+/// screen.
+pub fn Check.put(mut c: Check, mut ui: mosaic_widgets.UiTree, on: bool) {
+    if c.set == on { return }
+    c.set = on
+    ui.set_accessibility_state(c.id, mosaic_widgets.AccessibilityState { toggled: .Some(on) })
+}
+
+pub fn Check.step(mut c: Check, mut ui: mosaic_widgets.UiTree, lamp: Lamp, dt: f32, still: bool) -> bool {
+    let moving = glide(mut c.on, mosaic_core.Spring.with(0.34, 0.8), if c.set { 1.0 } else { 0.0 }, 0.004, dt, still)
+    if glide(mut c.heat, swift(), warmth(ui, c.id), 0.004, dt, still) { moving = true }
+    let r = ui.layout_rect(c.box)
+    let look = (Seen { lamp, rect: r }, c.on.value, c.heat.value)
+    if c.painted is .Some(old) && old == look { return moving }
+    c.painted = .Some(look)
+    ui.set_visual(c.box, check_visual(r, lamp, c.on.value, c.heat.value))
+    moving
+}
+
+priv fn check_visual(r: mosaic_core.Rect, lamp: Lamp, on: f32, heat: f32) -> mosaic_widgets.Visual {
+    let f = lamp.facing(r)
+    let v = carved(7.0, 4.0, lamp.into(r, f.amount * (1.0 + 0.5 * std.f32.max(heat, 0.0))))
+    v.focus_stroke = .None
+    let u = std.f32.clamp(on, 0.0, 1.12)
+    if u <= 0.0 { return v }
+    let half = (BOX * 0.5 - 2.5 + 0.35 * heat) * (0.45 + 0.55 * u)
+    let gem = mosaic_core.Rect.from_center_half(at(BOX * 0.5, BOX * 0.5), half, half)
+    let place = outside(gem, r)
+    v.custom_shapes.push(mosaic_render.Shape {
+        rect: gem, radii: mosaic_render.CornerRadii.all(5.0 * (0.45 + 0.55 * u)),
+        fill: .Some(.Solid(hex(0xd92638).with_alpha(std.f32.min(u * 1.6, 1.0)))),
+        surface: .Some(mosaic_render.Surface { profile: .Dome, bevel: 4.5, depth: 2.6, gloss: 0.55, ambient: 0.62, diffuse: 0.6, specular: 0.7, fresnel: 0.3 }),
+        lights: [lamp.over(place, f.amount)],
+    })
+    // The mark starts when the ruby is halfway there.
+    let mark = drawn([at(6.7, 11.4), at(9.8, 14.4), at(15.6, 7.9)], (u - 0.4) / 0.6)
+    if mark.len() > 1 { v.custom_shapes.push(line(mark, hex(0xfff3ee), 2.1)) }
+    v
+}
+
+/// The first `share` of an open line, by its length.
+priv fn drawn(points: Vec<mosaic_core.Point>, share: f32) -> Vec<mosaic_core.Point> {
+    if share <= 0.0 { return [] }
+    let left: f32 = 0.0
+    for i in 1..points.len() { left += points[i].distance_to(points[i - 1]) }
+    left *= std.f32.min(share, 1.0)
+    let out = [points[0]]
+    for i in 1..points.len() {
+        let step = points[i].distance_to(points[i - 1])
+        if left <= 0.0 { break }
+        out.push(if left >= step { points[i] } else { points[i - 1].lerp(points[i], left / step) })
+        left -= step
+    }
+    out
+}
+
+/// An open line with round ends. Paths are drawn from the center of their box.
+priv fn line(points: Vec<mosaic_core.Point>, color: mosaic_core.Color, width: f32) -> mosaic_render.Shape {
+    let shape = cut(points, .None, [mosaic_render.Stroke { paint: .Solid(color), width }])
+    let c = shape.rect.center()
+    shape.geometry = .Path { points: [at(p.x - c.x, p.y - c.y) for p in points] }
+    shape
+}
+
+// ---------------------------------------------------------------------------
+// Text that gives way to other text
+// ---------------------------------------------------------------------------
+
+/// The old text fades out, the new one takes its place while nothing shows, and fades in.
+pub struct Fade {
+    ids: Vec<mosaic_widgets.ElementId>
+    level: mosaic_core.SpringMotion
+    leaving: bool
+}
+
+pub fn Fade.new(move ids: Vec<mosaic_widgets.ElementId>) -> Fade {
+    Fade { ids: move ids, level: mosaic_core.SpringMotion.at(1.0), leaving: false }
+}
+
+/// Whether the old text has left, so that the new one can be put in.
+pub fn Fade.gone(f: Fade) -> bool { f.leaving && f.level.value <= 0.0 }
+
+/// One frame. Returns whether the text became stronger or weaker.
+pub fn Fade.step(mut f: Fade, mut ui: mosaic_widgets.UiTree, dt: f32, still: bool) -> bool {
+    let spring = mosaic_core.Spring.with(if f.leaving { 0.16 } else { 0.3 }, 1.0)
+    if !glide(mut f.level, spring, if f.leaving { 0.0 } else { 1.0 }, if f.leaving { 0.06 } else { 0.004 }, dt, still) { return false }
+    for id in f.ids { ui.set_visual(id, mosaic_widgets.Visual { opacity: std.f32.clamp(f.level.value, 0.0, 1.0) }) }
+    true
+}

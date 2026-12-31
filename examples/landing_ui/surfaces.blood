@@ -14,10 +14,6 @@ pub enum Finish {
     Carved
     /// A well with text to edit. Its shape and padding belong to the view, and only its light changes.
     Field
-    /// Shows only under the pointer.
-    Quiet
-    /// Shows once chosen, and a little under the pointer.
-    Tab
     /// Raised over a dark backing, for a button that floats over the page.
     Float
 }
@@ -36,13 +32,14 @@ pub struct Surface {
     /// Lit by the lamp on the stage until the pointer takes over the light.
     lab: bool
     clip: bool
-    pub chosen: bool
-    heat: f32
+    /// Warms while the pointer is anywhere over it, also over what lies on it.
+    area: bool
+    heat: mosaic_core.SpringMotion
     painted: Option<Look>
 }
 
 priv fn surface(id: mosaic_widgets.ElementId, finish: Finish, radius: f32) -> Surface {
-    Surface { id, finish, radius, lab: false, clip: false, chosen: false, heat: 0.0, painted: .None }
+    Surface { id, finish, radius, lab: false, clip: false, area: false, heat: mosaic_core.SpringMotion {}, painted: .None }
 }
 
 pub const HERO_PANE: Pane = Pane { radius: 23.0, bezel: 13.0, thickness: 14.0, blur: 5.0, tint: mosaic_core.COLOR_TRANSPARENT }
@@ -58,51 +55,33 @@ pub fn mount_surfaces(view: ViewBindings) -> Vec<Surface> {
         radius: 27.0, bezel: 18.0, thickness: 20.0, blur: 3.0, tint: tone(0xffe6dd, 0.9), power: 0.06,
     }), 27.0))
     out.push(surface(slot(view, "act_github"), .Glass(Pane { radius: 27.0, tint: tone(0x781220, 0.5), ..HERO_PANE }), 27.0))
-    for name in ["nav_optics", "nav_language", "nav_start", "nav_docs", "nav_github"] {
-        out.push(surface(slot(view, name), .Quiet, 17.0))
-    }
     out.push(surface(slot(view, "word"), .Field, 18.0))
     out.push(surface(slot(view, "hint"), .Raised, 18.0))
     let dock = Pane { radius: 34.0, bezel: 22.0, thickness: 24.0, blur: 8.0, tint: tone(0x1e050a, 0.62), power: 0.045, dispersion: 0.4, gloss: 0.24, wide: true }
     out.push(Surface { lab: true, ..surface(slot(view, "dock"), .Glass(dock), 34.0) })
-    for name in ["well_bezel", "well_thickness", "well_dispersion", "well_gloss", "well_hue"] {
+    for name in ["well_bezel", "well_thickness", "well_dispersion", "well_gloss", "well_spill", "well_caustic", "well_hue"] {
         out.push(Surface { lab: true, ..surface(slot(view, name), .Carved, 9.0) })
     }
     out.push(Surface { lab: true, clip: true, ..surface(slot(view, "source"), .Sheet, 30.0) })
-    out.push(Surface { lab: true, ..surface(slot(view, "source_tabs"), .Carved, 19.0) })
-    out.push(Surface { lab: true, ..surface(slot(view, "tab_mosaic"), .Tab, 16.0) })
-    out.push(Surface { lab: true, ..surface(slot(view, "tab_blood"), .Tab, 16.0) })
-    out.push(Surface { lab: true, ..surface(slot(view, "source_copy"), .Raised, 18.0) })
     for name in ["piece_shapes", "piece_text", "piece_signal", "piece_access"] {
-        out.push(surface(slot(view, name), .Sheet, 26.0))
+        out.push(Surface { area: true, ..surface(slot(view, name), .Sheet, 26.0) })
     }
     let terminal = Pane { radius: 30.0, bezel: 26.0, thickness: 30.0, blur: 13.0, tint: tone(0x1e050a, 0.74), power: 0.09, dispersion: 0.45, gloss: 0.24, wide: true }
     out.push(surface(slot(view, "terminal"), .Glass(terminal), 30.0))
-    out.push(surface(slot(view, "way_tabs"), .Carved, 19.0))
-    for name in ["way_nix", "way_quick", "way_source"] { out.push(surface(slot(view, name), .Tab, 16.0)) }
-    out.push(surface(slot(view, "install_copy"), .Raised, 18.0))
     out
 }
 
 /// Moves the warmth toward what the pointer asks for. Returns whether it still changes.
 pub fn Surface.warm(mut s: Surface, ui: mosaic_widgets.UiTree, dt: f32, still: bool) -> bool {
-    let hot = ui.is_hovered(s.id) || ui.focus_visible(s.id)
-    let goal: f32 = if s.finish is .Tab {
-        if s.chosen { if hot { 1.25 } else { 1.0 } } else if hot { 0.35 } else { 0.0 }
-    } else if ui.is_pressed(s.id) && hot { 0.3 } else if hot { 1.0 } else { 0.0 }
-    if s.heat == goal { return false }
-    let gap = goal - s.heat
-    s.heat = if still || std.f32.abs(gap) < 0.01 { goal } else { s.heat + gap * follow(0.26, dt) }
-    true
+    let goal = if s.area { if ui.layout_rect(s.id).contains(ui.pointer_pos()) { 1.0 } else { 0.0 } } else { warmth(ui, s.id) }
+    glide(mut s.heat, swift(), goal, 0.004, dt, still)
 }
 
 /// Paints the surface for a light at `lamp` on the screen.
 pub fn Surface.relight(mut s: Surface, mut ui: mosaic_widgets.UiTree, lamp: Lamp, rect: mosaic_core.Rect) {
     let f = lamp.facing(rect)
-    // What shows nothing at rest has nothing to light.
-    let bare = s.heat <= 0.0 && (s.finish is .Quiet || s.finish is .Tab)
-    let look = Look { facing: f, light: lamp.at, heat: s.heat }
-    if bare { look = Look { facing: Facing { toward: mosaic_core.VEC2_ZERO, at: mosaic_core.POINT_ZERO, amount: 0.0, color: f.color }, light: mosaic_core.POINT_ZERO, heat: 0.0 } }
+    let heat = s.heat.value
+    let look = Look { facing: f, light: lamp.at, heat }
     if s.painted is .Some(old) && old == look { return }
     let fresh = s.painted is .None
     s.painted = .Some(look)
@@ -112,19 +91,17 @@ pub fn Surface.relight(mut s: Surface, mut ui: mosaic_widgets.UiTree, lamp: Lamp
         _ => lamp.over(rect, f.amount),
     }
     if s.finish is .Field || (s.finish is .Carved && !fresh) {
-        light.intensity *= 1.0 + 0.4 * s.heat
+        light.intensity *= 1.0 + 0.4 * std.f32.max(heat, 0.0)
         ui.update_visual_lights(s.id, [move light])
         return
     }
     let visual = match s.finish {
-        .Glass(p) => glass(p, f, s.heat, move light),
-        .Raised => raised(f, s.radius, 1.0 + 0.55 * s.heat, move light),
-        .Sheet => sheet(s.radius, move light),
+        .Glass(p) => glass(p, f, heat, move light),
+        .Raised => raised(f, s.radius, 1.0 + 0.55 * heat, move light),
+        .Sheet => sheet(s.radius, heat, move light),
         .Carved | .Field => carved(s.radius, std.f32.min(s.radius * 0.5, 6.0), move light),
-        .Quiet => glow(f, s.radius, s.heat, move light),
-        .Tab => if s.heat > 0.0 { raised(f, s.radius, 1.2 * s.heat, move light) } else { mosaic_widgets.Visual { focus_stroke: focus_ring() } },
         .Float => {
-            let v = raised(f, s.radius, 1.1 + 0.5 * s.heat, move light)
+            let v = raised(f, s.radius, 1.1 + 0.5 * heat, move light)
             v.shadows = [f.shadow(9.0, 24.0, 0.6)]
             v
         }
@@ -133,26 +110,16 @@ pub fn Surface.relight(mut s: Surface, mut ui: mosaic_widgets.UiTree, lamp: Lamp
     ui.set_visual(s.id, move visual)
 }
 
-/// A thin pane over the ground, which the lamp brightens around itself.
-priv fn sheet(radius: f32, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
+/// A thin pane over the ground, which the lamp brightens around itself. Under the pointer its rim
+/// catches more of the light.
+priv fn sheet(radius: f32, heat: f32, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
+    light.intensity *= 1.0 + 0.3 * heat
     mosaic_widgets.Visual {
-        fill: .Some(.Solid(tone(0x6e3038, 0.42))),
+        fill: .Some(.Solid(tone(0x6e3038, 0.42 + 0.06 * heat))),
         surface: .Some(mosaic_render.Surface {
-            profile: .Dome, bevel: 9.0, depth: 4.5, gloss: 0.24, ambient: 0.34, diffuse: 0.5, specular: 0.1, fresnel: 0.6,
+            profile: .Dome, bevel: 9.0, depth: 4.5 + 1.5 * heat, gloss: 0.24, ambient: 0.34, diffuse: 0.5, specular: 0.1 + 0.1 * heat, fresnel: 0.6,
         }),
         lights: [move light],
         radii: mosaic_render.CornerRadii.all(radius),
-    }
-}
-
-/// What a link in the bar shows under the pointer.
-priv fn glow(f: Facing, radius: f32, heat: f32, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
-    if heat <= 0.0 { return mosaic_widgets.Visual { radii: mosaic_render.CornerRadii.all(radius), focus_stroke: focus_ring() } }
-    mosaic_widgets.Visual {
-        fill: .Some(.Solid(f.key(0.24 * heat))),
-        surface: .Some(mosaic_render.Surface { profile: .Dome, bevel: 7.0, depth: 3.0, gloss: 0.5, ambient: 0.5, diffuse: 0.6 }),
-        lights: [move light],
-        radii: mosaic_render.CornerRadii.all(radius),
-        focus_stroke: focus_ring(),
     }
 }

@@ -84,17 +84,31 @@ pub fn Lamp.key(l: Lamp) -> mosaic_core.Color {
     mosaic_core.Color.rgb((c.r / m * 0.9 + 0.1) * k, (c.g / m * 0.9 + 0.1) * k, (c.b / m * 0.9 + 0.1) * k)
 }
 
-/// The lamp as a light of the engine over `rect`. Both are places on the screen. Over what is far
-/// away it hangs higher, so that it never sets. Over what is near it swings up and to the left, as in
-/// the hand of someone who looks: light from right above would fill a well with glare.
+/// The lamp as a light of the engine over `rect`. Both are places on the screen. It hangs right over
+/// the pointer, and higher over what is far away, so that it never sets.
 pub fn Lamp.over(l: Lamp, rect: mosaic_core.Rect, power: f32) -> mosaic_render.Light {
     let gap = l.at.distance_to(rect.center())
-    let swing = 96.0 / (1.0 + (gap * gap) / 14000.0)
     mosaic_render.Light {
-        kind: .Point { pos: at(l.at.x - swing * 0.5, l.at.y - swing), height: (110.0 + 0.45 * gap) * l.lift }, color: l.color,
-        intensity: power, spread: 0.05,
+        kind: .Point { pos: l.at, height: (110.0 + 0.45 * gap) * l.lift }, color: l.color, intensity: power, spread: 0.05,
     }
 }
+
+/// How high a light stands over a ball for every pixel that it is away. The spark of a flatter one
+/// would lie on the very rim of the ball, or beyond it.
+priv const STEEP: f32 = 2.1
+
+/// The lamp over a small round piece of glass, high enough to leave its spark on the glass. From
+/// right above, the whole crown would catch it and turn white, so it dims there.
+pub fn Lamp.onto(l: Lamp, rect: mosaic_core.Rect, power: f32) -> mosaic_render.Light {
+    let gap = l.at.distance_to(rect.center())
+    mosaic_render.Light {
+        kind: .Point { pos: l.at, height: std.f32.max(110.0, gap * STEEP) * l.lift }, color: l.color, spread: 0.08,
+        intensity: power * (0.3 + 0.7 * aside(gap)),
+    }
+}
+
+/// From 0 right under a light toward 1 far beside it.
+priv fn aside(gap: f32) -> f32 { gap * gap / (gap * gap + 900.0) }
 
 /// The lamp over a wide pane. It hangs so high that its shine covers the pane and fades out toward
 /// the sides. From the height of `over` it would draw a small disc under the pointer.
@@ -107,13 +121,19 @@ pub fn Lamp.wash(l: Lamp, rect: mosaic_core.Rect, power: f32) -> mosaic_render.L
 
 /// The lamp over a well. Right above the well it dims, where it would fill the floor with glare and
 /// hide what is written there.
-pub fn Lamp.into(l: Lamp, rect: mosaic_core.Rect, power: f32) -> mosaic_render.Light {
+pub fn Lamp.into(l: Lamp, rect: mosaic_core.Rect, power: f32) -> mosaic_render.Light { l.dimmed(rect, power, 0.1) }
+
+/// The lamp over a small pill with a word on it, which glare from right above must not hide either.
+pub fn Lamp.along(l: Lamp, rect: mosaic_core.Rect, power: f32) -> mosaic_render.Light { l.dimmed(rect, power, 0.3) }
+
+/// `least` is the share of the light that is left right above `rect`.
+priv fn Lamp.dimmed(l: Lamp, rect: mosaic_core.Rect, power: f32, least: f32) -> mosaic_render.Light {
     let light = l.over(rect, power)
     if light.kind is .Point { pos, .. } {
         let x = std.f32.max(std.f32.max(rect.x - pos.x, pos.x - rect.max_x()), 0.0)
         let y = pos.y - rect.center().y
-        let far = (x * x + y * y) / 5200.0
-        light.intensity *= 0.1 + 0.9 * far / (1.0 + far)
+        let far = (x * x + y * y) / 7600.0
+        light.intensity *= least + (1.0 - least) * far / (1.0 + far)
     }
     light
 }
@@ -180,7 +200,8 @@ priv fn focus_ring() -> Option<mosaic_render.Stroke> {
     .Some(mosaic_render.Stroke { paint: .Solid(hex(FOCUS)), width: 2.5, offset: 3.0 })
 }
 
-/// Enamel that swells out of the ground. `gain` is 1 at rest and higher under the pointer.
+/// Enamel that swells out of the ground. `gain` is 1 at rest. Under the pointer it is higher, and the
+/// enamel shines more and stands farther off the ground. A press lowers it.
 priv fn raised(f: Facing, radius: f32, gain: f32, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
     light.intensity *= 0.8 + 0.35 * gain
     mosaic_widgets.Visual {
@@ -190,7 +211,7 @@ priv fn raised(f: Facing, radius: f32, gain: f32, move light: mosaic_render.Ligh
         }),
         lights: [move light],
         radii: mosaic_render.CornerRadii.all(radius),
-        shadows: [f.shadow(4.0, 13.0, 0.42 * std.f32.min(gain, 1.0))],
+        shadows: [f.shadow(4.0 * gain, 13.0 * gain, 0.42 * std.f32.min(gain, 1.0))],
         focus_stroke: focus_ring(),
     }
 }
@@ -229,9 +250,10 @@ pub struct Pane {
 /// Its edge has no paint of its own: the lamp shines on the bezel.
 priv fn glass(p: Pane, f: Facing, heat: f32, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
     light.intensity = p.power * (1.0 + 0.6 * heat)
+    let lift = 1.0 + 0.3 * heat
     mosaic_widgets.Visual {
         radii: mosaic_render.CornerRadii.all(p.radius),
-        shadows: [f.shadow(9.0, 30.0, 0.5)],
+        shadows: [f.shadow(9.0 * lift, 30.0 * lift, 0.5)],
         focus_stroke: focus_ring(),
         fill: .Some(.Solid(p.tint)),
         lights: [move light],

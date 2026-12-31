@@ -169,10 +169,21 @@ pub struct LandingApp {
     pub lab: Lab
     pub source: Source
     pub pieces: Vec<Piece>
+    pub covers: Covers
     pub install: Install
     pub ripple: Floor
     gauges: Vec<Gauge>
     surfaces: Vec<Surface>
+    pub source_strip: Strip
+    pub way_strip: Strip
+    pub trail: Trail
+    pub copy_source: CopyButton
+    pub copy_install: CopyButton
+    /// The view of the source and the way to install that were chosen, until the old text has faded.
+    source_fade: Fade
+    way_fade: Fade
+    next_dialect: Option<Dialect> = .None
+    next_way: Option<Way> = .None
     /// The light on the plaster of the hero, and the share of the hero that the wall takes.
     plaster_lit: Option<(Facing, f32)>
     pub links: Vec<LinkBinding>
@@ -200,8 +211,8 @@ pub fn LandingApp.mount(mut ui: mosaic_widgets.UiTree, viewport_w: f32, viewport
     let state = ViewState {
         icon_optics: ICON_OPTICS, icon_language: ICON_LANGUAGE, icon_start: ICON_START, icon_docs: ICON_DOCS,
         icon_github: ICON_GITHUB, icon_spark: ICON_SPARK, icon_hint: ICON_OPTICS, icon_bezel: ICON_BEZEL,
-        icon_thickness: ICON_THICKNESS, icon_dispersion: ICON_DISPERSION, icon_gloss: ICON_GLOSS, icon_light: ICON_LIGHT,
-        icon_tiles: ICON_TILES, icon_drop: ICON_DROP, icon_source_copy: ICON_COPY, icon_install_copy: ICON_COPY,
+        icon_thickness: ICON_THICKNESS, icon_dispersion: ICON_DISPERSION, icon_gloss: ICON_GLOSS, icon_spill: ICON_SPILL,
+        icon_focus: ICON_FOCUS, icon_light: ICON_LIGHT, icon_tiles: ICON_TILES, icon_drop: ICON_DROP, icon_copy: ICON_COPY, icon_check: ICON_CHECK,
         icon_flake: ICON_FLAKE, icon_bolt: ICON_BOLT, icon_branch: ICON_BRANCH,
     }
     let view = build_view_with_state(mut ui, state)
@@ -229,6 +240,14 @@ pub fn LandingApp.mount(mut ui: mosaic_widgets.UiTree, viewport_w: f32, viewport
     let back = mount_back(mut ui, slot(view, "page"))
     let surfaces = mount_surfaces(view)
     surfaces.push(surface(back, .Float, 18.0))
+    let covers = Covers.mount(view, pieces)
+    let source_strip = Strip.mount(mut ui, slot(view, "source_tabs"), [slot(view, "tab_mosaic"), slot(view, "tab_blood")], true)
+    let way_strip = Strip.mount(mut ui, slot(view, "way_tabs"), [slot(view, "way_nix"), slot(view, "way_quick"), slot(view, "way_source")], false)
+    let trail = Trail.mount(mut ui, slot(view, "nav_row"), [slot(view, name) for name in ["nav_optics", "nav_language", "nav_start", "nav_docs", "nav_github"]])
+    let copy_source = CopyButton.mount(mut ui, view, "source_copy", "Copy the source", true)
+    let copy_install = CopyButton.mount(mut ui, view, "install_copy", "Copy the commands", false)
+    let source_fade = Fade.new([slot(view, "code")])
+    let way_fade = Fade.new([slot(view, "steps"), slot(view, "note")])
     let wall = Floor.new(slot(view, "wall"), 0, hex(CRIMSON))
     let flower_id = slot(view, "rosette")
     name_controls(mut ui, view)
@@ -244,11 +263,12 @@ pub fn LandingApp.mount(mut ui: mosaic_widgets.UiTree, viewport_w: f32, viewport
         letters: .None, requests: [],
         lens: move lens, lens_pointer: .None, lens_lit: .None, show_lens: false, back,
         brand: Rosette.new(flower_id, ON_DARK, true), flower: Rosette.new(flower, ON_LIGHT, false),
-        drop: DropShape.new(), lab: move lab, source: move source, pieces: move pieces, install: move install,
-        ripple: move ripple, gauges: move gauges, surfaces: move surfaces, plaster_lit: .None, links: move links, flows: [], listed: move listed,
+        drop: DropShape.new(), lab: move lab, source: move source, pieces: move pieces, covers: move covers, install: move install,
+        ripple: move ripple, gauges: move gauges, surfaces: move surfaces, source_strip: move source_strip, way_strip: move way_strip,
+        trail: move trail, copy_source: move copy_source, copy_install: move copy_install, source_fade: move source_fade, way_fade: move way_fade, plaster_lit: .None, links: move links, flows: [], listed: move listed,
         route: .None, effects: [], next_effect: 1, copies: [], source_timer: Timer { wait: 1700.0 }, install_timer: Timer { wait: 1700.0 },
     }
-    app.source.show(mut ui, .Mosaic, breaks.stage_height(), app.lab.optics)
+    app.source.show(mut ui, .Mosaic, STAGE_H, app.lab.optics)
     app.choose_tabs(mut ui)
     app.requests.push(mosaic_render.TextMaskRequest { font_size: MASK_FONT, width: 1024, height: MASK_H, ..word_mask(LETTERS_MASK, "Aa") })
     app.ask_mask()
@@ -283,7 +303,7 @@ priv fn name_controls(mut ui: mosaic_widgets.UiTree, view: ViewBindings) {
     for (name, text) in [
         ("brand", "Mosaic, to the top"), ("nav_optics", "Optics"), ("nav_language", "Language"), ("nav_start", "Get started"),
         ("nav_docs", "Docs"), ("nav_github", "GitHub"), ("act_start", "Get started"), ("act_github", "View on GitHub"),
-        ("hint", "Drag the glass"), ("source_copy", "Copy the source"), ("install_copy", "Copy the commands"),
+        ("hint", "Drag the glass"),
     ] { ui.set_accessibility(slot(view, name), .Button, text) }
     for (name, text) in [
         ("tab_mosaic", ".mosaic"), ("tab_blood", "Generated Blood"), ("way_nix", "Nix"), ("way_quick", "Quick install"), ("way_source", "From source"),
@@ -311,14 +331,9 @@ pub fn LandingApp.resize(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, w: f3
     a.size = size
     a.settle = SETTLE
     if !wider { return }
-    let old = a.breaks
     a.breaks = Breaks.of(w)
     a.fitted = .None
     a.flows = arrange(mut ui, a.view, a.breaks)
-    if old.stage_height() != a.breaks.stage_height() {
-        let dialect = a.source.dialect
-        a.source.show(mut ui, dialect, a.breaks.stage_height(), a.lab.optics)
-    }
     a.lens.size = a.breaks.lens_size()
     a.lens_lit = .None
     a.resize_timer.start()
@@ -376,16 +391,15 @@ pub fn LandingApp.on_effect_result(mut a: LandingApp, id: u64, ok: bool) {
     if !ok { return }
     match c {
         .Source => {
-            a.state.source_copy = "Copied"
-            a.state.icon_source_copy = ICON_CHECK
+            a.copy_source.done = true
             a.source_timer.start()
         }
         .Commands => {
-            a.state.install_copy = "Copied"
-            a.state.icon_install_copy = ICON_CHECK
+            a.copy_install.done = true
             a.install_timer.start()
         }
     }
+    a.lighting_active = true
 }
 
 /// Milliseconds from the last tick until the page wants another one, or nothing while it rests.
@@ -564,13 +578,14 @@ priv fn LandingApp.click(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, id: m
     for i in 0..a.lab.jewels.len() {
         if a.lab.jewels[i] == id { a.lab.put(.LightColor, i.to_f32()) }
     }
+    if id == a.lab.check.id { a.lab.step_value(.Caustic, 1.0) }
     if id == slot(view, "tab_mosaic") { a.show_dialect(mut ui, .Mosaic) }
     if id == slot(view, "tab_blood") { a.show_dialect(mut ui, .Blood) }
     if id == slot(view, "way_nix") { a.show_way(mut ui, .Nix) }
     if id == slot(view, "way_quick") { a.show_way(mut ui, .Quick) }
     if id == slot(view, "way_source") { a.show_way(mut ui, .Source) }
-    if id == slot(view, "source_copy") { a.offer_copy(.Source, a.source.text(a.lab.optics)) }
-    if id == slot(view, "install_copy") { a.offer_copy(.Commands, a.install.way.script()) }
+    if id == slot(view, "source_copy") { a.offer_copy(.Source, source_text(a.open_dialect(), a.lab.optics, STAGE_H)) }
+    if id == slot(view, "install_copy") { a.offer_copy(.Commands, a.open_way().script()) }
     let to: Option<str> = .None
     for l in a.links { if l.id == id { to = .Some(l.to.clone()) } }
     for l in a.install.links { if l.id == id { to = .Some(l.to.clone()) } }
@@ -600,32 +615,56 @@ priv fn LandingApp.offer_copy(mut a: LandingApp, what: Copying, text: str) {
     a.effects.push(.CopyText { id, text: text.clone() })
 }
 
+/// What the tabs say, which the text below them follows a moment later.
+pub fn LandingApp.open_dialect(a: LandingApp) -> Dialect { a.next_dialect ?? a.source.dialect }
+pub fn LandingApp.open_way(a: LandingApp) -> Way { a.next_way ?? a.install.way }
+
 priv fn LandingApp.show_dialect(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dialect: Dialect) {
-    if a.source.dialect == dialect { return }
-    a.source.show(mut ui, dialect, a.breaks.stage_height(), a.lab.optics)
-    ui.set_scroll_offset(slot(a.view, "code_scroll"), 0.0, 0.0)
+    if a.open_dialect() == dialect { return }
+    a.next_dialect = .Some(dialect)
+    a.source_fade.leaving = true
     a.choose_tabs(mut ui)
+    if a.still { let _ = a.turn_pages(mut ui, 0.0) }
 }
 
 priv fn LandingApp.show_way(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, way: Way) {
-    if a.install.way == way { return }
-    a.install.show(mut ui, way)
+    if a.open_way() == way { return }
+    a.next_way = .Some(way)
+    a.way_fade.leaving = true
     a.choose_tabs(mut ui)
+    if a.still { let _ = a.turn_pages(mut ui, 0.0) }
+}
+
+/// Fades the text of the tabs, and puts in the new one while nothing of the old shows. Returns whether
+/// any text still fades.
+priv fn LandingApp.turn_pages(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt: f32) -> bool {
+    let moving = a.source_fade.step(mut ui, dt, a.still)
+    if a.source_fade.gone() {
+        a.source_fade.leaving = false
+        a.source.show(mut ui, a.open_dialect(), STAGE_H, a.lab.optics)
+        a.next_dialect = .None
+        ui.set_scroll_offset(slot(a.view, "code_scroll"), 0.0, 0.0)
+        if a.still { let _ = a.source_fade.step(mut ui, dt, true) }
+        moving = true
+    }
+    if a.way_fade.step(mut ui, dt, a.still) { moving = true }
+    if a.way_fade.gone() {
+        a.way_fade.leaving = false
+        a.install.show(mut ui, a.open_way())
+        a.next_way = .None
+        a.choose_tabs(mut ui)
+        if a.still { let _ = a.way_fade.step(mut ui, dt, true) }
+        moving = true
+    }
+    moving
 }
 
 /// Marks the open tabs, and lights the numbers of the steps that just appeared.
 priv fn LandingApp.choose_tabs(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) {
-    let open = [
-        slot(a.view, if a.source.dialect is .Mosaic { "tab_mosaic" } else { "tab_blood" }),
-        slot(a.view, match a.install.way { .Nix => "way_nix", .Quick => "way_quick", .Source => "way_source" }),
-    ]
+    a.lighting_active = true
+    a.source_strip.choose(mut ui, if a.open_dialect() is .Mosaic { 0 } else { 1 })
+    a.way_strip.choose(mut ui, match a.open_way() { .Nix => 0, .Quick => 1, .Source => 2 })
     a.surfaces.retain { s => ui.alive(s.id) }
-    for s in mut a.surfaces {
-        if s.finish is .Tab {
-            s.chosen = s.id == open[0] || s.id == open[1]
-            ui.set_accessibility_state(s.id, mosaic_widgets.AccessibilityState { selected: s.chosen })
-        }
-    }
     for id in a.install.badges {
         let known = false
         for s in a.surfaces { known = known || s.id == id }
@@ -712,8 +751,9 @@ pub fn LandingApp.tick(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, now_ms:
     }
     a.run_timers(mut ui)
     a.run_route(mut ui)
+    let turning = a.turn_pages(mut ui, step)
     let before = a.lens.at
-    let moving = a.move_lens(mut ui, step)
+    let moving = a.move_lens(mut ui, step) || turning
     if a.move_lamp(mut ui, step) { moving = true }
     if fit { a.fit_floors(ui) }
     let revealing = !(a.wall.reveal is .Rest)
@@ -750,12 +790,12 @@ priv fn LandingApp.run_timers(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) 
         a.lay_wall(glide, false)
     }
     if a.source_timer.poll(a.now) {
-        a.state.source_copy = "Copy"
-        a.state.icon_source_copy = ICON_COPY
+        a.copy_source.done = false
+        a.lighting_active = true
     }
     if a.install_timer.poll(a.now) {
-        a.state.install_copy = "Copy"
-        a.state.icon_install_copy = ICON_COPY
+        a.copy_install.done = false
+        a.lighting_active = true
     }
 }
 
@@ -921,15 +961,18 @@ priv fn LandingApp.sync_lab(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt
         if ui.is_hovered(d.slider) || ui.is_pressed(d.slider) || ui.focus_visible(d.slider) { hot = .Some(d.knob) }
         if ui.slider_value(d.slider) != o.get(d.knob) { ui.set_slider_value(d.slider, o.get(d.knob)) }
     }
+    if ui.is_hovered(a.lab.check.id) || ui.focus_visible(a.lab.check.id) { hot = .Some(.Caustic) }
     if a.readouts != .Some(o) {
         a.readouts = .Some(o)
         a.state.bezel_text = readout(o, .Bezel)
         a.state.thickness_text = readout(o, .Thickness)
         a.state.dispersion_text = readout(o, .Dispersion)
         a.state.gloss_text = readout(o, .Gloss)
+        a.state.spill_text = readout(o, .Spill)
+        a.state.caustic_text = readout(o, .Caustic)
         a.state.hue_text = JEWELS[o.light_color].text.clone()
     }
-    let changed = a.lab.relight(mut ui, a.drop, a.screen_lamp(), a.seen(), dt, a.still)
+    let changed = a.lab.relight(mut ui, a.screen_lamp(), a.seen(), dt, a.still)
     a.source.sync(mut ui, o, hot) || changed
 }
 
@@ -967,6 +1010,23 @@ priv fn LandingApp.relight(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt:
         let r = ui.layout_rect(s.id)
         if !near(seen, r) && s.painted is .Some(_) { continue }
         s.relight(mut ui, if s.lab { stage_lamp } else { screen }, r)
+    }
+    // What is far off the screen moves on once it comes near.
+    if near(seen, ui.layout_rect(a.source_strip.id)) || a.source_strip.painted is .None {
+        if a.source_strip.step(mut ui, stage_lamp, dt, a.still) { moving = true }
+    }
+    if near(seen, ui.layout_rect(a.way_strip.id)) || a.way_strip.painted is .None {
+        if a.way_strip.step(mut ui, screen, dt, a.still) { moving = true }
+    }
+    if near(seen, ui.layout_rect(a.copy_source.id)) || a.copy_source.painted is .None {
+        if a.copy_source.step(mut ui, stage_lamp, dt, a.still) { moving = true }
+    }
+    if near(seen, ui.layout_rect(a.copy_install.id)) || a.copy_install.painted is .None {
+        if a.copy_install.step(mut ui, screen, dt, a.still) { moving = true }
+    }
+    if near(seen, ui.layout_rect(a.trail.row)) && a.trail.step(mut ui, screen, dt, a.still) { moving = true }
+    if near(seen, ui.layout_rect(a.covers.over)) || a.covers.painted is .None {
+        if a.covers.step(mut ui, screen, dt, a.still) { moving = true }
     }
     let over = ui.layout_rect(slot(a.view, "run_drops"))
     for g in mut a.gauges {

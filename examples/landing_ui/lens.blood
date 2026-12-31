@@ -149,6 +149,8 @@ pub struct LensGlass {
     pub thickness: f32
     pub dispersion: f32
     pub gloss: f32
+    pub caustic: f32
+    pub spill: f32
 }
 
 /// Fits the glass of the lab to a lens of this size. The values that the lab opens with give the lens
@@ -160,13 +162,15 @@ pub fn Optics.lens(o: Optics, size: f32) -> LensGlass {
         thickness: size * 0.4 * (o.thickness / first.thickness),
         dispersion: 0.4 * (o.dispersion / first.dispersion),
         gloss: std.f32.min(0.62 + (o.gloss - first.gloss), 0.98),
+        caustic: o.caustic, spill: o.spill,
     }
 }
 
 /// The glass itself. It lets all light through, so the tiles in it are as bright as those around it.
+/// What it gathers of the lamp shines across from it: inside the rim, and on the tiles behind that.
 /// `light` is the lamp as the glass sees it on the screen.
 pub fn lens_visual(size: f32, g: LensGlass, f: Facing, move light: mosaic_render.Light) -> mosaic_widgets.Visual {
-    light.spill = .Some(mosaic_render.LightSpill { intensity: 0.16, reach: 22.0, radius: 460.0 })
+    light.spill = .Some(mosaic_render.LightSpill { intensity: g.spill, reach: 24.0, radius: 460.0, transmit: 1.0 })
     mosaic_widgets.Visual {
         clip_children: true, radii: mosaic_render.CornerRadii.all(size * 0.5),
         shadows: [f.shadow(14.0, 34.0, 0.5)],
@@ -174,7 +178,7 @@ pub fn lens_visual(size: f32, g: LensGlass, f: Facing, move light: mosaic_render
         surface: .Some(mosaic_render.Surface {
             profile: .Dome, bevel: g.bezel, depth: g.thickness, ease_px: 2.4, gloss: g.gloss, specular: 2.0,
         }),
-        glass: .Some(mosaic_render.GlassOptics { fresnel_strength: 0.6 }),
+        glass: .Some(mosaic_render.GlassOptics { caustic: g.caustic, fresnel_strength: 0.6 }),
         lights: [move light],
         backdrop: .Some(mosaic_render.BackdropFilter {
             rect: mosaic_core.RECT_ZERO, scale: 1.24, blur_sigma: 0.0,
