@@ -3157,23 +3157,17 @@ pub fn UiTree.collect_text_reqs(
     let idx = root.index.to_u64()
     if !ui.elements[idx].visible { return }
     if ui.elements[idx].rich_spans.is_empty() && ui.elements[idx].text_content is .Some(txt) {
-        let wrap = ui.elements[idx].text_wrap
-        let pad = ui.elements[idx].visual.text_padding
-        let rect = ui.layout_rect(root)
-        let is_single_line_input = match ui.elements[idx].widget {
-            .TextInput { multiline, .. } => !multiline,
-            _ => false,
-        }
-        let target_w: f32 = if is_single_line_input {
-            0.0
-        } else if post_layout && wrap && rect.width > pad.horizontal() + 4.0 {
-            rect.width - pad.horizontal()
-        } else if !post_layout && !wrap {
-            0.0
-        } else if post_layout && !wrap && ui.elements[idx].text_ellipsis && rect.width > pad.horizontal() + 4.0 {
-            rect.width - pad.horizontal()
-        } else {
-            0.0
+        // A scroll changes the origin only. Read the local width without walking every
+        // ancestor, and only for labels which use a width on the second pass.
+        let target_w: f32 = 0.0
+        if post_layout && (ui.elements[idx].text_wrap || ui.elements[idx].text_ellipsis) {
+            let single = match ui.elements[idx].widget {
+                .TextInput { multiline, .. } => !multiline,
+                _ => false,
+            }
+            let pad = ui.elements[idx].visual.text_padding.horizontal()
+            let width = ui.layout.layout_rect(ui.elements[idx].layout_node).width
+            if !single && width > pad + 4.0 { target_w = width - pad }
         }
         let scale_changed = std.f32.abs(ui.elements[idx].last_shape_scale - scale) > 0.001
         let width_changed = post_layout && std.f32.abs(ui.elements[idx].last_shape_width - target_w) > 0.5
