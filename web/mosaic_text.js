@@ -13,8 +13,8 @@ export function fontCss(font) {
     return `${font.italic ? "italic " : ""}${font.weight} ${font.size}px ${names.join(", ") || "sans-serif"}`;
 }
 
-function setFont(ctx, font) {
-    ctx.font = fontCss(font);
+export function setFont(ctx, font, face = fontCss(font)) {
+    ctx.font = face;
     ctx.letterSpacing = `${font.spacing}px`;
     ctx.textAlign = "left";
     ctx.textBaseline = "alphabetic";
@@ -82,8 +82,8 @@ export const inkBox = run => run.glyphs.length ? glyphBounds(run) : [run.x, run.
  * Whole pixels around the ink of `text` drawn at 0, 0 at `dpr`, as left, top, right and bottom. Sets
  * the font of `ctx`. The ink of a font that does not say how far it goes lies within its size.
  */
-export function lineBounds(ctx, font, text, dpr) {
-    setFont(ctx, font);
+export function lineBounds(ctx, font, text, dpr, face) {
+    setFont(ctx, font, face);
     const m = ctx.measureText(text), far = (value, instead) => Number.isFinite(value) ? value : instead;
     const left = -far(m.actualBoundingBoxLeft, font.size), right = far(m.actualBoundingBoxRight, m.width + font.size);
     const top = -far(m.actualBoundingBoxAscent, 1.5 * font.size), bottom = far(m.actualBoundingBoxDescent, font.size);

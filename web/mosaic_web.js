@@ -2140,11 +2140,12 @@ function createEngine(device, context, parts) {
     const moving = growing(GPUBufferUsage.STORAGE, places.length * 4);
     const createPage = color => surface(color ? "rgba8unorm" : "r8unorm", ...pageSize(color), GPUTextureUsage.COPY_DST);
 
-    // Copy small batches straight into the atlas. Importing the whole scratch canvas for a
-    // changing label can stall the queue even when the requested rectangle is tiny.
-    const pixels = new Uint8Array(4 * 65536);
+    // Only queues without external image support need CPU staging.
+    let pixels;
     function writeSprite(data, stride, { from: [left, top], page, x, y, width, height }) {
         const color = page.format === "rgba8unorm";
+        const bytesPerRow = width * (color ? 4 : 1);
+        if (!pixels || pixels.length < bytesPerRow * height) pixels = new Uint8Array(bytesPerRow * height);
         let j = 0;
         for (let row = top; row < top + height; row++) {
             const start = 4 * (row * stride + left);
@@ -2160,26 +2161,42 @@ function createEngine(device, context, parts) {
             }
         }
         queue.writeTexture({ texture: page.texture, origin: [x, y] }, pixels.subarray(0, j),
-            { bytesPerRow: width * (color ? 4 : 1) }, [width, height]);
+            { bytesPerRow }, [width, height]);
     }
 
     function stamp(source, width, height, moves) {
-        // The staging bytes are reused for each sprite. A wide row of small labels can
-        // still fit, even when the bounding rectangle includes a lot of empty space.
-        if (moves.length <= 32 && width * height <= 131072 &&
-            moves.every(m => m.page.format === "r8unorm" || m.width * m.height <= pixels.length / 4)) {
+        if (typeof queue.copyExternalImageToTexture !== "function") {
             const { data } = source.getContext("2d").getImageData(0, 0, width, height);
             for (const move of moves) writeSprite(data, width, move);
+            return;
+        }
+        // A single color sprite needs no intermediate texture. Import a batch only once,
+        // and let fs_cover move canvas alpha into the red channel of coverage pages.
+        if (moves.length === 1 && moves[0].page.format === "rgba8unorm") {
+            const { from, page, x, y, width, height } = moves[0];
+            queue.copyExternalImageToTexture({ source, origin: from },
+                { texture: page.texture, origin: [x, y], premultipliedAlpha: true }, [width, height]);
             return;
         }
         sheet ??= texture("rgba8unorm", SCRATCH_WIDTH, SCRATCH_HEIGHT, GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT);
         // What is premultiplied on the canvas stays exactly as it is.
         queue.copyExternalImageToTexture({ source, origin: [0, 0] }, { texture: sheet.texture, premultipliedAlpha: true }, [width, height]);
         if (places.length < 8 * moves.length) places = new Float32Array(16 * moves.length);
-        const age = moving.age, sorted = [...moves].sort((a, b) => a.page.id - b.page.id);
+        const age = moving.age;
+        const sorted = moves.every(m => m.page === moves[0].page) ? moves : [...moves].sort((a, b) => a.page.id - b.page.id);
         moving.reserve(places.length * 4);
         if (!sheetGroup || age !== moving.age) sheetGroup = group("stamp", { buffer: moving.buffer }, sheet.view);
-        sorted.forEach((move, i) => places.set([move.x, move.y, move.width, move.height, ...move.from, move.page.width, move.page.height], 8 * i));
+        let at = 0;
+        for (const move of sorted) {
+            places[at++] = move.x;
+            places[at++] = move.y;
+            places[at++] = move.width;
+            places[at++] = move.height;
+            places[at++] = move.from[0];
+            places[at++] = move.from[1];
+            places[at++] = move.page.width;
+            places[at++] = move.page.height;
+        }
         queue.writeBuffer(moving.buffer, 0, places, 0, 8 * sorted.length);
         const encoder = device.createCommandEncoder();
         for (let first = 0, last; first < sorted.length; first = last) {

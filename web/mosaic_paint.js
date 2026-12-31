@@ -474,14 +474,17 @@ function sampled(ctx, rect, [x, y, w, h], dpr) {
     return [rect[0] + left, rect[1] + top, Math.max(1, right - left), Math.max(1, bottom - top)];
 }
 
+/** An opaque color that needs only the cover pass of a canvas. */
+export const opaqueSolid = paint => paint?.kind === SOLID && paint.color[3] === 1 &&
+    Math.max(paint.color[0], paint.color[1], paint.color[2]) <= 1;
+
 /**
  * Canvas styles that draw `paint`, in order, each with the operation to draw it with. `rect` is the
  * box that the paint fills and `area` what will be drawn, both without a transform.
  */
 export function brushes(ctx, paint, rect, area, dpr) {
     if (!paint) return [];
-    if (paint.kind === SOLID && paint.color[3] === 1 && Math.max(paint.color[0], paint.color[1], paint.color[2]) <= 1)
-        return [{ style: css(paint.color), op: "source-over" }];
+    if (opaqueSolid(paint)) return [{ style: css(paint.color), op: "source-over" }];
     if (isPlain(paint)) {
         const { cover, light } = split(samplePaint(paint, 0, 0, rect));
         return [
@@ -562,6 +565,11 @@ export function solidOf(paint) {
     // A solid goes straight into an item. Avoid building paint operations, a color table
     // and a buffer for every new label or icon facet as it comes into view.
     if (!isPlain(paint)) return null;
+    // Opaque SDR colors need neither alpha conversion nor a separate light component.
+    if (opaqueSolid(paint)) {
+        const [r, g, b] = paint.color;
+        return [level(r), level(g), level(b), 1];
+    }
     const rgba = paint.kind === SOLID ? premultiplied(paint.color) : samplePaint(paint, 0, 0, [0, 0, 0, 0]);
     const { cover, light } = split(rgba), shines = lit(light), alpha = clamp(cover[3], 0, 1);
     for (let i = 0; i < 3; i++)

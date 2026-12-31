@@ -614,6 +614,34 @@ test("sprites never overlap, and larger ones than the scratch canvas come in pie
     assert.equal(engine.stamps.reduce((sum, s) => sum + s.moves.length, 0), pieces.length);
 });
 
+test("WebGPU fits the scratch canvas to each packed batch without changing raster positions", t => {
+    browser(t);
+    const engine = recorder(), canvases = [], positions = [];
+    engine.kind = "webgpu";
+    engine.stamp = (source, width, height, moves) => {
+        assert.ok(source.width >= width && source.height >= height);
+        assert.deepEqual(moves.map(m => m.from), positions.splice(0));
+        canvases.push(source);
+    };
+    const atlas = new Atlas(engine, { sprites: 0, uploads: 0, uploadedPixels: 0 });
+    atlas.begin();
+    const make = (key, w, h) => atlas.make(key, w, h, false, (_, x, y) => positions.push([x, y]));
+    make("first", 80, 40);
+    atlas.flush();
+    make("second", 400, 40);
+    make("third", 500, 60);
+    assert.deepEqual(positions, []);
+    atlas.flush();
+    make("tall", 100, SCRATCH_HEIGHT);
+    atlas.flush();
+    make("last", 80, 40);
+    atlas.flush();
+    assert.equal(canvases.length, 4);
+    assert.ok(canvases[0].width < canvases[1].width && canvases[0].height < SCRATCH_HEIGHT);
+    assert.equal(canvases[3], canvases[0]);
+    atlas.end();
+});
+
 test("sprites depend on the font, the scale and the fraction of a pixel, and go when fonts arrive", t => {
     const { engine, compositor, draw } = compose(t), stamped = () => engine.stamps.reduce((sum, s) => sum + s.moves.length, 0);
     const say = (x, more) => new Frame().clear().text("word", x, 10, more);
@@ -753,6 +781,7 @@ test("the words of a paint give the colors that the canvas samples", () => {
 });
 
 test("paints that look alike everywhere are colors, and only some can glow", () => {
+    assert.deepEqual(solidOf(solid(1, 0, 0.5, 1)), [1, 0, 188 / 255, 1]);
     const half = solidOf(solid(1, 0, 0.5, 0.5));
     assert.deepEqual(half.map(v => Math.round(v * 255 * 2) / 2), [127.5, 0, 94, 127.5]);
     // Light ends at white, so an edge that is half there shows half of white.
@@ -928,12 +957,41 @@ const WEBGPU = {
     GPUShaderStage: { VERTEX: 1, FRAGMENT: 2 },
 };
 
-test("WebGPU writes small mask and color sprites from one read, and stages large batches", async t => {
+test("WebGPU imports premultiplied color directly and stages mixed sprites with one canvas copy", async t => {
+    const gpu = fakeGpu(), { visible, document } = browser(t, { gpu });
+    setGlobals(t, WEBGPU);
+    const driver = await openWebGpu(document.createElement("canvas")), engine = driver.resident(visible);
+    const [device] = gpu.devices, mask = engine.createPage(false), color = engine.createPage(true);
+    const source = document.createElement("canvas"), copies = [];
+    source.getContext("2d").getImageData = () => assert.fail("unexpected atlas readback");
+    device.queue.copyExternalImageToTexture = (src, dst, size) => {
+        assert.equal(src.source, source);
+        assert.equal(dst.premultipliedAlpha, true);
+        for (const flag of Object.values(GPUTextureUsage)) assert.ok(dst.texture.usage & flag);
+        copies.push([src.origin, dst.texture, dst.origin, size]);
+    };
+    const icon = { from: [2, 1], page: color, x: 7, y: 8, width: 3, height: 2 };
+    engine.stamp(source, 5, 3, [icon]);
+    assert.deepEqual(copies, [[[2, 1], color.texture, [7, 8], [3, 2]]]);
+    assert.ok(!device.calls.some(c => c.op === "submit"));
+    engine.stamp(source, 5, 3, [icon, { from: [0, 0], page: mask, x: 3, y: 4, width: 2, height: 3 }]);
+    assert.equal(copies.length, 2);
+    const sheet = copies[1][1];
+    assert.notEqual(sheet, color.texture);
+    assert.equal(sheet.format, "rgba8unorm");
+    assert.deepEqual(copies[1], [[0, 0], sheet, undefined, [5, 3]]);
+    assert.equal(device.calls.filter(c => c.op === "pass").length, 2);
+    assert.ok(!device.calls.some(c => c.op === "writeTexture"));
+    engine.dispose();
+});
+
+test("WebGPU falls back to one read per batch without external image support", async t => {
     const gpu = fakeGpu(), { visible, document } = browser(t, { gpu });
     setGlobals(t, WEBGPU);
     const driver = await openWebGpu(document.createElement("canvas")), engine = driver.resident(visible);
     const [device] = gpu.devices, mask = engine.createPage(false), color = engine.createPage(true);
     const source = document.createElement("canvas"), ctx = source.getContext("2d");
+    delete device.queue.copyExternalImageToTexture;
     let reads = 0;
     ctx.getImageData = (x, y, w, h) => {
         reads++;
@@ -958,7 +1016,7 @@ test("WebGPU writes small mask and color sprites from one read, and stages large
         ["rgba8unorm", [2, 5], 4, [1, 2], [128, 64, 0, 128, 0, 0, 0, 0]],
     ]);
     assert.ok(!device.calls.some(c => ["copy", "submit", "encoder", "createBindGroup"].includes(c.op)));
-    // A row of many small glyphs still fits the direct path.
+    // A row of many small glyphs shares a read.
     ctx.getImageData = (x, y, w, h) => {
         reads++;
         assert.deepEqual([x, y, w, h], [0, 0, 32, 1]);
@@ -968,7 +1026,7 @@ test("WebGPU writes small mask and color sprites from one read, and stages large
         ({ from: [x, 0], page: mask, x, y: 12, width: 1, height: 1 })));
     assert.equal(writes.length, 34);
     assert.equal(reads, 2);
-    // The row is wider than one RGBA staging buffer, but each sprite fits.
+    // Grow the staging buffer for larger sprites of either format.
     ctx.getImageData = (x, y, w, h) => {
         reads++;
         return new ImageData(w, h);
@@ -982,8 +1040,9 @@ test("WebGPU writes small mask and color sprites from one read, and stages large
     assert.equal(reads, 3);
     engine.stamp(source, 512, 160, [{ from: [0, 0], page: color, x: 0, y: 0, width: 512, height: 160 }]);
     engine.stamp(source, 512, 512, [{ from: [0, 0], page: mask, x: 0, y: 0, width: 512, height: 512 }]);
-    assert.equal(reads, 3);
-    assert.equal(device.calls.filter(c => c.op === "copy").length, 2);
+    assert.equal(reads, 5);
+    assert.equal(writes[36][4].length, 512 * 160 * 4);
+    assert.equal(writes[37][4].length, 512 * 512);
     engine.dispose();
 });
 

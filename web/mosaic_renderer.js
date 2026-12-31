@@ -7,8 +7,8 @@ import {
     BACKDROP, CLEAR, GLYPH_UPLOAD, IMAGE, IMAGE_UPLOAD, POP_CLIP, POP_FOREGROUND, POP_LAYER,
     PUSH_CLIP, PUSH_FOREGROUND, PUSH_LAYER, RELEASE_CONTOUR, SHAPE, TEXT, UPLOAD_CONTOUR, FrameDecoder, decodeCommands,
 } from "./mosaic_stream.js";
-import { css, encode, isNative, maskAlpha, packPaint, paintWith, placesOf, solidOf } from "./mosaic_paint.js";
-import { drawText, fontCss, inkBox, inkRun, lineBounds } from "./mosaic_text.js";
+import { css, encode, isNative, maskAlpha, opaqueSolid, packPaint, paintWith, placesOf, solidOf } from "./mosaic_paint.js";
+import { drawText, fontCss, inkBox, inkRun, lineBounds, setFont } from "./mosaic_text.js";
 import {
     BOX_FLOATS, COVER, GLASS, ITEMS, ITEM_WORDS, LIGHT_WORDS, MAX_BOXES, PAGE_SLOTS, PAINT, PAINTED, QUADS,
     SCRATCH_HEIGHT, SCRATCH_WIDTH, SPILL_WORDS, SURFACE, SURFACE_WORDS, checkBackend, packSurface, pageSize,
@@ -200,12 +200,23 @@ export function paintShape(ctx, s, dpr) {
     }
     // Contours ignore offsets and edge clips. The current path survives fill, stroke and restore.
     if (s.geometry === 2 && (s.fill || s.strokes.length)) trace(ctx, s);
-    if (s.fill) paintWith(ctx, s.fill, s.rect, around(s, 1), dpr, () => {
+    // A solid facet needs no paint bounds, brush list or nested canvas state.
+    if (opaqueSolid(s.fill)) {
+        ctx.fillStyle = css(s.fill.color);
+        if (s.geometry !== 2) trace(ctx, s);
+        ctx.fill(rule);
+    } else if (s.fill) paintWith(ctx, s.fill, s.rect, around(s, 1), dpr, () => {
         if (s.geometry !== 2) trace(ctx, s);
         ctx.fill(rule);
     });
     for (const stroke of s.strokes) {
         if (!stroke.edges || stroke.width <= 0) continue;
+        if (s.geometry === 2 && opaqueSolid(stroke.paint)) {
+            ctx.lineWidth = stroke.width;
+            ctx.strokeStyle = css(stroke.paint.color);
+            ctx.stroke();
+            continue;
+        }
         ctx.save();
         if (stroke.edges !== 15 && !s.geometry) clipToEdges(ctx, s, stroke);
         ctx.lineWidth = stroke.width;
@@ -442,8 +453,8 @@ export class Atlas {
     #pages = [];
     #sprites = new Map();
     #frame = 0;
-    #scratch = null;
-    /** Sprites on the scratch canvas that are not in their pages yet, and where the next one goes. */
+    #scratch = new Map();
+    /** Sprites to rasterize together, and where the next one goes. */
     #moves = [];
     #x = 0;
     #y = 0;
@@ -577,32 +588,47 @@ export class Atlas {
             this.#row = 0;
         }
         if (this.#y + height > SCRATCH_HEIGHT) this.flush();
-        const ctx = this.context, x = this.#x, y = this.#y;
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(x, y, width, height);
-        ctx.clip();
-        draw(ctx, x - piece.dx, y - piece.dy);
-        ctx.restore();
-        this.#moves.push({ from: [x, y], page: piece.page, x: piece.x, y: piece.y, width, height });
+        this.#moves.push({ from: [this.#x, this.#y], page: piece.page, x: piece.x, y: piece.y, width, height,
+            draw, dx: piece.dx, dy: piece.dy });
         this.#x += width;
         this.#row = Math.max(this.#row, height);
         this.#width = Math.max(this.#width, this.#x);
     }
 
-    /** The context that sprites are drawn with. Also measures text. */
-    get context() {
-        // Keep the same accelerated rasterizer even after repeated small WebGPU atlas reads.
-        return this.#scratch ??= newCanvas(SCRATCH_WIDTH, SCRATCH_HEIGHT).getContext("2d",
-            this.#engine.kind === "webgpu" ? { willReadFrequently: false } : undefined);
+    // Some WebGPU implementations import the entire canvas even for a small source rectangle.
+    // Pick a bounded size after packing, so the rasterizer sees the same sprite positions.
+    #canvas(width, height) {
+        let w = SCRATCH_WIDTH, h = SCRATCH_HEIGHT;
+        if (this.#engine.kind === "webgpu" && height <= 128) {
+            w = width <= 512 ? 512 : width <= 1024 ? 1024 : SCRATCH_WIDTH;
+            h = height <= 64 ? 64 : 128;
+        }
+        const key = `${w}x${h}`;
+        let ctx = this.#scratch.get(key);
+        if (!ctx) {
+            ctx = newCanvas(w, h).getContext("2d", this.#engine.kind === "webgpu" ? { willReadFrequently: false } : undefined);
+            this.#scratch.set(key, ctx);
+        }
+        return ctx;
     }
 
-    /** Sends what was drawn to the pages. */
+    /** The context for measuring text. */
+    get context() { return this.#canvas(1, 1); }
+
+    /** Draws the packed sprites and sends them to the pages. */
     flush() {
         if (this.#moves.length) {
-            const width = this.#width, height = this.#y + this.#row;
-            this.#engine.stamp(this.#scratch.canvas, width, height, this.#moves);
-            this.#scratch.clearRect(0, 0, width, height);
+            const width = this.#width, height = this.#y + this.#row, ctx = this.#canvas(width, height);
+            for (const { from: [x, y], width, height, draw, dx, dy } of this.#moves) {
+                ctx.save();
+                ctx.beginPath();
+                ctx.rect(x, y, width, height);
+                ctx.clip();
+                draw(ctx, x - dx, y - dy);
+                ctx.restore();
+            }
+            this.#engine.stamp(ctx.canvas, width, height, this.#moves);
+            ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
             this.#stats.uploads++;
             this.#stats.uploadedPixels += width * height;
             this.#moves.length = 0;
@@ -627,7 +653,7 @@ export class Atlas {
     /** Forgets everything, when what the sprites look like changed. */
     clear() {
         this.#moves.length = 0;
-        this.#scratch?.clearRect(0, 0, SCRATCH_WIDTH, SCRATCH_HEIGHT);
+        this.#scratch.clear();
         this.#x = this.#y = this.#row = this.#width = 0;
         for (const page of this.#pages.splice(0)) this.#drop(page);
     }
@@ -642,14 +668,10 @@ function planShape(s, box) {
     const plan = { box, hx, hy, w: s.rect[2], h: s.rect[3], reach: 1, x: 0, y: 0, seen: -2, still: false, parts: [] };
     if (box) return plan;
     const full = s.geometry === 1 && Math.abs(s.sweep) >= 2 * Math.PI;
-    // An icon can have dozens of filled and stroked contours. Include each outline once in its key.
-    plan.outline = JSON.stringify([s.geometry, s.radii, s.exps, s.rotation, s.start, s.sweep, s.cap, s.join, s.miter,
-        s.evenOdd, s.contours, s.geometry || s.rotation ? [s.rect[2], s.rect[3]] : 0]);
     const add = (paint, offset, width, edges, reach, rest) => {
         plan.reach = Math.max(plan.reach, reach);
         plan.parts.push({
             paint, solid: solidOf(paint), offset, width, edges, reach, dx: 0, dy: 0, sigma: 0, dark: false, ...rest,
-            key: JSON.stringify([offset, width, edges, rest?.sigma]),
             // Outlines that a shader can work out by itself, while the shape moves.
             analytic: edges === 15 && (!s.geometry || full),
             sprite: null, phase: new Int32Array(6), words: 0, frame: -1, ops: 0, glows: false,
@@ -666,6 +688,16 @@ function planShape(s, box) {
     return plan;
 }
 
+// Hidden shapes and analytic draws need no atlas keys. Serialize contours only on first use.
+function outlineKey(s, plan) {
+    return plan.outline ??= JSON.stringify([s.geometry, s.radii, s.exps, s.rotation, s.start, s.sweep, s.cap, s.join, s.miter,
+        s.evenOdd, s.contours, s.geometry || s.rotation ? [plan.w, plan.h] : 0]);
+}
+
+function partKey(part) {
+    return part.key ??= JSON.stringify([part.offset, part.width, part.edges, part.dark ? part.sigma : null]);
+}
+
 /** Pixels that a side of an icon has at most. */
 const ICON_SIZE = 256;
 
@@ -680,23 +712,32 @@ function planIcon(records, i, dpr) {
     for (let s; (s = records[i + members.length])?.op === SHAPE && (!members.length || (s.geometry === 2 && members[0].geometry === 2)); members.push(s)) {
         const plan = s.plan ??= planShape(s, isBox(s));
         if (!flat(plan) || (members.length && s.shadows.length)) break;
-        const inks = plan.parts.filter(({ sigma }) => !sigma);
-        const [l, t, w, h] = around(s, Math.max(1, ...inks.map(({ reach }) => reach))), r = l + w, b = t + h;
+        let reach = 1, inks = 0;
+        for (const part of plan.parts) if (!part.sigma) {
+            reach = Math.max(reach, part.reach);
+            inks++;
+        }
+        const [l, t, w, h] = around(s, reach), r = l + w, b = t + h;
         if (members.length && !(l < x1 && r > x0 && t < y1 && b > y0)) break;
         const box = [Math.min(x0, l), Math.min(y0, t), Math.max(x1, r), Math.max(y1, b)];
         if (Math.max(box[2] - box[0], box[3] - box[1]) * dpr > ICON_SIZE) break;
         [x0, y0, x1, y1] = box;
-        parts += inks.length;
+        parts += inks;
     }
     if (parts < 2) return null;
-    const colors = members.map(({ plan }) => [plan.outline, plan.parts.map(({ key, paint, solid, sigma }) =>
-        !sigma && [key, solid ?? [paint.kind, paint.space, paint.extend, paint.stops]])]);
     const places = iconPlaces(members, []);
     return {
         members, places, box: [x0 - x, y0 - y, x1 - x0, y1 - y0],
         plan: { x: 0, y: 0, w: 0, h: 0, seen: -2, still: false, sprite: null, a: 0, b: 0 },
-        key: JSON.stringify([places.map(v => Math.round(v * STILL_STEPS)), colors]),
     };
+}
+
+function iconKey({ members, places }) {
+    const colors = members.map(s => [outlineKey(s, s.plan), s.plan.parts.map(part => {
+        const { paint, solid, sigma } = part;
+        return !sigma && [partKey(part), solid ?? [paint.kind, paint.space, paint.extend, paint.stops]];
+    })]);
+    return JSON.stringify([places.map(v => Math.round(v * STILL_STEPS)), colors]);
 }
 
 /** Where the shapes of an icon and their gradients are, from the corner of the first. */
@@ -883,7 +924,11 @@ export class Compositor {
             }
             case IMAGE: this.#image(s); break;
             case IMAGE_UPLOAD:
-            case GLYPH_UPLOAD: this.#keep(s, pixels); break;
+            case GLYPH_UPLOAD:
+                // Pending masks and glyph runs must see the uploads that preceded them.
+                this.#atlas.flush();
+                this.#keep(s, pixels);
+                break;
             }
         }
         if (layers.length) throw new RangeError("Unbalanced Mosaic layers");
@@ -1226,6 +1271,7 @@ export class Compositor {
         if (!still) this.unsettled = true;
         const a = Math.round((at[0] - x0) * STILL_STEPS), b = Math.round((at[1] - y0) * STILL_STEPS);
         if (!plan.sprite?.live || plan.a !== a || plan.b !== b) {
+            icon.key ??= iconKey(icon);
             const key = `${icon.key}|${a},${b}`;
             plan.sprite = this.#atlas.find(key) ?? this.#atlas.make(key, w, h, true, (ctx, px, py) => {
                 ctx.setTransform(dpr, 0, 0, dpr, px + at[0] - x0 - (x + left) * dpr, py + at[1] - y0 - (y + top) * dpr);
@@ -1310,7 +1356,7 @@ export class Compositor {
         const a = at(left + mx - x0), b = at(top + my - y0), c = at(right + mx - x1), d = at(bottom + my - y1);
         let { sprite } = part;
         if (!sprite?.live || phase[0] !== a || phase[1] !== b || phase[2] !== c || phase[3] !== d || phase[4] !== width || phase[5] !== height) {
-            const key = `${plan.outline}|${part.key}|${width}x${height}|${a},${b},${c},${d}`;
+            const key = `${outlineKey(s, plan)}|${partKey(part)}|${width}x${height}|${a},${b},${c},${d}`;
             sprite = this.#atlas.find(key) ?? this.#atlas.make(key, width, height, false, (ctx, x, y) => {
                 ctx.setTransform(dpr, 0, 0, dpr, x - x0, y - y0);
                 drawPart(ctx, { ...s, rect: [rect[0] + part.dx + mx / dpr, rect[1] + part.dy + my / dpr, rect[2] - sx / dpr, rect[3] - sy / dpr] }, part);
@@ -1337,7 +1383,7 @@ export class Compositor {
         const w = sx ? width - 2 * pad : across, h = sy ? height - 2 * pad : down;
         let { sprite } = part;
         if (!sprite?.live || part.phase[0] !== Math.round(w * 64) || part.phase[1] !== Math.round(h * 64)) {
-            const key = `${plan.outline}|${part.key}|${w.toFixed(2)}|${h.toFixed(2)}`;
+            const key = `${outlineKey(s, plan)}|${partKey(part)}|${w.toFixed(2)}|${h.toFixed(2)}`;
             sprite = this.#atlas.find(key) ?? this.#atlas.make(key, width, height, false, (ctx, x, y) => {
                 // The box of the shape that has this size once it is spread, in the middle of the sprite.
                 const bw = free ? w / k - 2 * spread : rect[2], bh = free ? h / k - 2 * spread : rect[3];
@@ -1387,13 +1433,14 @@ export class Compositor {
     #line({ font, paint }, { text }) {
         const dpr = this.#dpr, colored = EMOJI.test(text) && paint.kind === 1;
         const style = paint.kind !== 1 ? GRAY : cssOf(paint.color, colored ? paint.color[3] : 1);
-        const key = `${fontCss(font)}|${font.spacing}|${style}|${text}`, known = this.#atlas.find(key);
+        const face = fontCss(font), key = `${face}|${font.spacing}|${style}|${text}`, known = this.#atlas.find(key);
         if (known) return known;
-        const [left, top, right, bottom] = lineBounds(this.#atlas.context, font, text, dpr);
+        const [left, top, right, bottom] = lineBounds(this.#atlas.context, font, text, dpr, face);
         const sprite = this.#atlas.make(key, right - left, bottom - top, colored, (ctx, x, y) => {
             ctx.setTransform(dpr, 0, 0, dpr, x - left, y - top);
             ctx.fillStyle = style;
-            inkRun(ctx, { x: 0, y: 0, rotation: 0, font, lines: [{ text, x: 0, baseline: 0 }], glyphs: [] }, null, dpr);
+            setFont(ctx, font, face);
+            ctx.fillText(text, 0, 0);
         });
         sprite.left = left;
         sprite.top = top;
