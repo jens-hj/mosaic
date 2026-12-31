@@ -216,6 +216,7 @@ priv struct ElementNode {
     quad_batch: Option<mosaic_render.QuadBatchDraw> = .None
     focusable: bool
     visible: bool
+    keeps_room: bool = false
     cursor: ElementCursor
     tooltip: Option<str>
     /// Secondary tooltip line shown under a bold `tooltip` title. Empty for plain tooltips.
@@ -1055,6 +1056,20 @@ pub fn UiTree.set_visible(mut ui: UiTree, id: ElementId, visible: bool) {
         ui.dirty = true
     }
 }
+
+/// Whether the text below `id` is measured while `id` is hidden. Without it, text that was never
+/// shown takes no room. Set it on views that share a stack, so that the stack always fits all.
+pub fn UiTree.set_keeps_room(mut ui: UiTree, id: ElementId, keeps: bool) {
+    if !ui.alive(id) { return }
+    let idx = id.index.to_u64()
+    if ui.elements[idx].keeps_room == keeps { return }
+    ui.layout_revision += 1
+    ui.elements[idx].keeps_room = keeps
+    ui.dirty = true
+}
+
+/// Whether the text below the element at `idx` needs a size.
+priv fn takes_room(ui: UiTree, idx: u64) -> bool { ui.elements[idx].visible || ui.elements[idx].keeps_room }
 
 pub fn UiTree.set_hit_testable(mut ui: UiTree, id: ElementId, hit_testable: bool) {
     if !ui.alive(id) {

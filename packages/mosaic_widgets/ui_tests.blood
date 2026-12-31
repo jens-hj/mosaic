@@ -956,3 +956,21 @@ test "a label that has faded out keeps its place, and is neither drawn nor liste
     }
     assert ui.layout_revision == settled
 }
+
+test "hidden text is measured only where it keeps its room" {
+    let ui = UiTree.new()
+    let root = ui.container(mosaic_layout.Style.stack())
+    let pane = ui.container(mosaic_layout.Style { width: .Fill, height: .Auto })
+    let word = ui.mount_label("word", mosaic_layout.Style { width: .Auto, height: .Auto }, InheritedTextStyle {})
+    ui.set_children(pane, [word])
+    ui.set_children(root, [pane])
+    ui.set_visible(pane, false)
+    let reqs: Vec<TextShapeReq> = []
+    ui.collect_text_reqs(root, 1.0, false, mut reqs)
+    assert reqs.is_empty()
+    let before = ui.layout_revision()
+    ui.set_keeps_room(pane, true)
+    assert ui.layout_revision() != before
+    ui.collect_text_reqs(root, 1.0, false, mut reqs)
+    assert reqs.len() == 1 && reqs[0].id == word
+}

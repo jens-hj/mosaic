@@ -272,3 +272,30 @@ test "a circular promoted drag target passes only wheel hits to the scrolling pa
     assert moved[0] is .DragMove { id, .. } && id == lens
     assert release(mut ui, root, c.x + 80.0, c.y)[0] is .DragEnd { .. }
 }
+
+test "a horizontal drag starts sideways, and leaves a finger that goes up or down to the scroll view" {
+    let ui = UiTree.new()
+    let sv = ui.mount_scroll_view(mosaic_core.COLOR_WHITE, mosaic_layout.Style.fixed(400.0, 300.0))
+    let pill = ui.button(mosaic_layout.Style.fixed(100.0, 900.0), Visual.none())
+    ui.set_draggable(pill, .Horizontal)
+    ui.set_children(sv, [pill])
+    ui.compute_layout(sv, mosaic_core.Size.new(400.0, 300.0))
+    let start = mosaic_core.Point.new(50.0, 80.0)
+    // Up and down is no drag for a mouse, whatever the distance.
+    let _ = press(mut ui, sv, start.x, start.y)
+    assert drag_to(mut ui, sv, 53.0, 110.0).is_empty()
+    assert drag_to(mut ui, sv, 54.0, 110.0)[0] == .DragStart { id: pill, pos: start }
+    assert release(mut ui, sv, 54.0, 110.0)[0] is .DragEnd { .. }
+    // A finger that goes sideways keeps the page still, also when it strays later.
+    let _ = press(mut ui, sv, start.x, start.y)
+    assert ui.drag_scroll_touch(start, mosaic_core.Point.new(56.0, 78.0)) is .None
+    assert drag_to(mut ui, sv, 56.0, 78.0)[0] is .DragStart { .. }
+    assert ui.drag_scroll_touch(start, mosaic_core.Point.new(58.0, 20.0)) is .None
+    let _ = release(mut ui, sv, 58.0, 20.0)
+    assert ui.scroll_offset_y(sv) == 0.0
+    // One that goes up scrolls, and the drag does not come back.
+    let _ = press(mut ui, sv, start.x, start.y)
+    assert ui.drag_scroll_touch(start, mosaic_core.Point.new(52.0, 60.0)) is .Some(.Scrolled { .. })
+    assert ui.drag_scroll_touch(start, mosaic_core.Point.new(90.0, 60.0)) is .Some(.Scrolled { .. })
+    assert release(mut ui, sv, 90.0, 60.0).is_empty() && ui.scroll_offset_y(sv) == 20.0
+}

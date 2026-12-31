@@ -29,6 +29,9 @@ pub enum FocusStyle {
 pub enum DragMode {
     Disabled
     InPlace
+    /// In place, and only for a pointer that goes sideways. A finger that goes up or down first
+    /// still scrolls the view behind the element.
+    Horizontal
     Overlay
 }
 
@@ -431,6 +434,7 @@ pub fn UiTree.apply_event_ctx(mut ui: UiTree, ctx: EventCtx) {
 // ---------------------------------------------------------------------------
 
 /// Makes `id` emit `DragStart`, `DragMove`, and `DragEnd` once a primary press travels 4px.
+/// With `.Horizontal`, only travel to the left or right counts.
 /// With `.Overlay`, it is promoted above the tree until the drag ends and its transitions
 /// settle. The application decides where the element goes.
 pub fn UiTree.set_draggable(mut ui: UiTree, id: ElementId, mode: DragMode) {
@@ -567,12 +571,19 @@ priv fn widget_owns_drag(ui: UiTree, id: ElementId) -> bool {
     }
 }
 
+/// Whether an armed drag leaves a finger that moved by `delta` to the view behind it.
+priv fn yields_to_pan(ui: UiTree, g: Gesture, delta: mosaic_core.Vec2) -> bool {
+    if g.active || g.kind != .Drag || !ui.alive(g.id) { return false }
+    ui.elements[g.id.index.to_u64()].interactions.drag_mode == .Horizontal && std.f32.abs(delta.y) > std.f32.abs(delta.x)
+}
+
 /// Pan the pressed scroll view in layout pixels. Explicit drags and scrollbar thumbs
 /// retain priority. A pan captures the view so releasing over a child cannot click it.
 pub fn UiTree.drag_scroll_touch(mut ui: UiTree, start: mosaic_core.Point, pos: mosaic_core.Point) -> Option<UiEvent> {
     let .Some(hit) = ui.captured else { return .None }
-    if !ui.alive(hit) || ui.gesture is .Some(_) || widget_owns_drag(ui, hit) { return .None }
+    if !ui.alive(hit) || widget_owns_drag(ui, hit) { return .None }
     let delta = if ui.suppress_click { pos.sub(ui.pointer) } else { pos.sub(start) }
+    if ui.gesture is .Some(g) && !yields_to_pan(ui, g, delta) { return .None }
     if !ui.suppress_click && delta.length() < DRAG_THRESHOLD { return .None }
     for id in input_path(ui, hit) {
         let idx = id.index.to_u64()
@@ -593,6 +604,7 @@ pub fn UiTree.drag_scroll_touch(mut ui: UiTree, start: mosaic_core.Point, pos: m
             } else {
                 ui.set_scroll_offset(id, state.offset_x, next)
             }
+            ui.gesture = .None
             change_captured(mut ui, .Some(id))
             ui.suppress_click = true
             ui.pointer = pos
@@ -693,10 +705,12 @@ priv fn move_gesture(mut ui: UiTree, pos: mosaic_core.Point, mut events: Vec<UiE
     }
     let delta = pos.sub(g.start)
     if !g.active {
-        if delta.length() < DRAG_THRESHOLD { return false }
+        let idx = g.id.index.to_u64()
+        let sideways = g.kind == .Drag && ui.elements[idx].interactions.drag_mode == .Horizontal
+        let travel = if sideways { std.f32.abs(delta.x) } else { delta.length() }
+        if travel < DRAG_THRESHOLD { return false }
         g.active = true
         ui.gesture = .Some(g)
-        let idx = g.id.index.to_u64()
         change_captured(mut ui, .Some(g.id))
         if g.kind == .Reorder || ui.elements[idx].interactions.drag_mode == .Overlay {
             ui.layout_revision += 1
