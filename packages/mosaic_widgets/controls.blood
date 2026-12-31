@@ -79,6 +79,8 @@ pub struct SliderSurfaces {
     /// Pixels that the groove reaches past the center of the thumb at both ends. Without it, the
     /// groove ends where the thumb does.
     pub overhang: f32 = 0.0
+    /// Pixels of the groove that stay bare around the filled part.
+    pub inset: f32 = 0.0
     /// Round marks at equal steps from the lowest value to the highest, both included. Fewer than
     /// two draw nothing.
     pub detents: u32 = 0
@@ -131,10 +133,12 @@ pub fn Slider.paint_surfaces(
     })
 
     let frac = s.fraction()
-    let filled = mosaic_core.Rect.new(track_x - over, track_y, std.f32.max(track_w * frac + over, th), th)
+    let inset = if surfaces is .Some(mat) { std.f32.clamp(mat.inset, 0.0, th * 0.5 - 0.5) } else { 0.0 }
+    let fh = th - inset * 2.0
+    let filled = mosaic_core.Rect.new(track_x - over + inset, track_y + inset, std.f32.max(track_w * frac + over - inset, fh), fh)
     scene.push_shape(mosaic_render.Shape {
         rect: filled,
-        radii: mosaic_render.CornerRadii.all(th * 0.5),
+        radii: mosaic_render.CornerRadii.all(fh * 0.5),
         exps: mosaic_render.CORNER_EXPS_CIRCULAR,
         fill: if surfaces is .Some(mat) && mat.fill is .Some(paint) { .Some(paint.resolve_in_rect(filled, false)) } else { .Some(.Solid(accent)) },
         surface: if surfaces is .Some(mat) { mat.filled.clone() } else { .None },
