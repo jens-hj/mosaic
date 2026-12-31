@@ -36,14 +36,28 @@ export class MosaicModule {
         this.exports = exports;
         this.handle = 0n;
     }
+    #invoke(name, ...args) {
+        if (!this.exports) throw new Error("Mosaic WASM instance retired after a trap");
+        try {
+            return this.exports[name](...args);
+        } catch (error) {
+            // Blood retires a trapped instance. Even destroy and blood_free would trap again.
+            if (error instanceof WebAssembly.RuntimeError) {
+                this.exports = null;
+                this.#buffers.clear();
+            }
+            throw error;
+        }
+    }
     open(width, height, proof = false) {
-        this.handle = proof === "material" ? this.exports.mosaic_web_create_material_proof(width, height) :
-            proof ? this.exports.mosaic_web_create_proof(width, height) :
-            this.exports.mosaic_web_create(width, height);
+        const create = proof === "material" ? "mosaic_web_create_material_proof" :
+            proof ? "mosaic_web_create_proof" : "mosaic_web_create";
+        this.handle = this.#invoke(create, width, height);
     }
     close() {
-        this.exports.mosaic_web_destroy(this.handle);
-        for (const { ptr, size } of this.#buffers.values()) this.exports.blood_free(ptr, size);
+        if (!this.exports) return;
+        this.call("destroy");
+        for (const { ptr, size } of this.#buffers.values()) this.#invoke("blood_free", ptr, size);
         this.#buffers.clear();
     }
     /** Memory of at least `size` bytes that the next call with `name` reuses. */
@@ -51,13 +65,13 @@ export class MosaicModule {
         const old = this.#buffers.get(name);
         if (old && old.size >= size) return old.ptr;
         const capacity = Math.max(64, size, (old?.size ?? 0) * 2);
-        const ptr = this.exports.blood_alloc(capacity, 16) >>> 0;
+        const ptr = this.#invoke("blood_alloc", capacity, 16) >>> 0;
         if (!ptr) throw new Error("Mosaic WASM allocation failed");
-        if (old) this.exports.blood_free(old.ptr, old.size);
+        if (old) this.#invoke("blood_free", old.ptr, old.size);
         this.#buffers.set(name, { ptr, size: capacity });
         return ptr;
     }
-    call(name, ...args) { return this.exports[`mosaic_web_${name}`](this.handle, ...args); }
+    call(name, ...args) { return this.#invoke(`mosaic_web_${name}`, this.handle, ...args); }
     send(name, text, ...args) {
         const bytes = encoder.encode(text), ptr = this.#reserve("input", bytes.length);
         new Uint8Array(this.exports.memory.buffer, ptr, bytes.length).set(bytes);

@@ -6,7 +6,7 @@ Build **Mosaic**, a GPU-accelerated, reactive, multi-platform GUI framework in *
 
 ## Essential References
 
-1. **Blood Language Skill (READ FIRST):** `.agents/skills/blood/SKILL.md` (and `.agents/skills/blood/references/`) — official Blood `v0.0.25` syntax, idioms, `std` signatures, FFI, and testing rules.
+1. **Blood Language Skill (READ FIRST):** `.agents/skills/blood/SKILL.md` (and `.agents/skills/blood/references/`) — official Blood `v0.0.28` syntax, idioms, `std` signatures, FFI, and testing rules.
 2. **Rust Mosaic Reference (read-only):** `/home/j/repos/mosaic-workspace/mosaic` — read `AGENTS.md`, `crates/mosaic-core`, `crates/mosaic-layout`, `crates/mosaic-render`, `crates/mosaic-render-wgpu` (especially WGSL shaders like `backdrop.wgsl`, `sampling.wgsl`, SDF pipelines), `crates/mosaic-widgets`, and `crates/mosaic-syntax`. Do **not** modify files in `/home/j/repos/mosaic-workspace` unless explicitly asked.
 3. **Upstream Blood `pkg/ui` reference:** `https://github.com/anomalyco/blood` (`pkg/ui` already demonstrates `package.blood` FFI linking against `wgpu-native` v29, Wayland/XCB, Cocoa/Metal, Win32/D3D12, Android, iOS, and `ui.web`).
 
@@ -18,7 +18,7 @@ Build **Mosaic**, a GPU-accelerated, reactive, multi-platform GUI framework in *
 
 ## Toolchain & Commands
 
-All builds run inside the pinned Nix flake (`flake.nix`, Blood `v0.0.25`, `wgpu-native` `v29.0.1.1`, `clang`, `wasm-ld`, `sdl3`, Wayland/XCB/FreeType/HarfBuzz):
+All builds run inside the pinned Nix flake (`flake.nix`, Blood `v0.0.28`, `wgpu-native` `v29.0.1.1`, `clang`, `wasm-ld`, `sdl3`, Wayland/XCB/FreeType/HarfBuzz):
 
 - **Agents must run Mosaic apps headlessly** unless the user explicitly requests a visible window. Use `nix develop -c just render-headless music_app /tmp/music.png 5` for screenshots. For other app runs and interaction tests inside the shell, use `MOSAIC_HEADLESS=1 MOSAIC_MAX_FRAMES=5 VK_DRIVER_FILES="$MOSAIC_LVP_ICD" just run-music` on Linux. Adjust the frame count and use `MOSAIC_HEADLESS_EVENTS` as needed. Keep window-system regression tests on the private Xvfb servers in `just smoke-window`.
 - **Keep launch commands windowed by default.** The agent supplies the headless flags. Keep `just run`, all example launchers and `just preview` free of agent detection and automatic headless overrides.

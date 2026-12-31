@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "packages/mosaic_platform/c/mosaic_mobile_entry.c"
 DEPS = ROOT / "scripts/mobile-deps.sh"
 LICENSE = ROOT / "packages/mosaic_text/c/DejaVuSans-LICENSE.txt"
-IOS_MIN = "17.4"  # Blood 0.0.25's ios-arm64 and ios-sim-arm64 triples
+IOS_MIN = "17.4"  # Blood 0.0.28's ios-arm64 and ios-sim-arm64 triples
 BUNDLE = "com.mosaic.app"
 ABI = "arm64-v8a"
 

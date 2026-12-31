@@ -81,6 +81,23 @@ test("U-3 a module of another version is refused before anything runs", () => {
     assert.throws(() => new MosaicModule({}), /version unknown/);
 });
 
+test("a WASM trap retires the instance, including its cleanup exports", () => {
+    const trap = new WebAssembly.RuntimeError("unreachable");
+    const app = new MosaicModule({
+        mosaic_web_version: () => 6,
+        mosaic_web_create: () => 1n,
+        memory: new WebAssembly.Memory({ initial: 1 }),
+        blood_alloc: () => 16,
+        mosaic_web_push_text_input() { throw trap; },
+        mosaic_web_destroy: () => assert.fail("destroy after trap"),
+        blood_free: () => assert.fail("free after trap"),
+    });
+    app.open(100, 100);
+    assert.throws(() => app.send("push_text_input", "a"), error => error === trap);
+    assert.throws(() => app.send("push_text_input", "b"), /retired/);
+    app.close();
+});
+
 const ramp = [{ at: 0, color: [1, 0, 0, 1] }, { at: 1, color: [0, 0.2, 1, 1] }], cream = [1, 0.8, 0.4, 1];
 const solid = (paintColor, opacity = 1, blend = 0) => ({ blend, opacity, paint: { kind: 1, color: paintColor } });
 const line = (coords, space, extend, stops = ramp) => ({ kind: 2, coords, space, extend, stops });

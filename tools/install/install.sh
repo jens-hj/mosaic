@@ -60,9 +60,9 @@ install_mosaic() (
         *) echo 'Add to your shell profile: export PATH="$HOME/.mosaic/bin:$HOME/.blood/bin:$PATH"' ;;
     esac
     case "$(blood --version 2>/dev/null || true)" in
-        'blood 0.0.25'|'blood 0.0.25 '*) ;;
-        *) echo 'Install Blood 0.0.25 from https://github.com/anomalyco/blood/releases/tag/v0.0.25'
-           echo 'With Blood installed, run blood toolchain install 0.0.25 and blood toolchain default 0.0.25.' ;;
+        'blood 0.0.28'|'blood 0.0.28 '*) ;;
+        *) echo 'Install Blood 0.0.28 from https://github.com/anomalyco/blood/releases/tag/v0.0.28'
+           echo 'With Blood installed, run blood toolchain install 0.0.28 and blood toolchain default 0.0.28.' ;;
     esac
     echo 'Run mosaic doctor to check native prerequisites.'
 )

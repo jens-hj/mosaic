@@ -46,7 +46,15 @@ def binaries() -> int:
 
 members = re.findall(r'^\s*"((?:packages|tools|examples)/\w+)",', read("workspace.blood"), re.M)
 kinds = {kind: sum(m.startswith(kind) for m in members) for kind in ("packages", "tools", "examples")}
-blood = same("Blood version", ("flake.nix", r'bloodVersion = "([^"]+)"'), ("workspace.blood", r'toolchain: "([^"]+)"'))
+blood = same(
+    "Blood version",
+    ("flake.nix", r'bloodVersion = "([^"]+)"'),
+    ("workspace.blood", r'toolchain: "([^"]+)"'),
+    ("tools/mosaic_cli/init.blood", r'toolchain: \\"(\d+\.\d+\.\d+)\\"'),
+    ("tools/mosaic_cli/doctor.blood", r'blood (\d+\.\d+\.\d+)'),
+    ("tools/install/install.sh", r'(?:[Bb]lood |blood/releases/tag/v|toolchain (?:install|default) )(\d+\.\d+\.\d+)'),
+    (".agents/skills/blood/SKILL.md", r'^\s*ver=(\d+\.\d+\.\d+)$'),
+)
 same("CLI version", ("nix/lib.nix", r'version = "([^"]+)"'), ("tools/mosaic_cli/main.blood", r'version: "mosaic ([^"]+)"'))
 web_abi = same(
     "web ABI",
@@ -65,6 +73,7 @@ FACTS = [
     (r"web ABI version (\d+)", web_abi),
     (r"hot ABI version (\d+)", find("packages/mosaic_hot/hot.blood", r"\bABI_VERSION: u64 = (\d+)")),
     (r"Blood[^\n`]{0,60}`v(\d[\d.]*)`", blood),
+    (r"(?:Blood[ -]v?|blood/releases/tag/v)(\d+\.\d+\.\d+)", blood),
     (r"`wgpu-native` `v(\d[\d.]*)`", find("flake.nix", r'wgpuVersion = "([^"]+)"')),
     (r"AccessKit `(\d[\d.]*)`", find("flake.nix", r'accesskitVersion = "([^"]+)"')),
 ]

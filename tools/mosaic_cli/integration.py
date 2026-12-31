@@ -79,7 +79,7 @@ def test(tmp):
     cli = install(tmp)
     assert "mosaic " in run(cli, "-v")
     assert "--mosaic-path" in run(cli, "init", "--help")
-    assert "0.0.25" in run(cli, "doctor")
+    assert "0.0.28" in run(cli, "doctor")
     assert "fail" in run(cli, "doctor", env=dict(os.environ, PATH="/missing"), ok=False)
     run(cli, "init", tmp / "bad", "--targets", "unknown", ok=False)
     app = tmp / "hello"

@@ -10,7 +10,7 @@ from one codebase for desktop, mobile and WebAssembly.
 
 [![gate](https://github.com/jens-hj/mosaic/actions/workflows/gate.yml/badge.svg?branch=main)](https://github.com/jens-hj/mosaic/actions/workflows/gate.yml?query=branch%3Amain)
 [![Live demo: mosaicui.dev](https://img.shields.io/badge/live_demo-mosaicui.dev-dc3344?labelColor=22060a)](https://mosaicui.dev)
-[![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25-7c0f1c?labelColor=22060a)](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
+[![Blood v0.0.28](https://img.shields.io/badge/Blood-v0.0.28-7c0f1c?labelColor=22060a)](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
 [![wgpu-native v29.0.1.1](https://img.shields.io/badge/wgpu--native-v29.0.1.1-b57a1e?labelColor=22060a)](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
 
 <a href="https://mosaicui.dev"><img src="docs/assets/hero.webp" width="100%" alt="The Mosaic landing page: the word Mosaic laid in gold, ivory and crimson tiles, with a glass lens refracting the letter o"></a>
@@ -215,7 +215,7 @@ mosaic doctor
 mosaic init hello --no-nix
 ```
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Clang and LLD separately. Native builds and preview need SDL3, wgpu-native, AccessKit C, HarfBuzz, FreeType, FriBidi, libunibreak and (on Linux) Fontconfig and Vulkan. Make their libraries available to the system loader. For nonstandard headers or libraries, point `BLOOD_CC` at a Clang wrapper with the appropriate include and link flags. The release workflow is in `.github/workflows/release.yml`.
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang and LLD separately. Native builds and preview need SDL3, wgpu-native, AccessKit C, HarfBuzz, FreeType, FriBidi, libunibreak and (on Linux) Fontconfig and Vulkan. Make their libraries available to the system loader. For nonstandard headers or libraries, point `BLOOD_CC` at a Clang wrapper with the appropriate include and link flags. The release workflow is in `.github/workflows/release.yml`.
 
 </details>
 
@@ -285,7 +285,7 @@ flowchart TD
     style web fill:none,stroke:#b57a1e
 ```
 
-Mosaic draws with `wgpu-native` `v29.0.1.1`, opens windows with SDL3 and is written in Blood `v0.0.25`. It is a port of Rust Mosaic and is developed and tested on Linux x86_64.
+Mosaic draws with `wgpu-native` `v29.0.1.1`, opens windows with SDL3 and is written in Blood `v0.0.28`. It is a port of Rust Mosaic and is developed and tested on Linux x86_64.
 
 ## Platform support
 
@@ -407,7 +407,7 @@ They started from Rust Mosaic's shaders and 14 share a name with one of them, bu
 
 `mosaic_preview` reloads `.mosaic` files and keeps their state. No compiler is involved.
 
-`HotRunner` in `mosaic_hot` swaps compiled Blood code between frames. A plugin must export hot ABI version 1 and the hash of its state type, and a library that does not match is refused before its entry function is called. Blood `v0.0.25` can only load its `dylib` output into a host built with `--export-rt`, so the runner builds a `cdylib`. The state is one `u64` for now.
+`HotRunner` in `mosaic_hot` swaps compiled Blood code between frames. A plugin must export hot ABI version 1 and the hash of its state type, and a library that does not match is refused before its entry function is called. Blood `v0.0.28` can only load its `dylib` output into a host built with `--export-rt`, so the runner builds a `cdylib`. The state is one `u64` for now.
 
 ### Web
 
