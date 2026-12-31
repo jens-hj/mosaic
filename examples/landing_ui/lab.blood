@@ -42,9 +42,6 @@ pub enum Knob {
     Ground
 }
 
-/// Strength of the light that the glass gathers, while the box for it is checked.
-pub const CAUSTIC: f32 = 0.75
-
 /// Lowest value, highest value and grid of a knob.
 @derive(Copy, Eq)
 pub struct Limits {
@@ -57,9 +54,9 @@ pub fn Knob.limits(k: Knob) -> Limits {
     match k {
         .Bezel => Limits { min: 8.0, max: 90.0, step: 1.0 },
         .Thickness => Limits { min: 0.0, max: 140.0, step: 1.0 },
-        .Dispersion | .Gloss => Limits { min: 0.05, max: 0.95, step: 0.01 },
+        .Dispersion | .Gloss => Limits { min: 0.0, max: 1.0, step: 0.01 },
         .Spill => Limits { min: 0.0, max: 0.35, step: 0.01 },
-        .Caustic => Limits { min: 0.0, max: CAUSTIC, step: CAUSTIC },
+        .Caustic => Limits { min: 0.0, max: 1.5, step: 0.01 },
         .LightAngle => Limits { min: 0.0, max: 6.28, step: 0.01 },
         .LightElevation => Limits { min: 0.05, max: 1.5, step: 0.01 },
         .LightColor => Limits { min: 0.0, max: 4.0, step: 1.0 },
@@ -77,15 +74,12 @@ pub fn Knob.name(k: Knob) -> str {
     }
 }
 
-/// Whether the value is one of a list, so that stepping past the end starts over.
-pub fn Knob.is_choice(k: Knob) -> bool { k is .LightColor | .Ground | .Caustic }
-
 /// Whether the value stands for a color.
 pub fn Knob.is_color(k: Knob) -> bool { k is .LightColor | .Ground }
 
 /// Change that one press of an arrow key or one click makes.
 pub fn Knob.nudge(k: Knob) -> f32 {
-    if k.is_choice() { k.limits().step } else if k is .Spill { 0.02 } else if k.limits().step < 1.0 { 0.05 } else { 2.0 }
+    if k.is_color() { k.limits().step } else if k is .Spill { 0.02 } else if k.limits().step < 1.0 { 0.05 } else { 2.0 }
 }
 
 @derive(Copy, Eq)
@@ -96,8 +90,8 @@ pub struct Optics {
     pub gloss: f32 = 0.55
     /// Light that the glass throws on what lies across from the lamp.
     pub spill: f32 = 0.15
-    /// Light that it gathers inside, `CAUSTIC` or nothing.
-    pub caustic: f32 = CAUSTIC
+    /// Light that it gathers inside. Zero turns it off.
+    pub caustic: f32 = 0.75
     pub light_angle: f32 = 0.9
     pub light_elevation: f32 = 0.5
     /// Index into `JEWELS`.
@@ -121,9 +115,7 @@ pub fn Optics.set(mut o: Optics, k: Knob, value: f32) {
     if !std.f32.is_finite(value) { return }
     let l = k.limits()
     let v = std.f32.clamp(value, l.min, l.max)
-    if k is .Caustic {
-        v = if v * 2.0 >= CAUSTIC { CAUSTIC } else { 0.0 }
-    } else if l.step < 1.0 { v = std.f32.round(v * 100.0) / 100.0 } else { v = std.f32.round(v) }
+    if l.step < 1.0 { v = std.f32.round(v * 100.0) / 100.0 } else { v = std.f32.round(v) }
     match k {
         .Bezel => { o.bezel = v }
         .Thickness => { o.thickness = v }
@@ -146,8 +138,8 @@ pub fn Optics.set(mut o: Optics, k: Knob, value: f32) {
 pub fn Optics.step(mut o: Optics, k: Knob, steps: f32) {
     let next = o.get(k) + k.nudge() * steps
     let l = k.limits()
-    if k.is_choice() || k is .LightAngle {
-        let span = l.max - l.min + (if k.is_choice() { l.step } else { 0.0 })
+    if k.is_color() || k is .LightAngle {
+        let span = l.max - l.min + (if k.is_color() { l.step } else { 0.0 })
         if next > l.max + 0.001 { next -= span }
         if next < l.min { next += span }
     }
@@ -394,7 +386,6 @@ pub struct Lab {
     pub puck: mosaic_widgets.ElementId
     dome: mosaic_widgets.ElementId
     pub dials: Vec<Dial>
-    pub check: Check
     pub jewels: Vec<mosaic_widgets.ElementId>
     /// Warmth of each jewel, and how far its ring has come.
     glow: Vec<(mosaic_core.SpringMotion, mosaic_core.SpringMotion)>
@@ -415,11 +406,10 @@ pub fn Lab.mount(mut ui: mosaic_widgets.UiTree, view: ViewBindings) -> Lab {
     let dials: Vec<Dial> = []
     for (name, knob) in [
         ("dial_bezel", Knob.Bezel), ("dial_thickness", Knob.Thickness), ("dial_dispersion", Knob.Dispersion), ("dial_gloss", Knob.Gloss),
-        ("dial_spill", Knob.Spill),
+        ("dial_spill", Knob.Spill), ("dial_caustic", Knob.Caustic),
     ] {
         dials.push(Dial.mount(mut ui, slot(view, name), knob, optics.get(knob)))
     }
-    let check = Check.mount(mut ui, slot(view, "focus"), slot(view, "focus_box"), "Focus the light", optics.caustic > 0.0)
     let jewels: Vec<mosaic_widgets.ElementId> = []
     for i in 0..JEWELS.len() {
         let id = ui.button(mosaic_layout.Style { width: .Px(JEWEL), height: .Px(JEWEL), shrink: 0.0 }, mosaic_widgets.Visual.none())
@@ -438,7 +428,7 @@ pub fn Lab.mount(mut ui: mosaic_widgets.UiTree, view: ViewBindings) -> Lab {
     Lab {
         optics, stage: Stage { w: 0.0, h: 0.0 }, floor: move floor,
         card: slot(view, "glass_card"), orb: slot(view, "glass_orb"), puck: slot(view, "puck"), dome: slot(view, "dome"),
-        dials: move dials, check: move check, glow: [resting_jewel(i == optics.light_color) for i in 0..jewels.len()], jewels: move jewels, setting: slot(view, "jewels"), drops: slot(view, "dial_drops"),
+        dials: move dials, glow: [resting_jewel(i == optics.light_color) for i in 0..jewels.len()], jewels: move jewels, setting: slot(view, "jewels"), drops: slot(view, "dial_drops"),
         grip: .None, arranged: false, painted: .None, set: .None,
     }
 }
@@ -488,7 +478,7 @@ pub fn Lab.drag(mut l: Lab, delta: mosaic_core.Vec2) {
         }
         .Puck => l.stage.aim(mut l.optics, l.stage.lamp(from).add(delta)),
         .Value(k) => {
-            if k.is_choice() {
+            if k.is_color() {
                 let l2 = k.limits()
                 l.put(k, std.f32.clamp(from.get(k) + delta.x / 26.0 * l2.step, l2.min, l2.max))
             } else {
@@ -572,12 +562,10 @@ pub fn Lab.relight(mut l: Lab, mut ui: mosaic_widgets.UiTree, lamp: Lamp, seen: 
     let shown = near(seen, origin)
     let hung = l.stage.lamp(l.optics)
     let lights = Lights { lamp, hung: at(origin.x + hung.x, origin.y + hung.y), height: 60.0 + z * l.stage.radius() }
-    l.check.put(mut ui, l.optics.caustic > 0.0)
     let moving = false
     if shown || l.set is .None {
         moving = l.light_dials(mut ui, lights, dt, still)
         if l.light_jewels(mut ui, lights, dt, still) { moving = true }
-        if l.check.step(mut ui, lamp, dt, still) { moving = true }
     }
     let look = (l.optics, l.stage, lights.hung)
     if l.painted is .Some(old) && old == look { return moving }
