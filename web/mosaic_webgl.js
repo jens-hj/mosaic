@@ -1198,11 +1198,10 @@ void main() {
     vec4 pigment = painted(paint.x, paint.y, world), color = pigment;
     vec2 bend = vec2(0);
     float path = max(mat.z, 1.);
-    vec2 base = world;
     if (glass) {
         rotation = vec4(c, s, reduction, atlas.w);
         transform = vec4(max(g.z, .05), g.w, ray.x, kernel.y);
-        base = center + (world - center - transform.yz) / transform.x;
+        vec2 base = center + (world - center - transform.yz) / transform.x;
         if (disp.x > 0. && disp.w > .5)
             base += (disp.w < 1.5 ? -o : o) * disp.x * pow(clamp(1. + d / max(disp.y, 1e-4), 0., 1.), max(disp.z, .01));
         if (rim && ray.y > 0. && mat.x != 0.) {
@@ -1288,12 +1287,7 @@ void main() {
         if ((flags & 4) != 0) internal += E * liquid_light(fluid, N, L);
     }
     if (glass) {
-        // The unbent source is the environment proxy. A neutral field
-        // stays neutral, even on a steep rim with full Fresnel strength.
-        if (gains.w > 0.) {
-            vec4 environment = backdrop(base);
-            color.rgb = mix(color.rgb, environment.rgb * color.a / max(environment.a, 1e-6), F);
-        }
+        // Only scene lights reflect. Keep the transmitted image on its refracted ray.
         color.rgb += gains.z * shine * (1. - gains.w + F) + exit_light * internal;
         if (caustic > 0.)
             color.rgb += max(color.aaa - color.rgb, 0.) * through * (1. - F) * (1. - exp(-caustic * focus));

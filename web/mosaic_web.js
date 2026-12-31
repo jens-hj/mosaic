@@ -1901,11 +1901,9 @@ fn glass_face(it: Spot) -> vec4f {
         caustic = slot(S_material + 2).z * clamp(2.0 * (lens.index - 1.0), 0.0, 1.0);
     }
     if (gain.w > 0.0) {
-        // What the glass reflects it does not let through. Around it is about what is below it.
+        // Only scene lights reflect. Keep the transmitted image on its refracted ray.
         let f = (lens.index - 1.0) / (lens.index + 1.0);
         let reflected = gain.w * schlick(f * f, inverseSqrt(1.0 + slope * slope));
-        let around = picture_at(base);
-        rgb = mix(rgb, around.rgb * (color.a / max(around.a, 1e-6)), reflected);
         shine *= 1.0 - gain.w + reflected;
         through *= 1.0 - reflected;
     }

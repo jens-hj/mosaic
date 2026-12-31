@@ -1241,7 +1241,37 @@ test "material behind captures sparse siblings before intervening writes and cro
     }
 }
 
-test "material flat glass applies Beer transmission and returns Schlick reflection over an inner contour" {
+test "Fresnel lights the dome rim without a second image of the bar" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(320, 320)?
+        defer WgpuRenderer.close(move r)
+        let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+        scene.push_shape(mosaic_render.Shape.rect_solid(mosaic_core.Rect.new(82.0, 0.0, 6.0, 320.0), mosaic_core.COLOR_WHITE))
+        let rect = mosaic_core.Rect.new(32.0, 32.0, 256.0, 256.0)
+        scene.draw_surface(mosaic_render.SurfaceDraw {
+            outline: mosaic_render.Outline { rect, radii: mosaic_render.CornerRadii.all(128.0) },
+            surface: .Some(mosaic_render.Surface { profile: .Dome, bevel: 96.0, depth: 72.0 }),
+            glass: .Some(mosaic_render.GlassOptics { fresnel_strength: 0.6 }),
+            backdrop: .Some(mosaic_render.BackdropFilter { rect, scale: 1.24, blur_sigma: 0.0,
+                refraction: .Some(mosaic_render.Refraction { bezel: 96.0, thickness: 72.0, index: 1.5, dispersion: 0.0 }) }),
+            lights: [mosaic_render.Light { kind: .Directional { angle: std.f32.PI, elevation: 0.25 } }],
+        })
+        let pixels = draw_pixels(mut r, scene, 320, 320)?
+        // Across the diameter, x=66,67 map to the bar before Snell bends the
+        // rays past x=89. The refracted image lands at x=52 instead.
+        for x in 66..68 {
+            assert rgba_at(pixels, 320, x.to_u32(), 160) == (0, 0, 0, 255)
+        }
+        assert rgba_at(pixels, 320, 52, 160) == (255, 255, 255, 255)
+        assert rgba_at(pixels, 320, 160, 160) == (0, 0, 0, 255)
+        // The opposite rim catches the low light. Schlick raises the peak
+        // above the normal-incidence gain (174 sRGB) without saturating it.
+        let (rim, _, _, _) = rgba_at(pixels, 320, 285, 160)
+        assert rim > 185 && rim < 210
+    }
+}
+
+test "unlit flat glass preserves Beer transmission at full Fresnel strength over an inner contour" {
     provide { WgpuSys } {
         let r = WgpuRenderer.headless(80, 80)?
         defer WgpuRenderer.close(move r)
@@ -1261,9 +1291,9 @@ test "material flat glass applies Beer transmission and returns Schlick reflecti
                 transmittance: mosaic_core.Color.rgb(1.0, 0.5, 1.0), reference_thickness: 10.0 }),
         })
         let pixels = draw_pixels(mut r, scene, 80, 80)?
-        // 0.96 * 0.5^2 + 0.04 = 0.28 linear = 144 sRGB. Only the drop absorbs green.
+        // 0.5^2 = 0.25 linear = 137 sRGB. Only the drop absorbs green.
         let (red, green, blue, alpha) = rgba_at(pixels, 80, 40, 45)
-        assert red >= 143 && red <= 145 && green == red && blue == 255 && alpha == 255
+        assert red >= 136 && red <= 138 && green == red && blue == 255 && alpha == 255
         assert rgba_at(pixels, 80, 18, 14) == (red, 255, 255, 255)
     }
 }

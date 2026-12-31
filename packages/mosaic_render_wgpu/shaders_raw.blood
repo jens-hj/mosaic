@@ -2351,9 +2351,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let index = params.refraction.z;
         let f = (index - 1.0) / (index + 1.0);
         let cosine = inverseSqrt(1.0 + surface_slope * surface_slope);
-        specular = materials[id].response.z * color.a;
+        // Only scene lights reflect. Keep the transmitted image on its refracted ray.
         let strength = materials[id].response.w;
         let reflection = strength * schlick(f*f, cosine);
+        specular = materials[id].response.z * color.a * (1.0 - strength + reflection);
         let shell = exp(materials[id].optics.rgb * path);
         var transmission = shell;
         through = shell * (1.0 - reflection);
@@ -2362,19 +2363,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             exit_light = through * color.a;
             through *= liquid.focus;
         }
-        // The undistorted source is the local environment proxy. A neutral
-        // uniform field therefore conserves energy at every view angle.
         let profile = materials[id].profile;
         if ((profile.x == 1.0 || profile.x == 4.0 || profile.x == 7.0) && profile.y > 0.0 && profile.z > 0.0 && params.refraction.y > 0.0) {
             caustic = params.lights[3].z * clamp(2.0 * (index - 1.0), 0.0, 1.0);
         }
-        var rgb = color.rgb * transmission;
-        if (strength > 0.0) {
-            let environment = sample_backdrop(base_logical, u.scale, downsample, dims);
-            rgb = mix(rgb, environment.rgb * color.a / max(environment.a, 1e-6), reflection);
-            specular *= (1.0 - strength) + reflection;
-        }
-        color = vec4f(rgb, color.a);
+        color = vec4f(color.rgb * transmission, color.a);
     }
     if (!DISPLACEMENT_ONLY && params.lighting.x > 0.5 && (params.refraction.x > 0.0 || id != 0u) && d <= aa) {
         let x = bezel_x;

@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Mosaic glass pixel test</title>
+<!-- Serve web/ on localhost and open test_fresnel.html?backend=webgpu or ?backend=webgl2. -->
+<canvas width="320" height="320"></canvas>
+<output>Running…</output>
+<script type="module">
+    import { createRenderer } from "./mosaic_renderer.js";
+    import { Frame, WHITE } from "./test_frame.mjs";
+
+    const backend = new URLSearchParams(location.search).get("backend") ?? "webgpu";
+    const output = document.querySelector("output");
+    const canvas = document.querySelector("canvas");
+    const renderer = await createRenderer(canvas, { forceBackend: backend });
+    try {
+        if (renderer.kind !== backend) throw new Error(`Expected ${backend}, got ${renderer.kind}`);
+        // Same light, bar and dome as the native Fresnel regression. Test both rim samplers.
+        const light = [0, 0, 0, 1, Math.cos(0.25), 0, Math.sin(0.25), 0, 1, 1, 1, -1, Math.sin(0.12), 0.5, 0, 0];
+        const row = new Uint8Array(320 * 4);
+        const empty = new Uint8Array();
+        for (const ease of [0, 1]) {
+            const frame = new Frame().clear([0, 0, 0, 1]).shape({ rect: [82, 0, 6, 320], fill: WHITE })
+                .surface({
+                    rect: [32, 32, 256, 256], radii: [128, 128, 128, 128],
+                    material: [4, 96, 72, 0.55, 1, 1, 1, 0.6, 0, ease, 0, 0],
+                    glass: { scale: 1.24, thickness: 72, transmission: [1, 1, 1, 1] }, lights: [light],
+                });
+            renderer.draw(frame.done(), empty, empty, 1);
+            // Copy before the browser presents and clears the drawing buffer.
+            const image = new VideoFrame(canvas, { timestamp: 0 });
+            try {
+                await image.copyTo(row, { rect: { x: 0, y: 160, width: 320, height: 1 }, format: "RGBA" });
+            } finally {
+                image.close();
+            }
+            function check(x, low, high = low) {
+                const pixel = row.slice(4 * x, 4 * x + 4);
+                if (pixel[3] !== 255 || pixel.slice(0, 3).some(c => c < low || c > high))
+                    throw new Error(`${backend}, ease ${ease}, x=${x}: got ${pixel}, expected RGB ${low}–${high}`);
+            }
+            check(66, 0); // Unbent lookup hits the bar, refracted lookup misses it.
+            check(67, 0);
+            check(52, 255); // The displaced bar is still white.
+            check(160, 0);
+            check(285, 186, 209); // Schlick-weighted glint on the opposite rim.
+        }
+        output.value = `PASS ${backend}`;
+    } catch (error) {
+        output.value = `FAIL ${error.message}`;
+        throw error;
+    } finally {
+        renderer.destroy();
+    }
+</script>
