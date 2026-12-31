@@ -89,8 +89,23 @@ priv fn TextMeasures.keep(mut m: TextMeasures, move key: str, move run: Measured
     m.recent.insert(move key, move run)
 }
 
+priv fn measure_key(text: str, font: WebFont) -> str {
+    "${font.size}|${font.weight}|${font.italic}|${font.spacing}|${font.family}\n$text"
+}
+
+/// Includes upcoming values of a label in the next browser measurement batch.
+/// Useful for readouts with a small finite range. No layout is invalidated.
+pub fn WebAppHost.premeasure_label(mut h: WebAppHost, label: mosaic_widgets.ElementId, move values: Vec<str>) {
+    let font = style_font(h.ui.resolved_text_style(label))
+    for text in move values {
+        let key = measure_key(text, font)
+        if h.measures.recent.lookup(key).is_some() || h.measures.older.lookup(key).is_some() { continue }
+        h.measures.pending.insert(move key, MeasureRun { text: move text, font: font.clone() })
+    }
+}
+
 priv fn TextMeasures.run(mut m: TextMeasures, text: str, font: WebFont) -> Measured {
-    let key = "${font.size}|${font.weight}|${font.italic}|${font.spacing}|${font.family}\n$text"
+    let key = measure_key(text, font)
     if m.recent.lookup(key) is .Some(hit) { return hit }
     if m.older.lookup(key) is .Some(hit) {
         m.keep(move key, hit.clone())

@@ -122,6 +122,22 @@ test "R-WEB-01 events of a view that the host does not run wait for its owner" {
     assert h.events.contains(.ChangedText { id: field, text: "a" })
 }
 
+test "prefetched readout values avoid a second tick without invalidating layout" {
+    let h = live_host("row { text \"ii\" }")
+    let _ = settled(mut h)
+    let id = h.ui.children_of(h.root)[0]
+    let key = layout_key(h)
+    h.premeasure_label(id, ["ii", "iii", "iii", "W"])
+    assert h.measures.requests().len == 2
+    measure_all(mut h)
+    assert layout_key(h) == key
+    h.ui.set_text(id, "iii")
+    assert h.tick_and_encode(0.0).unmeasured == 0
+    assert h.ui.layout_rect(id).width == 9.0
+    h.measures.reset()
+    assert h.tick_and_encode(0.0).unmeasured == 1
+}
+
 test "measurement answers reshape only the labels that used estimates" {
     let h = live_host("row { text \"iii\" text \"WWW\" }")
     let _ = settled(mut h)
