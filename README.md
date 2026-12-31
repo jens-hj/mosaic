@@ -5,7 +5,7 @@
 <h1>Mosaic</h1>
 
 **A GPU-accelerated, reactive GUI framework written in [Blood](https://github.com/anomalyco/blood).**<br>
-Refracting Liquid Glass, HarfBuzz text and AccessKit accessibility,<br>
+Dynamic refracting glass, HarfBuzz text and AccessKit accessibility,<br>
 from one codebase for desktop, mobile and WebAssembly.
 
 [![gate](https://github.com/jens-hj/mosaic/actions/workflows/gate.yml/badge.svg?branch=main)](https://github.com/jens-hj/mosaic/actions/workflows/gate.yml?query=branch%3Amain)
@@ -151,11 +151,11 @@ Each frame below was drawn by Mosaic's own headless renderer. Switch your GitHub
 </tr>
 <tr>
 <td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/postbox-dark.webp"><img src="docs/assets/postbox-light.webp" alt="Postbox mail client with mailboxes, a message list and a reading pane"></picture></td>
-<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/liquid-glass-dark.webp"><img src="docs/assets/liquid-glass-light.webp" alt="Liquid Glass showcase with refracting cards, sliders and a floating dock over colored shapes"></picture></td>
+<td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/liquid-glass-dark.webp"><img src="docs/assets/liquid-glass-light.webp" alt="Dynamic refracting glass showcase with refracting cards, sliders and a floating dock over colored shapes"></picture></td>
 </tr>
 <tr>
 <td><b>Postbox</b>: three-pane mail over 20,000 virtualized messages.</td>
-<td><b>Liquid Glass</b>: morphing sliders, a liquid switch and a spring-coupled dock lens.</td>
+<td><b>Dynamic refracting glass</b>: morphing sliders, a liquid switch and a spring-coupled dock lens.</td>
 </tr>
 </table>
 
@@ -351,7 +351,7 @@ The workspace has 32 members: 13 packages, 3 tools and 16 examples.
 | **Pure Blood** | No C code. Tested without a window. |
 | `packages/mosaic_core` | Geometry, linear RGBA and Oklab color, themes, easing, springs, transitions, the router and the reactive graph: `State`, `Derived`, `Effect`, `Scope`, `batch` and `flush`. |
 | `packages/mosaic_layout` | An incremental `LayoutTree` with rows, columns, stacks and grids, CSS-style flex sizing, wrapping, safe areas and anchored overlays. |
-| `packages/mosaic_render` | The scene that every back end draws: boxes, paths, gradients, shadows, text runs, images, layers, masks, clips and Liquid Glass backdrops, plus an SVG icon parser. |
+| `packages/mosaic_render` | The scene that every back end draws: boxes, paths, gradients, shadows, text runs, images, layers, masks, clips and dynamic refracting glass backdrops, plus an SVG icon parser. |
 | `packages/mosaic_widgets` | The retained `UiTree` with styling, focus, transitions and event dispatch. Sliders, toggles, text inputs, a code editor with find and replace, selects, popovers, modals, tabs, split panes, reorderable lists and `VirtualList`. |
 | `packages/mosaic_markdown` | A CommonMark and GFM parser with syntax highlighting, and a `UiTree` builder. |
 | `packages/mosaic_a2ui` | A host for Google's A2UI streaming protocol with a JSON Pointer data model. |
@@ -379,7 +379,7 @@ Run these recipes inside `nix develop`.
 | `examples/landing_app` | The landing page in a native window. Run `just run-landing` from the workspace root to load the same fonts as the site. |
 | `examples/landing_ui` | The shared landing page without FFI. |
 | `examples/landing_web` | The same page as WebAssembly. Run `just build-site` and serve `build/site/` over HTTP. Append `?backend=webgpu`, `?backend=webgl2` or `?backend=canvas` to select a renderer. |
-| `examples/liquid_glass` | A mirror of Rust Mosaic's Liquid Glass showcase. Run `just run-liquid-glass`. |
+| `examples/liquid_glass` | A mirror of Rust Mosaic's dynamic refracting glass showcase. Run `just run-liquid-glass`. |
 | `examples/glass_demo` | Controls for the optics of one glass lens. Run `just run`. |
 | `examples/components_demo` | A gallery of the built-in widgets. Run `just run-components`. |
 | `examples/chat_demo` | A chat with 100,000 messages in a `VirtualList`. Run `just run-chat`. |

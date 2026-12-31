@@ -1595,7 +1595,7 @@ static int init_pipelines(
         wgpuShaderModuleRelease(mod);
     }
 
-    /* 5. Liquid Glass base + spectral chromatic backdrop pipelines. */
+    /* 5. Dynamic refracting glass base + spectral chromatic backdrop pipelines. */
     {
         WGPUBindGroupLayout bgls[3] = { ctx->uniform_bgl, ctx->tex_bgl, ctx->backdrop_params_bgl };
         WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;

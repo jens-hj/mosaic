@@ -110,7 +110,7 @@ def slider_drag(bins, shots):
     """R-WIN-01: a held slider keeps following the pointer after its first change."""
     # "Bezel width (18.5 px)" above the slider, clear of the pointer.
     label = (700, 160, 160, 16)
-    with App(bins / "glass_mosaic", "Liquid Glass Studio", shots) as app:
+    with App(bins / "glass_mosaic", "Dynamic refracting glass studio", shots) as app:
         start = app.settled("glass-0-start")
         app.move(1010, 207)
         app.xdotool("mousedown", "1")

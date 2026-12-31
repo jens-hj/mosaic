@@ -28,11 +28,11 @@ check:
 render-headless app out_png frames="5" *args:
     python3 scripts/render-headless.py "$@"
 
-# Run the Apple-inspired Liquid Glass mirror of Rust Mosaic's `examples/liquid-glass`
+# Run the dynamic refracting glass showcase
 run-liquid-glass *ARGS:
     blood run liquid_glass.main -- {{ARGS}}
 
-# Run the Liquid Glass Optics Playground demo
+# Run the dynamic refracting glass Optics Playground demo
 run *ARGS:
     blood run glass_demo.main -- {{ARGS}}
 
@@ -64,7 +64,7 @@ run-landing *ARGS:
 run-dashboard *ARGS:
     blood run dashboard_app.main -- {{ARGS}}
 
-# Run the Vesper Liquid Glass Music Player (.mosaic)
+# Run the Vesper dynamic refracting glass Music Player (.mosaic)
 run-music *ARGS:
     blood run music_app.main -- {{ARGS}}
 
@@ -100,7 +100,7 @@ check-generated: _generate
 run-counter *ARGS:
     blood run counter_mosaic.main -- {{ARGS}}
 
-# Run the `.mosaic`-authored Liquid Glass Studio example
+# Run the `.mosaic`-authored dynamic refracting glass Studio example
 run-glass-mosaic *ARGS:
     blood run glass_mosaic.main -- {{ARGS}}
 
