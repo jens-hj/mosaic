@@ -30,7 +30,7 @@ pub fn Ink.color(i: Ink) -> mosaic_core.Color {
 }
 
 priv const KEYWORDS: [str; 14] = ["pub", "fn", "let", "mut", "struct", "enum", "if", "else", "match", "return", "with", "needs", "for", "in"]
-priv const ELEMENTS: [str; 8] = ["el", "stack", "row", "col", "image", "text", "button", "icon"]
+priv const ELEMENTS: [str; 9] = ["el", "stack", "row", "col", "image", "text", "button", "icon", "slider"]
 priv const PRIMITIVES: [str; 5] = ["i64", "f32", "u64", "bool", "str"]
 
 priv fn one_of(word: str, list: [str]) -> bool {
@@ -101,7 +101,7 @@ priv fn Reader.read(mut r: Reader, text: str) {
         if b == 34 {
             while i < n && text.byte(i) != 34 { i += 1 }
             i = std.num.min(i + 1, n)
-            r.push(.Text(text[from..i].clone()), .Quote)
+            r.quote(text[from..i])
             continue
         }
         if is_figure(b) {
@@ -126,6 +126,21 @@ priv fn Reader.read(mut r: Reader, text: str) {
     }
 }
 
+/// A string, in which a view may name states.
+priv fn Reader.quote(mut r: Reader, text: str) {
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if r.dialect is .Blood || text.byte(i) != 36 { continue }
+        let end = i + 1
+        while end < text.len() && (is_letter(text.byte(end)) || is_figure(text.byte(end))) { end += 1 }
+        if end == i + 1 { continue }
+        r.push(.Text(text[from..i].clone()), .Quote)
+        r.push(.Text(text[i..end].clone()), .Name)
+        from = end
+    }
+    r.push(.Text(text[from..text.len()].clone()), .Quote)
+}
+
 /// Ink of a word between the characters `before` and `after`.
 priv fn Reader.name(r: Reader, word: str, before: u8, after: u8) -> Ink {
     if word.starts_with("@") || word == "$$state" { return .Keyword }
@@ -134,7 +149,7 @@ priv fn Reader.name(r: Reader, word: str, before: u8, after: u8) -> Ink {
     if one_of(word, KEYWORDS) { return .Keyword }
     if is_capital(word) { return .Type }
     if r.dialect is .Mosaic {
-        return if r.last == "$$state" || r.declares { .Name } else if one_of(word, ELEMENTS) { .Type } else { .Value }
+        return if r.last == "$$state" || r.last == "for" || r.declares { .Name } else if one_of(word, ELEMENTS) { .Type } else { .Value }
     }
     if one_of(word, PRIMITIVES) || word.starts_with("mosaic_") { return .Type }
     if after == 40 { .Call } else if word == "state" || before == 46 { .Name } else { .Value }

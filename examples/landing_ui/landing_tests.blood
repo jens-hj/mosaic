@@ -387,8 +387,8 @@ test "both views are written from the same values" {
     let mosaic = source_text(.Mosaic, o, 648.0)
     assert mosaic.contains("state bezel = 46\n") && mosaic.contains("state light_color = #ffe8e0")
     assert mosaic.contains("state caustic = 0.75\n") && mosaic.contains("state spill = 0.15\n")
-    assert mosaic.contains("h: 648px bg: #7c0f1c") && !mosaic.contains("{{")
-    assert mosaic.contains("caustic: $$caustic)") && mosaic.contains("spill: (intensity: $$spill,\n                reach: 24, transmit: 1))")
+    assert mosaic.contains("h:648px bg:#7c0f1c") && !mosaic.contains("{{")
+    assert mosaic.contains("caustic:$$caustic)") && mosaic.contains("spill:(intensity:$$spill,\n                reach:24, transmit:1))")
     let blood = source_text(.Blood, o, 648.0)
     assert blood.contains("pub bezel: i64 = 46") && blood.contains("pub gloss: f32 = 0.55")
     assert blood.contains("pub caustic: f32 = 0.75") && blood.contains("pub spill: f32 = 0.15")
@@ -445,6 +445,55 @@ test "each kind of word in both sources has an ink of its own" {
             assert read.replace(" ", "") == plain.replace(" ", "")
         }
     }
+}
+
+test "the small flower marks the .mosaic tab on phone and desktop" {
+    for (w, h) in [(360.0f32, 780.0f32), (393.0, 852.0), (1440.0, 900.0)] {
+        let b = still_bench(w, h)
+        b.visit("nav_optics")
+        b.paint()
+        let tab = b.ui.layout_rect(slot(b.app.view, "tab_mosaic"))
+        let mark = b.ui.layout_rect(b.app.mark.id)
+        assert mark.width == 16.0 && mark.height == 16.0
+        assert close(mark.center().y, tab.center().y, 0.5) && close(mark.x, tab.x + 9.0, 0.5)
+        let facets: u64 = 0
+        for cmd in b.scene.commands {
+            if cmd is .Shape(s) && s.geometry is .Path && mark.contains(s.rect.center()) { facets += 1 }
+        }
+        assert facets == 16
+    }
+}
+
+/// The pieces of a line of `.mosaic`, each with its ink.
+priv fn inks(line: str) -> Vec<(Bit, Ink)> {
+    let out: Vec<(Bit, Ink)> = []
+    for word in inked(.Mosaic, line) {
+        for (bit, ink) in word { out.push((bit.clone(), ink)) }
+    }
+    out
+}
+
+test "names, colons and values that touch keep an ink each" {
+    let read = inks("    el w:$$w refract:(profile:dome, bezel:{{bezel}}, thickness:$$thickness) blur:0 bg:{{bg}}")
+    assert read == [
+        (.Text("el"), Ink.Type), (.Text("w"), .Key), (.Text(":"), .Mark), (.Text("$$w"), .Name),
+        (.Text("refract"), .Key), (.Text(":("), .Mark), (.Text("profile"), .Key), (.Text(":"), .Mark), (.Text("dome"), .Value), (.Text(","), .Mark),
+        (.Text("bezel"), .Key), (.Text(":"), .Mark), (.Value(.Bezel), .Value), (.Text(","), .Mark),
+        (.Text("thickness"), .Key), (.Text(":"), .Mark), (.Text("$$thickness"), .Name), (.Text(")"), .Mark),
+        (.Text("blur"), .Key), (.Text(":"), .Mark), (.Text("0"), .Value), (.Text("bg"), .Key), (.Text(":"), .Mark), (.Value(.Ground), .Value),
+    ]
+    for line in source_lines(.Mosaic) { assert !line.contains(": ") }
+    let read = inks("text \"Bezel $$bezel px\" color:#ffffff")
+    assert read == [
+        (.Text("text"), Ink.Type), (.Text("\"Bezel "), .Quote), (.Text("$$bezel"), .Name), (.Text(" px\""), .Quote),
+        (.Text("color"), .Key), (.Text(":#"), .Mark), (.Text("ffffff"), .Value),
+    ]
+    assert inks("for d in [80]")[1] == (.Text("d"), Ink.Name)
+    let read = inks("slider min:8 @change:set_bezel")
+    assert read == [
+        (.Text("slider"), Ink.Type), (.Text("min"), .Key), (.Text(":"), .Mark), (.Text("8"), .Value),
+        (.Text("@change"), .Keyword), (.Text(":"), .Mark), (.Text("set_bezel"), .Value),
+    ]
 }
 
 test "a color in the source has a swatch, and every value a frame" {
