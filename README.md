@@ -252,44 +252,11 @@ Blood requires local workspace members for path dependencies, and fetched packag
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    view[".mosaic view"] -->|"mosaic compile"| gen["Plain Blood"]
-    code["Your app in Blood"] --> core
-    gen --> core
-
-    subgraph core ["Pure Blood core, no C"]
-        direction LR
-        tree["Signals and retained UiTree"] --> layout["Incremental layout"] --> scene["Scene IR"]
-    end
-
-    core --> native
-    core --> web
-
-    subgraph native ["Native runtime"]
-        gpu["wgpu-native, SDL3, AccessKit"]
-        text["HarfBuzz, FreeType, FriBidi"]
-    end
-
-    subgraph web ["WebAssembly host"]
-        webgpu["WebGPU or WebGL2"]
-        canvas["Canvas 2D fallback"]
-    end
-
-    native --> desktop["Linux, macOS, Windows"]
-    native --> mobile["Android, iOS"]
-    web --> browser["Browsers"]
-
-    classDef gold fill:#eeb648,stroke:#b57a1e,color:#22060a
-    classDef ruby fill:#7c0f1c,stroke:#dc3344,color:#ffe8e0
-    classDef night fill:#3a0912,stroke:#b57a1e,color:#ffe8e0
-    class view,code,gen gold
-    class tree,layout,scene ruby
-    class gpu,text,webgpu,canvas,desktop,mobile,browser night
-    style core fill:none,stroke:#dc3344
-    style native fill:none,stroke:#b57a1e
-    style web fill:none,stroke:#b57a1e
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
+  <img src="docs/assets/architecture-light.svg" width="100%" alt="Mosaic architecture: .mosaic view compiles to Plain Blood alongside your app in Blood, feeding the Pure Blood core (Signals and UiTree, Incremental Layout, Scene IR), which targets the Native runtime (wgpu-native, SDL3, AccessKit, HarfBuzz, FreeType, FriBidi) for Desktop and Mobile and the WebAssembly host (WebGPU, WebGL2, Canvas 2D fallback) for Browsers.">
+</picture>
 
 Mosaic draws with `wgpu-native` `v29.0.1.1`, opens windows with SDL3 and is written in Blood `v0.0.28`. It is a port of Rust Mosaic and is developed and tested on Linux x86_64.
 
