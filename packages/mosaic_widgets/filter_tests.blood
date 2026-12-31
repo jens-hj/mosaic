@@ -196,3 +196,50 @@ test "managed slider styles track and fill separately without changing its thumb
     assert scene.commands[1] is .DrawSurface(d) && d.surface is .Some(m) && m.profile is .Dome
     assert scene.commands[2] is .Shape(_)
 }
+
+test "a styled groove reaches past the thumb, runs its gradient up to the value and marks its steps" {
+    let ui = UiTree.new()
+    let id = ui.mount_slider_styled(0.0, 1.0, 0.1, 0.5, mosaic_core.COLOR_WHITE, mosaic_core.COLOR_BLACK, mosaic_core.COLOR_WHITE,
+        10.0, 11.5, mosaic_layout.Style.fixed(226.0, 30.0))
+    ui.set_slider_thumb_hidden(id, true)
+    ui.set_slider_surfaces(id, SliderSurfaces {
+        track: .Some(mosaic_render.Surface { profile: .Carved }), overhang: 11.5, detents: 5,
+        fill: .Some(.LinearGradientAngle { angle_deg: 0.0, stops: [
+            mosaic_render.ColorStop.new(0.0, mosaic_core.COLOR_BLACK), mosaic_render.ColorStop.new(1.0, mosaic_core.COLOR_WHITE),
+        ] }),
+    })
+    ui.compute_layout(id, mosaic_core.Size.new(226.0, 30.0))
+    let scene = painted(ui, id)
+    assert scene.commands.len() == 7
+    // The thumb travels from 13 to 213.
+    assert scene.commands[0] is .DrawSurface(d) && d.outline.rect == mosaic_core.Rect.new(1.5, 10.0, 223.0, 10.0)
+    assert scene.commands[1] is .Shape(filled) && filled.rect == mosaic_core.Rect.new(1.5, 10.0, 111.5, 10.0)
+        && filled.fill is .Some(.LinearGradient { from, to, .. })
+        && std.f32.abs(from.x - 1.5) < 0.01 && std.f32.abs(to.x - 113.0) < 0.01
+    for i in 0u64..5 {
+        assert scene.commands[2 + i] is .Shape(pip) && pip.geometry is .Ellipse { .. }
+            && std.f32.abs(pip.rect.center().x - (13.0 + 50.0 * i.to_f32())) < 0.01 && pip.rect.center().y == 15.0
+    }
+}
+
+test "a custom shape bends what lies below it in the outline it has" {
+    let ui = UiTree.new()
+    let glass = mosaic_render.Shape {
+        rect: mosaic_core.Rect.new(10.0, 5.0, 24.0, 24.0), geometry: .Ellipse {},
+        surface: .Some(mosaic_render.Surface { profile: .Dome, bevel: 12.0, depth: 14.0 }),
+        glass: .Some(mosaic_render.GlassOptics { caustic: 0.85 }),
+        backdrop: .Some(mosaic_render.BackdropFilter { rect: mosaic_core.RECT_ZERO, blur_sigma: 0.0, sample: .Foreground }),
+    }
+    let id = ui.add_element(mosaic_layout.Style.fixed(200.0, 40.0), Visual { custom_shapes: [glass.clone()] }, INTERACTION_NONE)
+    ui.compute_layout(id, mosaic_core.Size.new(200.0, 40.0))
+    let scene = painted(ui, id)
+    assert scene.commands.len() == 1
+    assert scene.commands[0] is .DrawSurface(d) && d.glass is .Some(g) && g.caustic == 0.85
+        && d.backdrop is .Some(b) && b.sample is .Parent && b.blur_sigma == 0.0
+        && d.outline.rect == glass.rect && d.outline.geometry is .Ellipse
+    // Moving glass costs no layout.
+    let settled = ui.layout_revision
+    glass.rect.x = 60.0
+    ui.set_visual(id, Visual { custom_shapes: [move glass] })
+    assert ui.layout_revision == settled
+}

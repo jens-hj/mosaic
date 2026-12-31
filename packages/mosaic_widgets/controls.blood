@@ -67,11 +67,23 @@ pub fn Slider.set_from_x(mut s: Slider, track_rect: mosaic_core.Rect, pointer_x:
     s.set_from_x_styled(track_rect, pointer_x, 8.5)
 }
 
+/// How the groove of a slider is made. Everything here is paint: the thumb, the values and the area
+/// that takes the pointer stay as they are.
 @derive(Eq)
 pub struct SliderSurfaces {
     pub track: Option<mosaic_render.Surface> = .None
     pub filled: Option<mosaic_render.Surface> = .None
     pub lights: Vec<mosaic_render.Light> = []
+    /// Paint of the filled part instead of the accent. A gradient runs over the filled part alone.
+    pub fill: Option<mosaic_render.Paint> = .None
+    /// Pixels that the groove reaches past the center of the thumb at both ends. Without it, the
+    /// groove ends where the thumb does.
+    pub overhang: f32 = 0.0
+    /// Round marks at equal steps from the lowest value to the highest, both included. Fewer than
+    /// two draw nothing.
+    pub detents: u32 = 0
+    pub detent: mosaic_core.Color = mosaic_core.COLOR_WHITE
+    pub detent_r: f32 = 1.5
 }
 
 /// Paints a customizable pill slider track, filled progress bar, and thumb into `scene`.
@@ -107,9 +119,10 @@ pub fn Slider.paint_surfaces(
     let (track_x, track_w) = slider_track(rect, thumb_r)
     let cy = rect.y + rect.height * 0.5
     let track_y = cy - th * 0.5
+    let over = if surfaces is .Some(mat) { std.f32.max(mat.overhang, 0.0) } else { 0.0 }
 
     scene.push_shape(mosaic_render.Shape {
-        rect: mosaic_core.Rect.new(track_x, track_y, track_w, th),
+        rect: mosaic_core.Rect.new(track_x - over, track_y, track_w + over * 2.0, th),
         radii: mosaic_render.CornerRadii.all(th * 0.5),
         exps: mosaic_render.CORNER_EXPS_CIRCULAR,
         fill: .Some(.Solid(track)),
@@ -118,15 +131,23 @@ pub fn Slider.paint_surfaces(
     })
 
     let frac = s.fraction()
-    let fill_w = std.f32.max(track_w * frac, th)
+    let filled = mosaic_core.Rect.new(track_x - over, track_y, std.f32.max(track_w * frac + over, th), th)
     scene.push_shape(mosaic_render.Shape {
-        rect: mosaic_core.Rect.new(track_x, track_y, fill_w, th),
+        rect: filled,
         radii: mosaic_render.CornerRadii.all(th * 0.5),
         exps: mosaic_render.CORNER_EXPS_CIRCULAR,
-        fill: .Some(.Solid(accent)),
+        fill: if surfaces is .Some(mat) && mat.fill is .Some(paint) { .Some(paint.resolve_in_rect(filled, false)) } else { .Some(.Solid(accent)) },
         surface: if surfaces is .Some(mat) { mat.filled.clone() } else { .None },
         lights: if surfaces is .Some(mat) && mat.filled.is_some() { mat.lights.clone() } else { [] },
     })
+    if surfaces is .Some(mat) && mat.detents > 1 {
+        for i in 0..mat.detents {
+            let x = track_x + track_w * i.to_f32() / (mat.detents - 1).to_f32()
+            scene.push_shape(mosaic_render.Shape.ellipse(
+                mosaic_core.Rect.from_center_half(mosaic_core.Point.new(x, cy), mat.detent_r, mat.detent_r), .Solid(mat.detent),
+            ))
+        }
+    }
 
     if s.hide_default_thumb { return }
     let eff_r = if s.dragging { base_r + 2.0 } else if hovered { base_r + 1.0 } else { base_r }

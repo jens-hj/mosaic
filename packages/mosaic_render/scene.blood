@@ -556,6 +556,10 @@ pub struct Shape {
     pub spills: Vec<LightSpillDraw> = []
     pub surface: Option<Surface> = .None
     pub lights: Vec<Light> = []
+    pub glass: Option<GlassOptics> = .None
+    /// Bends what is already drawn below the shape. Its outline is that of the shape, and it always
+    /// samples `.Parent`. Shapes in a row whose backdrops see the same picture share one capture.
+    pub backdrop: Option<BackdropFilter> = .None
 }
 
 pub fn Shape.rect_solid(rect: mosaic_core.Rect, color: mosaic_core.Color) -> Shape {
@@ -1115,17 +1119,23 @@ pub fn Scene.draw_quad_batch(mut s: Scene, move draw: QuadBatchDraw) {
 }
 
 pub fn Scene.push_shape(mut s: Scene, move shape: Shape) {
-    if shape.surface.is_some() || !shape.lights.is_empty() || !shape.spills.is_empty() {
+    if shape.surface.is_some() || !shape.lights.is_empty() || !shape.spills.is_empty()
+        || shape.glass.is_some() || shape.backdrop.is_some() {
         if s.intern_outline(shape) is .Some(outline) {
+            if shape.backdrop is .Some(b) && !(b.sample is .Parent) {
+                shape.backdrop = .Some(BackdropFilter { sample: .Parent, ..b.clone() })
+            }
             s.draw_surface(SurfaceDraw { outline, fill: move shape.fill, strokes: move shape.strokes,
                 shadows: move shape.shadows, surface: move shape.surface, lights: move shape.lights,
-                spills: move shape.spills })
+                spills: move shape.spills, glass: move shape.glass, backdrop: move shape.backdrop })
             return
         }
         // Open geometry has no interior. Preserve its ordinary stroke path.
         shape.spills.clear()
         shape.surface = .None
         shape.lights.clear()
+        shape.glass = .None
+        shape.backdrop = .None
     }
     s.commands.push(.Shape(move shape))
 }
@@ -1279,6 +1289,10 @@ pub fn Shape.paint_bounds(sh: Shape) -> mosaic_core.Rect {
     }
     for l in sh.lights {
         if l.spill is .Some(sp) { pad = std.f32.max(pad, sp.reach) }
+    }
+    if sh.backdrop is .Some(b) {
+        for l in b.lights { if l.spill is .Some(sp) { pad = std.f32.max(pad, sp.reach) } }
+        if b.border is .Some(stroke) { pad = std.f32.max(pad, stroke.offset + stroke.width * 0.5) }
     }
     for stroke in sh.strokes {
         if stroke.width > 0.0 && stroke.edge_mask != 0 {
