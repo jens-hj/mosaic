@@ -2,7 +2,13 @@
 
 <img src="docs/assets/rosette.svg" width="112" height="112" alt="Mosaic Rosette">
 
-<h1>Mosaic</h1>
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/wordmark-light.svg">
+    <img src="docs/assets/wordmark-light.svg" height="52" alt="Mosaic">
+  </picture>
+</h1>
 
 **A GPU-accelerated, reactive GUI framework written in [Blood](https://github.com/anomalyco/blood).**<br>
 Dynamic refracting glass, HarfBuzz text and AccessKit accessibility,<br>
