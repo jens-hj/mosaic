@@ -23,6 +23,7 @@ function fakeContext(canvas, calls) {
             if (name in props) return props[name];
             return (...args) => {
                 calls.push([name, ...args, props.fillStyle]);
+                if (name === "getImageData") return new ImageData(args[2], args[3]);
                 if (name === "measureText")
                     return { width: textWidth(args[0]), fontBoundingBoxAscent: 9, fontBoundingBoxDescent: 3 };
                 return { addColorStop() {}, setTransform() {} };
@@ -74,7 +75,7 @@ class FakeHistory {
 }
 
 /** Mounts `source`, or the demo without one, and returns the page around it. */
-export async function openPage(mountMosaicHost, wasm, { source, hash = "", width = 400, height = 300 } = {}) {
+export async function openPage(mountMosaicHost, wasm, { source, hash = "", width = 400, height = 300, reducedMotion = true } = {}) {
     const bytes = await readFile(wasm);
     let now = performance.now(), nextId = 1, frames = new Map();
     const timers = new Map(), drawn = [];
@@ -117,7 +118,7 @@ export async function openPage(mountMosaicHost, wasm, { source, hash = "", width
     Object.assign(globalThis, {
         window: page.window, document, ImageData, DOMMatrix, history: page.history,
         location: { get hash() { return page.history.entries[page.history.at].hash; } },
-        matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
+        matchMedia: () => Object.assign(new EventTarget(), { matches: reducedMotion }),
         ResizeObserver: class { observe() {} disconnect() {} },
         requestAnimationFrame(fn) { frames.set(nextId, fn); return nextId++; },
         cancelAnimationFrame: id => frames.delete(id),

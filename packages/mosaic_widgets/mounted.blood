@@ -2223,6 +2223,16 @@ priv fn press_widget_key(
     true
 }
 
+/// Dispatch a single finger through the same capture and activation paths as a mouse.
+/// Preserve its source for views that track direct contact without hover interpolation.
+pub fn UiTree.dispatch_touch(
+    mut ui: UiTree, root: ElementId, input: UiInput, viewport: mosaic_core.Size,
+) -> (bool, Vec<UiEvent>) {
+    let result = ui.dispatch_input(root, input, viewport)
+    if input is .PointerDown { .. } | .PointerMove(_) | .PointerUp { .. } { ui.pointer_touch = true }
+    move result
+}
+
 /// Dispatches any platform input event through `UiTree` and all mounted interactive widgets,
 /// returning `(consumed, events)`.
 pub fn UiTree.dispatch_input(
@@ -2235,6 +2245,9 @@ pub fn UiTree.dispatch_input(
     drop_blocked_press(mut ui)
     match input {
         .PointerMove(pos) => {
+            // Capture can bypass hover hit testing, but the pointer still moves.
+            ui.pointer = pos
+            ui.pointer_touch = false
             // 0. A drag, resize, or reorder past its threshold owns the pointer.
             if move_gesture(mut ui, pos, mut events) {
                 return (true, move events)
@@ -2306,6 +2319,8 @@ pub fn UiTree.dispatch_input(
             (out.consumed, move events)
         }
         .PointerDown { pos, button } => {
+            ui.pointer = pos
+            ui.pointer_touch = false
             // 1. Intercept clicks on an open Select dropdown overlay before base hit-test.
             if button == 1 {
                 // A lost release must not leave the previous drag armed.

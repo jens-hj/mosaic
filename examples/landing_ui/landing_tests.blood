@@ -530,6 +530,73 @@ test "the page comes to rest and then asks for nothing" {
     assert [q.revision for q in b.scene.quad_batches] == floors
 }
 
+priv fn Bench.light(b: Bench) -> mosaic_core.Point { at(b.app.lamp.at.x, b.app.lamp.at.y - b.scroll_y()) }
+
+priv fn Bench.finger(mut b: Bench, input: mosaic_widgets.UiInput) {
+    let (_, events) = b.ui.dispatch_touch(b.app.root, input, b.app.size)
+    for ev in events { b.app.on_event(mut b.ui, ev) }
+}
+
+test "a finger lights the current frame through capture, pan and momentum without layout" {
+    let b = bench(393.0, 852.0)
+    let _ = b.settle()
+    let revision = b.ui.layout_revision()
+    let tiles = b.app.wall.revision
+    let start = at(30.0, 300.0)
+    b.finger(.PointerDown { pos: start, button: 1 })
+    let _ = b.frame()
+    assert b.light() == start
+    let across = at(320.0, 300.0)
+    assert b.ui.drag_scroll_touch(start, across) is .None
+    b.finger(.PointerMove(across))
+    let _ = b.frame()
+    assert b.light() == across && b.scroll_y() == 0.0
+    b.finger(.PointerUp { pos: across, button: 1 })
+    b.finger(.PointerDown { pos: start, button: 1 })
+    for p in [at(32.0, 260.0), at(62.0, 210.0), at(90.0, 200.0)] {
+        assert b.ui.drag_scroll_touch(start, p) is .Some(.Scrolled { .. })
+        let _ = b.frame()
+        assert b.scroll_y() == start.y - p.y
+        assert b.app.lamp.at == at(p.x, p.y + b.scroll_y())
+        assert b.light() == p
+    }
+    let up = at(90.0, 200.0)
+    b.finger(.PointerUp { pos: up, button: 1 })
+    b.ui.set_scroll_offset(slot(b.app.view, "scroll"), 0.0, 145.0)
+    let _ = b.frame()
+    assert b.light() == up
+    b.finger(.PointerDown { pos: across, button: 1 })
+    b.finger(.PointerCancel)
+    let _ = b.frame()
+    assert b.light() == across
+    let _ = b.settle()
+    assert !b.frame() && b.app.next_wake_ms() is .None
+    assert b.ui.layout_revision() == revision && b.app.wall.revision == tiles
+    b.send(.PointerMove(start))
+    let _ = b.frame()
+    assert !b.ui.pointer_is_touch() && b.light() != start
+}
+
+test "finger tracking continues across a captured slider" {
+    let b = bench(393.0, 852.0)
+    let _ = b.settle()
+    b.visit("nav_optics")
+    let slider = b.app.lab.dials[0].slider
+    let .Some(from) = b.ui.slider_thumb_center(slider) else { assert false }
+    b.finger(.PointerDown { pos: from, button: 1 })
+    let to = at(from.x + 30.0, from.y + 10.0)
+    assert b.ui.drag_scroll_touch(from, to) is .None
+    b.finger(.PointerMove(to))
+    let _ = b.frame()
+    assert b.app.lab.optics.bezel > 46.0 && b.light().distance_to(to) < 0.01
+    // With the value held fixed, moving the light alone must not relayout the readout.
+    let revision = b.ui.layout_revision()
+    let below = at(to.x, to.y + 42.0)
+    b.finger(.PointerMove(below))
+    let _ = b.frame()
+    assert b.light().distance_to(below) < 0.01 && b.ui.layout_revision() == revision
+}
+
 test "every floor is uploaded once per layout" {
     let b = still_bench(1440.0, 900.0)
     // The wall, the stage, the ripple and four emblems.

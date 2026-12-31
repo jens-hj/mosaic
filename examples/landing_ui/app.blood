@@ -137,6 +137,8 @@ pub struct LandingApp {
     loose: f32 = SWING_S
     /// Whether the pointer has taken over the light.
     moved: bool
+    /// Keep a finger's last screen position through a fling. Orbit release still eases out.
+    direct: bool = false
     pointer: mosaic_core.Point
     page_rect: mosaic_core.Rect
 
@@ -865,7 +867,8 @@ priv fn LandingApp.move_lens(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, d
 /// The light follows the pointer, also over a slider in use, and goes around a lens in the hand.
 priv fn LandingApp.move_lamp(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt: f32) -> bool {
     let p = ui.pointer_pos()
-    if p != a.pointer {
+    if p != a.pointer || ui.pointer_is_touch() && (!a.moved || ui.captured_element().is_some()) {
+        a.direct = ui.pointer_is_touch()
         a.pointer = p
         a.moved = true
     }
@@ -883,11 +886,12 @@ priv fn LandingApp.move_lamp(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, d
     }
     if a.orbit is .Some(_) {
         a.orbit = .None
+        a.direct = false
         a.loose = 0.0
     }
     a.loose = std.f32.min(a.loose + dt, SWING_S)
     if a.lamp.at == a.goal { return false }
-    if a.still || a.lamp.at.distance_to(a.goal) < 0.3 {
+    if a.direct || a.still || a.lamp.at.distance_to(a.goal) < 0.3 {
         a.lamp.at = a.goal
     } else {
         // Fresh from its round, the light gathers speed first.
