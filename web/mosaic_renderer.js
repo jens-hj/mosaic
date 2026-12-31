@@ -198,8 +198,10 @@ export function paintShape(ctx, s, dpr) {
         shadow.fill(rule);
         ctx.drawImage(shadow.canvas, left / dpr, top / dpr, width / dpr, height / dpr);
     }
+    // Contours ignore offsets and edge clips. The current path survives fill, stroke and restore.
+    if (s.geometry === 2 && (s.fill || s.strokes.length)) trace(ctx, s);
     if (s.fill) paintWith(ctx, s.fill, s.rect, around(s, 1), dpr, () => {
-        trace(ctx, s);
+        if (s.geometry !== 2) trace(ctx, s);
         ctx.fill(rule);
     });
     for (const stroke of s.strokes) {
@@ -210,7 +212,7 @@ export function paintShape(ctx, s, dpr) {
         // A miter can reach past the outline by its limit.
         const reach = (s.join ? ctx.miterLimit : 1) * stroke.width + Math.max(0, stroke.offset) + 1;
         paintWith(ctx, stroke.paint, s.rect, around(s, reach), dpr, () => {
-            trace(ctx, s, stroke.offset);
+            if (s.geometry !== 2) trace(ctx, s, stroke.offset);
             ctx.stroke();
         });
         ctx.restore();
@@ -640,13 +642,14 @@ function planShape(s, box) {
     const plan = { box, hx, hy, w: s.rect[2], h: s.rect[3], reach: 1, x: 0, y: 0, seen: -2, still: false, parts: [] };
     if (box) return plan;
     const full = s.geometry === 1 && Math.abs(s.sweep) >= 2 * Math.PI;
-    const outline = JSON.stringify([s.geometry, s.radii, s.exps, s.rotation, s.start, s.sweep, s.cap, s.join, s.miter,
+    // An icon can have dozens of filled and stroked contours. Include each outline once in its key.
+    plan.outline = JSON.stringify([s.geometry, s.radii, s.exps, s.rotation, s.start, s.sweep, s.cap, s.join, s.miter,
         s.evenOdd, s.contours, s.geometry || s.rotation ? [s.rect[2], s.rect[3]] : 0]);
     const add = (paint, offset, width, edges, reach, rest) => {
         plan.reach = Math.max(plan.reach, reach);
         plan.parts.push({
             paint, solid: solidOf(paint), offset, width, edges, reach, dx: 0, dy: 0, sigma: 0, dark: false, ...rest,
-            key: JSON.stringify([outline, offset, width, edges, rest?.sigma]),
+            key: JSON.stringify([offset, width, edges, rest?.sigma]),
             // Outlines that a shader can work out by itself, while the shape moves.
             analytic: edges === 15 && (!s.geometry || full),
             sprite: null, phase: new Int32Array(6), words: 0, frame: -1, ops: 0, glows: false,
@@ -686,8 +689,8 @@ function planIcon(records, i, dpr) {
         parts += inks.length;
     }
     if (parts < 2) return null;
-    const colors = members.map(({ plan }) => plan.parts.map(({ key, paint, solid, sigma }) =>
-        !sigma && [key, solid ?? [paint.kind, paint.space, paint.extend, paint.stops]]));
+    const colors = members.map(({ plan }) => [plan.outline, plan.parts.map(({ key, paint, solid, sigma }) =>
+        !sigma && [key, solid ?? [paint.kind, paint.space, paint.extend, paint.stops]])]);
     const places = iconPlaces(members, []);
     return {
         members, places, box: [x0 - x, y0 - y, x1 - x0, y1 - y0],
@@ -1307,7 +1310,7 @@ export class Compositor {
         const a = at(left + mx - x0), b = at(top + my - y0), c = at(right + mx - x1), d = at(bottom + my - y1);
         let { sprite } = part;
         if (!sprite?.live || phase[0] !== a || phase[1] !== b || phase[2] !== c || phase[3] !== d || phase[4] !== width || phase[5] !== height) {
-            const key = `${part.key}|${width}x${height}|${a},${b},${c},${d}`;
+            const key = `${plan.outline}|${part.key}|${width}x${height}|${a},${b},${c},${d}`;
             sprite = this.#atlas.find(key) ?? this.#atlas.make(key, width, height, false, (ctx, x, y) => {
                 ctx.setTransform(dpr, 0, 0, dpr, x - x0, y - y0);
                 drawPart(ctx, { ...s, rect: [rect[0] + part.dx + mx / dpr, rect[1] + part.dy + my / dpr, rect[2] - sx / dpr, rect[3] - sy / dpr] }, part);
@@ -1334,7 +1337,7 @@ export class Compositor {
         const w = sx ? width - 2 * pad : across, h = sy ? height - 2 * pad : down;
         let { sprite } = part;
         if (!sprite?.live || part.phase[0] !== Math.round(w * 64) || part.phase[1] !== Math.round(h * 64)) {
-            const key = `${part.key}|${w.toFixed(2)}|${h.toFixed(2)}`;
+            const key = `${plan.outline}|${part.key}|${w.toFixed(2)}|${h.toFixed(2)}`;
             sprite = this.#atlas.find(key) ?? this.#atlas.make(key, width, height, false, (ctx, x, y) => {
                 // The box of the shape that has this size once it is spread, in the middle of the sprite.
                 const bw = free ? w / k - 2 * spread : rect[2], bh = free ? h / k - 2 * spread : rect[3];

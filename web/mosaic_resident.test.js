@@ -490,6 +490,20 @@ test("paths that touch are one sprite in color", t => {
     assert.equal(engine.stamps.length, 1);
 });
 
+test("a filled and stroked contour traces once and keeps its points in the sprite key", t => {
+    const { engine, draw } = compose(t), paths = [];
+    engine.stamp = canvas => paths.push(canvas.getContext("2d").calls.splice(0)
+        .map(([name]) => name).filter(name => ["moveTo", "lineTo", "fill", "stroke"].includes(name)));
+    const icon = tip => new Frame().clear().shape({
+        rect: [10, 10, 40, 40], geometry: 2, fill: solid(1, 0, 0),
+        contours: [{ points: [[-20, 20], [tip, -20], [20, 20]] }],
+        strokes: [{ width: 1, paint: solid(0, 0, 0) }],
+    });
+    for (const tip of [0, 0, 3, 0]) draw(icon(tip));
+    const path = ["moveTo", "lineTo", "lineTo", "fill", "stroke"];
+    assert.deepEqual(paths, [path, path]);
+});
+
 test("a gradient that moves within its shape needs no sprites, and one again where it stops", t => {
     const { engine, compositor, draw } = compose(t), swatch = x => new Frame().clear().shape({
         rect: [10, 10, 26, 26], radii: [13, 13, 13, 13], strokes: [{ width: 1, offset: -0.5, paint: solid(1, 1, 1, 0.4) }],
@@ -954,9 +968,22 @@ test("WebGPU writes small mask and color sprites from one read, and stages large
         ({ from: [x, 0], page: mask, x, y: 12, width: 1, height: 1 })));
     assert.equal(writes.length, 34);
     assert.equal(reads, 2);
+    // The row is wider than one RGBA staging buffer, but each sprite fits.
+    ctx.getImageData = (x, y, w, h) => {
+        reads++;
+        return new ImageData(w, h);
+    };
+    engine.stamp(source, 512, 160, [
+        { from: [0, 0], page: color, x: 0, y: 0, width: 256, height: 160 },
+        { from: [256, 0], page: mask, x: 0, y: 0, width: 256, height: 160 },
+    ]);
+    assert.equal(writes[34][4].length, 256 * 160 * 4);
+    assert.equal(writes[35][4].length, 256 * 160);
+    assert.equal(reads, 3);
+    engine.stamp(source, 512, 160, [{ from: [0, 0], page: color, x: 0, y: 0, width: 512, height: 160 }]);
     engine.stamp(source, 512, 512, [{ from: [0, 0], page: mask, x: 0, y: 0, width: 512, height: 512 }]);
-    assert.equal(reads, 2);
-    assert.equal(device.calls.filter(c => c.op === "copy").length, 1);
+    assert.equal(reads, 3);
+    assert.equal(device.calls.filter(c => c.op === "copy").length, 2);
     engine.dispose();
 });
 

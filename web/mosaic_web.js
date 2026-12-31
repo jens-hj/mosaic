@@ -2164,7 +2164,10 @@ function createEngine(device, context, parts) {
     }
 
     function stamp(source, width, height, moves) {
-        if (moves.length <= 32 && width * height <= pixels.length / 4) {
+        // The staging bytes are reused for each sprite. A wide row of small labels can
+        // still fit, even when the bounding rectangle includes a lot of empty space.
+        if (moves.length <= 32 && width * height <= 131072 &&
+            moves.every(m => m.page.format === "r8unorm" || m.width * m.height <= pixels.length / 4)) {
             const { data } = source.getContext("2d").getImageData(0, 0, width, height);
             for (const move of moves) writeSprite(data, width, move);
             return;
