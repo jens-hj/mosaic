@@ -73,8 +73,12 @@ require material. A spill-only record can omit all three. Fields follow in this 
   included in the fill and strokes. Foreground records set behind to 0.
 * Medium is (inset, normalX, normalY, offset), (Tr,Tg,Tb,referenceThickness), innerKind
   and a contour reference only when innerKind is 1. Kind 0 uses the inset outer field.
-  Liquid occupies dot(local,normal) ≥ offset. Use finite out-of-range planes for full
-  and empty. Both transmissions are linear RGB in [0,1] at positive reference thickness.
+  The normal points into the liquid from the nominal plane dot(local,normal) = offset.
+  The free surface curves up at the wall. Use finite offsets outside the projected
+  bounds for full and empty. Both transmissions are linear RGB in [0,1] at positive
+  reference thickness. Convex relief and the refracted ray determine the local
+  liquid path. Direct lights illuminate the meniscus and scatter in the medium.
+  A glass caustic inside the liquid is filtered over the path from its midpoint.
 * Up to four direct lights in declaration order each use (px,py,height,kind),
   (direction.xyz or aim.xy and cosHalfCone or zeros,reach), (RGB × alpha × intensity,wrap),
   (sinSpread,falloff,0,0). Kinds 0, 1, 2 are point, directional, spot. Positions and

@@ -407,7 +407,7 @@ fn incident(a: vec4f, b: vec4f, world: vec2f, spill: bool) -> vec4f {
 
 // Plane lives in the contour view box (rect-local coordinates for analytic
 // geometry). Inset and AA remain logical distances, independent of the fit.
-fn liquid_distances(id: u32, p: vec2f, half_size: vec2f, radii: vec4f, exps: vec4f) -> vec2f {
+fn liquid_distances(id: u32, p: vec2f, half_size: vec2f, radii: vec4f, exps: vec4f, aa: f32) -> vec2f {
     let surface = materials[id].local;
     let plane = materials[id].plane;
     let fit = materials[id].mapping.w;
@@ -424,29 +424,122 @@ fn liquid_distances(id: u32, p: vec2f, half_size: vec2f, radii: vec4f, exps: vec
     } else {
         wall = material_field(id, p, half_size, radii, exps).x + materials[id].liquid.w;
     }
-    let level = (dot(position, plane.xy) - plane.z) * fit / max(length(plane.xy), 1e-6);
-    return vec2f(wall, -level);
+    let offset = (plane.z - dot(surface.xy, plane.xy)) * fit;
+    return vec2f(wall, liquid_level(p, half_size, plane.xy, offset, aa));
 }
 
-// Both distances must be available to the whole quad, including helper
-// fragments outside the silhouette. Refraction stretches each independently.
-fn liquid_mask(id: u32, p: vec2f, half_size: vec2f, radii: vec4f, exps: vec4f, aa: f32) -> vec2f {
-    var dist = vec2f(0);
-    if (id > 0u && materials[id].liquid.w >= 0.0) {
-        dist = liquid_distances(id, p, half_size, radii, exps);
+// Outside the projected bounds a finite plane means completely full or
+// empty. Neither the capillary rise nor the AA footprint can bring it back.
+fn liquid_level(p: vec2f, extent: vec2f, n: vec2f, offset: f32, aa: f32) -> f32 {
+    if (abs(offset) > dot(extent, abs(n))) {
+        return sign(offset) * (max(extent.x, extent.y) + 2.0 * aa);
     }
-    let dx = dpdxFine(dist);
-    let dy = dpdyFine(dist);
-    let width = max(vec2f(0.75 * aa), sqrt(dx * dx + dy * dy));
-    let cover = smoothstep(-width, width, -dist);
-    return vec2f(cover.x * cover.y,
-        (1.0 - smoothstep(0.0, 1.5 * width.y, abs(dist.y))) * cover.x);
+    return (offset - dot(p, n)) / max(length(n), 1e-6);
 }
 
-fn meniscus(id: u32, rot: vec2f, l: vec3f) -> f32 {
-    let n = normalize(materials[id].plane.xy);
-    let world = vec2f(rot.x*n.x - rot.y*n.y, rot.y*n.x + rot.x*n.y);
-    return 0.12 * max(0.0, dot(normalize(vec3f(-world, 1)), l));
+// The backdrop is behind the entire relief. Project the cavity at the
+// shell fraction of that distance, then sample height midway along the ray.
+fn liquid_ray(bend: vec2f, thickness: f32, relief: vec4f) -> vec2f {
+    return bend * clamp(thickness / max(relief.z, 1e-6), 0.0, 1.0);
+}
+
+// The wall and both projected edges of the free surface refract independently.
+// Keep derivatives outside divergent coverage and light branches.
+struct LiquidSection {
+    edge: vec3f,
+    chord: f32,
+    contact: f32,
+    radius: f32,
+};
+fn liquid_section(dist: vec2f, radius: f32) -> LiquidSection {
+    let v = clamp(1.0 + dist.x / radius, 0.0, 1.0);
+    let chord = sqrt(1.0 - v * v);
+    let contact = v * v * v * v;
+    let level = dist.y - 0.15 * radius * contact;
+    let span = 0.075 * radius * chord;
+    return LiquidSection(vec3f(dist.x, level - span, level + span), chord, contact, radius);
+}
+
+struct Liquid {
+    transmission: vec3f,
+    focus: vec3f,
+    scatter: vec3f,
+    top: vec3f,
+    band: f32,
+};
+fn liquid_volume(section: LiquidSection, width: vec3f, up: vec2f, outward: vec2f,
+                 logT: vec3f, path: f32, height: f32, aspect: f32, index: f32) -> Liquid {
+    let edge = section.edge;
+    let cover = smoothstep(-width, width, -edge);
+    let wet = cover.x * cover.y;
+    if (wet <= 0.0 || path <= 0.0) {
+        return Liquid(vec3f(1.0), vec3f(1.0), vec3f(0.0), vec3f(0.0), 0.0);
+    }
+    let band = max(cover.y - cover.z, 0.0);
+    let lip = cover.z * smoothstep(-0.055 * section.radius - width.z, width.z, edge.z);
+    // The projected chord is also the cosine at a circular inner wall.
+    // Rays beyond the critical angle travel farther before escaping.
+    let chord = section.chord;
+    let critical = sqrt(1.0 - 1.0 / max(index * index, 1.0));
+    let trapped = 1.0 - smoothstep(0.0, max(critical, 1e-4), chord);
+    // The projected area scales with chord squared. Taper optical thickness
+    // by the same aspect at the shoulder as we gain in the belly. The
+    // geometric mean of shell and relief shares the Snell secant in path.
+    let belly = chord * chord;
+    let depth = path * height * mix(1.0 / aspect, aspect, belly * belly);
+    let travel = depth * (1.0 + 2.3 * trapped * trapped + 0.55 * lip - 0.42 * band);
+    let t = exp(logT * travel);
+    // Single scattering and internal focus escape from the midpoint of the
+    // path. Only extinguished light can scatter, so clear media stay clear.
+    let escape = sqrt(t);
+    let scatter = wet * escape * (1.0 - t) * (1.0 - trapped);
+    let across = outward - up * dot(outward, up);
+    let tilt = edge.z / max(edge.z - edge.y, width.z);
+    let top = normalize(vec3f(up - 0.95 * section.contact * across, 0.45 + 1.65 * clamp(tilt, 0.0, 1.0)));
+    return Liquid(mix(vec3f(1.0), t, wet), mix(vec3f(1.0), escape, wet), scatter, top, band * cover.x);
+}
+
+fn liquid_light(fluid: Liquid, normal: vec3f, light: vec3f) -> vec3f {
+    // At grazing incidence favor the forward lobe on the far shoulder.
+    let forward = max(-dot(normal.xy, light.xy), 0.0);
+    var radiance = fluid.scatter * (0.06 + 0.88 * forward * forward);
+    if (fluid.band > 0.0) {
+        let half_ray = light + vec3f(0.0, 0.0, 1.0);
+        let half_dir = half_ray * inverseSqrt(max(dot(half_ray, half_ray), 1e-6));
+        let gloss = pow(max(dot(fluid.top, half_dir), 0.0), 48.0);
+        let diffuse = max(dot(fluid.top, light), 0.0);
+        radiance += fluid.band * (0.24 * diffuse * fluid.focus + vec3f(0.55 * gloss));
+    }
+    return radiance;
+}
+
+fn liquid_mask(id: u32, p: vec2f, bend: vec2f, half_size: vec2f, radii: vec4f, exps: vec4f, aa: f32,
+               rot: vec2f, outward: vec2f, x: f32, path: f32, thickness: f32, index: f32) -> Liquid {
+    var section: LiquidSection;
+    let wet = id > 0u && materials[id].liquid.w >= 0.0;
+    var offset = vec2f(0.0);
+    if (wet) {
+        offset = liquid_ray(bend, thickness, materials[id].profile);
+        let bevel = materials[id].profile.y;
+        let radius = min(half_size.x, half_size.y);
+        section = liquid_section(liquid_distances(id, p + offset, half_size, radii, exps, aa),
+            max(select(radius, min(radius, bevel), bevel > 0.0), aa));
+    }
+    let width = max(vec3f(0.75 * aa), fwidthCoarse(section.edge));
+    var fluid: Liquid;
+    if (wet) {
+        let profile = materials[id].profile;
+        let n = normalize(materials[id].plane.xy);
+        let up = -vec2f(rot.x*n.x - rot.y*n.y, rot.y*n.x + rot.x*n.y);
+        var height = 1.0;
+        var aspect = 1.0;
+        if ((profile.x == 1.0 || profile.x == 4.0 || profile.x == 7.0) && profile.y > 0.0 && profile.z > 0.0) {
+            height = height_slope(min(x + 0.5 * length(offset) / profile.y, 1.0), profile.x).x;
+            aspect = sqrt(max(profile.z / max(thickness, 1e-6), 1.0));
+        }
+        fluid = liquid_volume(section, width, up, outward, materials[id].liquid.rgb, path, height, aspect, index);
+    }
+    return fluid;
 }
 
 struct ClipGpu {
@@ -627,7 +720,7 @@ fn sd_path(p: vec2<f32>, a: vec4<f32>, b: vec4<f32>, mode: f32, stroke: vec2<f32
     return vec2<f32>(select(nearest, -nearest, inside && !stroking), 1.0);
 }
 
-fn opaque_face(id: u32, input: VsOut, d: f32, outward: vec2f, albedo: vec4f, aa: f32, mask: vec2f) -> vec4f {
+fn opaque_face(id: u32, input: VsOut, d: f32, outward: vec2f, albedo: vec4f, aa: f32, fluid: Liquid) -> vec4f {
     let profile = materials[id].profile;
     let gain = materials[id].response;
     let bevel = profile.y;
@@ -643,11 +736,7 @@ fn opaque_face(id: u32, input: VsOut, d: f32, outward: vec2f, albedo: vec4f, aa:
     let fresnel = mix(1.0, schlick(0.04, normal.z), gain.w);
     let exponent = exp2(3.0 + 7.0 * profile.w);
     var base = albedo.rgb;
-    var rim = 0.0;
-    if (materials[id].liquid.w >= 0.0) {
-        base *= mix(vec3f(1), exp(materials[id].liquid.xyz * max(profile.z, 1.0)), mask.x);
-        rim = mask.y;
-    }
+    if (materials[id].liquid.w >= 0.0) { base *= fluid.transmission; }
     var color = base * (gain.x * ao);
     for (var i = 0u; i < u32(materials[id].plane.w); i++) {
         let k = 4u * i;
@@ -663,7 +752,8 @@ fn opaque_face(id: u32, input: VsOut, d: f32, outward: vec2f, albedo: vec4f, aa:
         }
         let cosine = dot(normal, l.xyz);
         let spec = pow(max(spread_lobe(cosine, spread), 1e-4), exponent);
-        let gloss = spec * gain.z * fresnel + rim * meniscus(id, input.rot_misc.xy, l.xyz);
+        var gloss = vec3f(spec * gain.z * fresnel);
+        if (materials[id].liquid.w >= 0.0) { gloss += liquid_light(fluid, normal, l.xyz); }
         color += energy * (l.w * visible) * (base * gain.y * max(cosine, 0.0) + albedo.a * gloss);
     }
     return vec4f(color, albedo.a);
@@ -692,7 +782,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let aa = 1.0 / max(u.scale, 1e-4);
     let mode = in.rot_misc.z;
     let face = u32(select(0.0, in.params.x, mode == 0.0));
-    let liquid = liquid_mask(face, in.local, in.half_size, in.radii, in.exps, aa);
+    var liquid_x = 0.0;
+    var path = 1.0;
+    if (face > 0u && materials[face].liquid.w >= 0.0) {
+        liquid_x = clamp(-d / max(materials[face].profile.y, 1e-6), 0.0, 1.0);
+        path = max(materials[face].profile.z, 1.0);
+    }
+    let liquid = liquid_mask(face, in.local, vec2f(0.0), in.half_size, in.radii, in.exps, aa,
+        rot, outward, liquid_x, path, path, 1.5);
 
     var scatter = 1.0;
     var cov: f32;

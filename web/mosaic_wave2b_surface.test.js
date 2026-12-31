@@ -64,7 +64,7 @@ class Frame {
             num((material ? 1 : 0) | (glass ? 2 : 0) | (medium ? 4 : 0)), material ?? [],
             glass ? [glass.behind ?? 0, glass.sigma ?? 0, 1, 0, 0, glass.thickness ?? 24, 1.5, 0, 0, 1, 1, 0, 0, 0, 0,
                 glass.transmission ?? [0.9, 1, 1, 1]] : [],
-            medium ? [medium.plane, 0.5, 0.8, 1, 8, medium.inner ? [1, named(medium.inner)] : 0] : [],
+            medium ? [medium.plane, medium.transmission ?? [0.5, 0.8, 1, 8], medium.inner ? [1, named(medium.inner)] : 0] : [],
             this.list(s.lights ?? [], l => l), this.list(s.spills ?? [], x => [x, this.paint(WHITE)]));
     }
     foreground(s) { return this.surface(s, 24); }
@@ -318,6 +318,57 @@ test("clear caustic glass uses the material shader and preserves transmitted spi
         if (caustic) assert.equal(engine.word(face.first + SURFACE_SLOT.material + 2)[2], caustic);
         const start = engine.slot(light, "lights")[2];
         assert.equal(engine.word(start + 3)[3], tag);
+    }
+});
+
+test("volume, meniscus and internal focus share one surface draw at every density", t => {
+    const { engine, draw } = compose(t);
+    for (const dpr of [1, 2, 3]) {
+        for (const [level, depth, gain] of [[-1, 64, 0], [30, 48, 1.25], [61, 32, 1]]) {
+            const frame = new Frame().clear().surface(lens(100, 100, {
+                material: mat(4, 30, depth).with(10, gain), glass: { thickness: 16 },
+                medium: { plane: [3, 0, 1, level], transmission: [0.5, 0.005, 0.016, 16] },
+                lights: [LIGHT],
+            }));
+            const { passes } = draw(frame, dpr);
+            const faces = passes.flatMap(p => p.draws);
+            assert.equal(faces.length, 1);
+            assert.equal(passes.flatMap(p => p.snaps).length, 1);
+            const [face] = faces;
+            assert.equal(face.kind, SURFACE);
+            assert.deepEqual(engine.slot(face, "material").slice(0, 3), [4, 30, depth]);
+            assert.equal(engine.word(face.first + SURFACE_SLOT.material + 2)[2], gain);
+            assert.equal(engine.word(face.first + SURFACE_SLOT.glass + 1)[1], 16);
+            assert.deepEqual(engine.slot(face, "medium"), [3, 0, 1, level]);
+            assert.deepEqual(engine.word(face.first + SURFACE_SLOT.medium + 1), [0.5, 0.005, 0.016, 16].map(Math.fround));
+            assert.equal(engine.slot(face, "lights")[1], 1);
+            assert.equal(engine.slot(face, "inner")[3], dpr);
+        }
+    }
+});
+
+test("both browser shaders use the liquid equations exercised by the native pixel tests", async () => {
+    const source = path => readFile(new URL(path, import.meta.url), "utf8");
+    const [native, gl] = await Promise.all([
+        source("../packages/mosaic_render_wgpu/shaders/shape.wgsl"), source("./mosaic_webgl.js"),
+    ]);
+    const gpu = RESIDENT_WGSL.surface;
+    // Ignore language-specific declarations, preserving expressions, constants and order.
+    function body(code, name) {
+        const start = code.indexOf(" " + name + "(");
+        assert.ok(start >= 0, name);
+        const open = code.indexOf("{", start);
+        return code.slice(open, code.indexOf("\n}", open))
+            .replace(/\/\/[^\n]*/g, "").replace(/\b(?:let|var|float|vec[23]) (\w+) =/g, "$1 =")
+            .replace(/vec([23])f/g, "vec$1").replaceAll("inverseSqrt", "inversesqrt").replace(/\s+/g, "");
+    }
+    for (const name of ["liquid_level", "liquid_ray", "liquid_section", "liquid_volume", "liquid_light"]) {
+        for (const shader of [gpu, gl]) assert.equal(body(shader, name), body(native, name), name);
+    }
+    for (const shader of [gpu, gl]) {
+        assert.match(shader, /fwidth(?:Coarse)?\(section.edge\)/);
+        assert.match(shader, /through \*= fluid\.focus/);
+        assert.match(shader, /liquid_light\(fluid, /);
     }
 });
 

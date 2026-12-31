@@ -290,7 +290,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
     let offset = vec2f(c*refract_offset.x + s*refract_offset.y, c*refract_offset.y - s*refract_offset.x);
-    let liquid = liquid_mask(id, local + offset, half_size, params.radii, params.exps, aa);
+    let path = length(vec3f(refract_offset, params.refraction.y));
+    let liquid = liquid_mask(id, local, offset, half_size, params.radii, params.exps, aa,
+        params.rotation.xy, grad_d, bezel_x, path, params.refraction.y, params.refraction.z);
     if (mask <= 0.0) { return vec4f(0); }
     var field_offset = vec2<f32>(0.0);
     if (params.displacement.x > 0.0) {
@@ -319,7 +321,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // SAMPLING_FIELD
     var specular = 1.0;
-    var rim = 0.0;
+    var exit_light = vec3f(0.0);
     var through = vec3f(0.0);
     var caustic = 0.0;
     if (id > 0u) {
@@ -329,18 +331,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         specular = materials[id].response.z * color.a;
         let strength = materials[id].response.w;
         let reflection = strength * schlick(f*f, cosine);
-        let path = length(vec3f(refract_offset, params.refraction.y));
-        var transmission = exp(materials[id].optics.rgb * path);
+        let shell = exp(materials[id].optics.rgb * path);
+        var transmission = shell;
+        through = shell * (1.0 - reflection);
         if (has_liquid) {
-            transmission *= mix(vec3f(1), exp(materials[id].liquid.rgb * path), liquid.x);
-            rim = liquid.y * color.a;
+            transmission *= liquid.transmission;
+            exit_light = through * color.a;
+            through *= liquid.focus;
         }
         // The undistorted source is the local environment proxy. A neutral
         // uniform field therefore conserves energy at every view angle.
         let profile = materials[id].profile;
         if ((profile.x == 1.0 || profile.x == 4.0 || profile.x == 7.0) && profile.y > 0.0 && profile.z > 0.0 && params.refraction.y > 0.0) {
             caustic = params.lights[3].z * clamp(2.0 * (index - 1.0), 0.0, 1.0);
-            through = transmission * (1.0 - reflection);
         }
         var rgb = color.rgb * transmission;
         if (strength > 0.0) {
@@ -437,8 +440,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // Size first, then sharpness: the source's disc sets how wide the
             // highlight holds at full strength, gloss how fast it leaves.
             let spec = sheen(spread_lobe(n_dot_l, shape.x), exponent) * window;
-            var highlight = spec * specular;
-            if (rim > 0.0) { highlight += rim * meniscus(id, params.rotation.xy, light_dir); }
+            var highlight = vec3f(spec * specular);
+            if (has_liquid) {
+                highlight += exit_light * liquid_light(liquid, vec3f(out * sin_tilt, cos_tilt), light_dir);
+            }
             lit += energy.rgb * highlight * attenuation;
         }
         // Dither the contribution: a tight highlight ramps through the deep

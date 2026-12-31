@@ -1386,3 +1386,69 @@ test "glass caustic and transmitted spill follow the far side as the light turns
         assert inside > 100
     }
 }
+
+/// Isolate the liquid from outer highlights, painted tints and spill.
+priv fn ruby_lens(mut r: WgpuRenderer, background: mosaic_core.Color, level: f32, caustic: f32,
+    lamp: Option<mosaic_core.Point>) -> Vec<u8> needs { WgpuSys } fails { RenderError } {
+    let scene = mosaic_render.Scene.new(background)
+    let rect = mosaic_core.Rect.new(16.0, 16.0, 96.0, 96.0)
+    let lights: Vec<mosaic_render.Light> = []
+    if lamp is .Some(pos) {
+        lights.push(mosaic_render.Light { kind: .Point { pos, height: 24.0 } })
+    }
+    scene.draw_surface(mosaic_render.SurfaceDraw {
+        outline: mosaic_render.Outline { rect, radii: mosaic_render.CornerRadii.all(48.0) },
+        surface: .Some(mosaic_render.Surface { profile: .Dome, bevel: 48.0, depth: 64.0, specular: 0.0 }),
+        glass: .Some(mosaic_render.GlassOptics { caustic }),
+        medium: .Some(mosaic_render.Medium { inset: 6.0, plane_offset: level,
+            transmittance: mosaic_core.Color.rgb(0.5, 0.005, 0.016), reference_thickness: 16.0 }),
+        backdrop: .Some(mosaic_render.BackdropFilter { rect, blur_sigma: 0.0,
+            refraction: .Some(mosaic_render.Refraction { thickness: 16.0, index: 1.5, dispersion: 0.0 }) }),
+        lights: move lights,
+    })
+    draw_pixels(mut r, scene, 128, 128)?
+}
+
+test "material liquid depth tapers toward the shoulder and darkens at the contact wall" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(128, 128)?
+        defer WgpuRenderer.close(move r)
+        let full = ruby_lens(mut r, mosaic_core.COLOR_WHITE, -1.0, 0.0, .None)?
+        // Nearly two reference lengths at the apex (the hollow is inset). No free surface on a full lens.
+        let (belly, green, blue, alpha) = rgba_at(full, 128, 64, 64)
+        let (shoulder, _, _, _) = rgba_at(full, 128, 98, 64)
+        let (wall, _, _, _) = rgba_at(full, 128, 105, 64)
+        assert belly >= 138 && belly <= 141 && green <= 1 && blue <= 2 && alpha == 255
+        assert shoulder > 175 && wall < shoulder
+        let empty = ruby_lens(mut r, mosaic_core.COLOR_WHITE, 97.0, 0.0, .None)?
+        assert rgba_at(empty, 128, 64, 105) == (255, 255, 255, 255)
+        let half = ruby_lens(mut r, mosaic_core.COLOR_WHITE, 48.0, 0.0, .None)?
+        let (_, center, _, _) = rgba_at(half, 128, 64, 59)
+        let (_, raised, _, _) = rgba_at(half, 128, 103, 59)
+        assert center > 245 && raised < 190
+        let (lip, _, _, _) = rgba_at(half, 128, 64, 68)
+        assert lip < belly
+    }
+}
+
+test "material scene lights illuminate the meniscus and focus through the colored medium" {
+    provide { WgpuSys } {
+        let r = WgpuRenderer.headless(128, 128)?
+        defer WgpuRenderer.close(move r)
+        let black = mosaic_core.COLOR_BLACK
+        let above = ruby_lens(mut r, black, 48.0, 0.0, .Some(mosaic_core.Point.new(64.0, 16.0)))?
+        let below = ruby_lens(mut r, black, 48.0, 0.0, .Some(mosaic_core.Point.new(64.0, 112.0)))?
+        let (top, glint, _, _) = rgba_at(above, 128, 64, 63)
+        let (back, shade, _, _) = rgba_at(below, 128, 64, 63)
+        assert top > 115 && glint > 60 && back < 60 && shade < 20
+        let lamp = mosaic_core.Point.new(32.0, 64.0)
+        let diffuse = ruby_lens(mut r, black, -1.0, 0.0, .Some(lamp))?
+        let focused = ruby_lens(mut r, black, -1.0, 1.0, .Some(lamp))?
+        let (near, _, _, _) = rgba_at(diffuse, 128, 29, 64)
+        let (far, _, _, _) = rgba_at(diffuse, 128, 98, 64)
+        assert far > near && near > 0
+        let (dim, _, _, _) = rgba_at(diffuse, 128, 91, 64)
+        let (red, green, blue, alpha) = rgba_at(focused, 128, 91, 64)
+        assert red > 140 && dim < 100 && red.to_u32() > 2 * green.to_u32() && green < blue && blue < 110 && alpha == 255
+    }
+}

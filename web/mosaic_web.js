@@ -1618,29 +1618,116 @@ fn schlick(f0: f32, cosine: f32) -> f32 {
 fn transmitted(ref_: vec4f, path: f32) -> vec3f {
     return exp(log(clamp(ref_.rgb, vec3f(1e-6), vec3f(1.0))) * (path / max(ref_.a, 1e-6)));
 }
-// How much of the pixel at \`p\` the liquid fills, and how much of it is its surface.
-fn liquid(p: vec2f, half: vec2f) -> vec2f {
+// Outside the projected bounds a finite plane means completely full or
+// empty. Neither the capillary rise nor the AA footprint can bring it back.
+fn liquid_level(p: vec2f, extent: vec2f, n: vec2f, offset: f32, aa: f32) -> f32 {
+    if (abs(offset) > dot(extent, abs(n))) {
+        return sign(offset) * (max(extent.x, extent.y) + 2.0 * aa);
+    }
+    return (offset - dot(p, n)) / max(length(n), 1e-6);
+}
+
+// The backdrop is behind the entire relief. Project the cavity at the
+// shell fraction of that distance, then sample height midway along the ray.
+fn liquid_ray(bend: vec2f, thickness: f32, relief: vec4f) -> vec2f {
+    return bend * clamp(thickness / max(relief.z, 1e-6), 0.0, 1.0);
+}
+
+// The wall and both projected edges of the free surface refract independently.
+// Keep derivatives outside divergent coverage and light branches.
+struct LiquidSection {
+    edge: vec3f,
+    chord: f32,
+    contact: f32,
+    radius: f32,
+};
+fn liquid_section(dist: vec2f, radius: f32) -> LiquidSection {
+    let v = clamp(1.0 + dist.x / radius, 0.0, 1.0);
+    let chord = sqrt(1.0 - v * v);
+    let contact = v * v * v * v;
+    let level = dist.y - 0.15 * radius * contact;
+    let span = 0.075 * radius * chord;
+    return LiquidSection(vec3f(dist.x, level - span, level + span), chord, contact, radius);
+}
+
+struct Liquid {
+    transmission: vec3f,
+    focus: vec3f,
+    scatter: vec3f,
+    top: vec3f,
+    band: f32,
+};
+fn liquid_volume(section: LiquidSection, width: vec3f, up: vec2f, outward: vec2f,
+                 logT: vec3f, path: f32, height: f32, aspect: f32, index: f32) -> Liquid {
+    let edge = section.edge;
+    let cover = smoothstep(-width, width, -edge);
+    let wet = cover.x * cover.y;
+    if (wet <= 0.0 || path <= 0.0) {
+        return Liquid(vec3f(1.0), vec3f(1.0), vec3f(0.0), vec3f(0.0), 0.0);
+    }
+    let band = max(cover.y - cover.z, 0.0);
+    let lip = cover.z * smoothstep(-0.055 * section.radius - width.z, width.z, edge.z);
+    // The projected chord is also the cosine at a circular inner wall.
+    // Rays beyond the critical angle travel farther before escaping.
+    let chord = section.chord;
+    let critical = sqrt(1.0 - 1.0 / max(index * index, 1.0));
+    let trapped = 1.0 - smoothstep(0.0, max(critical, 1e-4), chord);
+    // The projected area scales with chord squared. Taper optical thickness
+    // by the same aspect at the shoulder as we gain in the belly. The
+    // geometric mean of shell and relief shares the Snell secant in path.
+    let belly = chord * chord;
+    let depth = path * height * mix(1.0 / aspect, aspect, belly * belly);
+    let travel = depth * (1.0 + 2.3 * trapped * trapped + 0.55 * lip - 0.42 * band);
+    let t = exp(logT * travel);
+    // Single scattering and internal focus escape from the midpoint of the
+    // path. Only extinguished light can scatter, so clear media stay clear.
+    let escape = sqrt(t);
+    let scatter = wet * escape * (1.0 - t) * (1.0 - trapped);
+    let across = outward - up * dot(outward, up);
+    let tilt = edge.z / max(edge.z - edge.y, width.z);
+    let top = normalize(vec3f(up - 0.95 * section.contact * across, 0.45 + 1.65 * clamp(tilt, 0.0, 1.0)));
+    return Liquid(mix(vec3f(1.0), t, wet), mix(vec3f(1.0), escape, wet), scatter, top, band * cover.x);
+}
+
+fn liquid_light(fluid: Liquid, normal: vec3f, light: vec3f) -> vec3f {
+    // At grazing incidence favor the forward lobe on the far shoulder.
+    let forward = max(-dot(normal.xy, light.xy), 0.0);
+    var radiance = fluid.scatter * (0.06 + 0.88 * forward * forward);
+    if (fluid.band > 0.0) {
+        let half_ray = light + vec3f(0.0, 0.0, 1.0);
+        let half_dir = half_ray * inverseSqrt(max(dot(half_ray, half_ray), 1e-6));
+        let gloss = pow(max(dot(fluid.top, half_dir), 0.0), 48.0);
+        let diffuse = max(dot(fluid.top, light), 0.0);
+        radiance += fluid.band * (0.24 * diffuse * fluid.focus + vec3f(0.55 * gloss));
+    }
+    return radiance;
+}
+
+fn liquid(it: Spot, bend: vec2f, relief: vec4f, x: f32, path: f32, thickness: f32, index: f32) -> Liquid {
+    let offset = liquid_ray(bend, thickness, relief);
+    let p = it.p + offset;
     let plane = slot(S_medium);
     let local = place.view.xy + p * place.view.z;
     var wall = 0.0;
     if (slot(S_inner).x >= 0.0) {
         wall = contour_field(place.hollow.xy + local * place.hollow.z, place.inner).x / (place.hollow.z * place.view.z);
-    } else { wall = surface_field(p, half).x + plane.x; }
-    let depth = (dot(local, plane.yz) - plane.w) / (max(length(plane.yz), 1e-6) * place.view.z);
+    } else { wall = surface_field(p, it.half).x + plane.x; }
+    let plane_offset = (plane.w - dot(place.view.xy, plane.yz)) / place.view.z;
     let aa = 1.0 / globals.dpr;
-    // The refracted wall and plane can cross very different distances per screen pixel.
-    let dist = vec2f(wall, -depth);
-    let dx = dpdxFine(dist);
-    let dy = dpdyFine(dist);
-    let width = max(vec2f(0.75 * aa), sqrt(dx * dx + dy * dy));
-    let cover = smoothstep(-width, width, -dist);
-    return vec2f(cover.x * cover.y,
-        (1.0 - smoothstep(0.0, 1.5 * width.y, abs(depth))) * cover.x);
-}
-// The surface of the liquid climbs the glass a little, which tilts it to the light.
-fn meniscus(turn: vec2f, light: vec3f) -> f32 {
-    let up = turned(normalize(slot(S_medium).yz), vec2f(turn.x, -turn.y));
-    return 0.12 * max(dot(normalize(vec3f(-up, 1.0)), light), 0.0);
+    let radius = min(it.half.x, it.half.y);
+    let level = liquid_level(p, it.half, plane.yz, plane_offset, aa);
+    let section = liquid_section(vec2f(wall, level), max(select(radius, min(radius, relief.y), relief.y > 0.0), aa));
+    let width = max(vec3f(0.75 * aa), fwidthCoarse(section.edge));
+    let up = -turned(normalize(plane.yz), vec2f(it.turn.x, -it.turn.y));
+    var height = 1.0;
+    var aspect = 1.0;
+    if ((relief.x == 1.0 || relief.x == 4.0 || relief.x == 7.0) && relief.y > 0.0 && relief.z > 0.0) {
+        height = height_slope(min(x + 0.5 * length(offset) / relief.y, 1.0), i32(relief.x)).x;
+        aspect = sqrt(max(relief.z / max(thickness, 1e-6), 1.0));
+    }
+    let ref_ = slot(S_medium + 1);
+    let logT = log(clamp(ref_.rgb, vec3f(1e-6), vec3f(1.0))) / max(ref_.a, 1e-6);
+    return liquid_volume(section, width, up, it.normal, logT, path, height, aspect, index);
 }
 
 fn opaque_face(it: Spot, albedo: vec4f) -> vec4f {
@@ -1659,11 +1746,11 @@ fn opaque_face(it: Spot, albedo: vec4f) -> vec4f {
     let fresnel = mix(1.0, schlick(0.04, normal.z), gain.w);
     let exponent = exp2(mix(GLOSS_EXP_MIN, GLOSS_EXP_MAX, relief.w));
     var base = albedo.rgb;
-    var rim = 0.0;
+    var fluid: Liquid;
     if (has_liquid()) {
-        let fill = liquid(it.p, it.half);
-        base *= mix(vec3f(1.0), transmitted(slot(S_medium + 1), max(relief.z, 1.0)), fill.x);
-        rim = fill.y;
+        let path = max(relief.z, 1.0);
+        fluid = liquid(it, vec2f(0.0), relief, inside / max(bevel, 1e-6), path, path, 1.5);
+        base *= fluid.transmission;
     }
     var color = base * (gain.x * open);
     let lights = vec2i(slot(S_lights).xy);
@@ -1678,7 +1765,8 @@ fn opaque_face(it: Spot, albedo: vec4f) -> vec4f {
             visible = mix(1.0, smoothstep(-soft, soft, inside * light.dir.z - cavity * toward), shadow);
         }
         let cosine = dot(normal, light.dir);
-        let shine = pow(max(spread_lobe(cosine, spread), 1e-4), exponent) * gain.z * fresnel + rim * meniscus(it.turn, light.dir);
+        var shine = vec3f(pow(max(spread_lobe(cosine, spread), 1e-4), exponent) * gain.z * fresnel);
+        if (has_liquid()) { shine += liquid_light(fluid, normal, light.dir); }
         color += words[i + 2].rgb * (light.attenuation * visible) * (base * (gain.y * max(cosine, 0.0)) + albedo.a * shine);
     }
     return vec4f(color, albedo.a);
@@ -1797,16 +1885,16 @@ fn glass_face(it: Spot) -> vec4f {
 
     // The ray gets longer the more it bends, and loses light all the way.
     let path = length(vec2f(bend.y, lens.thickness));
-    var left = transmitted(clear, path);
-    var level = 0.0;
+    let shell = transmitted(clear, path);
+    var left = shell;
+    var fluid: Liquid;
     if (has_liquid()) {
-        let fill = liquid(it.p + turned(inward * bend.y, it.turn), it.half);
-        left *= mix(vec3f(1.0), transmitted(slot(S_medium + 1), path), fill.x);
-        level = fill.y;
+        fluid = liquid(it, turned(inward * bend.y, it.turn), relief, x, path, lens.thickness, lens.index);
+        left *= fluid.transmission;
     }
     var rgb = color.rgb * left;
     var shine = gain.z;
-    var through = left;
+    var through = shell;
     var focus = vec3f(0.0);
     var caustic = 0.0;
     if ((lens.profile == 1 || lens.profile == 4 || lens.profile == 7) && relief.y > 0.0 && relief.z > 0.0 && lens.thickness > 0.0) {
@@ -1821,6 +1909,8 @@ fn glass_face(it: Spot) -> vec4f {
         shine *= 1.0 - gain.w + reflected;
         through *= 1.0 - reflected;
     }
+    let exit_light = through * color.a;
+    if (has_liquid()) { through *= fluid.focus; }
     let lights = vec2i(slot(S_lights).xy);
     let plateau = smoothstep(0.8, 1.0, x);
     for (var i = lights.x; i < lights.x + lights.y * ${LIGHT_WORDS}; i += ${LIGHT_WORDS}) {
@@ -1831,8 +1921,11 @@ fn glass_face(it: Spot) -> vec4f {
             let axis = turned(ray.dir.xy, it.turn);
             focus += words[i + 2].rgb * (ray.attenuation * focus_lobe(it.p, it.half, axis, lens.index, shape.x));
         }
-        let lobe = level * meniscus(it.turn, light.dir)
-            + shine * highlight(light.dir, it.normal, slope, plateau, words[i + 2].w, shape.xy, relief.w);
+        var lobe = vec3f(shine * highlight(light.dir, it.normal, slope, plateau, words[i + 2].w, shape.xy, relief.w));
+        if (has_liquid()) {
+            let normal = normalize(vec3f(it.normal * slope, 1.0));
+            lobe += exit_light * liquid_light(fluid, normal, light.dir);
+        }
         rgb += words[i + 2].rgb * (lobe * light.attenuation);
     }
     if (caustic > 0.0) {

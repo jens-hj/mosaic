@@ -1032,6 +1032,89 @@ vec3 spill(int i, vec2 edge, vec2 o, float d, vec2 center) {
     return energy.rgb * tint * (weight * response);
 }
 
+// Outside the projected bounds a finite plane means completely full or
+// empty. Neither the capillary rise nor the AA footprint can bring it back.
+float liquid_level(vec2 p, vec2 extent, vec2 n, float offset, float aa) {
+    if (abs(offset) > dot(extent, abs(n))) {
+        return sign(offset) * (max(extent.x, extent.y) + 2.0 * aa);
+    }
+    return (offset - dot(p, n)) / max(length(n), 1e-6);
+}
+
+vec2 liquid_ray(vec2 bend, float thickness, vec4 relief) {
+    return bend * clamp(thickness / max(relief.z, 1e-6), 0.0, 1.0);
+}
+
+// The wall and both projected edges of the free surface refract independently.
+// Keep derivatives outside divergent coverage and light branches.
+struct LiquidSection {
+    vec3 edge;
+    float chord;
+    float contact;
+    float radius;
+};
+LiquidSection liquid_section(vec2 dist, float radius) {
+    float v = clamp(1.0 + dist.x / radius, 0.0, 1.0);
+    float chord = sqrt(1.0 - v * v);
+    float contact = v * v * v * v;
+    float level = dist.y - 0.15 * radius * contact;
+    float span = 0.075 * radius * chord;
+    return LiquidSection(vec3(dist.x, level - span, level + span), chord, contact, radius);
+}
+
+struct Liquid {
+    vec3 transmission;
+    vec3 focus;
+    vec3 scatter;
+    vec3 top;
+    float band;
+};
+Liquid liquid_volume(LiquidSection section, vec3 width, vec2 up, vec2 outward,
+                 vec3 logT, float path, float height, float aspect, float index) {
+    vec3 edge = section.edge;
+    vec3 cover = smoothstep(-width, width, -edge);
+    float wet = cover.x * cover.y;
+    if (wet <= 0.0 || path <= 0.0) {
+        return Liquid(vec3(1.0), vec3(1.0), vec3(0.0), vec3(0.0), 0.0);
+    }
+    float band = max(cover.y - cover.z, 0.0);
+    float lip = cover.z * smoothstep(-0.055 * section.radius - width.z, width.z, edge.z);
+    // The projected chord is also the cosine at a circular inner wall.
+    // Rays beyond the critical angle travel farther before escaping.
+    float chord = section.chord;
+    float critical = sqrt(1.0 - 1.0 / max(index * index, 1.0));
+    float trapped = 1.0 - smoothstep(0.0, max(critical, 1e-4), chord);
+    // The projected area scales with chord squared. Taper optical thickness
+    // by the same aspect at the shoulder as we gain in the belly. The
+    // geometric mean of shell and relief shares the Snell secant in path.
+    float belly = chord * chord;
+    float depth = path * height * mix(1.0 / aspect, aspect, belly * belly);
+    float travel = depth * (1.0 + 2.3 * trapped * trapped + 0.55 * lip - 0.42 * band);
+    vec3 t = exp(logT * travel);
+    // Single scattering and internal focus escape from the midpoint of the
+    // path. Only extinguished light can scatter, so clear media stay clear.
+    vec3 escape = sqrt(t);
+    vec3 scatter = wet * escape * (1.0 - t) * (1.0 - trapped);
+    vec2 across = outward - up * dot(outward, up);
+    float tilt = edge.z / max(edge.z - edge.y, width.z);
+    vec3 top = normalize(vec3(up - 0.95 * section.contact * across, 0.45 + 1.65 * clamp(tilt, 0.0, 1.0)));
+    return Liquid(mix(vec3(1.0), t, wet), mix(vec3(1.0), escape, wet), scatter, top, band * cover.x);
+}
+
+vec3 liquid_light(Liquid fluid, vec3 normal, vec3 light) {
+    // At grazing incidence favor the forward lobe on the far shoulder.
+    float forward = max(-dot(normal.xy, light.xy), 0.0);
+    vec3 radiance = fluid.scatter * (0.06 + 0.88 * forward * forward);
+    if (fluid.band > 0.0) {
+        vec3 half_ray = light + vec3(0.0, 0.0, 1.0);
+        vec3 half_dir = half_ray * inversesqrt(max(dot(half_ray, half_ray), 1e-6));
+        float gloss = pow(max(dot(fluid.top, half_dir), 0.0), 48.0);
+        float diffuse = max(dot(fluid.top, light), 0.0);
+        radiance += fluid.band * (0.24 * diffuse * fluid.focus + vec3(0.55 * gloss));
+    }
+    return radiance;
+}
+
 vec3 transmission(vec4 ref, float path) {
     return exp(log(clamp(ref.rgb, 1e-6, 1.)) * (path / max(ref.a, 1e-6)));
 }
@@ -1112,40 +1195,6 @@ void main() {
     if (glass && (mat.x == 1. || mat.x == 4. || mat.x == 7.) && mat.y > 0. && mat.z > 0. && ray.y > 0.)
         caustic = aux.z * clamp(2. * (ray.z - 1.), 0., 1.);
     vec3 focus = vec3(0), through = vec3(1);
-    vec3 diffuse = vec3(0), shine = vec3(0), meniscus = vec3(0);
-    vec4 plane = header(S_medium);
-    vec2 up = -turn * unit2(plane.yz);
-    for (int j = 0; j < spans.y; ++j) {
-        int i = spans.x + j * ${LIGHT_WORDS};
-        vec4 a = word(i), b = word(i + 1), energy = word(i + 2), shape = word(i + 3);
-        vec3 L = b.xyz;
-        float att = 1.;
-        if (a.w != 1.) {
-            vec3 delta = a.xyz - vec3(world, 0);
-            L = delta * inversesqrt(max(dot(delta, delta), 1e-6));
-            if (a.w == 2.) att *= cone(a, b, L);
-            if (b.w > 0.) att *= falloff(length(delta.xy), b.w);
-        }
-        float edge = dot(o, L.xy);
-        if (!glass && recess > 0. && edge > 0.) {
-            float soft = aa + shape.x * r;
-            att *= mix(1., smoothstep(-soft, soft, r * L.z - recess * edge), aux.x);
-        }
-        if (caustic > 0.) {
-            vec4 sourceRay = centerRay(a, b, center, false);
-            vec2 axis = sourceRay.xy * turn;
-            float extent = length(axis) / max(length(axis / h), 1e-6);
-            vec2 offset = p + axis * (extent * min(1.08 / ray.z, .82));
-            float width = .21 + .24 * abs(shape.x);
-            vec2 q = offset / max(width * min(h.x, h.y), 1e-5);
-            float lobe = exp(-.5 * dot(q, q)) * (.21 / width) * (.21 / width);
-            focus += energy.rgb * (sourceRay.w * lobe);
-        }
-        vec3 E = energy.rgb * att;
-        diffuse += E * max(dot(N, L), 0.);
-        shine += E * highlight(L, o, slope, glass ? smoothstep(.8, 1., x) : 0., glass ? energy.w : -1., shape, mat.w);
-        meniscus += E * max(dot(normalize(vec3(up, 1)), L), 0.);
-    }
     vec4 pigment = painted(paint.x, paint.y, world), color = pigment;
     vec2 bend = vec2(0);
     float path = max(mat.z, 1.);
@@ -1178,37 +1227,80 @@ void main() {
         through = transmission(vec4(kernel.w, absorption.xyz), path);
         color.rgb *= through;
     }
+    Liquid fluid;
+    vec3 exit_light = vec3(color.a);
+    float F = glass ? gains.w * schlick(ray.z, N.z) : 0.;
     if ((flags & 4) != 0) {
-        vec2 at = p + bend * turn, local = localAt(at);
+        vec4 plane = header(S_medium);
+        float thickness = glass ? ray.y : path;
+        vec2 offset = liquid_ray(bend * turn, thickness, mat);
+        vec2 at = p + offset, local = localAt(at);
         float wall = atlas.x >= 0. ? atlasField(innerAtlas, local * innerUV.xy + innerUV.zw).x / (atlas.z * localFit.x)
                                    : outlineField(at, h, geometry).x + plane.x;
-        float level = (plane.w - dot(local, plane.yz)) / max(length(plane.yz) * localFit.x, 1e-6);
-        // Filter each refracted boundary in screen space, before rejecting uncovered fragments.
-        vec2 dist = vec2(wall, level), dx = dFdx(dist), dy = dFdy(dist);
-        vec2 width = max(vec2(.75 * aa), sqrt(dx * dx + dy * dy));
-        vec2 cover = smoothstep(-width, width, -dist);
-        float liquid = cover.x * cover.y;
-        vec3 liquidT = mix(vec3(1), transmission(header(S_medium + 1), path), liquid);
-        color.rgb *= liquidT;
-        through *= liquidT;
-        meniscus *= .12 * (1. - smoothstep(0., 1.5 * width.y, abs(level))) * cover.x;
-    } else meniscus = vec3(0);
+        float plane_offset = (plane.w - dot(localFit.zw, plane.yz)) / localFit.x;
+        float level = liquid_level(at, h, plane.yz, plane_offset, aa);
+        float radius = min(h.x, h.y);
+        LiquidSection section = liquid_section(vec2(wall, level), max(mat.y > 0. ? min(radius, mat.y) : radius, aa));
+        vec3 width = max(vec3(.75 * aa), fwidth(section.edge));
+        float height = 1., aspect = 1.;
+        if ((mat.x == 1. || mat.x == 4. || mat.x == 7.) && mat.y > 0. && mat.z > 0.) {
+            height = profile(min(x + .5 * length(offset) / mat.y, 1.), int(mat.x)).x;
+            aspect = sqrt(max(mat.z / max(thickness, 1e-6), 1.));
+        }
+        vec4 ref = header(S_medium + 1);
+        vec3 logT = log(clamp(ref.rgb, 1e-6, 1.)) / max(ref.a, 1e-6);
+        fluid = liquid_volume(section, width, -turn * unit2(plane.yz), o, logT, path, height, aspect, glass ? ray.z : 1.5);
+        color.rgb *= fluid.transmission;
+        exit_light *= through * (1. - F);
+        through *= fluid.focus;
+    }
     if (clip * face <= 0.) discard;
+    vec3 diffuse = vec3(0), shine = vec3(0), internal = vec3(0);
+    for (int j = 0; j < spans.y; ++j) {
+        int i = spans.x + j * ${LIGHT_WORDS};
+        vec4 a = word(i), b = word(i + 1), energy = word(i + 2), shape = word(i + 3);
+        vec3 L = b.xyz;
+        float att = 1.;
+        if (a.w != 1.) {
+            vec3 delta = a.xyz - vec3(world, 0);
+            L = delta * inversesqrt(max(dot(delta, delta), 1e-6));
+            if (a.w == 2.) att *= cone(a, b, L);
+            if (b.w > 0.) att *= falloff(length(delta.xy), b.w);
+        }
+        float edge = dot(o, L.xy);
+        if (!glass && recess > 0. && edge > 0.) {
+            float soft = aa + shape.x * r;
+            att *= mix(1., smoothstep(-soft, soft, r * L.z - recess * edge), aux.x);
+        }
+        if (caustic > 0.) {
+            vec4 sourceRay = centerRay(a, b, center, false);
+            vec2 axis = sourceRay.xy * turn;
+            float extent = length(axis) / max(length(axis / h), 1e-6);
+            vec2 offset = p + axis * (extent * min(1.08 / ray.z, .82));
+            float width = .21 + .24 * abs(shape.x);
+            vec2 q = offset / max(width * min(h.x, h.y), 1e-5);
+            float lobe = exp(-.5 * dot(q, q)) * (.21 / width) * (.21 / width);
+            focus += energy.rgb * (sourceRay.w * lobe);
+        }
+        vec3 E = energy.rgb * att;
+        diffuse += E * max(dot(N, L), 0.);
+        shine += E * highlight(L, o, slope, glass ? smoothstep(.8, 1., x) : 0., glass ? energy.w : -1., shape, mat.w);
+        if ((flags & 4) != 0) internal += E * liquid_light(fluid, N, L);
+    }
     if (glass) {
-        float F = gains.w * schlick(ray.z, N.z);
         // The unbent source is the environment proxy. A neutral field
         // stays neutral, even on a steep rim with full Fresnel strength.
         if (gains.w > 0.) {
             vec4 environment = backdrop(base);
             color.rgb = mix(color.rgb, environment.rgb * color.a / max(environment.a, 1e-6), F);
         }
-        color.rgb += gains.z * shine * (1. - gains.w + F) + meniscus;
+        color.rgb += gains.z * shine * (1. - gains.w + F) + exit_light * internal;
         if (caustic > 0.)
             color.rgb += max(color.aaa - color.rgb, 0.) * through * (1. - F) * (1. - exp(-caustic * focus));
         color = pigment + color * (1. - pigment.a);
     } else if ((flags & 1) != 0) {
         color.rgb *= gains.x * ao + gains.y * diffuse;
-        color.rgb += color.a * (gains.z * shine * mix(1., schlick(1.5, N.z), gains.w) + meniscus);
+        color.rgb += color.a * (gains.z * shine * mix(1., schlick(1.5, N.z), gains.w) + internal);
     }
     if (lighting) result = vec4(max(color.rgb - color.a, 0.), color.a) * (clip * face);
     else {
