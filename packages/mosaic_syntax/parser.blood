@@ -68,6 +68,13 @@ priv fn src_span(t: Token) -> SrcSpan {
     SrcSpan { line: t.span.line, col: t.span.col }
 }
 
+/// Span of the next token, which also knows whether it is the first on its line.
+priv fn Parser.item_span(p: Parser) -> SrcSpan {
+    let t = p.peek()
+    let fresh = p.pos > 0 && p.tokens[p.pos - 1].span.line < t.span.line
+    SrcSpan { fresh, ..src_span(t) }
+}
+
 priv fn parse_error(message: str, t: Token) -> ParseError {
     ParseError { message: message.clone(), line: t.span.line, col: t.span.col }
 }
@@ -240,15 +247,16 @@ priv fn Parser.parse_primary(mut p: Parser) -> Expr fails { ParseError } {
     }
 }
 
-/// Parses the rest of a composite record `(field: expr, ...)` after its opening parenthesis.
+/// Parses the rest of a composite record `(field:expr, ...)` after its opening parenthesis.
 priv fn Parser.parse_record(mut p: Parser) -> Expr fails { ParseError } {
     let fields: Vec<RecordField> = []
     loop () {
         if p.peek().kind is .RParen || p.peek().kind is .Eof { break }
+        let span = p.item_span()
         let name = p.expect_ident()?
         let colon = p.bump()
         if !(colon.kind is .Colon) { fail parse_error("expected `:` after record field", colon) }
-        fields.push(RecordField { name: move name, value: p.parse_expr()? })
+        fields.push(RecordField { name: move name, value: p.parse_expr()?, span })
         p.skip_comma()
         continue()
     }
@@ -274,9 +282,9 @@ priv fn Parser.peek_class(p: Parser) -> Option<str> {
     }
 }
 
-/// Parses `name: value` and the comma behind it. `place` names the block in errors.
+/// Parses `name:value` and the comma behind it. `place` names the block in errors.
 priv fn Parser.parse_attr(mut p: Parser, place: str) -> Attr fails { ParseError } {
-    let span = src_span(p.peek())
+    let span = p.item_span()
     let name = p.expect_ident()?
     let colon = p.bump()
     if !(colon.kind is .Colon) { fail parse_error("expected `:` in $place", colon) }
@@ -285,9 +293,10 @@ priv fn Parser.parse_attr(mut p: Parser, place: str) -> Attr fails { ParseError 
     Attr { name: move name, value: move value, span }
 }
 
-/// Parses `@event: handler` or `@event: handler(arg, ...)`, with the cursor on the event.
+/// Parses `@event:handler` or `@event:handler(arg, ...)`, with the cursor on the event.
 priv fn Parser.parse_handler(mut p: Parser, event: str) -> EventHandler fails { ParseError } {
-    let span = src_span(p.bump())
+    let span = p.item_span()
+    let _ = p.bump()
     let _ = p.bump()
     let handler = p.expect_ident()?
     let args: Vec<Expr> = []
@@ -306,7 +315,7 @@ priv fn Parser.parse_handler(mut p: Parser, event: str) -> EventHandler fails { 
     EventHandler { event: event.clone(), handler: move handler, args: move args, span }
 }
 
-/// Parses `name { attr: value ... }`, with the cursor on the pseudo-state name.
+/// Parses `name { attr:value ... }`, with the cursor on the pseudo-state name.
 priv fn Parser.parse_state_block(mut p: Parser) -> StateStyleBlock fails { ParseError } {
     let span = src_span(p.peek())
     let state_name = p.expect_ident()?
@@ -547,14 +556,16 @@ priv fn Parser.parse_element(mut p: Parser) -> Node fails { ParseError } {
     let state_blocks: Vec<StateStyleBlock> = []
     let children: Vec<Node> = []
 
-    // Component call arguments: `Card("Title", accent: #38bdf8)`.
+    // Component call arguments: `Card("Title", accent:#38bdf8)`.
     if p.peek().kind is .LParen {
         let _ = p.bump()
         loop () {
             let pk = p.peek()
             if pk.kind is .RParen || pk.kind is .Eof { break }
             if pk.kind is .Ident(_) && p.peek_at(1).kind is .Colon {
-                attrs.push(p.parse_attr("arguments")?)
+                let a = p.parse_attr("arguments")?
+                a.span.fresh = false
+                attrs.push(move a)
             } else {
                 args.push(p.parse_expr()?)
                 p.skip_comma()
@@ -584,8 +595,9 @@ priv fn Parser.parse_element(mut p: Parser) -> Node fails { ParseError } {
     }
     let text_arg: Option<Expr> = if has_text_arg { .Some(p.parse_expr()?) } else { .None }
 
-    // Attributes, `#Class` references, and `@event: handler` bindings, before `{` or inside it.
-    // Only the body holds pseudo-state blocks and children.
+    // Attributes, `#Class` references, and `@event:handler` bindings, before `{` or inside it.
+    // Only the body holds pseudo-state blocks and children. What the body binds is printed in front
+    // of `{`, so its line breaks mean nothing there.
     let in_body = false
     let notes = Trivia {}
     loop () {
@@ -596,11 +608,15 @@ priv fn Parser.parse_element(mut p: Parser) -> Node fails { ParseError } {
             continue()
         }
         if pk.kind is .AtIdent(event) && p.peek_at(1).kind is .Colon {
-            handlers.push(p.parse_handler(event)?)
+            let h = p.parse_handler(event)?
+            if in_body { h.span.fresh = false }
+            handlers.push(move h)
             continue()
         }
         if pk.kind is .Ident(_) && p.peek_at(1).kind is .Colon {
-            attrs.push(p.parse_attr("attribute")?)
+            let a = p.parse_attr("attribute")?
+            if in_body { a.span.fresh = false }
+            attrs.push(move a)
             continue()
         }
         if !in_body {

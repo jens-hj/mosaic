@@ -66,6 +66,23 @@ test "compile and fmt check preserve source on invalid input" {
     }
 }
 
+test "fmt check refuses a space behind the colon" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let options = FormatOptions { files: ["app.mosaic"], check: true }
+        for spaced in ["row gap: 4\n", "el refract:(profile: dome)\n", "button @click: go\n"] {
+            std.sys.write_text("app.mosaic", spaced)?
+            options.check = true
+            let refused: Option<()> = try fmt(options)
+            assert refused.is_none()
+            options.check = false
+            fmt(options)?
+            assert std.sys.Fs.read_text("app.mosaic")? == spaced.replace(": ", ":")
+            options.check = true
+            fmt(options)?
+        }
+    }
+}
+
 test "web exposes only bundle files" {
     assert asset("/mosaic_web.wasm?x=1") == .Some(("mosaic_web.wasm", "application/wasm"))
     assert asset("/mosaic_host.js").is_some()

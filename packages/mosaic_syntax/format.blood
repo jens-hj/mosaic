@@ -1,5 +1,6 @@
 /// Canonical `.mosaic` source formatter. Formatted source parses to the same tree, keeps every
-/// comment, and formats to itself.
+/// comment, and formats to itself. A value directly follows its colon, as in `gap:4`. An attribute,
+/// handler or record field that starts a line keeps it, indented once below what it belongs to.
 namespace mosaic_syntax
 
 priv fn push_indent(mut out: str, depth: u64) {
@@ -57,14 +58,25 @@ priv fn escape_mosaic_str(s: str) -> str {
     s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t")
 }
 
-priv fn format_list(items: Vec<Expr>, mut out: str) {
-    for i in 0..items.len() {
-        if i > 0 { out.push(", ") }
-        format_expr(items[i], mut out)
+/// Separates an item from the one before it: a line break where the author put one, or else a space.
+priv fn push_gap(span: SrcSpan, depth: u64, mut out: str) {
+    if span.fresh {
+        out.push("\n")
+        push_indent(mut out, depth)
+    } else {
+        out.push(" ")
     }
 }
 
-priv fn format_expr(e: Expr, mut out: str) {
+priv fn format_list(items: Vec<Expr>, depth: u64, mut out: str) {
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        format_expr(items[i], depth, mut out)
+    }
+}
+
+/// Formats a value. `depth` is the indentation of record fields that start a line.
+priv fn format_expr(e: Expr, depth: u64, mut out: str) {
     match e {
         .Num { value, unit } => {
             out.push(format_num(value))
@@ -98,24 +110,27 @@ priv fn format_expr(e: Expr, mut out: str) {
         .Record { fields } => {
             out.push("(")
             for i in 0..fields.len() {
-                if i > 0 { out.push(", ") }
+                if i > 0 {
+                    out.push(",")
+                    push_gap(fields[i].span, depth, mut out)
+                }
                 out.push(fields[i].name)
-                out.push(": ")
-                format_expr(fields[i].value, mut out)
+                out.push(":")
+                format_expr(fields[i].value, depth + 1, mut out)
             }
             out.push(")")
         }
         .List { items } => {
             out.push("[")
-            format_list(items, mut out)
+            format_list(items, depth, mut out)
             out.push("]")
         }
         .Not { inner } => {
             out.push("!")
-            format_expr(inner, mut out)
+            format_expr(inner, depth, mut out)
         }
         .Binary { op, left, right } => {
-            format_expr(left, mut out)
+            format_expr(left, depth, mut out)
             out.push(" ")
             out.push(op)
             out.push(" ")
@@ -123,13 +138,13 @@ priv fn format_expr(e: Expr, mut out: str) {
             // no parentheses to group it.
             if negated(right) is .Some(inner) {
                 out.push("-")
-                format_expr(inner, mut out)
+                format_expr(inner, depth, mut out)
             } else {
-                format_expr(right, mut out)
+                format_expr(right, depth, mut out)
             }
         }
         .Template { parts } => {
-            for p in parts { format_expr(p, mut out) }
+            for p in parts { format_expr(p, depth, mut out) }
         }
     }
 }
@@ -181,8 +196,8 @@ priv fn format_attr_lines(attrs: Vec<Attr>, depth: u64, mut out: str) {
         format_comments(a.notes.before, depth, mut out)
         push_indent(mut out, depth)
         out.push(a.name)
-        out.push(": ")
-        format_expr(a.value, mut out)
+        out.push(":")
+        format_expr(a.value, depth + 1, mut out)
         end_line(a.notes.after, mut out)
     }
 }
@@ -216,14 +231,16 @@ priv fn format_nodes(nodes: Vec<Node>, slot_notes: Vec<str>, depth: u64, mut out
     }
 }
 
-priv fn format_handler(h: EventHandler, mut out: str) {
-    out.push(" @")
+/// Formats a handler of an element at `depth`.
+priv fn format_handler(h: EventHandler, depth: u64, mut out: str) {
+    push_gap(h.span, depth + 1, mut out)
+    out.push("@")
     out.push(h.event)
-    out.push(": ")
+    out.push(":")
     out.push(h.handler)
     if !h.args.is_empty() {
         out.push("(")
-        format_list(h.args, mut out)
+        format_list(h.args, depth + 2, mut out)
         out.push(")")
     }
 }
@@ -244,7 +261,7 @@ priv fn format_node(node: Node, depth: u64, mut out: str) {
             out.push(tag)
             if !args.is_empty() {
                 out.push("(")
-                format_list(args, mut out)
+                format_list(args, depth + 1, mut out)
                 out.push(")")
             }
             for c in classes {
@@ -253,15 +270,15 @@ priv fn format_node(node: Node, depth: u64, mut out: str) {
             }
             if text_arg is .Some(ta) {
                 out.push(" ")
-                format_expr(ta, mut out)
+                format_expr(ta, depth + 1, mut out)
             }
             for a in attrs {
-                out.push(" ")
+                push_gap(a.span, depth + 1, mut out)
                 out.push(a.name)
-                out.push(": ")
-                format_expr(a.value, mut out)
+                out.push(":")
+                format_expr(a.value, depth + 2, mut out)
             }
-            for h in handlers { format_handler(h, mut out) }
+            for h in handlers { format_handler(h, depth, mut out) }
             let has_body = !state_blocks.is_empty()
                 || !children.is_empty()
                 || !notes.end.is_empty()
@@ -282,7 +299,7 @@ priv fn format_node(node: Node, depth: u64, mut out: str) {
             format_comments(notes.before, depth, mut out)
             push_indent(mut out, depth)
             out.push("if ")
-            format_expr(cond, mut out)
+            format_expr(cond, depth + 1, mut out)
             out.push(" {")
             end_line(notes.after, mut out)
             format_nodes(then_nodes, notes.slot, depth + 1, mut out)
@@ -308,9 +325,9 @@ priv fn format_node(node: Node, depth: u64, mut out: str) {
             out.push("for ")
             out.push(var_name)
             out.push(" in ")
-            format_expr(start, mut out)
+            format_expr(start, depth + 1, mut out)
             out.push("..")
-            format_expr(end, mut out)
+            format_expr(end, depth + 1, mut out)
             format_loop_body(body, notes, depth, mut out)
         }
         .ForEach { index_name, var_name, collection, body, span: _, notes } => {
@@ -323,7 +340,7 @@ priv fn format_node(node: Node, depth: u64, mut out: str) {
                 out.push(var_name)
             }
             out.push(" in ")
-            format_expr(collection, mut out)
+            format_expr(collection, depth + 1, mut out)
             format_loop_body(body, notes, depth, mut out)
         }
         .ChildrenSlot => {
@@ -344,7 +361,7 @@ priv fn format_binding(keyword: str, name: str, value: Expr, notes: Trivia, mut 
     out.push(" ")
     out.push(name)
     out.push(" = ")
-    format_expr(value, mut out)
+    format_expr(value, 1, mut out)
     end_line(notes.after, mut out)
 }
 

@@ -35,6 +35,9 @@ priv fn DocGen.number(mut g: DocGen) -> f32 {
     if std.f32.is_finite(v) { v } else { 1.0 }
 }
 
+/// An attribute, handler or field, which may start a line of its own.
+priv fn DocGen.item_span(mut g: DocGen) -> SrcSpan { SrcSpan { fresh: g.below(4) == 0 } }
+
 priv fn DocGen.text(mut g: DocGen) -> str {
     let out = ""
     for _ in 0..g.below(7) {
@@ -62,7 +65,7 @@ priv fn DocGen.primary(mut g: DocGen, depth: u64) -> Expr {
         5 => .StateRef(g.name()),
         6 => {
             let fields: Vec<RecordField> = []
-            for _ in 0..g.below(4) { fields.push(RecordField { name: g.name(), value: g.expr(depth - 1) }) }
+            for _ in 0..g.below(4) { fields.push(RecordField { name: g.name(), value: g.expr(depth - 1), span: g.item_span() }) }
             .Record { fields: move fields }
         }
         _ => {
@@ -153,6 +156,7 @@ priv fn DocGen.attrs(mut g: DocGen, with_notes: bool) -> Vec<Attr> {
         out.push(Attr {
             name: g.name(),
             value: g.expr(2),
+            span: g.item_span(),
             notes: if with_notes { g.line_notes() } else { Trivia {} },
         })
     }
@@ -192,7 +196,7 @@ priv fn DocGen.element(mut g: DocGen, depth: u64) -> Node {
     for _ in 0..g.below(3) {
         let handler_args: Vec<Expr> = []
         for _ in 0..g.below(3) { handler_args.push(g.expr(1)) }
-        handlers.push(EventHandler { event: g.name(), handler: g.name(), args: move handler_args })
+        handlers.push(EventHandler { event: g.name(), handler: g.name(), args: move handler_args, span: g.item_span() })
     }
     let children: Vec<Node> = if depth == 0 { [] } else { g.nodes(depth - 1) }
     let notes = g.block_notes(holds_slot(children))
@@ -360,19 +364,20 @@ $$state count = 0 // starts empty
 
 @scheme Mocha {
     // Base surface.
-    base: #1e1e2e // dark
+    base:#1e1e2e // dark
     // no more
 }
 
 // The page.
-col gap: 4 { // stacked
+col gap:4 { // stacked
     hover { // lifted
-        bg: #ff0000 // red
+        bg:#ff0000 // red
     }
     // The headline
     // shown first
     // big
-    text "Hi" font_size: 20
+    text "Hi"
+        font_size:20
     if $$count { // some
         text "Some"
         // or
@@ -411,4 +416,82 @@ test "declarations, elements, attributes, and handlers know where they start" {
         }
     }
     assert checked
+}
+
+test "a value directly follows its colon" {
+    let spaced = """
+$$state bezel = 46
+@scheme Mocha {
+    base: #1e1e2e
+}
+style Panel {
+    pad : 4
+    hover { bg:   #ff0000 }
+}
+el #Panel w: 480px h:260px place : center refract: (profile: dome, bezel: $$bezel) light:
+    (angle: 0.9, spill: (reach: 40, transmit: 1)) @change: set_bezel @click: pick("a: b", (x: 1))
+"""
+    let formatted = """
+$$state bezel = 46
+
+@scheme Mocha {
+    base:#1e1e2e
+}
+
+style Panel {
+    pad:4
+    hover {
+        bg:#ff0000
+    }
+}
+
+el #Panel w:480px h:260px place:center refract:(profile:dome, bezel:$$bezel) light:(angle:0.9, spill:(reach:40, transmit:1)) @change:set_bezel @click:pick("a: b", (x:1))
+"""
+    let doc = parse(spaced)?
+    assert format_document(doc) == "${std.text.trim_start(formatted)}\n"
+    // Both spellings are the same view, and the formatted one stays as it is.
+    assert parse(formatted)? == doc
+    assert format_document(parse(formatted)?) == "${std.text.trim_start(formatted)}\n"
+}
+
+test "line breaks between attributes, handlers and fields stay" {
+    let src = """
+col w: 480px h: 260px
+  refract: (profile: dome, bezel: 46,
+    dispersion: 0.6)
+  light: (
+    angle: 0.9, spill: (intensity: 0.6,
+      reach: 40)) @click: go
+  @change: set {
+    text "Hi"
+        color: #ffffff
+    row {
+        gap: 4
+        pad: 2
+    }
+    hover {
+        stroke: (color: #ffffff,
+            width: 2)
+    }
+}
+"""
+    let expected = """
+col w:480px h:260px
+    refract:(profile:dome, bezel:46,
+        dispersion:0.6)
+    light:(angle:0.9, spill:(intensity:0.6,
+            reach:40)) @click:go
+    @change:set {
+    hover {
+        stroke:(color:#ffffff,
+            width:2)
+    }
+    text "Hi"
+        color:#ffffff
+    row gap:4 pad:2
+}
+"""
+    let once = format_document(parse(src)?)
+    assert once == "${std.text.trim_start(expected)}\n"
+    assert format_document(parse(once)?) == once
 }
