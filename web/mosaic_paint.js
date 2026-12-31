@@ -480,6 +480,8 @@ function sampled(ctx, rect, [x, y, w, h], dpr) {
  */
 export function brushes(ctx, paint, rect, area, dpr) {
     if (!paint) return [];
+    if (paint.kind === SOLID && paint.color[3] === 1 && Math.max(paint.color[0], paint.color[1], paint.color[2]) <= 1)
+        return [{ style: css(paint.color), op: "source-over" }];
     if (isPlain(paint)) {
         const { cover, light } = split(samplePaint(paint, 0, 0, rect));
         return [
@@ -520,8 +522,7 @@ const packed = new WeakMap();
  *     color space, extend mode, columns and rows of a mesh
  *
  * A stop is two words, its color in the space that it mixes in with its alpha, then its place. A
- * color of a mesh is one word, premultiplied. `solid` is a single premultiplied sRGB color with its
- * light, for a paint that is the same everywhere, and null for others.
+ * color of a mesh is one word, premultiplied.
  */
 function packColors(paint) {
     let made = packed.get(paint);
@@ -539,18 +540,10 @@ function packColors(paint) {
             else out.push(...c, color[3], at, 0, 0, 0);
         }
     }
-    let solid = null;
-    if (isPlain(paint)) {
-        const { cover, light } = split(samplePaint(paint, 0, 0, [0, 0, 0, 0])), shines = lit(light);
-        // A canvas keeps whole levels of a CSS color.
-        const level = v => Math.round(clamp(encode(clamp(v, 0, 1)), 0, 1) * 255) / 255, alpha = clamp(cover[3], 0, 1);
-        solid = [0, 1, 2].map(i => Math.min(1, level(cover[i]) * alpha + (shines ? level(light[i]) : 0)));
-        solid.push(alpha);
-    }
     // Where a canvas has a gradient that looks alike, it cannot show more light than there is.
     const [{ code, paint: one }] = list.length ? list : [{}];
     const native = paint.kind !== STACK && (code === PAINT.LINE || code === PAINT.ANGULAR || (code === PAINT.RADIAL && one.coords[2] === one.coords[3]));
-    made = { ops: list, words: new Float32Array(out), solid, glows: !native };
+    made = { ops: list, words: new Float32Array(out), glows: !native };
     packed.set(paint, made);
     return made;
 }
@@ -565,7 +558,20 @@ export function placesOf({ kind, coords }, x, y, out) {
 export const isNative = paint => !packColors(paint).glows;
 
 /** One premultiplied sRGB color for a paint that is the same everywhere, or null. */
-export const solidOf = paint => packColors(paint).solid;
+export function solidOf(paint) {
+    // A solid goes straight into an item. Avoid building paint operations, a color table
+    // and a buffer for every new label or icon facet as it comes into view.
+    if (!isPlain(paint)) return null;
+    const rgba = paint.kind === SOLID ? premultiplied(paint.color) : samplePaint(paint, 0, 0, [0, 0, 0, 0]);
+    const { cover, light } = split(rgba), shines = lit(light), alpha = clamp(cover[3], 0, 1);
+    for (let i = 0; i < 3; i++)
+        cover[i] = Math.min(1, level(cover[i]) * alpha + (shines ? level(light[i]) : 0));
+    cover[3] = alpha;
+    return cover;
+}
+
+// A canvas keeps whole levels of a CSS color.
+const level = v => Math.round(clamp(encode(clamp(v, 0, 1)), 0, 1) * 255) / 255;
 
 const line = new Float64Array(4);
 

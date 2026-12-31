@@ -341,6 +341,11 @@ test("R-WEB-02 graphemes are measured whole and in context", () => {
     assert.deepEqual([...measureRuns(ctx, [run])], [9, 3, 4, 0, 1, 10, 1, 9, 1, 10, 5, 10]);
     assert.deepEqual([ctx.font, ctx.letterSpacing], ['400 12px "Fira Code", monospace', "1px"]);
     assert.deepEqual(asked, ["", "A", "AV", "AV ", "👩‍👩‍👧"]);
+    asked.length = 0;
+    const same = { ...run.font }, bigger = { ...same, size: 15 };
+    const batch = measureRuns(ctx, [{ font: same, text: "AV" }, { font: run.font, text: "0.5" }, { font: bigger, text: "1" }]);
+    assert.deepEqual([...batch.slice(0, 8)], [9, 3, 2, 0, 1, 10, 1, 9]);
+    assert.deepEqual(asked, ["", "A", "AV", "0", "0.", "0.5", "", "1"]);
 });
 
 onPage("R-WEB-05 a focused input sleeps between the blinks of its caret", { source: 'input "hello" w: 200px h: 40px' }, page => {

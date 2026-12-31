@@ -28,16 +28,24 @@ function setFont(ctx, font) {
  */
 export function measureRuns(ctx, runs, segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" })) {
     const out = [];
+    let previous, metrics;
     for (const { font, text } of runs) {
-        setFont(ctx, font);
-        const { fontBoundingBoxAscent, fontBoundingBoxDescent } = ctx.measureText("");
-        const clusters = Array.from(segmenter.segment(text), s => s.segment);
+        if (!previous || previous.family !== font.family || previous.size !== font.size || previous.weight !== font.weight ||
+            previous.italic !== font.italic || previous.spacing !== font.spacing) {
+            setFont(ctx, font);
+            metrics = ctx.measureText("");
+            previous = font;
+        }
+        const { fontBoundingBoxAscent, fontBoundingBoxDescent } = metrics;
+        // Printable ASCII already has one code unit per grapheme. Keep measuring
+        // each prefix as a whole so kerning and ligatures retain their advances.
+        const clusters = /^[ -~]*$/.test(text) ? text : Array.from(segmenter.segment(text), s => s.segment);
         out.push(fontBoundingBoxAscent, fontBoundingBoxDescent, clusters.length % 65536, Math.floor(clusters.length / 65536));
         let chunk = "", length = 0, before = 0;
         for (const cluster of clusters) {
             chunk += cluster;
             const width = ctx.measureText(chunk).width;
-            out.push(Array.from(cluster).length, width - before);
+            out.push(cluster.length === 1 ? 1 : Array.from(cluster).length, width - before);
             before = width;
             if (++length === CHUNK || /\s$/.test(cluster)) [chunk, length, before] = ["", 0, 0];
         }
