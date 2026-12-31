@@ -46,9 +46,14 @@ priv fn layout_label(mut h: WebAppHost, parts: Vec<TextPart>, limits: LayoutLimi
     l
 }
 
+/// Only labels shaped with estimates need another pass when measurements arrive.
+/// Zero never matches a font epoch, including when a hidden label reappears.
+priv fn shape_epoch(m: TextMeasures) -> f32 {
+    if m.guessed { 0.0 } else { m.epoch.to_f32() }
+}
+
 priv fn apply_labels(mut h: WebAppHost, requests: Vec<mosaic_widgets.TextShapeReq>) {
     let scale = h.dpr
-    let epoch = h.measures.epoch.to_f32()
     for req in requests {
         let l = layout_label(mut h, [style_part(req.text, req.style, scale)], LayoutLimits {
             width: req.max_width, align: req.align, max_lines: req.max_lines, ellipsis: req.ellipsis, scale,
@@ -72,7 +77,7 @@ priv fn apply_labels(mut h: WebAppHost, requests: Vec<mosaic_widgets.TextShapeRe
         let run = h.encoder.text_run(text_key(req.id.index.to_u64(), 0), mosaic_core.POINT_ZERO, WebText {
             font: style_font(req.style), color: req.style.font_color, lines: web_lines(l), size: l.size,
         })
-        h.ui.set_shaped_text_decorated(req.id, move run, move decorations, l.size, req.max_width, epoch)
+        h.ui.set_shaped_text_decorated(req.id, move run, move decorations, l.size, req.max_width, shape_epoch(h.measures))
         h.ui.set_text_ink(req.id, ink.expand(2.0 * req.style.font_size + 3.0))
     }
 }
@@ -165,7 +170,7 @@ priv fn apply_rich_text(mut h: WebAppHost, post_layout: bool) -> bool {
         while h.encoder.forget(text_key(index, stale)) { stale += 1 }
         h.ui.set_shaped_rich(req.id, mosaic_text.ShapedRichParagraph {
             size: l.size, runs: move runs, bg_shapes: move shapes, line_count: l.lines.len(),
-        }, req.max_width, epoch)
+        }, req.max_width, shape_epoch(h.measures))
     }
     !requests.is_empty()
 }
@@ -231,14 +236,14 @@ priv fn settle_layout(mut h: WebAppHost) {
 }
 
 priv struct FrameCache {
-    settled: Option<(mosaic_widgets.ElementId, mosaic_core.Size, u32, u64)> = .None
+    settled: Option<(mosaic_widgets.ElementId, mosaic_core.Size, (u32, u64), u64)> = .None
     composite_labels: bool = false
     paint: mosaic_widgets.ViewportPaint = mosaic_widgets.ViewportPaint.new()
     stream: WebCommandStream = WebCommandStream {}
 }
 
-priv fn layout_key(h: WebAppHost) -> (mosaic_widgets.ElementId, mosaic_core.Size, u32, u64) {
-    (h.root, h.viewport, h.measures.epoch, h.ui.layout_revision())
+priv fn layout_key(h: WebAppHost) -> (mosaic_widgets.ElementId, mosaic_core.Size, (u32, u64), u64) {
+    (h.root, h.viewport, (h.measures.epoch, h.measures.answers), h.ui.layout_revision())
 }
 
 priv fn layout_and_paint(mut h: WebAppHost) {

@@ -122,6 +122,25 @@ test "R-WEB-01 events of a view that the host does not run wait for its owner" {
     assert h.events.contains(.ChangedText { id: field, text: "a" })
 }
 
+test "measurement answers reshape only the labels that used estimates" {
+    let h = live_host("row { text \"iii\" text \"WWW\" }")
+    let _ = settled(mut h)
+    let kids = h.ui.children_of(h.root)
+    h.ui.set_text(kids[0], "ii")
+    assert h.tick_and_encode(0.0).unmeasured == 1
+    let before = layout_key(h)
+    measure_all(mut h)
+    assert layout_key(h) != before
+    let requests: Vec<mosaic_widgets.TextShapeReq> = []
+    h.ui.collect_text_reqs(h.root, h.measures.epoch.to_f32(), false, mut requests)
+    assert requests.len() == 1 && requests[0].id == kids[0]
+    let incremental = settled(mut h)
+    assert h.ui.layout_rect(kids[0]).width == 6.0
+    h.measures.reset()
+    let fresh = settled(mut h)
+    assert fresh.stream.words == incremental.stream.words && fresh.stream.text_pool == incremental.stream.text_pool
+}
+
 test "R-WEB-02 measured advances size labels, wrap lines, and place carets" {
     let h = live_host("row {\n  text \"iii\"\n  text \"WWW\"\n}")
     let _ = settled(mut h)
