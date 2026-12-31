@@ -308,7 +308,7 @@ test "dynamic WGSL synthesis, analytic mask layer, and dynamic backdrop requests
     assert flat.dynamic_backdrops[0].backdrop_idx == 0
     assert flat.dynamic_backdrops[0].key_hash != 0
 
-    // The same displacement needs the full pipeline when clipped or refractive.
+    // A surface needs its material even without clipping or refraction.
     let field = mosaic_render.BackdropFilter {
         rect: mosaic_core.Rect.new(0.0, 0.0, 80.0, 60.0),
         displacement: .Some(mosaic_render.Displacement { kind: .Custom, amplitude: 5.0, custom_program: .Some(custom_disp) }),
@@ -318,12 +318,18 @@ test "dynamic WGSL synthesis, analytic mask layer, and dynamic backdrop requests
     variants.push_clip(mosaic_render.ClipShape { rect: mosaic_core.Rect.new(0.0, 0.0, 40.0, 40.0) })
     variants.push_backdrop(field.clone())
     variants.pop_clip()
+    variants.draw_surface(mosaic_render.SurfaceDraw {
+        outline: mosaic_render.Outline { rect: field.rect, geometry: .Ellipse },
+        backdrop: .Some(field.clone()),
+    })
     field.refraction = .Some(mosaic_render.Refraction {})
     variants.push_backdrop(move field)
     flat.flatten(variants)
-    assert flat.dynamic_backdrops.len() == 3
+    assert flat.dynamic_backdrops.len() == 4
+    assert flat.backdrops[2].transform[3] > 0.0
     assert flat.dynamic_backdrops[0].key_hash != flat.dynamic_backdrops[1].key_hash
     assert flat.dynamic_backdrops[0].key_hash != flat.dynamic_backdrops[2].key_hash
+    assert flat.dynamic_backdrops[0].key_hash != flat.dynamic_backdrops[3].key_hash
 }
 
 test "all 15 WGSL shaders wired: solid_box fast paths and multi-mask + image-mask ops" {

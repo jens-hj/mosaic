@@ -935,10 +935,10 @@ priv fn FlattenedScene.flatten_with_scale(
                 f.flatten_image(img, viewport)
             }
             .Backdrop(bd) => {
-                f.flatten_backdrop(bd, false, viewport)
+                f.flatten_backdrop(bd, false, viewport, 0)
             }
             .PushForegroundBackdrop(bd) => {
-                f.flatten_backdrop(bd, true, viewport)
+                f.flatten_backdrop(bd, true, viewport, 0)
             }
             .DrawQuadBatch(draw) => {
                 for batch in scene.quad_batches {
@@ -1286,6 +1286,7 @@ priv fn FlattenedScene.flatten_backdrop(
     bd: mosaic_render.BackdropFilter,
     foreground: bool,
     viewport: Option<mosaic_core.Rect>,
+    material: u32,
 ) {
     let center = bd.rect.center()
     let half = bd.rect.half_size()
@@ -1391,7 +1392,7 @@ priv fn FlattenedScene.flatten_backdrop(
         radii: [bd.radii.tl, bd.radii.tr, bd.radii.br, bd.radii.bl],
         exps: [bd.exps.tl, bd.exps.tr, bd.exps.br, bd.exps.bl],
         rotation: [cos_r, sin_r, 1.0, 0.0],
-        transform: [std.f32.max(bd.scale, 0.05), bd.translate.x, bd.translate.y, 0.0],
+        transform: [std.f32.max(bd.scale, 0.05), bd.translate.x, bd.translate.y, material.to_f32()],
         displacement: [
             disp_amp,
             kernel_strength,
@@ -1437,13 +1438,14 @@ priv fn FlattenedScene.flatten_backdrop(
         p.lights[i * 4 + 3] = slots[3]
     }
 
-    let displacement_only = p.clip_rotation[2] == 0.0 && bd.refraction is .None && custom_kernel_spec is .None
+    let displacement_only = material == 0 && p.clip_rotation[2] == 0.0
+        && bd.refraction is .None && custom_kernel_spec is .None
     let bidx = f.backdrops.len().to_u32()
     f.backdrops.push(move p)
     let key_hash: u64 = 0
     if custom_disp_prog is .Some(_) || custom_surf_prog is .Some(_) || custom_kernel_spec is .Some(_) {
         if synthesize_backdrop_wgsl(custom_disp_prog, custom_surf_prog, custom_kernel_spec) is .Some(wgsl) {
-            // Specialize before hashing so a later clip or refraction uses the full pipeline.
+            // Specialize before hashing so clips, refraction and surfaces use the full pipeline.
             if displacement_only {
                 wgsl = wgsl.replace("const DISPLACEMENT_ONLY: bool = false;", "const DISPLACEMENT_ONLY: bool = true;")
             }
@@ -1538,7 +1540,7 @@ priv fn FlattenedScene.flatten_surface(mut f: FlattenedScene, d: mosaic_render.S
         }
     }
     let i = f.backdrops.len()
-    f.flatten_backdrop(b, foreground, viewport)
+    f.flatten_backdrop(b, foreground, viewport, material)
     if i == f.backdrops.len() {
         // A culled face may still cast a visible shadow or spill.
         shape.fill = .None
@@ -1552,7 +1554,6 @@ priv fn FlattenedScene.flatten_surface(mut f: FlattenedScene, d: mosaic_render.S
     let under = (shape.spills.len() + shape.shadows.len()).to_u32()
     let count = f.shapes.len().to_u32() - start
     if count >= under { f.backdrops[i].marks = [start, under, start + under, count - under] }
-    f.backdrops[i].transform[3] = material.to_f32()
     // The first light has two spare scalars, even when the light count is zero.
     if d.glass is .Some(g) { f.backdrops[i].lights[3][2] = g.caustic }
 }

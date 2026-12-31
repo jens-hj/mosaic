@@ -22,7 +22,7 @@ const GLOSS_EXP_MAX: f32 = LIGHT_GLOSS_EXP_MAX;
 const DISPERSION_SPREAD: f32 = REFRACTION_DISPERSION_SPREAD;
 const PI: f32 = 3.14159265;
 
-// Dynamic displacement programs without clipping or refraction can omit both paths.
+// Plain displacement programs need no clipping, refraction or surface material.
 const DISPLACEMENT_ONLY: bool = false;
 
 // CLIP_MODULE
@@ -183,7 +183,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let s = params.rotation.y;
     let local = vec2<f32>(c * rel.x + s * rel.y, -s * rel.x + c * rel.y);
     let inset = 0.0; // CONTOUR_FIELD
-    let id = u32(params.transform.w);
+    // Keep the material ID constant so each custom field can compile without
+    // contour evaluation, liquid ray tracing or material shading.
+    let id = select(u32(params.transform.w), 0u, DISPLACEMENT_ONLY);
     var fg = vec3f(0);
     if (id > 0u) { fg = material_field(id, local, half_size, params.radii, params.exps); }
     else { fg = field_grad(local, half_size, params.radii, params.exps); }
