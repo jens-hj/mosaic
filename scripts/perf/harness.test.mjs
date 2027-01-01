@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { audit, compare, validate } from "./ratchet.mjs";
-import { counters, diff, pixels } from "./pixels.mjs";
-import { image } from "./lanes.mjs";
+import { counters, diff, pixels, idleCounters } from "./pixels.mjs";
+import { eligibleCpus } from "./build.mjs";
+import { coreNoise, image, idleWindow } from "./lanes.mjs";
 import { delivered, expected, identity } from "./drive.mjs";
 import { digest, workloads, validate as validateWorkload, lanes } from "./workloads.mjs";
 import { counters as names } from "./record.mjs";
@@ -122,6 +123,60 @@ test("cross guards catch moved work, memory and idle callbacks", () => {
     fault("record nothing", (m) => Object.keys(m).forEach((k) => (m[k] = 0)), /zero coverage/);
     assert.throws(() => counters({ presents: 4 }, { presents: 3 }, key), /presents/);
     assert.throws(() => counters({ presents: 4 }, { presents: 5 }, key), /presents/);
+});
+test("core profiles use a single PMU within the allowed CPU set", () => {
+    assert.deepEqual(eligibleCpus(2, "0-15", "0-11"), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    assert.deepEqual(eligibleCpus(4, "0-6,9,12-18", "0-4,9,16"), [4, 9]);
+    assert.deepEqual(eligibleCpus(2, "12-15", "0-11"), []);
+    assert.deepEqual(eligibleCpus(2, "0-1,5-9", null), [5]);
+});
+test("PMU jitter is bounded independently of a lucky or noisy repeat", () => {
+    const base = { checksum: 123, totals: { instructions: 112691878, heap_allocs: 818, buffer_copies: 401 } };
+    const delta = (n) => ({ ...base.totals, instructions: base.totals.instructions + n });
+    const noise = coreNoise(base, base);
+    counters(base.totals, delta(177), "core:core/layout-leaf", null, noise);
+    assert.throws(() => counters(base.totals, delta(10001), "core:core/layout-leaf", null, noise), /instructions/);
+    assert.throws(() => coreNoise(base, { ...base, totals: delta(146000000) }), /unstable core instructions/);
+    for (const k of ["heap_allocs", "buffer_copies"])
+        assert.throws(() => coreNoise(base, { ...base, totals: { ...base.totals, [k]: 0 } }), /unstable core/);
+});
+test("idle measures the first quiet window and catches even one later wake", () => {
+    const pair = "native-idle:app/landing";
+    const startup = Array.from({ length: 73 }, (_, i) => 1 + i / 6);
+    const sleeping = idleWindow(startup, 25);
+    assert.equal(sleeping.idle_state, "settled");
+    assert.equal(sleeping.start_s, 15);
+    assert.equal(sleeping.totals.presents, 0);
+    idleCounters(sleeping, idleWindow([1, 1.5], 30), pair);
+    idleCounters(sleeping, idleWindow([...startup, 25], 30), pair);
+    for (const wake of [15, 17, 24.99])
+        assert.throws(() => idleCounters(sleeping, idleWindow([...startup, wake], 30), pair), /presents 0 -> 1/);
+    assert.throws(() => idleWindow(startup, 24.99), /incomplete idle/);
+    assert.throws(() => idleWindow(startup, NaN), /incomplete idle/);
+    assert.throws(() => idleWindow([]), /coverage/);
+    assert.throws(() => idleWindow([21]), /coverage/);
+    assert.throws(() => idleWindow([1, NaN]), /coverage/);
+});
+test("continuous idle redraw compares wake state, never rewards slower wall-clock throughput", () => {
+    const pair = "native-idle:app/chat-scroll";
+    const stream = (hz) => Array.from({ length: 30 * hz }, (_, i) => i / hz);
+    const a = idleWindow(stream(34), 30), b = idleWindow(stream(31), 30), sleeping = idleWindow([1], 30);
+    assert.equal(a.idle_state, "continuous_active");
+    assert.equal(a.totals.presents, 340);
+    assert.equal(b.presents_per_second, 31);
+    assert.throws(() => idleWindow(stream(1).slice(0, 29), 28.86), /incomplete idle/);
+    idleCounters(a, b, pair);
+    idleCounters(b, a, pair);
+    assert.throws(() => idleCounters(sleeping, a, pair), /idle state/);
+    assert.throws(() => idleCounters(a, sleeping, pair), /idle state/);
+    assert.throws(() => idleWindow(stream(1).slice(0, 22), 30), /after startup cap/);
+    const card = {
+        claim: "counter",
+        primary: { lane: "native-idle", workload: "app/chat-scroll", metric: "presents", now: 310, predicted: 0 },
+        allowed_changes: {},
+    };
+    assert.throws(() => idleCounters(a, b, pair, card), /did not stop/);
+    idleCounters(a, sleeping, pair, card);
 });
 test("closed inventory and append-only audit", () => {
     const old = validate(data),

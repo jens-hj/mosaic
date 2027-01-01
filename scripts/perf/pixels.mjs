@@ -53,6 +53,23 @@ export function pixels(a, b, mode, dir, out) {
             throw fail("pixel regression at tick " + i + " max=" + d.max + " " + file);
     }
 }
+export function idleCounters(base, head, pair, card) {
+    const p = card?.primary;
+    const primary = card?.claim === "counter" && pair === p.lane + ":" + p.workload && p.metric === "presents";
+    const allowed = card?.allowed_changes[pair + ":presents"];
+    if (base.idle_state === "continuous_active") {
+        // Wall-clock throughput cannot prove a reduction. A card can target stopping entirely.
+        if (primary || allowed !== undefined) {
+            if ((primary ? p.predicted : allowed) === 0 && head.idle_state === "settled" && head.totals.presents === 0)
+                return;
+            throw fail(pair + " continuous redraw did not stop");
+        }
+        if (head.idle_state === "continuous_active") return;
+    }
+    if (base.idle_state !== head.idle_state)
+        throw fail(pair + " idle state " + base.idle_state + " -> " + head.idle_state);
+    counters(base.totals, head.totals, pair, card);
+}
 export function counters(base, head, pair, card, noise = {}) {
     const p = card?.primary;
     if (Object.keys(base).sort().join() !== Object.keys(head).sort().join()) throw fail("counter coverage " + pair);

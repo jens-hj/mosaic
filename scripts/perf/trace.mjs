@@ -1,5 +1,5 @@
 import { build, cli, options, report, selection, verify } from "./build.mjs";
-import { collect } from "./lanes.mjs";
+import { collect, coreNoise } from "./lanes.mjs";
 import { lanes } from "./workloads.mjs";
 import assert from "node:assert/strict";
 
@@ -16,11 +16,13 @@ cli(async () => {
             Object.assign(row, await collect(b, item, data.dir, true));
             if (item.lane === "core") {
                 const repeat = await collect(b, item, data.dir);
-                assert.equal(row.checksum, repeat.checksum);
+                row.tolerance = coreNoise(row, repeat);
                 row.noise = Object.fromEntries(
                     Object.entries(row.totals).map(([k, n]) => [k, Math.abs(n - repeat.totals[k])]),
                 );
             }
+            if (item.lane === "native-idle")
+                console.log(row.workload, row.idle_state, row.presents_per_second, "presents/s");
             for (const k of Object.keys(row.kinds ?? {})) kinds.add(+k);
             const causes = {};
             for (const p of row.passes ?? []) {

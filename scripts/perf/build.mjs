@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, openSync, closeSync } from "node:fs";
+import { existsSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, openSync, closeSync } from "node:fs";
 import { parseArgs } from "node:util";
 import assert from "node:assert/strict";
 import { hash, web, workloads } from "./workloads.mjs";
@@ -73,10 +73,27 @@ export function cli(main) {
         process.exitCode = e.exit ?? 2;
     });
 }
-export function runBuild(root, env, log, cmd, args) {
+const expand = (s) =>
+    s.split(",").flatMap((part) => {
+        const [a, b = a] = part.split("-").map(Number);
+        return Array.from({ length: b - a + 1 }, (_, i) => a + i);
+    });
+export function eligibleCpus(first, allowed, mask) {
+    const cpus = expand(allowed).filter((n) => n >= first && n <= 15);
+    // Without a P-core PMU mask, one CPU prevents migration between unknown PMUs.
+    if (mask === null) return cpus.slice(0, 1);
+    const performance = expand(mask);
+    return cpus.filter((n) => performance.includes(n));
+}
+export function performanceCpus(first) {
+    const allowed = readFileSync("/proc/self/status", "utf8").match(/^Cpus_allowed_list:\s*(.+)$/m)[1];
+    const path = "/sys/devices/cpu_core/cpus";
+    return eligibleCpus(first, allowed, existsSync(path) ? readFileSync(path, "utf8").trim() : null);
+}
+export function runBuild(root, env, log, cmd, args, affinity = "2-15") {
     const fd = openSync(log, "a");
     try {
-        const r = spawnSync("taskset", ["-c", "2-15", "nice", "-n", "19", "ionice", "-c", "3", cmd, ...args], {
+        const r = spawnSync("taskset", ["-c", affinity, "nice", "-n", "19", "ionice", "-c", "3", cmd, ...args], {
             cwd: root,
             env,
             stdio: ["ignore", fd, fd],

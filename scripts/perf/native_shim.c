@@ -224,6 +224,7 @@ void wgpuQueueSubmit(WGPUQueue q,size_t n,WGPUCommandBuffer const *cmd) {
 }
 __attribute__((destructor)) static void finish(void) {
     if (!out) return;
+    if (idle) fprintf(out, "end %llu\n", clock_ns() - started);
     struct timespec t;
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&t);
     fprintf(out,"{\"process_cpu_ms\":%.6f,\"totals\":{\"presents\":%llu,\"passes\":%llu,\"page_reloads\":%llu,"

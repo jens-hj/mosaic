@@ -2,21 +2,16 @@ import { readFileSync, readdirSync, mkdirSync, openSync, closeSync } from "node:
 import { spawnSync, execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { free, unavailable } from "./browser.mjs";
-import { home } from "./build.mjs";
+import { home, performanceCpus } from "./build.mjs";
 
 const read = (path) => readFileSync(path, "utf8").trim();
-const expand = (s) =>
-    s.split(",").flatMap((part) => {
-        const [a, b = a] = part.split("-").map(Number);
-        return Array.from({ length: b - a + 1 }, (_, i) => a + i);
-    });
 export async function quiet(data, run) {
     mkdirSync(home, { recursive: true });
     const fd = openSync(home + "/timing.lock", "a");
     try {
         if (spawnSync("flock", ["-w", "1800", "3"], { stdio: ["ignore", "ignore", "ignore", fd] }).status)
             throw unavailable("timing lock busy");
-        const cores = expand(read("/sys/devices/cpu_core/cpus")).filter((v) => v >= 4 && v <= 15);
+        const cores = performanceCpus(4);
         if (!cores.length) throw unavailable("no P cores");
         execFileSync("taskset", ["-apc", cores.join(","), String(process.pid)]);
         const card = readdirSync("/sys/class/drm").find(

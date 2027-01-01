@@ -2,9 +2,9 @@ import { zenSmoke } from "./browser.mjs";
 import { mkdirSync, rmSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { build, cli, fail, json, options, report, selection, verify } from "./build.mjs";
-import { collect, smoke } from "./lanes.mjs";
+import { collect, coreNoise, smoke } from "./lanes.mjs";
 import { readCard } from "./card.mjs";
-import { pixels, counters } from "./pixels.mjs";
+import { pixels, counters, idleCounters } from "./pixels.mjs";
 import { lanes } from "./workloads.mjs";
 
 cli(async () => {
@@ -49,11 +49,13 @@ cli(async () => {
                 let noise = {};
                 if (lane === "core") {
                     const repeat = (row.repeat = await run(a));
-                    if (repeat.checksum !== left.checksum) throw Error("unstable checksum");
-                    for (const [k, n] of Object.entries(left.totals)) noise[k] = Math.abs(n - repeat.totals[k]);
+                    noise = row.noise = coreNoise(left, repeat);
                 }
-                counters(left.totals, right.totals, pair, c, noise);
-                if (self) counters(right.totals, left.totals, pair, c, noise);
+                if (lane === "native-idle") idleCounters(left, right, pair, c);
+                else {
+                    counters(left.totals, right.totals, pair, c, noise);
+                    if (self) counters(right.totals, left.totals, pair, c, noise);
+                }
                 console.log(pair, scale, "checked");
             }
         }

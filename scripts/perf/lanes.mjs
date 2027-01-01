@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { browser, gpuGuard, radv, virtual, unavailable, live } from "./browser.mjs";
 import { coverage } from "./ratchet.mjs";
 import { hash } from "./workloads.mjs";
-import { json, runBuild } from "./build.mjs";
+import { json, performanceCpus, runBuild } from "./build.mjs";
 
 export function image(bytes, width, height, channels, dir) {
     if (bytes.length !== width * height * channels || !bytes.some((v, i) => v !== bytes[i % channels]))
@@ -11,6 +11,31 @@ export function image(bytes, width, height, channels, dir) {
     const id = hash(bytes);
     if (dir) writeFileSync(dir + "/" + id, bytes);
     return { width, height, channels, id };
+}
+const settleSeconds = 2,
+    startupCap = 20,
+    observeSeconds = 10;
+export function idleWindow(times, elapsed) {
+    if (!times.length || times[0] >= startupCap || times.some((t, i) => !Number.isFinite(t) || t < (times[i - 1] ?? 0)))
+        throw Error("idle missing or invalid startup coverage");
+    // Use the first quiet interval. Restarting on a later submit would hide an idle wake.
+    const last = times.find((t, i) => (times[i + 1] ?? Infinity) >= t + settleSeconds);
+    const settledAt = last + settleSeconds;
+    const start = Math.min(settledAt, startupCap);
+    if (!Number.isFinite(elapsed) || elapsed < start + observeSeconds || elapsed < times.at(-1))
+        throw Error("incomplete idle observation");
+    const presents = times.filter((t) => t >= start && t < start + observeSeconds).length;
+    const active = settledAt > startupCap;
+    if (active && settledAt <= start + observeSeconds) throw Error("idle settled after startup cap");
+    return {
+        idle_state: active ? "continuous_active" : "settled",
+        start_s: start,
+        duration_s: observeSeconds,
+        elapsed_s: elapsed,
+        presents_per_second: presents / observeSeconds,
+        totals: { presents },
+        times,
+    };
 }
 export function native(root, lane, w, dir, images) {
     const gpu = lane === "native-gpu",
@@ -57,7 +82,8 @@ export function native(root, lane, w, dir, images) {
               "-s",
               "-screen 0 1400x1000x24",
               "timeout",
-              "13s",
+              // Capture enough monotonic timestamps for even the latest window, plus launch slack.
+              startupCap + observeSeconds + 5 + "s",
               ...shim,
               "SDL_VIDEO_DRIVER=x11",
               "PERF_IDLE=1",
@@ -76,8 +102,8 @@ export function native(root, lane, w, dir, images) {
     if (!lines[0].startsWith("start ")) throw Error("shim not active");
     if (idle) {
         const times = lines.filter((x) => x.startsWith("submit ")).map((x) => Number(x.slice(7)) / 1e9);
-        if (!times.some((t) => t < 3)) throw Error("idle missing startup coverage");
-        return { adapter, totals: { presents: times.filter((t) => t >= 3 && t < 13).length }, times };
+        const elapsed = Number(lines.find((x) => x.startsWith("end "))?.slice(4)) / 1e9;
+        return { adapter, ...idleWindow(times, elapsed) };
     }
     const result = JSON.parse(lines.pop());
     const states = [];
@@ -103,37 +129,42 @@ export function native(root, lane, w, dir, images) {
         limits: "RGB only. Script advances on present. Idle requires Xvfb.",
     };
 }
+// One random A/A delta is neither a stable tolerance nor a safe upper bound.
+export function coreNoise(base, repeat) {
+    if (base.checksum !== repeat.checksum) throw Error("unstable checksum");
+    const noise = { instructions: 10000, heap_allocs: 0, buffer_copies: 0 };
+    for (const [k, limit] of Object.entries(noise))
+        if (Math.abs(base.totals[k] - repeat.totals[k]) > limit) throw Error("unstable core " + k);
+    return noise;
+}
 function core(root, w, dir, trace) {
     const folder = mkdtempSync(dir + "/core-"),
         path = folder + "/receipt.json",
         log = folder + "/profile.log";
-    runBuild(root, { ...process.env, BLOOD_DB: root + ".db" }, log, "blood", [
-        "profile",
-        "perf_bench.main",
-        "--alloc",
-        "--save",
-        path,
-        "--",
-        w.fixture,
-    ]);
+    const cores = performanceCpus(2);
+    if (!cores.length) throw unavailable("no eligible CPU for core profiling");
+    const profile = (...flags) =>
+        runBuild(
+            root,
+            { ...process.env, BLOOD_DB: root + ".db" },
+            log,
+            "blood",
+            ["profile", "perf_bench.main", ...flags, "--", w.fixture],
+            cores.join(","),
+        );
+    profile("--alloc", "--save", path);
     let lines = null;
     if (trace) {
         if (spawnSync("which", ["perf"]).status !== 0) lines = "perf missing on PATH, only allocation sites available";
         else {
-            runBuild(root, { ...process.env, BLOOD_DB: root + ".db" }, log, "blood", [
-                "profile",
-                "perf_bench.main",
-                "--lines",
-                "--",
-                w.fixture,
-            ]);
+            profile("--lines");
             lines = log;
         }
     }
     const { checksum, insns: instructions, heap_allocs, buffer_copies } = json(path);
     if (!checksum || !instructions || ![instructions, heap_allocs, buffer_copies].every(Number.isSafeInteger))
         throw unavailable("missing PMU or allocation counts in " + path);
-    return { totals: { instructions, heap_allocs, buffer_copies }, checksum, log, lines };
+    return { totals: { instructions, heap_allocs, buffer_copies }, checksum, cores, log, lines };
 }
 export async function collect(build, { lane, w }, dir, trace = false, images = null) {
     let result;
