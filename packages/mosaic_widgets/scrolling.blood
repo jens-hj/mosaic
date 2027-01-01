@@ -100,6 +100,28 @@ pub fn UiTree.reveal_rect(mut ui: UiTree, id: ElementId, local: mosaic_core.Rect
     }
 }
 
+/// Ends every glide where it was going. A host with reduced motion calls this before `UiTree.tick`.
+pub fn UiTree.land_scrolls(mut ui: UiTree) {
+    for i in 0..ui.elements.len() {
+        if !ui.elements[i].alive { continue }
+        if ui.elements[i].widget is .ScrollView { state, .. } {
+            if !scroll_view_ticks(ui, i) { continue }
+            if state.target_x == state.offset_x && state.target_y == state.offset_y { continue }
+            let view = ui.layout.layout_rect(ui.elements[i].layout_node)
+            let content = ui.layout.content_size(ui.elements[i].layout_node)
+            let next = state
+            next.viewport_width = view.width
+            next.viewport_height = view.height
+            next.content_width = content.width
+            next.content_height = content.height
+            next.jump_to_x(state.target_x)
+            next.jump_to(state.target_y)
+            put_active_scroll(mut ui, ElementId { index: i.to_u32(), gen: ui.elements[i].gen }, next)
+            ui.dirty = true
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Idle deadlines
 // ---------------------------------------------------------------------------

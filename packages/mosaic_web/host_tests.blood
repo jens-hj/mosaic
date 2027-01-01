@@ -362,6 +362,22 @@ test "new touch, cancellation, reduced motion and edges stop pan momentum" {
     assert edge.ui.scroll_offset_y(edge.root) == 800.0 && edge.touch.fling.is_none()
 }
 
+test "with reduced motion a reveal lands in one frame, and glides without it" {
+    for reduced in [false, true] {
+        let h = pan_host()
+        let body = h.ui.children_of(h.root)[0]
+        h.services.reduced_motion = reduced
+        let _ = h.tick_and_encode(0.016)
+        h.ui.reveal_rect(body, mosaic_core.Rect.new(0.0, 480.0, 200.0, 20.0))
+        let shown = h.tick_and_encode(0.016)
+        let y = h.ui.scroll_offset_y(h.root)
+        assert if reduced { y == 400.0 } else { y > 0.0 && y < 400.0 }
+        assert shown.needs_redraw != reduced
+        for _ in 0..200 { let _ = h.tick_and_encode(0.016) }
+        assert h.ui.scroll_offset_y(h.root) == 400.0
+    }
+}
+
 test "scroll and drag paint match forced settlement across slider, resize, font and word changes" {
     let h = pan_host()
     let body = h.ui.children_of(h.root)[0]
