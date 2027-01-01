@@ -8,7 +8,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
 #include <time.h>
+#endif
 
 #if defined(__ANDROID__) && __has_include(<android/log.h>)
 #include <android/log.h>
@@ -2670,9 +2676,18 @@ static WGPURenderPipeline select_backdrop_pipeline(MosaicWgpuCtx *ctx, float kki
 }
 
 static uint64_t monotonic_ns(void) {
+#ifdef _WIN32
+    LARGE_INTEGER frequency, now;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&now);
+    /* Split the seconds off first. The product alone overflows within half an hour at 10 MHz. */
+    uint64_t hz = (uint64_t)frequency.QuadPart, ticks = (uint64_t)now.QuadPart;
+    return ticks / hz * 1000000000ULL + ticks % hz * 1000000000ULL / hz;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 static uint64_t monotonic_us(void) {
