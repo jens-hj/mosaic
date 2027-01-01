@@ -31,6 +31,19 @@ priv fn new_channel() -> ChannelState {
     ChannelState { sent: [], vlist: move vlist, scroll: move scroll }
 }
 
+priv fn step_chat(
+    mut channel: ChannelState, mut tabs: mosaic_widgets.Tabs, height: f32, dt: f32, runtime_active: bool,
+) -> bool {
+    let tabs_active = tabs.step(dt)
+    channel.scroll.content_height = channel.vlist.total_height() + 24.0
+    channel.scroll.viewport_height = height
+    // At row 100,000 an f32 spring can stop short of its target. Keep the
+    // drawn position and sleep only when both value and velocity stop changing.
+    let before = channel.scroll.motion
+    let scrolling = channel.scroll.step(dt) && channel.scroll.motion != before
+    runtime_active || tabs_active || scrolling
+}
+
 priv fn send_message(mut state: ChannelState, mut composer: mosaic_widgets.EditBuffer) {
     let body = composer.to_str()
     if body.is_empty() { return }
@@ -220,6 +233,7 @@ priv fn run_chat() -> u8 needs {
     let composer = mosaic_widgets.EditBuffer.from_str("")
     let composer_focused = true
     rt.window.set_text_input(true)
+    let animating = true
 
     loop () {
         if !rt.running {
@@ -229,7 +243,7 @@ priv fn run_chat() -> u8 needs {
             break
         }
 
-        let event = rt.wait_event_if_idle(true)
+        let event = rt.wait_event_if_idle(animating || max_frames > 0)
         while event is .Some(ev) {
             match ev {
                 .PointerMove { pos } => {
@@ -334,8 +348,7 @@ priv fn run_chat() -> u8 needs {
             break
         }
 
-        let dt = rt.begin_frame()
-        let _ = tabs.step(dt)
+        let (dt, runtime_active) = rt.tick_frame()
         let theme = rt.theme()
         let pal = theme.palette
         let scale = rt.metrics.scale
@@ -347,9 +360,7 @@ priv fn run_chat() -> u8 needs {
         )
         let vp_rect = rt.ui.layout_rect(nodes.list_viewport)
         let active_idx = tabs.active
-        channels[active_idx].scroll.content_height = channels[active_idx].vlist.total_height() + 24.0
-        channels[active_idx].scroll.viewport_height = vp_rect.height
-        let _ = channels[active_idx].scroll.step(dt)
+        animating = step_chat(mut channels[active_idx], mut tabs, vp_rect.height, dt, runtime_active)
 
         // Style retained chrome with live Catppuccin theme tokens.
         rt.ui.set_visual(nodes.sidebar, mosaic_widgets.Visual {
@@ -532,4 +543,70 @@ test "R-EX-01 switching tabs isolates history, message count and scroll" {
     assert channels[tabs.active].sent[0].body == "only in b"
     assert channels[tabs.active].vlist.item_count == INITIAL_MESSAGES + 1
     assert channels[tabs.active].scroll.offset_y == 45.0
+}
+
+priv fn assert_scroll_settles(mut channel: ChannelState, height: f32) {
+    let tabs = mosaic_widgets.Tabs.new(["chat"], 0)
+    let dt: f32 = 1.0 / 60.0
+    // Compare with uninterrupted stepping, including the frames chat would sleep through.
+    let reference = channel.scroll
+    reference.viewport_height = height
+    let moving = true
+    for frame in 0..120 {
+        let _ = reference.step(dt)
+        if moving { moving = step_chat(mut channel, mut tabs, height, dt, false) }
+        if frame == 0 { assert moving }
+        assert channel.scroll == reference
+    }
+    assert !moving
+}
+
+test "chat settles within two seconds of layout in the default window" {
+    let ui = mosaic_widgets.UiTree.new()
+    let nodes = build_chat_ui(mut ui)
+    ui.compute_layout(nodes.root, mosaic_core.Size.new(1220.0, 780.0))
+    let height = ui.layout_rect(nodes.list_viewport).height
+    assert height == 652.0
+    let channel = new_channel()
+    assert_scroll_settles(mut channel, height)
+}
+
+test "chat settles within two seconds of a wheel step at row 100000" {
+    let channel = new_channel()
+    channel.scroll.viewport_height = 652.0
+    channel.scroll.jump_to(channel.scroll.max_scroll())
+    channel.scroll.scroll_by(110.0)
+    assert_scroll_settles(mut channel, 652.0)
+}
+
+test "a resize, a sent message and both jump buttons restart a sleeping scroll" {
+    let channel = new_channel()
+    assert_scroll_settles(mut channel, 652.0)
+    assert_scroll_settles(mut channel, 710.0)
+    let composer = mosaic_widgets.EditBuffer.from_str("new message")
+    send_message(mut channel, mut composer)
+    assert_scroll_settles(mut channel, 710.0)
+    channel.scroll.target_y = 0.0
+    assert_scroll_settles(mut channel, 710.0)
+    channel.scroll.target_y = channel.scroll.max_scroll()
+    assert_scroll_settles(mut channel, 710.0)
+}
+
+test "runtime animations and tab motion keep chat awake independently and advance together" {
+    let channel = new_channel()
+    let tabs = mosaic_widgets.Tabs.new(["a", "b"], 0)
+    let dt: f32 = 1.0 / 60.0
+    // tick_frame combines the theme, hover and tooltip transitions.
+    assert !step_chat(mut channel, mut tabs, 600.0, dt, false)
+    assert step_chat(mut channel, mut tabs, 600.0, dt, true)
+    assert tabs.select(1)
+    channel.scroll.scroll_by(110.0)
+    let start = channel.scroll.offset_y
+    assert step_chat(mut channel, mut tabs, 600.0, dt, true)
+    assert tabs.indicator.value > 0.0 && channel.scroll.offset_y < start
+    channel.scroll.jump_to(0.0)
+    assert step_chat(mut channel, mut tabs, 600.0, dt, false)
+    for _ in 0..120 { let _ = step_chat(mut channel, mut tabs, 600.0, dt, false) }
+    assert !step_chat(mut channel, mut tabs, 600.0, dt, false)
+    assert tabs.indicator == mosaic_core.SpringMotion.at(1.0)
 }
