@@ -25,6 +25,9 @@
 
 #define MOSAIC_CURSOR_COUNT (MOSAIC_CURSOR_RESIZE_NESW + 1)
 #define MOSAIC_CURSOR_PROPERTY "mosaic.cursor_kind"
+#define MOSAIC_MIN_WIDTH_PROPERTY "mosaic.min_width"
+#define MOSAIC_MIN_HEIGHT_PROPERTY "mosaic.min_height"
+#define MOSAIC_UNITS_PROPERTY "mosaic.units"
 
 typedef struct HitTest {
     int32_t border;
@@ -190,6 +193,30 @@ static float window_units(SDL_Window *window) {
 #endif
 }
 
+/* SDL keeps the minimum in window coordinates, so it has to follow window_units. */
+static void apply_min_size(SDL_Window *window) {
+    SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    float units = window_units(window);
+    SDL_SetWindowMinimumSize(window,
+        (int)SDL_roundf(SDL_GetNumberProperty(props, MOSAIC_MIN_WIDTH_PROPERTY, 0) * units),
+        (int)SDL_roundf(SDL_GetNumberProperty(props, MOSAIC_MIN_HEIGHT_PROPERTY, 0) * units));
+}
+
+#ifdef SDL_PLATFORM_WINDOWS
+/* SDL keeps the physical size when the scale changes. Keep the logical one, as Windows expects. */
+static void follow_display_scale(SDL_Window *window) {
+    SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    float before = SDL_GetFloatProperty(props, MOSAIC_UNITS_PROPERTY, 1.0f), now = window_units(window);
+    int w, h;
+    if (before == now || !SDL_GetWindowSize(window, &w, &h)) return;
+    SDL_SetFloatProperty(props, MOSAIC_UNITS_PROPERTY, now);
+    /* A raised minimum may resize the window, so read the size first. */
+    apply_min_size(window);
+    if (SDL_GetWindowFlags(window) & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN)) return;
+    SDL_SetWindowSize(window, (int)SDL_roundf(w * now / before), (int)SDL_roundf(h * now / before));
+}
+#endif
+
 /* Physical pixels per logical pixel, for a window of lw coordinates and pw physical pixels. */
 static float window_scale(SDL_Window *window, int lw, int pw) {
     float scale = SDL_GetWindowPixelDensity(window);
@@ -315,6 +342,7 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
     slot->window = win;
 #ifdef SDL_PLATFORM_WINDOWS
     float units = window_units(win);
+    SDL_SetFloatProperty(SDL_GetWindowProperties(win), MOSAIC_UNITS_PROPERTY, units);
     if (units != 1.0f) SDL_SetWindowSize(win, (int)SDL_roundf(width * units), (int)SDL_roundf(height * units));
 #endif
 #ifdef SDL_PLATFORM_LINUX
@@ -571,8 +599,10 @@ int32_t mosaic_window_set_drag_regions(uint64_t handle, const MosaicDragRect *dr
 void mosaic_window_set_min_size(uint64_t handle, int32_t min_w, int32_t min_h) {
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
     if (slot && slot->window && !MOSAIC_MOBILE) {
-        float units = window_units(slot->window);
-        SDL_SetWindowMinimumSize(slot->window, min_w > 0 ? (int)(min_w * units) : 0, min_h > 0 ? (int)(min_h * units) : 0);
+        SDL_PropertiesID props = SDL_GetWindowProperties(slot->window);
+        SDL_SetNumberProperty(props, MOSAIC_MIN_WIDTH_PROPERTY, SDL_max(min_w, 0));
+        SDL_SetNumberProperty(props, MOSAIC_MIN_HEIGHT_PROPERTY, SDL_max(min_h, 0));
+        apply_min_size(slot->window);
     } else if (slot && slot->virtual_window.id) {
         slot->virtual_window.min_w = min_w;
         slot->virtual_window.min_h = min_h;
@@ -901,6 +931,9 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out, char *
             int lw = 0, lh = 0, pw = 0, ph = 0;
             float scale = 1.0f;
             if (win) {
+#ifdef SDL_PLATFORM_WINDOWS
+                if (ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) follow_display_scale(win);
+#endif
                 SDL_GetWindowSize(win, &lw, &lh);
                 SDL_GetWindowSizeInPixels(win, &pw, &ph);
                 scale = window_scale(win, lw, pw);
