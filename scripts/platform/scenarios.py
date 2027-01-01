@@ -60,13 +60,17 @@ def counter_zoom(driver, bins, shots):
         check(counted.crop(window) != start.crop(window), "= did not count")
 
 
+# App, window title, a point on the title bar and one on a control inside it.
+TITLE_BARS = (
+    ("music_app", "Vesper", (200, 75), (650, 80)),
+    ("dashboard_app", "Relay", (450, 49), (810, 49)),
+    ("text_editor_app", "Nocturne", (640, 19), (1220, 19)),
+)
+
+
 def title_bars(driver, bins, shots):
     """R-PLT-02: a press on a title bar moves the window, and one on its controls does not."""
-    for name, title, bar, control in (
-        ("music_app", "Vesper", (200, 75), (650, 80)),
-        ("dashboard_app", "Relay", (450, 49), (810, 49)),
-        ("text_editor_app", "Nocturne", (640, 19), (1220, 19)),
-    ):
+    for name, title, bar, control in TITLE_BARS:
         with driver.launch(bins / name, title, shots) as app:
             moves = app.move_requests()
 
@@ -384,6 +388,7 @@ def macos(bins, shots, work):
 
 
 def windows(bins, shots, work):
+    import windows as win32
     from windows import Windows
     os.environ["MOSAIC_THEME"] = "dark"
     failures = 0
@@ -393,15 +398,28 @@ def windows(bins, shots, work):
         try:
             scenario(*args)
             print(f"ok {name}", flush=True)
-        except (AssertionError, RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+        except (AssertionError, RuntimeError, OSError, subprocess.SubprocessError, SystemExit) as e:
             failures += 1
             print(f"FAILED {name}: {e}", flush=True)
 
-    for scenario in (counter_click, counter_keys, counter_zoom, probe_input, slider_drag):
-        run(scenario.__name__, scenario, Windows, bins, shots)
-    run("accessibility", accessibility, Windows, bins / "counter_mosaic.exe")
-    run("probe_accessibility", probe_accessibility, Windows, bins / "platform_probe.exe", "Microsoft Basic Render Driver")
-    run("preview", preview, Windows, bins / "mosaic_preview.exe", work)
+    def open_url():
+        with Windows.launch(bins / "platform_probe.exe", "Platform Probe") as app:
+            app.open_url()
+
+    # The scaled windows need this much room.
+    with win32.desktop(1920, 1080):
+        for scenario in (counter_click, counter_keys, counter_zoom, slider_drag):
+            run(scenario.__name__, scenario, Windows, bins, shots)
+        run("probe_input and clipboard", probe_input, Windows, bins, shots, win32.pasteboard)
+        run("accessibility", accessibility, Windows, bins / "counter_mosaic.exe")
+        run("probe_accessibility", probe_accessibility, Windows, bins / "platform_probe.exe", "Microsoft Basic Render Driver")
+        run("slider_values", win32.slider_values, bins)
+        run("title_bars", win32.title_bars, TITLE_BARS, bins)
+        run("minimize", win32.minimize, bins, shots)
+        run("scaling", win32.scaling, bins, shots, counter_frame, counter_click, accessibility)
+        run("preview", preview, Windows, bins / "mosaic_preview.exe", work)
+        run("d3d12_examples", win32.d3d12_examples, bins)
+        run("open_url", open_url)
     sys.exit(failures > 0)
 
 
