@@ -15,7 +15,11 @@ concurrency:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -35,10 +39,16 @@ jobs:
           nix develop -c node "$RUNNER_TEMP/ratchet.mjs" --audit "$BASE"
       - run: nix develop -c just gate
       - run: nix develop -c just check-portability
+      - name: Install release archive outside Nix
+        run: bash tools/install/archive.sh "linux-$(uname -m)" "$(build/mosaic --version | cut -d' ' -f2)"
 
   # Real windows on llvmpipe, first on Xvfb and then on a headless Wayland compositor.
   linux-window:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -58,11 +68,107 @@ jobs:
         if: failure()
         with: { name: browser-failures, path: build/browser, retention-days: 7 }
 
-  # Building is all this shows. The support table may say "Builds" for macOS once it has passed.
+  # Cocoa windows on Metal, driven through the system Accessibility and Screen Recording APIs.
   macos:
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
-      - run: nix develop -c just build
+      - run: nix develop -c just gate-macos
+      - run: nix develop -c just smoke-window
+      - name: Install release archive and launch preview outside Nix
+        run: bash tools/install/archive.sh macos-arm64 "$(build/mosaic --version | cut -d' ' -f2)"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with: { name: macos-windows, path: build/macos-shots, retention-days: 7 }
+
+  # The probe on a new iPhone Simulator, and an unsigned IPA that no device has run.
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - run: nix develop -c just smoke-ios
+      - run: nix develop -c just build-ios
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with: { name: ios-simulator, path: build/ios-probe, retention-days: 7 }
+
+  # The arm64 APK, translated on x86_64 emulators with 4 KB and 16 KB pages.
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tag: google_apis, revision: 9, pages: 4096 }
+          - { tag: google_apis_ps16k, revision: 5, pages: 16384 }
+    env:
+      IMAGE: system-images;android-35;${{ matrix.tag }};x86_64
+      BLOOD_DB: /tmp/mosaic-blood/blood-db-p3-android
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - name: Install Android tools and enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -w /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libpulse0 libxkbcommon0 libxcomposite1 libxcursor1 libxi6 libxtst6 libnss3 libgl1 libvulkan1 libxkbcommon-x11-0 libxcb-cursor0 python3-pil
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
+          curl -fsSL --retry 3 https://dl.google.com/android/repository/emulator-linux_x64-16970787.zip -o emulator.zip
+          echo '5f7314368fc6c05c937f6991bb4106214dc389e7  emulator.zip' | sha1sum -c
+          unzip -qo emulator.zip -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/emulator/emulator" -version
+          sdkmanager 'ndk;27.3.13750724' 'platforms;android-35' 'build-tools;35.0.0' "$IMAGE" > sdk.log
+          grep -E '^Pkg.Revision *= *${{ matrix.revision }}$' "$ANDROID_HOME/system-images/android-35/${{ matrix.tag }}/x86_64/source.properties"
+      - name: Run translated arm64
+        shell: bash
+        run: |
+          mkdir -p evidence
+          export ANDROID_USER_HOME="$HOME/.android" ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          adb start-server
+          echo no | timeout 60 avdmanager create avd --force -n probe -k "$IMAGE"
+          avdmanager list avd
+          test -s "$ANDROID_AVD_HOME/probe.ini"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          "$RUNNER_TEMP/emulator/emulator" -avd probe -no-window -no-audio -no-boot-anim -no-metrics -no-snapshot -accel on -gpu swiftshader -cores 2 -memory 3072 -skin 640x960 >evidence/emulator.log 2>&1 &
+          pid=$!
+          trap 'tail -25 evidence/emulator.log; timeout 10 adb emu kill || kill "$pid"' EXIT
+          sleep 3
+          kill -0 "$pid"
+          mkdir -p /tmp/mosaic-blood
+          nix develop -c just build-android --app platform_probe > build.log 2>&1 || { tail -100 build.log; exit 1; }
+          tail -14 build.log
+          deadline=$((SECONDS + 240))
+          until [[ "$(timeout 8 adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = 1 ]]; do
+            kill -0 "$pid"
+            (( SECONDS < deadline )) || exit 1
+            sleep 2
+          done
+          adb shell input keyevent 82
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb shell getprop ro.product.cpu.abilist
+          adb shell wm size
+          adb shell getconf PAGE_SIZE
+          /usr/bin/python3 -u scripts/platform/android.py build/android/platform_probe.apk \
+            --page-size ${{ matrix.pages }} --shots evidence | tee evidence/report.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: android-${{ matrix.tag }}
+          path: |
+            evidence
+            build.log
+          retention-days: 7
