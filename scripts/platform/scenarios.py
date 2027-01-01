@@ -219,9 +219,13 @@ def preview(driver, binary, work):
             failures.append(name)
 
     with driver.launch(binary, "Live .mosaic Preview", None, source) as app:
+        start = app.screenshot()
+        sample = start.width // 3, start.height // 2
+
         def color(frame=None):
-            frame = frame or app.screenshot()
-            return frame.crop((frame.width // 3, frame.height // 2, 1, 1))[:3][::-1]
+            if frame is None:
+                return app.pixel(*sample)
+            return frame.crop((*sample, 1, 1))[:3][::-1]
 
         def error_banner(frame=None):
             frame = frame or app.screenshot()

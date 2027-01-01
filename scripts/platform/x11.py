@@ -17,6 +17,8 @@ PIXELS = "MOSAIC_SMOKE_PIXELS"
 
 class X11(Driver):
     def start(self, binary, args, env):
+        self.origin = None
+        self.framebuffer = Path(os.environ[PIXELS]) / "Xvfb_screen0"
         self.process = subprocess.Popen([binary, *args], env=env)
 
     def find_window(self, title):
@@ -56,6 +58,7 @@ class X11(Driver):
         self.xdotool("type", "--", text)
 
     def resize(self, width, height):
+        self.origin = None
         self.xdotool("windowsize", "--sync", self.window, str(width), str(height))
 
     def screenshot(self):
@@ -64,7 +67,7 @@ class X11(Driver):
         geometry = self.xdotool("getwindowgeometry", "--shell", self.window)
         g = dict(line.split("=") for line in geometry.splitlines())
         x, y, w, h = (int(g[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
-        data = (Path(os.environ[PIXELS]) / "Xvfb_screen0").read_bytes()
+        data = self.framebuffer.read_bytes()
         head = struct.unpack_from(">25I", data)
         if head[1] != 7 or head[11] != 32 or head[7] != 0:
             raise ValueError("expected little-endian 32-bit XWD v7")
@@ -72,8 +75,20 @@ class X11(Driver):
             raise ValueError(f"window outside Xvfb screen: {g}")
         start = head[0] + 12 * head[19] + 4 * x
         stride = head[12]
+        self.origin, self.stride = start + y * stride, stride
         pixels = b"".join(data[start + r * stride : start + r * stride + 4 * w] for r in range(y, y + h))
         return Frame(w, h, pixels)
+
+    def pixel(self, x, y):
+        # The idle preview stays at the position of its last screenshot.
+        # Avoid launching xdotool or copying multiple MB for each 20 ms poll.
+        if self.process.poll() is not None:
+            raise RuntimeError(f"app exited with {self.process.returncode}")
+        if self.origin is None:
+            self.screenshot()
+        with self.framebuffer.open("rb") as screen:
+            screen.seek(self.origin + y * self.stride + x * 4)
+            return screen.read(3)[::-1]
 
     def move_requests(self):
         return MoveRequests()

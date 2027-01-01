@@ -68,6 +68,9 @@ class Driver:
     def screenshot(self):
         raise NotImplementedError
 
+    def pixel(self, x, y):
+        return self.screenshot().crop((x, y, 1, 1))[:3][::-1]
+
     def move_requests(self):
         raise NotImplementedError
 
@@ -87,8 +90,9 @@ class Driver:
 
         deadline = time.monotonic() + TIMEOUT_SECONDS
         last, since = self.screenshot(), time.monotonic()
-        # Mapping a window can precede pipeline creation by several seconds.
-        while time.monotonic() - since < 0.6 or last.pixels == last.pixels[:4] * (last.width * last.height):
+        # The Xvfb cursor can be visible on a black screen for several
+        # seconds before the first present. Require more than cursor-sized ink.
+        while time.monotonic() - since < 0.6 or not last.has_content():
             if time.monotonic() > deadline:
                 raise RuntimeError(f"{name}: the window never came to rest")
             time.sleep(0.05)
@@ -106,6 +110,9 @@ class Frame:
         if width <= 0 or height <= 0 or len(pixels) != height * self.stride:
             raise ValueError(f"invalid capture {width}x{height}")
         self.pixels = pixels
+
+    def has_content(self):
+        return self.pixels.count(self.pixels[:4]) < self.width * self.height - 1024
 
     def crop(self, box):
         x, y, w, h = box
