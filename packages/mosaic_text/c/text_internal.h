@@ -19,6 +19,11 @@
 #endif
 #endif
 
+#ifdef _WIN32
+#include <string.h>
+#define strdup _strdup
+#endif
+
 typedef struct Face {
     uint32_t id, weight, italic;
     char *family, *path;
