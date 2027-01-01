@@ -14,13 +14,15 @@ jobs:
         include:
           - runner: ubuntu-24.04
             target: linux-x86_64
-          - runner: macos-latest
+          - runner: ubuntu-24.04-arm
+            target: linux-aarch64
+          - runner: macos-26
             target: macos-arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
-      - name: Build tools and stage SDK
+      - name: Build release tools
         shell: bash
         run: |
           [[ $GITHUB_REF_NAME =~ ^v[0-9][A-Za-z0-9.+-]*$ ]]
@@ -30,30 +32,9 @@ jobs:
             blood build mosaic_cli.main -o build/mosaic
             blood build mosaic_compile.main -o build/mosaic_compile
             blood build mosaic_preview.main -o build/mosaic_preview
-            sh tools/install/stage.sh dist
           '
-      - name: Use host loader and native libraries outside Nix
-        shell: bash
-        run: |
-          if [[ $RUNNER_OS == Linux ]]; then
-            sudo apt-get update
-            sudo apt-get install -y patchelf
-            for tool in dist/bin/*; do
-              patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 --remove-rpath "$tool"
-            done
-          else
-            for tool in dist/bin/*; do
-              while read -r lib; do
-                install_name_tool -change "$lib" "@rpath/${lib##*/}" "$tool"
-              done < <(otool -L "$tool" | awk '$1 ~ /^\/nix\/store\// {print $1}')
-              install_name_tool -add_rpath /opt/homebrew/lib "$tool"
-              codesign --force -s - "$tool"
-            done
-          fi
-          test "$(dist/bin/mosaic --version)" = "mosaic ${GITHUB_REF_NAME#v}"
-          dist/bin/mosaic init "$RUNNER_TEMP/hello" --no-nix --no-git
-          dist/bin/mosaic_compile "$RUNNER_TEMP/hello/app.mosaic" -o "$RUNNER_TEMP/check.blood"
-          tar -czf "mosaic-${GITHUB_REF_NAME#v}-${{ matrix.target }}.tar.gz" -C dist bin share
+      - name: Package and test the installed archive outside Nix
+        run: bash tools/install/archive.sh "${{ matrix.target }}" "${GITHUB_REF_NAME#v}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}

@@ -192,7 +192,7 @@ For a fork or release, specify `--mosaic-url https://github.com/owner/repository
 <summary><b>Install without Nix</b></summary>
 <br>
 
-Once a tagged release is published, the installer downloads its Linux x86_64 or macOS arm64 archive, verifies SHA-256 and installs the tools under `~/.mosaic/bin`. Choose one installer command below.
+Once a tagged release is published, the installer downloads its Linux x86_64, Linux aarch64 or macOS arm64 archive, verifies SHA-256 and installs the tools under `~/.mosaic/bin`. Choose one installer command below.
 
 ```sh
 # For private access with an authenticated GitHub CLI
@@ -205,7 +205,7 @@ mosaic doctor
 mosaic init hello --no-nix
 ```
 
-Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang and LLD separately. Native builds and preview need SDL3, wgpu-native, AccessKit C, HarfBuzz, FreeType, FriBidi, libunibreak and (on Linux) Fontconfig and Vulkan. Make their libraries available to the system loader. For nonstandard headers or libraries, point `BLOOD_CC` at a Clang wrapper with the appropriate include and link flags. The release workflow is in `.github/workflows/release.yml`.
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang and LLD separately. Native builds and preview need SDL3, wgpu-native, AccessKit C, HarfBuzz, FreeType, FriBidi, libunibreak and (on Linux) Fontconfig and Vulkan. The macOS arm64 previewer bundles AccessKit C, wgpu-native and libunibreak. Install its other dependencies with `brew install sdl3 harfbuzz freetype fribidi`. Make the libraries for native builds available to the system loader. For nonstandard headers or libraries, point `BLOOD_CC` at a Clang wrapper with the appropriate include and link flags. The release workflow is in `.github/workflows/release.yml`.
 
 </details>
 
