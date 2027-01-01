@@ -19,7 +19,20 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
       - uses: cachix/install-nix-action@v32
+      - name: Audit performance ceilings
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: |
+          git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null || { echo "audit base $BASE not found"; exit 1; }
+          if git cat-file -e "$BASE:scripts/perf/ratchet.mjs"; then
+            git show "$BASE:scripts/perf/ratchet.mjs" > "$RUNNER_TEMP/ratchet.mjs"
+          else
+            cp scripts/perf/ratchet.mjs "$RUNNER_TEMP/ratchet.mjs"
+          fi
+          nix develop -c node "$RUNNER_TEMP/ratchet.mjs" --audit "$BASE"
       - run: nix develop -c just gate
       - run: nix develop -c just check-portability
 

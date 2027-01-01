@@ -382,7 +382,7 @@ They started from Rust Mosaic's shaders and 14 share a name with one of them, bu
 - **`web/mosaic_renderer.js`** composes frames on the GPU and caches text, outlines and shadows in texture atlases. It uses `web/mosaic_paint.js` for paints and masks and `web/mosaic_text.js` for text.
 - **`web/mosaic_web.js`** draws with WebGPU and **`web/mosaic_webgl.js`** with WebGL2.
 
-`just test-web` runs the tests in Node with the real module, a fake page and no GPU. They are part of the gate. Browser checks run separately.
+`just test-web` runs the tests in Node with the real module, a fake page and no GPU. It also checks the deterministic counter ceilings in `perf/ratchet.json`. Browser checks run separately. See [the performance harness](scripts/perf/README.md) for `just perf-trace`, `just perf-oracle`, `just perf-compare` and `just perf-ratchet`.
 
 Known differences from the native renderer:
 

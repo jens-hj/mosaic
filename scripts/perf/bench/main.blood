@@ -1,0 +1,101 @@
+namespace perf_bench
+
+priv fn branch(mut g: mosaic_core.ReactiveGraph, id: u64) -> mosaic_core.ReactiveValue {
+    .I64(2 * g.get_i64(mosaic_core.StateId { index: id.to_u32(), gen: 1 }))
+}
+
+priv fn join_pair(mut g: mosaic_core.ReactiveGraph, ids: u64) -> mosaic_core.ReactiveValue {
+    let a = g.read_derived_i64(mosaic_core.DerivedId { index: (ids >> 32).to_u32(), gen: 1 })
+    let b = g.read_derived_i64(mosaic_core.DerivedId { index: ids.to_u32(), gen: 1 })
+    .I64(a + b)
+}
+
+priv fn signals() -> u64 {
+    let g = mosaic_core.ReactiveGraph.new()
+    let scope = g.create_scope()
+    g.push_scope(scope)
+    let input = g.create_i64(0)
+    let pairs: Vec<mosaic_core.DerivedId> = []
+    for _ in 0..32 {
+        let a = g.create_derived(branch, input.index.to_u64())
+        let b = g.create_derived(branch, input.index.to_u64())
+        pairs.push(g.create_derived(join_pair, (a.index.to_u64() << 32) | b.index.to_u64()))
+    }
+    g.pop_scope()
+    let sum: u64 = 0
+    for i in 0..500 {
+        let _ = g.set_i64(input, i.to_i64())
+        for pair in pairs { sum += g.read_derived_i64(pair).to_u64() }
+    }
+    g.dispose_scope(scope)
+    assert !g.state_alive(input)
+    sum
+}
+
+priv fn layout(full: bool) -> u64 {
+    let t = mosaic_layout.LayoutTree.new()
+    let root = t.add_node(mosaic_layout.Style { direction: .Row })
+    let leaf = t.add_node(mosaic_layout.Style {})
+    t.append_child(root, leaf)
+    for _ in 0..256 {
+        let item = t.add_node(mosaic_layout.Style { width: .Fill, height: .Fill })
+        t.append_child(root, item)
+    }
+    let sum: u64 = 0
+    for i in 0..400 {
+        let d = (i % 16).to_f32()
+        if !full { t.set_style(leaf, mosaic_layout.Style { width: .Px(d), height: .Fill }) }
+        t.compute_layout(root, mosaic_core.Size.new(if full { 1024.0 + d } else { 1024.0 }, 600.0))
+        sum += t.layout_rect(root).width.to_u64() + t.layout_rect(leaf).width.to_u64()
+    }
+    sum
+}
+
+priv fn shape() -> u64 needs { mosaic_text.TextSys } fails { mosaic_text.TextError } {
+    let engine = mosaic_text.TextEngine.new_embedded()?
+    let sum: u64 = 0
+    for i in 0..500 {
+        let run = engine.shape("Mosaic ΩЖ office $i", mosaic_text.FontSpec {}, 1.0, 0.0)
+        sum += run.glyphs.len() + run.size.width.to_u64()
+    }
+    mosaic_text.TextEngine.close(move engine)
+    sum
+}
+
+priv fn scene_work(encode: bool) -> u64 {
+    let scene = mosaic_render.Scene.overlay()
+    for i in 0..512 {
+        let rect = mosaic_core.Rect.new((i % 32).to_f32(), (i / 32).to_f32(), 24.0, 32.0)
+        scene.push_shape(mosaic_render.Shape.rect_solid(rect, mosaic_core.COLOR_WHITE))
+    }
+    let flat = mosaic_render_wgpu.FlattenedScene.new()
+    let encoder = mosaic_web.WebSceneEncoder.new()
+    let sum: u64 = 0
+    for _ in 0..100 {
+        if encode {
+            let stream = encoder.encode(scene)
+            sum += stream.words.len()
+        } else {
+            flat.flatten(scene)
+            sum += flat.shapes.len() + flat.batches.len()
+        }
+    }
+    sum
+}
+
+pub fn main() fails { std.sys.IoError, mosaic_text.TextError } {
+    provide { std.sys.Host, mosaic_text.TextSys } {
+        let name = std.os.args()[0]
+        let sum = match name {
+            "signals" => signals(),
+            "layout-leaf" => layout(false),
+            "layout-full" => layout(true),
+            "text-shape" => shape()?,
+            "flatten" => scene_work(false),
+            "encode" => scene_work(true),
+            _ => 0,
+        }
+        assert sum > 0
+        std.sys.Stdio.write_out("checksum=$sum\n")?
+    }
+}

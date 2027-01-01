@@ -138,8 +138,10 @@ build-site:
 
 # Run the host tests against this build and reject skipped tests
 test-web: build-wasm build-site
-    MOSAIC_WASM="$PWD/build/mosaic_web.wasm" node --test --test-reporter=tap web/*.test.mjs web/*.test.js examples/landing_web/site.test.mjs | \
+    MOSAIC_WASM="$PWD/build/mosaic_web.wasm" node --test --test-reporter=tap web/*.test.mjs web/*.test.js examples/landing_web/site.test.mjs scripts/perf/*.test.mjs | \
         awk '{ print } /^# pass [1-9][0-9]*$/ { passed=1 } /^# skipped 0$/ { complete=1 } END { if (!passed || !complete) exit 1 }'
+
+    node scripts/perf/ratchet.mjs --check
 
 # Catch display probes from implicit Vulkan layers as well as native window creation
 test-headless: build
@@ -182,3 +184,21 @@ build-ios *args:
 [positional-arguments]
 build-ios-sim *args:
     python3 scripts/build-mobile.py ios-sim "$@"
+
+# Measure an exported commit with the frozen workload inventory
+[positional-arguments]
+perf-trace *args:
+    node scripts/perf/trace.mjs "$@"
+
+[positional-arguments]
+perf-oracle *args:
+    node scripts/perf/oracle.mjs "$@"
+
+[positional-arguments]
+perf-compare *args:
+    node scripts/perf/compare.mjs "$@"
+
+[positional-arguments]
+perf-ratchet *args:
+    if [[ "${1:-}" != --audit ]]; then just build-site; fi
+    node scripts/perf/ratchet.mjs "$@"
