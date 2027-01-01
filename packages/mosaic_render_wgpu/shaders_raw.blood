@@ -284,6 +284,17 @@ fn paint_grid(layer: PaintLayer, cols: u32, x: i32, y: i32, max_x: i32, max_y: i
     return vec4<f32>(paint_to_space(c.rgb, layer.space) * c.a, c.a);
 }
 
+// Row `y` of the grid, interpolated at the fraction `t` after column `x`.
+fn paint_row(layer: PaintLayer, cols: u32, x: i32, y: i32, max_x: i32, max_y: i32, t: f32) -> vec4<f32> {
+    return paint_spline(
+        paint_grid(layer, cols, x - 1, y, max_x, max_y),
+        paint_grid(layer, cols, x, y, max_x, max_y),
+        paint_grid(layer, cols, x + 1, y, max_x, max_y),
+        paint_grid(layer, cols, x + 2, y, max_x, max_y),
+        t,
+    );
+}
+
 fn paint_mesh(layer: PaintLayer, p: vec2<f32>) -> vec4<f32> {
     let cols = u32(layer.aux.x);
     let rows = u32(layer.aux.y);
@@ -298,18 +309,13 @@ fn paint_mesh(layer: PaintLayer, p: vec2<f32>) -> vec4<f32> {
     let x0 = i32(base.x);
     let y0 = i32(base.y);
 
-    var rows4: mat4x4<f32>;
-    for (var j = 0; j < 4; j = j + 1) {
-        let y = y0 - 1 + j;
-        rows4[j] = paint_spline(
-            paint_grid(layer, cols, x0 - 1, y, max_x, max_y),
-            paint_grid(layer, cols, x0, y, max_x, max_y),
-            paint_grid(layer, cols, x0 + 1, y, max_x, max_y),
-            paint_grid(layer, cols, x0 + 2, y, max_x, max_y),
-            f.x,
-        );
-    }
-    let v = paint_spline(rows4[0], rows4[1], rows4[2], rows4[3], f.y);
+    let v = paint_spline(
+        paint_row(layer, cols, x0, y0 - 1, max_x, max_y, f.x),
+        paint_row(layer, cols, x0, y0, max_x, max_y, f.x),
+        paint_row(layer, cols, x0, y0 + 1, max_x, max_y, f.x),
+        paint_row(layer, cols, x0, y0 + 2, max_x, max_y, f.x),
+        f.y,
+    );
 
     // Back out of the premultiplied interpolation space.
     let alpha = clamp(v.a, 0.0, 1.0);
@@ -381,6 +387,17 @@ fn paint_blend(dst: vec4<f32>, src: vec4<f32>, flags: u32) -> vec4<f32> {
     return src + dst * (1.0 - src.a);
 }
 
+// `block` with one column replaced. FXC, the default shader compiler of Direct3D 12,
+// cannot write a column by a computed index in a loop it is unable to unroll.
+fn paint_store(block: mat4x4<f32>, column: u32, value: vec4<f32>) -> mat4x4<f32> {
+    return mat4x4<f32>(
+        select(block[0], value, column == 0u),
+        select(block[1], value, column == 1u),
+        select(block[2], value, column == 2u),
+        select(block[3], value, column == 3u),
+    );
+}
+
 // Normal nested stacks arrive flattened. A non-normal outer blend surrounds
 // its children with BEGIN/END, saving the parent accumulator while its child
 // layers composite over transparent black. The encoder caps nesting at 16.
@@ -400,10 +417,10 @@ fn sample_paint(index: u32, p: vec2<f32>, screen: vec2<f32>) -> vec4<f32> {
         if (kind == PAINT_BEGIN) {
             let column = depth & 3u;
             switch (depth >> 2u) {
-                case 0u: { p0[column] = out; }
-                case 1u: { p1[column] = out; }
-                case 2u: { p2[column] = out; }
-                default: { p3[column] = out; }
+                case 0u: { p0 = paint_store(p0, column, out); }
+                case 1u: { p1 = paint_store(p1, column, out); }
+                case 2u: { p2 = paint_store(p2, column, out); }
+                default: { p3 = paint_store(p3, column, out); }
             }
             depth++;
             out = vec4<f32>(0.0);
