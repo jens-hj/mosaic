@@ -4,6 +4,7 @@ set -euo pipefail
 target=$1
 version=$2
 archive=mosaic-$version-$target.tar.gz
+[[ $target != windows-* ]] || archive=mosaic-$version-$target.zip
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 sh tools/install/stage.sh "$tmp/dist"
@@ -19,7 +20,7 @@ if [[ $target == linux-* ]]; then
   for tool in "$tmp"/dist/bin/*; do
     patchelf --set-interpreter "$loader" --remove-rpath "$tool"
   done
-else
+elif [[ $target == macos-* ]]; then
   # Homebrew lacks AccessKit and may have a different libunibreak ABI.
   # Ship both and wgpu-native from the previewer's exact store paths.
   mkdir -p "$tmp"/dist/lib "$tmp"/dist/share/licenses
@@ -51,9 +52,39 @@ else
   brew install sdl3 harfbuzz freetype fribidi
 fi
 
-tar -czf "$archive" -C "$tmp/dist" "${contents[@]}"
+if [[ $target == windows-* ]]; then
+  # The tar of Windows writes zip too, unlike the one of Git Bash.
+  "$SYSTEMROOT/System32/tar.exe" -a -cf "$archive" -C "$(cygpath -w "$tmp/dist")" "${contents[@]}"
+else
+  tar -czf "$archive" -C "$tmp/dist" "${contents[@]}"
+fi
 mkdir "$tmp/release"
 cp "$archive" "$tmp/release/"
+if [[ $target == windows-* ]]; then
+  (cd "$tmp/release" && sha256sum --text "$archive" > SHA256SUMS.txt)
+  # Leaves Windows itself and the two toolchains on PATH, so every other library has to come from the archive.
+  system=$(cygpath "$SYSTEMROOT")
+  tools=$(dirname "$(command -v blood)"):$(dirname "$(command -v clang)")
+  powershell=$system/System32/WindowsPowerShell/v1.0/powershell.exe
+  clean=(env -u BLOOD_CC -u BLOOD_WASM_LD -u MOSAIC_WASM_CC -u MOSAIC_WARP_DLL -u SDL3_DIR -u WGPU_NATIVE_DIR
+    -u INCLUDE -u LIB -u PYTHONPATH PATH="$tools:$system/System32:$system")
+  cp tools/install/{install,archive-check}.ps1 "$tmp/"
+  cd "$tmp"
+  export USERPROFILE MOSAIC_RELEASE_URL
+  USERPROFILE=$(cygpath -w "$tmp") MOSAIC_RELEASE_URL=file:///$(cygpath -m "$tmp/release")
+  "${clean[@]}" "$powershell" -NoProfile -ExecutionPolicy Bypass -File install.ps1
+  bin=$tmp/.mosaic/current/bin
+  test "$("${clean[@]}" "$bin/mosaic.exe" --version)" = "mosaic $version"
+  "${clean[@]}" "$bin/mosaic.exe" doctor
+  "${clean[@]}" "$bin/mosaic.exe" init hello --no-nix --no-git
+  "${clean[@]}" "$bin/mosaic_compile.exe" hello/app.mosaic -o check.blood
+  cmp <(grep -v '^namespace' check.blood) <(grep -v '^namespace' hello/view_gen.blood)
+  "${clean[@]}" MOSAIC_WGPU_LOG=1 "$bin/mosaic_preview.exe" --once hello/app.mosaic
+  "${clean[@]}" "$powershell" -NoProfile -ExecutionPolicy Bypass -File archive-check.ps1 \
+    .mosaic/current/bin/mosaic_preview.exe hello/app.mosaic
+  echo "Installed archive passed on $target"
+  exit
+fi
 (cd "$tmp/release" && shasum -a 256 "$archive" > SHA256SUMS.txt)
 HOME="$tmp" MOSAIC_RELEASE_URL="file://$tmp/release" sh tools/install/install.sh
 bin="$tmp/.mosaic/bin"

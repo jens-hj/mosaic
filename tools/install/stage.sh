@@ -4,7 +4,16 @@ set -eu
 prefix=$1
 sdk=$prefix/share/mosaic
 mkdir -p "$prefix/bin" "$sdk/web" "$sdk/examples/counter_mosaic" "$sdk/tools/mosaic_cli" "$sdk/scripts"
-cp build/mosaic build/mosaic_compile build/mosaic_preview "$prefix/bin/"
+if [ "${OS:-}" = Windows_NT ]; then
+    cp build/mosaic.exe build/mosaic_compile.exe build/mosaic_preview.exe "$prefix/bin/"
+    # Windows looks for libraries beside the program first. SDL3_DIR is the prefix of scripts/windows-deps.ps1.
+    for lib in SDL3 wgpu_native accesskit fribidi dxcompiler dxil vcruntime140; do
+        cp "$SDL3_DIR/bin/$lib.dll" "$prefix/bin/"
+    done
+    cp -R "$SDL3_DIR/share/licenses" "$prefix/share/"
+else
+    cp build/mosaic build/mosaic_compile build/mosaic_preview "$prefix/bin/"
+fi
 cp -R packages "$sdk/"
 for file in web/*.js; do
     case "$file" in *.test.js) continue ;; esac

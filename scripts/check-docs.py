@@ -53,6 +53,8 @@ blood = same(
     ("tools/mosaic_cli/init.blood", r'toolchain: \\"(\d+\.\d+\.\d+)\\"'),
     ("tools/mosaic_cli/doctor.blood", r'blood (\d+\.\d+\.\d+)'),
     ("tools/install/install.sh", r'(?:[Bb]lood |blood/releases/tag/v|toolchain (?:install|default) )(\d+\.\d+\.\d+)'),
+    ("tools/install/install.ps1", r'(?:Install Blood |blood/releases/tag/v)(\d+\.\d+\.\d+)'),
+    ("scripts/windows-deps.ps1", r'blood/releases/download/v(\d+\.\d+\.\d+)'),
     (".agents/skills/blood/SKILL.md", r'^\s*ver=(\d+\.\d+\.\d+)$'),
 )
 same("CLI version", ("nix/lib.nix", r'version = "([^"]+)"'), ("tools/mosaic_cli/main.blood", r'version: "mosaic ([^"]+)"'))

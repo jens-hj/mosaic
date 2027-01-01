@@ -18,27 +18,39 @@ jobs:
             target: linux-aarch64
           - runner: macos-26
             target: macos-arm64
+          - runner: windows-2025
+            target: windows-x86_64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
+        if: runner.os != 'Windows'
+      - name: Install Windows dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts/windows-deps.ps1
       - name: Build release tools
         shell: bash
         run: |
           [[ $GITHUB_REF_NAME =~ ^v[0-9][A-Za-z0-9.+-]*$ ]]
           sed -i.bak -E "s/version: \"mosaic [^\"]+\"/version: \"mosaic ${GITHUB_REF_NAME#v}\"/" tools/mosaic_cli/main.blood
-          nix develop -c bash -euc '
+          shell=(nix develop -c)
+          [[ $RUNNER_OS != Windows ]] || shell=()
+          "${shell[@]}" bash -euc '
             mkdir -p build
             blood build mosaic_cli.main -o build/mosaic
             blood build mosaic_compile.main -o build/mosaic_compile
             blood build mosaic_preview.main -o build/mosaic_preview
           '
       - name: Package and test the installed archive outside Nix
+        shell: bash
         run: bash tools/install/archive.sh "${{ matrix.target }}" "${GITHUB_REF_NAME#v}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: mosaic-*.tar.gz
+          path: |
+            mosaic-*.tar.gz
+            mosaic-*.zip
           if-no-files-found: error
 
   publish:
@@ -54,5 +66,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum mosaic-*.tar.gz > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes mosaic-*.tar.gz SHA256SUMS.txt
+          sha256sum mosaic-*.tar.gz mosaic-*.zip > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes mosaic-*.tar.gz mosaic-*.zip SHA256SUMS.txt
