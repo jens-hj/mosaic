@@ -103,6 +103,12 @@ let
     '';
     meta.mainProgram = "mosaic";
   };
+  # Nothing from the fonts or the font settings of the machine.
+  browserFonts = pkgs.makeFontsConf {
+    fontDirectories = [ pkgs.dejavu_fonts ];
+    impureFontDirectories = [ ];
+    includes = [ "${pkgs.fontconfig.out}/etc/fonts/conf.d" ];
+  };
   contributorShell = pkgs.mkShell {
     packages =
       tools
@@ -163,7 +169,10 @@ in
     inputsFrom = [ contributorShell ];
     packages = [ pkgs.playwright-test ];
     shellHook = lib.optionalString isLinux ''
-      # Firefox needs a GL driver for WebGL2. Only playwright.config.js puts it in its environment.
+      # The same text on every machine. Without a font for sans-serif, WebKit says that its lines have no height.
+      export FONTCONFIG_FILE="${browserFonts}"
+      # Firefox and WebKit need a GL driver, and so does the GLX of Xvfb, which only looks in /run/opengl-driver.
+      # playwright.config.js and just test-browser put it in their environment.
       export MOSAIC_MESA="${pkgs.mesa}"
       export MOSAIC_GL_LIBS="${
         lib.makeLibraryPath [

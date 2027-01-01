@@ -153,7 +153,7 @@ test-web: build-wasm build-site
 test-browser *args: build-wasm build-site
     command -v playwright > /dev/null || { echo "Run nix develop .#browser -c just test-browser"; exit 1; }
     if [[ $(uname -s) == Linux ]]; then \
-        env -u DISPLAY -u WAYLAND_DISPLAY xvfb-run -a playwright test -c web/browser "$@"; \
+        env -u DISPLAY -u WAYLAND_DISPLAY LIBGL_DRIVERS_PATH="$MOSAIC_MESA/lib/dri" xvfb-run -a playwright test -c web/browser "$@"; \
     else \
         playwright test -c web/browser "$@"; \
     fi

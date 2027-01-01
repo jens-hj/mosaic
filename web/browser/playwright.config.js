@@ -1,4 +1,5 @@
 // just test-browser. Runs the same specs on every engine and backend, with software rendering only.
+import { availableParallelism } from "node:os";
 import { defineConfig } from "@playwright/test";
 
 // Each run has a port of its own. The workers read this file again, with the environment of the first.
@@ -7,8 +8,9 @@ const mesa = process.env.MOSAIC_MESA, software = { ...process.env, LIBGL_ALWAYS_
 // Chromium brings SwiftShader for Vulkan. Another driver in the environment would take its place.
 const { VK_DRIVER_FILES, VK_ICD_FILENAMES, ...swiftshader } = software;
 const angle = ["--use-gl=angle", "--use-angle=swiftshader"];
-// Firefox only has WebGL2 with a GL driver, which NixOS and the runners keep in different places.
-const firefoxEnv = mesa ? {
+// Firefox only has WebGL2 with a GL driver, and WebKit does not open a page without one. NixOS keeps its driver in
+// /run/opengl-driver, where these builds look. Other systems have nothing there.
+const mesaEnv = mesa ? {
     ...software,
     LD_LIBRARY_PATH: [process.env.MOSAIC_GL_LIBS, process.env.LD_LIBRARY_PATH].filter(Boolean).join(":"),
     LIBGL_DRIVERS_PATH: `${mesa}/lib/dri`,
@@ -23,7 +25,8 @@ export default defineConfig({
     // A backend that only works sometimes is broken.
     retries: 0,
     fullyParallel: true,
-    workers: Number(process.env.MOSAIC_BROWSER_WORKERS ?? 2),
+    // SwiftShader takes every core for a frame. Two pages on the 4 cores of a hosted runner only starve each other.
+    workers: Number(process.env.MOSAIC_BROWSER_WORKERS ?? (availableParallelism() < 8 ? 1 : 2)),
     // The landing page takes a while to compile and draw on a processor.
     timeout: 180_000,
     expect: { timeout: 30_000 },
@@ -43,7 +46,7 @@ export default defineConfig({
         { name: "chromium-webgl2", metadata: { backend: "webgl2" }, use: { browserName: "chromium",
             launchOptions: { env: swiftshader, args: [...angle, "--enable-unsafe-swiftshader"] } } },
         { name: "firefox-webgl2", metadata: { backend: "webgl2" }, use: { browserName: "firefox",
-            launchOptions: { env: firefoxEnv, firefoxUserPrefs: { "webgl.force-enabled": true } } } },
-        { name: "webkit-webgl2", metadata: { backend: "webgl2" }, use: { browserName: "webkit", launchOptions: { env: software } } },
+            launchOptions: { env: mesaEnv, firefoxUserPrefs: { "webgl.force-enabled": true } } } },
+        { name: "webkit-webgl2", metadata: { backend: "webgl2" }, use: { browserName: "webkit", launchOptions: { env: mesaEnv } } },
     ],
 });
