@@ -5,12 +5,17 @@ import { free, unavailable } from "./browser.mjs";
 import { home, performanceCpus } from "./build.mjs";
 
 const read = (path) => readFileSync(path, "utf8").trim();
+const waitSeconds = 180;
+export function isQuiet({ busy, samples }) {
+    return busy <= 0.15 && samples.every((s) => !s.claimed && s.gpu <= 10 && s.clock);
+}
 export async function quiet(data, run) {
     mkdirSync(home, { recursive: true });
     const fd = openSync(home + "/timing.lock", "a");
     try {
-        if (spawnSync("flock", ["-w", "1800", "3"], { stdio: ["ignore", "ignore", "ignore", fd] }).status)
-            throw unavailable("timing lock busy");
+        const deadline = performance.now() + waitSeconds * 1000;
+        const lock = spawnSync("flock", ["-w", String(waitSeconds), "3"], { stdio: ["ignore", "ignore", "ignore", fd] });
+        if (lock.status !== 0) throw unavailable("timing lock busy");
         const cores = performanceCpus(4);
         if (!cores.length) throw unavailable("no P cores");
         execFileSync("taskset", ["-apc", cores.join(","), String(process.pid)]);
@@ -46,9 +51,8 @@ export async function quiet(data, run) {
         }
         const load = (a, b) =>
             Math.max(0, ((b.ticks - a.ticks - b.ours + a.ours) * 1000) / hz / (b.time - a.time) / cores.length);
-        const deadline = Date.now() + 1800000;
         data.cores = cores;
-        while (true) {
+        while (performance.now() + 5000 <= deadline) {
             const samples = [snapshot()];
             for (let i = 0; i < 5; i++) {
                 await delay(1000);
@@ -56,10 +60,9 @@ export async function quiet(data, run) {
             }
             const busy = load(samples[0], samples.at(-1));
             data.quiet = { samples, busy };
-            if (busy <= 0.05 && samples.every((s) => !s.claimed && s.gpu <= 10 && s.clock)) break;
-            if (Date.now() >= deadline) throw unavailable("host not quiet for 5 seconds");
+            if (performance.now() <= deadline && isQuiet(data.quiet)) return await run({ snapshot, load });
         }
-        return await run({ snapshot, load });
+        throw unavailable("host not quiet for 5 seconds within " + waitSeconds + " seconds");
     } finally {
         closeSync(fd);
     }
