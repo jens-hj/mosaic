@@ -1,0 +1,280 @@
+"""Reusable desktop scenarios. Drivers must implement every operation a scenario uses."""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+from driver import TIMEOUT_SECONDS
+
+
+def check(ok, message):
+    if not ok:
+        raise AssertionError(message)
+
+
+def slider_drag(driver, bins, shots):
+    """R-WIN-01: a held slider keeps following the pointer after its first change."""
+    # "Bezel width (18.5 px)" above the slider, clear of the pointer.
+    label = (700, 160, 160, 16)
+    with driver.launch(bins / "glass_mosaic", "Dynamic refracting glass studio", shots) as app:
+        start = app.settled("glass-0-start")
+        app.move(1010, 207)
+        app.button(True)
+        pressed = app.settled("glass-1-pressed")
+        check(pressed.crop(label) != start.crop(label), "pressing the slider did not change its value")
+        app.move(915, 207)
+        moved = app.settled("glass-2-moved")
+        check(moved.crop(label) != pressed.crop(label), "the slider stopped following after its first change")
+        app.move(820, 207)
+        again = app.settled("glass-3-moved-again")
+        check(again.crop(label) != moved.crop(label), "the slider stopped following after its second change")
+        app.button(False)
+        app.move(1010, 207)
+        released = app.settled("glass-4-released")
+        check(released.crop(label) == again.crop(label), "the slider followed the pointer after its release")
+
+
+def counter_zoom(driver, bins, shots):
+    """R-WIN-02: Ctrl+= zooms the window and leaves the count alone."""
+    window = (0, 0, 640, 520)
+    with driver.launch(bins / "counter_mosaic", "Counter", shots) as app:
+        start = app.settled("counter-0-start")
+        app.key("ctrl+equal")
+        zoomed = app.settled("counter-1-zoomed")
+        check(zoomed.crop(window) != start.crop(window), "Ctrl+= did not zoom")
+        app.key("ctrl+0")
+        unzoomed = app.settled("counter-2-unzoomed")
+        check(unzoomed.crop(window) == start.crop(window), "Ctrl+= changed the count")
+        app.key("equal")
+        counted = app.settled("counter-3-counted")
+        check(counted.crop(window) != start.crop(window), "= did not count")
+
+
+def title_bars(driver, bins, shots):
+    """R-PLT-02: a press on a title bar moves the window, and one on its controls does not."""
+    for name, title, bar, control in (
+        ("music_app", "Vesper", (200, 75), (650, 80)),
+        ("dashboard_app", "Relay", (450, 49), (810, 49)),
+        ("text_editor_app", "Nocturne", (640, 19), (1220, 19)),
+    ):
+        with driver.launch(bins / name, title, shots) as app:
+            moves = app.move_requests()
+
+            def press(point):
+                app.click(*point)
+
+            # The regions follow the first layout, which may come after the window.
+            deadline = time.monotonic() + TIMEOUT_SECONDS
+            press(bar)
+            while not moves.take(0.5):
+                check(time.monotonic() < deadline, f"{name}: the title bar does not move the window")
+                press(bar)
+            # A slow start answers several presses at once.
+            while moves.take(0.5): pass
+            press(control)
+            check(not moves.take(0.5), f"{name}: a control moves the window")
+            press(bar)
+            check(moves.take(5), f"{name}: the title bar stopped moving the window")
+
+
+def counter_frame(frame, scale):
+    def region(x, y, w, h):
+        return tuple(round(v * scale) for v in (x, y, w, h))
+
+    def near(rgb, target):
+        return all(abs(c - t) <= 6 for c, t in zip(rgb, target))
+
+    check((frame.width, frame.height) == region(0, 0, 640, 520)[2:], "wrong counter size or scale")
+    background = frame.colors(region(10, 10, 80, 60))
+    check(all(near(c, (30, 30, 46)) for c in background), "unexpected counter background")
+    button = frame.colors(region(380, 388, 52, 23))
+    check(sum(near(c, (137, 180, 250)) for c in button) > 400 * scale**2, "missing blue +1 button")
+    # Require both solid ink and a range of partial coverages on the flat heading background.
+    text = list(frame.colors(region(195, 91, 250, 36)))
+    check(sum(near(c, (205, 214, 244)) for c in text) > 100 * scale**2, "missing heading")
+    edges = {r for r, g, b in text if 50 < r < 185 and r < g < b}
+    check(len(edges) >= 16, "missing antialiased heading edges")
+
+
+def counter_click(driver, bins, shots, scale=1):
+    with driver.launch(bins / "counter_mosaic", "Counter", shots) as app:
+        app.move(8, 490)
+        before = app.settled("before-click")
+        counter_frame(before, scale)
+        app.click(405, 400)
+        app.move(8, 490)
+        after = app.settled("after-click")
+        counter_frame(after, scale)
+        # Exclude only the digits and their doubled value, leaving every other pixel checked.
+        x, y, w, h = (round(n * scale) for n in (250, 175, 140, 165))
+        for box in [(0, 0, before.width, y), (0, y, x, h), (x+w, y, before.width-x-w, h),
+                    (0, y+h, before.width, before.height-y-h)]:
+            check(before.crop(box) == after.crop(box), f"unexpected change outside counter in {box}")
+        for box in [(x, y, w, h * 2 // 3), (x, y + h * 2 // 3, w, h // 3)]:
+            check(before.crop(box) != after.crop(box), f"click did not update {box}")
+        app.resize(720, 560)
+        resized = app.settled("resized")
+        check((resized.width, resized.height) == (round(720*scale), round(560*scale)), "resize failed")
+        app.resize(640, 520)
+        check(app.settled("restored").pixels == after.pixels, "resize lost counter state")
+
+
+def native_dump(driver, bins, work):
+    # The native PPM hook captures frame five. Keep rendering during key injection.
+    frame = work / "counter.ppm"
+    env = dict(os.environ, MOSAIC_DUMP_PPM=str(frame))
+    with driver.launch(bins / "counter_mosaic", "Mosaic .* Counter", None, "--frames", "15", env=env) as app:
+        app.key("equal")
+        check(app.wait(30) == 0, "counter exited unsuccessfully")
+    subprocess.run([sys.executable, Path(__file__).parents[1] / "assert-ppm.py", frame], check=True)
+
+
+def accessibility(driver, binary):
+    with driver.launch(binary, "Counter") as app:
+        tree = app.accessibility()
+        button = tree.wait_for("+1")
+        bounds = tree.assert_button(button)
+        tree.wait_for("Doubled: 0")
+        tree.activate(button)
+        tree.wait_for("Doubled: 2")
+        print(f"R-A11Y-02 passed. +1 button {bounds} changed Doubled from 0 to 2.")
+        tree.reconnect()
+        tree.wait_for("Doubled: 2")
+        tree.activate(tree.wait_for("Reset"))
+        tree.wait_for("Doubled: 0")
+        print("Reactivation restored the changed state and Reset returned Doubled to 0.")
+        app.key("Escape")
+        check(app.wait(5) == 0, "counter did not close cleanly")
+
+
+def wait_for(predicate, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def preview(driver, binary, work):
+    source = work / "preview.mosaic"
+    black = 'col bg: #000000 { text "TEST LABEL" font_size: 38 color: #ffffff }'
+    source.write_text(black)
+    failures = []
+
+    def check(name, passed):
+        print(name, "PASS" if passed else "FAIL", flush=True)
+        if not passed:
+            failures.append(name)
+
+    with driver.launch(binary, "Live .mosaic Preview", None, source) as app:
+        def color(frame=None):
+            frame = frame or app.screenshot()
+            return frame.crop((frame.width // 3, frame.height // 2, 1, 1))[:3][::-1]
+
+        def error_banner(frame=None):
+            frame = frame or app.screenshot()
+            return sum(r > g + 40 and b > 70 for r, g, b in
+                       frame.colors((16, frame.height - 38, 284, 32))) > 60
+
+        def retained_view():
+            frame = app.screenshot()
+            return error_banner(frame) and color(frame) == b"\xff\x00\x00" and white_text(frame)
+
+        def white_text(frame=None):
+            return sum(c == (255, 255, 255) for c in (frame or app.screenshot()).colors((0, 0, 300, 80))) > 100
+
+        check("R-WIN-03 white label in content", wait_for(white_text, 5))
+        assert color() == b"\x00\x00\x00", color()
+        time.sleep(0.5)
+        source.write_text(black.replace("000000", "ff0000"))
+        check("R-WIN-04 idle save displayed within 1 s", wait_for(lambda: color() == b"\xff\x00\x00", 1))
+        check("R-HOT-01 no error on clean edit", not error_banner())
+        source.write_text("col {")
+        check("R-HOT-01 parse error shows banner", wait_for(error_banner, 1))
+        check("R-HOT-01 parse error keeps view", wait_for(retained_view, 1))
+        source.write_text(black.replace("000000", "ff0000"))
+        check("R-HOT-01 reverting clears banner", wait_for(lambda: not error_banner(), 1))
+        source.write_text("col bg: #00ff00 { unknown_widget }")
+        check("R-HOT-01 validation error shows banner", wait_for(error_banner, 1))
+        check("R-HOT-01 validation error keeps view", wait_for(retained_view, 1))
+        source.unlink()
+        time.sleep(0.4)
+        source.write_text(black.replace("000000", "00ff00"))
+        check("R-HOT-01 recovers after deletion", wait_for(lambda: color() == b"\x00\xff\x00", 1))
+        counter = """$state count = 0
+col bg: #0000ff {
+    button "Increment" w: 200px h: 60px @click: inc
+    if $count > 0 { el bg: #ff0000 }
+}"""
+        source.write_text(counter)
+        check("R-HOT-01 counter loaded", wait_for(lambda: color() == b"\x00\x00\xff", 1))
+        app.click(40, 30)
+        check("R-HOT-01 handler changes state", wait_for(lambda: color() == b"\xff\x00\x00", 1))
+        source.write_text("col {")
+        check("R-HOT-01 invalid save retains counter",
+              wait_for(error_banner, 1) and color() == b"\xff\x00\x00")
+        source.write_text(counter.replace("Increment", "Add").replace("ff0000", "00ff00"))
+        check("R-HOT-01 structural edit adopts state", wait_for(lambda: color() == b"\x00\xff\x00", 1))
+
+    bad = work / "bad.mosaic"
+    bad.write_text('col {\n    text "widht"\n    el widht: 120px\n}')
+    for name, args, expected, diagnostic in [
+        ("missing file", [work / "missing.mosaic"], 1, "missing.mosaic:1:1:"),
+        ("wrong attribute", [bad], 1, "bad.mosaic:3:8:"),
+        ("valid file", [source], 0, ""),
+        ("sample", [], 0, ""),
+    ]:
+        try:
+            result = subprocess.run([binary, "--once", *args], timeout=12, stderr=subprocess.PIPE, text=True)
+            if result.stderr:
+                print(result.stderr.strip())
+            check(f"R-HOT-01 --once {name}", result.returncode == expected and diagnostic in result.stderr)
+        except subprocess.TimeoutExpired:
+            check(f"R-HOT-01 --once {name}", False)
+    if failures:
+        sys.exit(", ".join(failures))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("suite", choices=["dump", "windows", "preview", "accessibility"])
+    parser.add_argument("path", nargs="?", default="build", type=Path)
+    parser.add_argument("--shots", type=Path)
+    options = parser.parse_args()
+    if sys.platform != "linux":
+        raise SystemExit(f"no window driver for {sys.platform}")
+    if not __debug__:
+        raise SystemExit("window checks require Python assertions")
+    from x11 import X11, PIXELS, run_in_xvfb, isolated_accessibility
+    if options.suite == "accessibility" and "MOSAIC_PRIVATE_ATSPI" not in os.environ:
+        return isolated_accessibility()
+    if PIXELS not in os.environ:
+        sys.exit(run_in_xvfb())
+    if options.suite == "accessibility":
+        os.environ["LD_LIBRARY_PATH"] = os.environ.pop("MOSAIC_TEST_LIBS")
+        return accessibility(X11, options.path)
+    if options.shots:
+        options.shots.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as work:
+        if options.suite == "dump":
+            return native_dump(X11, options.path, Path(work))
+        if options.suite == "preview":
+            return preview(X11, options.path, Path(work))
+    failures = 0
+    for scenario in (slider_drag, counter_zoom, counter_click, title_bars):
+        try:
+            scenario(X11, options.path, options.shots)
+            print(f"ok {scenario.__name__}")
+        except (AssertionError, RuntimeError, subprocess.TimeoutExpired) as e:
+            failures += 1
+            print(f"FAILED {scenario.__name__}: {e}")
+    sys.exit(failures > 0)
+
+
+if __name__ == "__main__":
+    main()
