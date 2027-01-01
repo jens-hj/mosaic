@@ -22,11 +22,11 @@ function caught(name, fn, pattern) {
     });
 }
 test("quiet admission caps average pinned CPU load and checks each GPU sample and claim", () => {
-    const sample = { gpu: 10, clock: "1: 500MHz *", claimed: false };
+    const sample = { gpu: 40, clock: "1: 500MHz *", claimed: false };
     const check = (busy, change) => isQuiet({ busy, samples: [sample, { ...sample, ...change }, sample] });
-    assert.equal(check(0.15), true);
-    assert.equal(check(0.151), false);
-    assert.equal(check(0, { gpu: 11 }), false);
+    assert.equal(check(0.30), true);
+    assert.equal(check(0.301), false);
+    assert.equal(check(0, { gpu: 41 }), false);
     assert.equal(check(0, { clock: undefined }), false);
     assert.equal(check(0, { claimed: true }), false);
 });

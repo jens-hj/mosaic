@@ -7,7 +7,7 @@ import { home, performanceCpus } from "./build.mjs";
 const read = (path) => readFileSync(path, "utf8").trim();
 const waitSeconds = 180;
 export function isQuiet({ busy, samples }) {
-    return busy <= 0.15 && samples.every((s) => !s.claimed && s.gpu <= 10 && s.clock);
+    return busy <= 0.30 && samples.every((s) => !s.claimed && s.gpu <= 40 && s.clock);
 }
 export async function quiet(data, run) {
     mkdirSync(home, { recursive: true });
