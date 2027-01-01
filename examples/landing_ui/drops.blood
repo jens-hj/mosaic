@@ -20,24 +20,27 @@ priv const HOLLOW_ID: u64 = 0x6d6f7361_00000002
 @derive(Copy, Eq)
 pub enum Progress {
     Tested
+    Emulated
     Builds
     InProgress
 }
 
+priv const PROGRESS_STEPS: [Progress; 4] = [.Tested, .Emulated, .Builds, .InProgress]
+
 pub fn Progress.name(p: Progress) -> str {
-    match p { .Tested => "Tested", .Builds => "Builds", .InProgress => "In progress" }
+    match p { .Tested => "Tested", .Emulated => "Emulated", .Builds => "Builds", .InProgress => "In progress" }
 }
 
 /// Percent of the hollow that is filled.
 pub fn Progress.percent(p: Progress) -> u32 {
-    match p { .Tested => 100, .Builds => 55, .InProgress => 15 }
+    match p { .Tested => 100, .Emulated => 80, .Builds => 55, .InProgress => 15 }
 }
 
 /// The outside and the inside of the glass, with the heights that the blood stands at.
 pub struct DropShape {
     pub hull: mosaic_render.Contour
     pub hollow: mosaic_render.Contour
-    levels: [f32; 3]
+    levels: [f32; 4]
 }
 
 /// Measures of a drop around the line x = 12. A sharp tip would have a crease under it that glints
@@ -87,15 +90,14 @@ priv fn cubic(p: [mosaic_core.Point; 4], t: f32) -> mosaic_core.Point {
 pub fn DropShape.new() -> DropShape {
     let hull = Drop { tip: 1.1, nose: 1.5, slant: 0.5, run: 6.4, shoulder: 12.5, bowl: 9.6 }
     let hollow = Drop { tip: 2.0, nose: 1.0, slant: 0.44, run: 6.6, shoulder: 13.6, bowl: 8.0 }.trace(HOLLOW_ID)
-    let steps: [Progress; 3] = [.Tested, .Builds, .InProgress]
-    let levels: [f32; 3] = [0.0, 0.0, 0.0]
-    for i in 0..3 { levels[i] = mosaic_render.contour_area_level(hollow, steps[i].percent().to_f32() / 100.0) ?? 0.0 }
+    let levels: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 { levels[i] = mosaic_render.contour_area_level(hollow, PROGRESS_STEPS[i].percent().to_f32() / 100.0) ?? 0.0 }
     DropShape { hull: hull.trace(HULL_ID), hollow: move hollow, levels }
 }
 
 /// Height in the outline at which the blood fills its share of the hollow. A full drop has no surface.
 pub fn DropShape.level(d: DropShape, p: Progress) -> f32 {
-    match p { .Tested => d.levels[0], .Builds => d.levels[1], .InProgress => d.levels[2] }
+    match p { .Tested => d.levels[0], .Emulated => d.levels[1], .Builds => d.levels[2], .InProgress => d.levels[3] }
 }
 
 /// Gives both outlines to the scene, which keeps them.
