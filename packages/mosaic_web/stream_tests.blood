@@ -346,3 +346,28 @@ test "v6 optical controls use existing material and spill words" {
     assert frame.words[34] == 0.75 && frame.words[35] == 0.0
     assert frame.words[90] == 1.5
 }
+
+test "bounded draws delay hidden uploads and preserve ink reaching into the viewport" {
+    let e = WebSceneEncoder.new()
+    let scene = mosaic_render.Scene.overlay()
+    let id = mosaic_render.QuadBatchId { raw: 3 }
+    let rect = mosaic_core.Rect.new(0.0, 100.0, 20.0, 20.0)
+    let view = mosaic_core.Rect.new(0.0, 0.0, 50.0, 90.0)
+    e.bounds = .Some(view)
+    for revision in 1..3 {
+        scene.commands.clear()
+        scene.upload_quad_batch(mosaic_render.QuadBatch { id, revision, instances: [] })
+        scene.draw_quad_batch(mosaic_render.QuadBatchDraw { batch_id: id, revision, bounds: rect })
+        scene.draw_surface(mosaic_render.SurfaceDraw { outline: mosaic_render.Outline { rect } })
+        scene.push_shape(mosaic_render.Shape {
+            rect, shadows: [mosaic_render.Shadow { color: mosaic_core.COLOR_BLACK, offset: mosaic_core.Vec2.new(0.0, -20.0) }],
+        })
+        e.bounds = .Some(view)
+        assert opcodes(e.encode(scene)) == [OP_SHAPE]
+        e.commit(scene)
+        e.bounds = .Some(view.expand(30.0))
+        assert opcodes(e.encode(scene)) == [OP_UPLOAD_QUAD_BATCH, OP_DRAW_QUAD_BATCH, OP_DRAW_SURFACE, OP_SHAPE]
+        e.commit(scene)
+        assert opcodes(e.encode(scene)) == [OP_DRAW_QUAD_BATCH, OP_DRAW_SURFACE, OP_SHAPE]
+    }
+}

@@ -552,14 +552,15 @@ priv fn puck_visual(color: mosaic_core.Color, center: mosaic_core.Point) -> mosa
 /// Places and lights everything on the stage. `lamp` is on the screen. The dock follows it only while
 /// the stage is in `seen`. Returns whether anything changed.
 pub fn Lab.relight(mut l: Lab, mut ui: mosaic_widgets.UiTree, lamp: Lamp, seen: mosaic_core.Rect, dt: f32, still: bool) -> bool {
+    let origin = ui.layout_rect(l.floor.id)
+    let shown = near(seen, origin)
+    if !shown && l.painted is .Some(old) && old.0 == l.optics && old.1 == l.stage { return false }
     let color = hex(JEWELS[l.optics.light_color].hex)
     let (_, _, z) = l.optics.light()
     let key = Lamp { at: mosaic_core.POINT_ZERO, color }.key()
     l.floor.set_ground(hex(GROUNDS[l.optics.ground].hex))
     l.floor.height = 90.0 + z * 190.0
-    l.floor.relight(mut ui, l.stage.lamp(l.optics), key, 1.0)
-    let origin = ui.layout_rect(l.floor.id)
-    let shown = near(seen, origin)
+    if shown { l.floor.relight(mut ui, l.stage.lamp(l.optics), key, 1.0) }
     let hung = l.stage.lamp(l.optics)
     let lights = Lights { lamp, hung: at(origin.x + hung.x, origin.y + hung.y), height: 60.0 + z * l.stage.radius() }
     let moving = false
@@ -588,9 +589,13 @@ pub fn Lab.relight(mut l: Lab, mut ui: mosaic_widgets.UiTree, lamp: Lamp, seen: 
 /// Moves the balls, and paints their glass where all of the dock is already below it.
 priv fn Lab.light_dials(mut l: Lab, mut ui: mosaic_widgets.UiTree, lights: Lights, dt: f32, still: bool) -> bool {
     let moving = false
-    let old = [d.painted for d in l.dials]
-    for d in mut l.dials { if d.relight(mut ui, lights, dt, still) { moving = true } }
-    if [d.painted for d in l.dials] == old { return moving }
+    let changed = false
+    for d in mut l.dials {
+        let old = d.painted
+        if d.relight(mut ui, lights, dt, still) { moving = true }
+        if d.painted != old { changed = true }
+    }
+    if !changed { return moving }
     let over = ui.layout_rect(l.drops)
     let balls: Vec<mosaic_render.Shape> = []
     for d in l.dials {
@@ -615,9 +620,8 @@ priv fn Lab.light_jewels(mut l: Lab, mut ui: mosaic_widgets.UiTree, lights: Ligh
         if glide(mut l.glow[i].1, mosaic_core.Spring.with(0.32, 0.78), ring, 0.004, dt, still) { moving = true }
     }
     let row = ui.layout_rect(l.setting)
-    let look = (lights, row, l.glow.clone())
-    if l.set is .Some(old) && old == look { return moving }
-    l.set = .Some(move look)
+    if l.set is .Some(old) && old.0 == lights && old.1 == row && old.2 == l.glow { return moving }
+    l.set = .Some((lights, row, l.glow.clone()))
     let bowls: Vec<mosaic_render.Shape> = []
     for i in 0..l.jewels.len() {
         let on = i == l.optics.light_color

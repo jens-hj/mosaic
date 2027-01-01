@@ -466,3 +466,24 @@ test "web multiline alignment is per row including blank lines and pointer selec
     h.ui.set_text_input_align(field, .Center)
     assert settled(mut h).ime_caret.x == 100.0
 }
+
+test "only measured same-size labels can reuse settled geometry" {
+    let h = live_host("row { text \"12\" text \"AB\" }")
+    let _ = settled(mut h)
+    let kids = h.ui.children_of(h.root)
+    h.premeasure_label(kids[0], ["34", "5"])
+    measure_all(mut h)
+    h.set_plain_label(kids[0], "34")
+    assert h.cache.settled == .Some(layout_key(h))
+    let painted = h.tick_and_encode(0.0)
+    assert painted.unmeasured == 0 && pool(painted).contains("34")
+    h.set_plain_label(kids[0], "5")
+    assert h.cache.settled != .Some(layout_key(h))
+    let _ = settled(mut h)
+    assert h.ui.layout_rect(kids[0]).width == 12.0
+    h.ui.set_text(kids[1], "C")
+    h.set_plain_label(kids[0], "6")
+    assert h.cache.settled != .Some(layout_key(h))
+    let _ = settled(mut h)
+    assert h.ui.layout_rect(kids[1]).width == 12.0
+}

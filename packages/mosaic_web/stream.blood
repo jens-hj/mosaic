@@ -68,6 +68,7 @@ pub struct WebSceneEncoder {
     priv labels: Map<u64, WebText>
     priv contours: Map<u64, u64>
     priv committed: Map<u64, u64>
+    priv bounds: Option<mosaic_core.Rect> = .None
 }
 
 pub fn WebSceneEncoder.new() -> WebSceneEncoder {
@@ -488,13 +489,48 @@ priv fn WebCommandStream.draw_batch(mut s: WebCommandStream, d: mosaic_render.Qu
     s.finish(start)
 }
 
+/// Opt in for scenes whose batch instances stay inside their declared bounds
+/// plus margin and whose glass only samples the parent canvas. Keep all clip,
+/// layer and foreground boundaries and the full accessibility reading order.
+pub fn WebAppHost.bound_draws(mut h: WebAppHost, margin: f32) {
+    h.encoder.bounds = .Some(mosaic_core.Rect.from_origin_size(mosaic_core.POINT_ZERO, h.viewport).expand(margin))
+}
+
+priv fn WebSceneEncoder.needs_batch(e: WebSceneEncoder, scene: mosaic_render.Scene, id: u64) -> bool {
+    let .Some(view) = e.bounds else { return true }
+    for cmd in scene.commands {
+        if cmd is .DrawQuadBatch(d) && d.batch_id.raw == id && d.bounds.intersect(view).is_some() { return true }
+    }
+    false
+}
+
+priv fn outside(cmd: mosaic_render.PaintCmd, view: mosaic_core.Rect) -> bool {
+    match cmd {
+        .DrawQuadBatch(d) => d.bounds.intersect(view).is_none(),
+        .Shape(sh) => sh.paint_bounds().intersect(view).is_none(),
+        .DrawSurface(d) => {
+            // Fast path for the common case. Exact paint bounds include
+            // shadows, strokes, rotation and light spills outside the box.
+            d.outline.rect.intersect(view).is_none() && d.paint_bounds().intersect(view).is_none()
+        }
+        _ => false,
+    }
+}
+
 /// Only acknowledge a frame after consumption. Measurement reticks and short
 /// output buffers must never consume the resource delta.
 pub fn WebSceneEncoder.commit(mut e: WebSceneEncoder, scene: mosaic_render.Scene) {
-    e.committed.clear()
+    // A hidden batch keeps its last uploaded revision until it re-enters.
+    let gone: Vec<u64> = []
+    for id in e.committed.keys_view() { if !has_batch(scene, id) { gone.push(id) } }
+    for id in gone { e.committed.remove(id) }
     e.contours.clear()
     for c in scene.contours { e.contours.insert(c.id.raw, c.revision) }
-    for b in scene.quad_batches { e.committed.insert(b.id.raw, b.revision) }
+    for b in scene.quad_batches {
+        if e.committed.lookup(b.id.raw) != .Some(b.revision) && e.needs_batch(scene, b.id.raw) {
+            e.committed.insert(b.id.raw, b.revision)
+        }
+    }
 }
 
 pub fn WebSceneEncoder.reset_batches(mut e: WebSceneEncoder) {
@@ -558,7 +594,7 @@ priv fn encode_frame(
         }
     }
     for b in scene.quad_batches {
-        if e.committed.lookup(b.id.raw) != .Some(b.revision) { s.upload_batch(b) }
+        if e.committed.lookup(b.id.raw) != .Some(b.revision) && e.needs_batch(scene, b.id.raw) { s.upload_batch(b) }
     }
     for img in scene.image_uploads { s.upload(OP_IMAGE_UPLOAD, img.key, img.width, img.height, img.rgba) }
     for g in scene.glyph_uploads { s.upload(OP_GLYPH_UPLOAD, g.key, g.width, g.height, g.pixels) }
@@ -566,6 +602,7 @@ priv fn encode_frame(
     let last: u64 = 0
     for i in 0..scene.commands.len() {
         let cmd = scene.commands[i]
+        if e.bounds is .Some(view) && outside(cmd, view) { continue }
         if cmd is .Text(_) {
             while last < skipped.len() && skipped[last].before <= i { last += 1 }
             if last > first { s.mirror(e, skipped[first..last]) }

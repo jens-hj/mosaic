@@ -136,6 +136,11 @@ pub fn push_touch(handle: u64, id: u32, phase: u32, x: f32, y: f32, seconds: f64
     wants
 }
 
+/// This full-page canvas owns scrolling. The host can cancel wheel events
+/// synchronously and deliver their accumulated deltas at the next frame.
+@export("mosaic_web_owns_wheel")
+pub fn owns_wheel() -> bool { true }
+
 @export("mosaic_web_push_wheel")
 pub fn push_wheel(handle: u64, x: f32, y: f32, dx: f32, dy: f32) -> bool {
     let b = take_browser(handle)
@@ -241,16 +246,40 @@ pub fn cut_selection(handle: u64, mut out: [u8]) -> u32 {
     n
 }
 
+/// Apply just the changed dial and its source literal before the normal
+/// declarative patch. Identical set_text calls then leave the tree untouched.
+priv fn update_dials(mut host: mosaic_web.WebAppHost, app: landing_ui.LandingApp) {
+    let .Some(old) = app.readouts else { return }
+    let o = app.lab.optics
+    if old == o { return }
+    for d in app.lab.dials {
+        let k = d.knob
+        if old.get(k) == o.get(k) { continue }
+        let name = std.text.ascii_lower_str(k.name())
+        let labels = host.ui.children_of(landing_ui.slot(app.view, "well_$name"))
+        if !labels.is_empty() { host.set_plain_label(labels[0], landing_ui.readout(o, k)) }
+        for chip in app.source.chips {
+            if chip.knob == k { host.set_plain_label(chip.id, landing_ui.literal(app.source.dialect, o, k)) }
+        }
+    }
+}
+
 @export("mosaic_web_tick_and_encode")
 pub fn tick_and_encode(handle: u64, dt: f32, mut meta: [f32]) -> bool {
     if meta.len() < mosaic_web.META_WORDS { return false }
     let b = take_browser(handle)
     let (step, active) = b.host.begin_frame(dt)
     b.dispatch()
+    update_dials(mut b.host, b.app)
     let now = b.host.services.time
     let moving = b.app.tick(mut b.host.ui, now * 1000.0, step)
     b.app.sync_scene(mut b.host.scene)
     b.host.recycle(std.mem.replace(mut b.frame, mosaic_web.WebCommandStream {}))
+    // Match paint_in_viewport so uploads precede entry into the visible sprite cache.
+    b.host.bound_draws(96.0)
+    // A canceled or restarted application timer must not survive in the
+    // widget deadline that finish_frame computes.
+    b.host.services.wake_deadline = .None
     let frame = b.host.finish_frame(active || moving)
     for req in move b.app.take_text_mask_requests() {
         if b.host.services.request_text_mask(move req) { frame.unmeasured += 1 }

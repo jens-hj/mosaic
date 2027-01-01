@@ -473,3 +473,60 @@ onPage("R-WEB-08 each finger is followed by its id", {
     assert.equal(finger("pointerdown", 9, 200), "Level 5.0");
     assert.equal(finger("pointercancel", 9, 200), start);
 });
+
+onPage("consecutive pointer samples coalesce without delaying a release or crossing fingers", {}, page => {
+    const calls = [], original = MosaicModule.prototype.call;
+    MosaicModule.prototype.call = function(name, ...args) {
+        if (name.startsWith("push_")) calls.push([name, ...args]);
+        return original.call(this, name, ...args);
+    };
+    try {
+        for (let x = 1; x <= 4; x++) page.pointer("pointermove", x, 20);
+        assert.deepEqual(calls, []);
+        page.pass();
+        assert.deepEqual(calls.splice(0), [["push_pointer_move", 4, 20]]);
+        const finger = (type, x, timeStamp, pointerId = 7) =>
+            page.pointer("pointer" + type, x, 20, { pointerType: "touch", pointerId, timeStamp });
+        finger("down", 10, 100);
+        page.settle();
+        for (let i = 1; i <= 20; i++) finger("move", i % 2 ? 10.2 : 9.8, 100 + i * 4);
+        assert.equal(page.busy, false);
+        assert.deepEqual(calls.splice(0), [["push_touch", 7, 0, 10, 20, 0.1]]);
+        for (let i = 1; i <= 4; i++) finger("move", 10 + i, 180 + i * 4);
+        assert.equal(calls.length, 0);
+        page.pass();
+        assert.deepEqual(calls.splice(0), [["push_touch", 7, 1, 14, 20, 0.196]]);
+        finger("move", 15, 200);
+        finger("down", 30, 204, 8);
+        finger("move", 32, 208, 8);
+        finger("up", 32, 212, 8);
+        finger("up", 15, 216);
+        assert.deepEqual(calls.map(c => c.slice(1, 4)), [[7, 1, 15], [8, 0, 30], [8, 1, 32], [8, 2, 32], [7, 2, 15]]);
+    } finally { MosaicModule.prototype.call = original; }
+});
+
+onPage("pagehide and visibility independently suspend RAF and caret timers", {}, page => {
+    const hint = page.lines.find(l => l.text === "Type a title");
+    page.click(hint.x + 2, hint.y - 2);
+    page.settle();
+    assert.ok(Number.isFinite(page.wake));
+    document.hidden = true;
+    page.send(document, "visibilitychange");
+    assert.equal(page.wake, Infinity);
+    page.app.navigate("/asleep");
+    assert.equal(page.pass(5000), 0);
+    page.send(page.window, "pagehide");
+    document.hidden = false;
+    page.send(document, "visibilitychange");
+    assert.equal(page.pass(5000), 0);
+    page.send(page.window, "pageshow");
+    assert.equal(page.pass(), 1);
+    assert.equal(page.app.route, "/asleep");
+    page.pointer("pointermove", 10, 20);
+    assert.ok(page.busy);
+    page.send(page.window, "pagehide");
+    assert.equal(page.pass(1000), 0);
+    page.send(page.window, "pageshow");
+    page.settle();
+    assert.ok(Number.isFinite(page.wake));
+});

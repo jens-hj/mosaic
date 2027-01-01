@@ -41,5 +41,5 @@ test("the staged landing module retains its wall, answers masks and routes input
     assert.deepEqual(lens(frame()), home);
     app.send("sync_route", "#/start", -1);
     frame();
-    assert.ok(frame().find(c => c.op === DRAW_QUAD_BATCH && c.id === wall.id)?.origin[1] < 0);
+    assert.ok(!frame().some(c => c.op === DRAW_QUAD_BATCH && c.id === wall.id));
 });

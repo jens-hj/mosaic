@@ -27,6 +27,8 @@ const isClipboardKey = ev => (ev.ctrlKey || ev.metaKey) && !ev.altKey && /^[cxv]
 /** Calls the exports of a module for one view, and moves values through its memory. */
 export class MosaicModule {
     #buffers = new Map();
+    #meta;
+    #frame;
 
     constructor(exports) {
         exports.__wasm_call_ctors?.();
@@ -89,7 +91,10 @@ export class MosaicModule {
     tick(seconds) {
         const ptr = this.#reserve("meta", META_WORDS * 4);
         if (!this.call("tick_and_encode", seconds, ptr, META_WORDS)) throw new Error("Failed to encode Mosaic frame");
-        return decodeMeta(new Float32Array(this.exports.memory.buffer, ptr, META_WORDS));
+        const memory = this.exports.memory.buffer;
+        if (this.#meta?.buffer !== memory || this.#meta.byteOffset !== ptr)
+            this.#meta = new Float32Array(memory, ptr, META_WORDS);
+        return decodeMeta(this.#meta);
     }
     /** Call outside a borrowed frame. Allocation and atlas construction can grow WASM memory. */
     contourAtlas({ id, revision, viewBox }, scale, padding) {
@@ -106,11 +111,15 @@ export class MosaicModule {
     }
     /** Views of the current frame, valid until the next call. */
     frame({ words, pool, pixels }) {
-        const at = [this.#reserve("words", words * 4), this.#reserve("pool", pool), this.#reserve("pixels", pixels)];
-        if (!this.call("copy_frame", at[0], words, at[1], pool, at[2], pixels)) throw new Error("Invalid Mosaic frame lengths");
-        const memory = this.exports.memory.buffer;
-        return { words: new Float32Array(memory, at[0], words), pool: new Uint8Array(memory, at[1], pool),
-            pixels: new Uint8Array(memory, at[2], pixels) };
+        const w = this.#reserve("words", words * 4), t = this.#reserve("pool", pool), p = this.#reserve("pixels", pixels);
+        if (!this.call("copy_frame", w, words, t, pool, p, pixels)) throw new Error("Invalid Mosaic frame lengths");
+        const memory = this.exports.memory.buffer, previous = this.#frame;
+        // Growth detaches every old view. Reuse only an exact match, including the lengths.
+        if (previous?.words.buffer === memory && previous.words.byteOffset === w && previous.words.length === words &&
+            previous.pool.byteOffset === t && previous.pool.length === pool &&
+            previous.pixels.byteOffset === p && previous.pixels.length === pixels) return previous;
+        return this.#frame = { words: new Float32Array(memory, w, words), pool: new Uint8Array(memory, t, pool),
+            pixels: new Uint8Array(memory, p, pixels) };
     }
     requests(name) {
         const ptr = this.#reserve("meta", 16);
@@ -245,6 +254,46 @@ export class RouteHistory {
     }
 }
 
+// A retained GPU canvas can keep its last presentation. Compare the exact command bits and
+// string bytes, excluding cursor and history metadata. Only the owned copies survive memory growth.
+class PresentedFrame {
+    bits = new Uint32Array(0);
+    bytes = new Uint8Array(0);
+    length = -1;
+    strings = 0;
+
+    invalidate() { this.length = -1; }
+
+    unchanged({ words, pool, pixels }, strings) {
+        // Uploads can dwarf the scene. Don't keep a second copy of them.
+        if (pixels.length || words.length > 65536 || strings > 65536) {
+            this.invalidate();
+            return false;
+        }
+        if (this.words !== words) {
+            this.words = words;
+            this.view = new Uint32Array(words.buffer, words.byteOffset, words.length);
+        }
+        const bits = this.view;
+        if (this.length === bits.length && this.strings === strings) {
+            let i = 0;
+            while (i < bits.length && bits[i] === this.bits[i]) i++;
+            if (i === bits.length) {
+                i = 0;
+                while (i < strings && pool[i] === this.bytes[i]) i++;
+                if (i === strings) return true;
+            }
+        }
+        if (bits.length > this.bits.length) this.bits = new Uint32Array(bits.length * 2);
+        if (pool.length > this.bytes.length) this.bytes = new Uint8Array(pool.length * 2);
+        this.length = bits.length;
+        this.strings = strings;
+        this.bits.set(bits);
+        this.bytes.set(pool);
+        return false;
+    }
+}
+
 /**
  * Mounts the module at `wasmUrl` on `canvas`. `onDiagnostics` gets what is wrong with the last
  * source, one problem per line, and an empty string once nothing is. `onEvent` gets
@@ -259,7 +308,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     if (!response.ok) throw new Error(`Mosaic WASM request failed (${response.status})`);
     const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {});
     const app = new MosaicModule(instance.exports);
-    const reduced = [];
+    const reduced = [], presented = new PresentedFrame();
     /** Takes the page over to another canvas, once there is something to take over. */
     let moved = () => {};
     const say = () => { if (canvas.dataset) canvas.dataset.renderer = renderer.kind; };
@@ -267,6 +316,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
         initGpu, forceBackend,
         onRestore() {
             // ABI v6 resets both retained batch and contour revisions.
+            presented.invalidate();
             app.call("reset_quad_batches");
             say();
             schedule();
@@ -308,7 +358,23 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     let dpr = 1, raf = 0, timer = 0, last = performance.now(), route = "/", composing = false, mediaDpr;
     let mirrored = "", mirroredAt = -Infinity;
     const routes = new RouteHistory((path, index) => app.send("sync_route", path, index));
-    const schedule = () => { if (!raf && !signal.aborted) raf = requestAnimationFrame(draw); };
+    let hidden = document.hidden, away = false;
+    const schedule = () => { if (!raf && !hidden && !away && !signal.aborted) raf = requestAnimationFrame(draw); };
+    function visibility() {
+        hidden = document.hidden;
+        if (hidden || away) {
+            cancelAnimationFrame(raf);
+            clearTimeout(timer);
+            raf = timer = 0;
+        } else {
+            // Absolute deadlines still use the page clock, but don't integrate a background fling.
+            last = performance.now();
+            schedule();
+        }
+    }
+    on(document, "visibilitychange", visibility);
+    on(window, "pagehide", () => { away = true; visibility(); });
+    on(window, "pageshow", () => { away = false; visibility(); });
     const fontReady = fontGate(document.fonts, schedule);
     const raster = request => fontReady(request) ? rasterTextMask(request) : null;
 
@@ -323,29 +389,42 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     }
     on(motion, "change", updateMotion);
 
+    const atlas = (upload, scale, padding) => app.contourAtlas(upload, scale, padding);
+    const measure = runs => measureRuns(ruler, runs, segmenter);
+    let lines;
     function draw(now) {
         raf = 0;
+        if (hidden || away || signal.aborted) return;
         clearTimeout(timer);
+        flushInput();
         // Time asleep counts too: the caret has to blink on.
         app.call("set_time", now / 1000);
         let meta = app.tick(Math.max(0, now - last) / 1000);
         last = Math.max(last, now);
         for (let round = 0; meta.unmeasured && round < MEASURE_ROUNDS; round++) {
-            app.measure(runs => measureRuns(ruler, runs, segmenter), raster);
+            app.measure(measure, raster);
             meta = app.tick(0);
         }
         let frame = app.frame(meta);
-        // Working out the distances to a contour can move the memory with the frame.
-        if (renderer.prepareContours(frame.words, frame.pool, dpr, (...upload) => app.contourAtlas(...upload))) frame = app.frame(meta);
-        const { words, pool, pixels } = frame;
-        const text = renderer.draw(words, pool, pixels, dpr).filter(s => s.trim()).join("\n");
+        // External drivers and the immediate 2D painter own their own presentation lifecycle.
+        const drawFrame = initGpu || renderer.kind === "canvas2d" ||
+            !presented.unchanged(frame, meta.cursor) || renderer.unsettled;
+        if (drawFrame) {
+            // Working out the distances to a contour can move the memory with the frame.
+            if (renderer.prepareContours(frame.words, frame.pool, dpr, atlas)) frame = app.frame(meta);
+            const { words, pool, pixels } = frame;
+            lines = renderer.draw(words, pool, pixels, dpr);
+        }
+        const { pool } = frame;
         canvas.style.cursor = decoder.decode(pool.subarray(meta.cursor, meta.route));
         route = decoder.decode(pool.subarray(meta.route));
-        // Only a frame that was drawn. One that was only measured keeps its uploads for the next.
-        app.call("commit_frame");
-        if (text !== mirrored && (!meta.redraw || now - mirroredAt >= MIRROR_INTERVAL)) {
-            mirror.textContent = mirrored = text;
+        // Finish reading borrowed views before calling back into the module.
+        if (drawFrame) app.call("commit_frame");
+        if (lines && (!meta.redraw || now - mirroredAt >= MIRROR_INTERVAL)) {
+            const text = lines.filter(s => s.trim()).join("\n");
+            if (text !== mirrored) mirror.textContent = mirrored = text;
             mirroredAt = now;
+            lines = null;
         }
         routes.settle(route, meta.routeIndex);
         if (meta.wantsText) {
@@ -368,9 +447,12 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
 
     function resize() {
         const { width, height } = canvas.getBoundingClientRect();
-        dpr = window.devicePixelRatio || 1;
+        const scale = window.devicePixelRatio || 1;
+        if (scale !== dpr) presented.invalidate();
+        dpr = scale;
         const size = [width, height].map(v => Math.max(1, Math.round(v * dpr)));
         // Setting a size clears the canvas, also if it had that before.
+        if (canvas.width !== size[0] || canvas.height !== size[1]) presented.invalidate();
         if (canvas.width !== size[0]) canvas.width = size[0];
         if (canvas.height !== size[1]) canvas.height = size[1];
         app.call("push_resize", width, height, dpr);
@@ -390,6 +472,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     // Text measured before its font arrived has the widths of another font.
     if (document.fonts) on(document.fonts, "loadingdone", () => {
         app.call("reset_measures");
+        presented.invalidate();
         renderer.fontsChanged();
         schedule();
     });
@@ -400,20 +483,53 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     on(window, "popstate", follow);
     on(window, "hashchange", follow);
 
-    const pos = ev => {
-        const r = canvas.getBoundingClientRect();
-        return [ev.clientX - r.left, ev.clientY - r.top];
-    };
     const DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
-    const touch = (ev, phase) => app.call("push_touch", ev.pointerId, phase, ...pos(ev), ev.timeStamp / 1000);
-    /** Pointers that are down, by id. */
     const held = new Map();
+    // Only consecutive samples of the same stream may replace one another. Flush before
+    // switching fingers, input kinds or ending a gesture, while user activation is still live.
+    let pending = null, dx = 0, dy = 0;
+    const mouse = { x: NaN, y: NaN };
+    const wheel = {};
+    const ownsWheel = app.exports.mosaic_web_owns_wheel?.();
+    function flushInput() {
+        const sample = pending;
+        if (!sample) return;
+        pending = null;
+        const rect = canvas.getBoundingClientRect();
+        const x = sample.x - rect.left, y = sample.y - rect.top;
+        if (sample === wheel) {
+            app.call("push_wheel", x, y, dx, dy);
+            dx = dy = 0;
+        } else if (sample === mouse) app.call("push_pointer_move", x, y);
+        else app.call("push_touch", sample.id, MOVE, x, y, sample.time);
+    }
+    function move(ev) {
+        const touch = ev.pointerType === "touch";
+        const sample = touch ? held.get(ev.pointerId) : ev.isPrimary ? mouse : null;
+        if (!sample) return;
+        const x = ev.clientX, y = ev.clientY;
+        if (x === sample.x && y === sample.y) return;
+        // Hold the original anchor through stationary contact noise. Never round drag positions.
+        if (touch && sample.resting && held.size === 1 &&
+            Math.abs(x - sample.x) < 0.25 && Math.abs(y - sample.y) < 0.25) return;
+        if (pending !== sample) flushInput();
+        sample.resting = false;
+        sample.x = x;
+        sample.y = y;
+        sample.time = ev.timeStamp / 1000;
+        pending = sample;
+        schedule();
+    }
     function press(ev) {
         ev.preventDefault();
-        held.set(ev.pointerId, ev.pointerType);
+        flushInput();
+        const touch = ev.pointerType === "touch";
+        held.set(ev.pointerId, touch ? { id: ev.pointerId, x: ev.clientX, y: ev.clientY, resting: true } : mouse);
+        mouse.x = NaN;
         canvas.setPointerCapture(ev.pointerId);
-        const wants = ev.pointerType === "touch" ? touch(ev, DOWN) :
-            app.call("push_pointer_down", ...pos(ev), ev.button + 1, ev.timeStamp / 1000);
+        const rect = canvas.getBoundingClientRect(), x = ev.clientX - rect.left, y = ev.clientY - rect.top;
+        const wants = touch ? app.call("push_touch", ev.pointerId, DOWN, x, y, ev.timeStamp / 1000) :
+            app.call("push_pointer_down", x, y, ev.button + 1, ev.timeStamp / 1000);
         // The virtual keyboard of iOS only opens within the gesture.
         (wants ? ime : canvas).focus({ preventScroll: true });
         schedule();
@@ -421,8 +537,11 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     function lose(ev) {
         // `lostpointercapture` also follows every normal release.
         if (!held.delete(ev.pointerId)) return;
-        if (ev.pointerType === "touch") touch(ev, CANCEL);
-        else app.call("push_pointer_cancel");
+        flushInput();
+        if (ev.pointerType === "touch") {
+            const rect = canvas.getBoundingClientRect();
+            app.call("push_touch", ev.pointerId, CANCEL, ev.clientX - rect.left, ev.clientY - rect.top, ev.timeStamp / 1000);
+        } else app.call("push_pointer_cancel");
         schedule();
     }
     /** What the canvas and the field for text both listen to. `on` adds the listeners. */
@@ -432,6 +551,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
             const code = keycode(ev);
             if (!code) return;
             const mods = +ev.shiftKey | ((ev.ctrlKey || ev.metaKey) ? 2 : 0) | (ev.altKey ? 4 : 0);
+            flushInput();
             const used = app.call("push_key_down", code, mods);
             effects(ev);
             if (used && (keys.has(ev.key) || mods & 2 || target === canvas)) ev.preventDefault();
@@ -465,19 +585,15 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
         on(canvas, "pointerdown", ev => {
             if (ev.pointerType === "touch" || ev.isPrimary) press(ev);
         });
-        on(canvas, "pointermove", ev => {
-            if (ev.pointerType === "touch") {
-                if (!held.has(ev.pointerId)) return;
-                touch(ev, MOVE);
-            } else if (ev.isPrimary) app.call("push_pointer_move", ...pos(ev));
-            schedule();
-        });
+        on(canvas, "pointermove", move);
         on(canvas, "pointerup", ev => {
+            flushInput();
+            const rect = canvas.getBoundingClientRect(), x = ev.clientX - rect.left, y = ev.clientY - rect.top;
             if (ev.pointerType === "touch") {
-                if (held.delete(ev.pointerId)) touch(ev, UP);
+                if (held.delete(ev.pointerId)) app.call("push_touch", ev.pointerId, UP, x, y, ev.timeStamp / 1000);
             } else if (ev.isPrimary) {
                 held.delete(ev.pointerId);
-                app.call("push_pointer_up", ...pos(ev), ev.button + 1);
+                app.call("push_pointer_up", x, y, ev.button + 1);
             }
             effects(ev);
             schedule();
@@ -488,12 +604,30 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
         on(canvas, "lostpointercapture", lose);
         on(canvas, "pointerleave", ev => {
             if (ev.pointerType === "touch" || !ev.isPrimary || held.has(ev.pointerId)) return;
+            flushInput();
+            mouse.x = NaN;
             app.call("push_pointer_move", -1, -1);
             schedule();
         });
         on(canvas, "wheel", ev => {
             const factor = ev.deltaMode === 1 ? -1 : ev.deltaMode === 2 ? -canvas.clientHeight / 48 : -1 / 48;
-            if (app.call("push_wheel", ...pos(ev), factor * ev.deltaX, factor * ev.deltaY)) ev.preventDefault();
+            if (!ev.deltaX && !ev.deltaY) return;
+            // Embedded views must decide synchronously whether the parent can scroll.
+            if (ownsWheel) {
+                ev.preventDefault();
+                if (pending !== wheel || wheel.x !== ev.clientX || wheel.y !== ev.clientY ||
+                    dx * factor * ev.deltaX < 0 || dy * factor * ev.deltaY < 0) flushInput();
+                pending = wheel;
+                wheel.x = ev.clientX;
+                wheel.y = ev.clientY;
+                dx += factor * ev.deltaX;
+                dy += factor * ev.deltaY;
+            } else {
+                flushInput();
+                const rect = canvas.getBoundingClientRect();
+                if (app.call("push_wheel", ev.clientX - rect.left, ev.clientY - rect.top,
+                    factor * ev.deltaX, factor * ev.deltaY)) ev.preventDefault();
+            }
             schedule();
         }, { passive: false });
         listenToKeys(canvas, on);
@@ -501,18 +635,25 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     listen();
     listenToKeys(ime, on);
     moved = () => {
+        presented.invalidate();
         observer.disconnect();
         observer.observe(canvas);
         listen();
         // The old canvas took what its pointers were doing with it.
         if (held.size) app.call("blur");
         held.clear();
+        pending = null;
+        mouse.x = NaN;
+        dx = dy = 0;
         schedule();
     };
     on(window, "blur", () => {
         composing = false;
         ime.value = "";
         held.clear();
+        pending = null;
+        mouse.x = NaN;
+        dx = dy = 0;
         app.send("push_preedit", "");
         // Also takes back what any pointer is doing.
         app.call("blur");

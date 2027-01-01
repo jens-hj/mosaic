@@ -82,6 +82,26 @@ priv fn apply_labels(mut h: WebAppHost, requests: Vec<mosaic_widgets.TextShapeRe
     }
 }
 
+/// Update a single unwrapped plain label (including a button caption). An exact
+/// intrinsic-size match preserves the settled geometry. Other layout changes,
+/// unknown metrics and transitions between digit counts take the ordinary path.
+pub fn WebAppHost.set_plain_label(mut h: WebAppHost, id: mosaic_widgets.ElementId, text: str) {
+    let settled = h.cache.settled == .Some(layout_key(h))
+    let revision = h.ui.layout_revision()
+    h.ui.set_text(id, text)
+    if !settled || revision == h.ui.layout_revision() { return }
+    let key = text_key(id.index.to_u64(), 0)
+    let .Some(old) = h.encoder.labels.get_view(key) else { return }
+    let size = old.size
+    let requests: Vec<mosaic_widgets.TextShapeReq> = []
+    h.ui.collect_text_reqs(id, h.measures.epoch.to_f32(), false, mut requests)
+    if requests.len() != 1 || requests[0].id != id || requests[0].ellipsis { return }
+    apply_labels(mut h, requests)
+    if !h.measures.guessed && h.encoder.labels.get_view(key) is .Some(next) && next.size == size {
+        h.cache.settled = .Some(layout_key(h))
+    }
+}
+
 /// Text of `span` after its case transform. Every scalar stays one scalar.
 priv fn span_text(req: mosaic_widgets.RichShapeReq, index: u64) -> str {
     let span = req.spans[index]

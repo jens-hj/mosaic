@@ -125,7 +125,7 @@ pub struct LandingApp {
     now: f64
     settle: u32
     fitted: Option<u64> = .None
-    readouts: Option<Optics> = .None
+    pub readouts: Option<Optics> = .None
     scratch: TileScratch = TileScratch {}
     lighting_active: bool = true
 
@@ -791,7 +791,9 @@ pub fn LandingApp.tick(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, now_ms:
     }
     moving = moving || floors || lab || a.lighting_active
     a.sync_text(mut ui)
-    if moving { a.settle = SETTLE } else if a.settle > 0 { a.settle -= 1 }
+    // Motion already requests another tick. Reserve the extra settling passes
+    // for actual geometry changes, including text that was just remeasured.
+    if a.settle > 0 { a.settle -= 1 }
     moving || a.settle > 0
 }
 
@@ -865,8 +867,10 @@ priv fn LandingApp.move_lens(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, d
         if by != 0.0 {
             let y = ui.scroll_offset_y(scroll)
             let next = std.f32.clamp(y + by, 0.0, std.f32.max(a.page_rect.height - a.size.height, 0.0))
-            if next != y { ui.set_scroll_offset(scroll, 0.0, next) }
-            moving = true
+            if next != y {
+                ui.set_scroll_offset(scroll, 0.0, next)
+                moving = true
+            }
         }
         a.lens.drag_to(at(p.x - a.page_rect.x, p.y - a.page_rect.y), a.page_rect.size())
     }
@@ -986,14 +990,16 @@ priv fn LandingApp.sync_lab(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt
         if ui.slider_value(d.slider) != o.get(d.knob) { ui.set_slider_value(d.slider, o.get(d.knob)) }
     }
     if a.readouts != .Some(o) {
+        let old = a.readouts ?? o
+        let first = a.readouts.is_none()
         a.readouts = .Some(o)
-        a.state.bezel_text = readout(o, .Bezel)
-        a.state.thickness_text = readout(o, .Thickness)
-        a.state.dispersion_text = readout(o, .Dispersion)
-        a.state.gloss_text = readout(o, .Gloss)
-        a.state.spill_text = readout(o, .Spill)
-        a.state.caustic_text = readout(o, .Caustic)
-        a.state.hue_text = JEWELS[o.light_color].text.clone()
+        if first || old.bezel != o.bezel { a.state.bezel_text = readout(o, .Bezel) }
+        if first || old.thickness != o.thickness { a.state.thickness_text = readout(o, .Thickness) }
+        if first || old.dispersion != o.dispersion { a.state.dispersion_text = readout(o, .Dispersion) }
+        if first || old.gloss != o.gloss { a.state.gloss_text = readout(o, .Gloss) }
+        if first || old.spill != o.spill { a.state.spill_text = readout(o, .Spill) }
+        if first || old.caustic != o.caustic { a.state.caustic_text = readout(o, .Caustic) }
+        if first || old.light_color != o.light_color { a.state.hue_text = JEWELS[o.light_color].text.clone() }
     }
     let changed = a.lab.relight(mut ui, a.screen_lamp(), a.seen(), dt, a.still)
     a.source.sync(mut ui, o, hot) || changed
@@ -1029,9 +1035,9 @@ priv fn LandingApp.relight(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt:
     let stage_lamp = if a.moved { screen } else { Lamp { at: at(bench.x + hung.x, bench.y + hung.y), ..a.lamp } }
     let seen = a.seen()
     for s in mut a.surfaces {
-        if s.warm(ui, dt, a.still) { moving = true }
         let r = ui.layout_rect(s.id)
         if !near(seen, r) && s.painted is .Some(_) { continue }
+        if s.warm(ui, dt, a.still) { moving = true }
         s.relight(mut ui, if s.lab { stage_lamp } else { screen }, r)
     }
     // What is far off the screen moves on once it comes near.
@@ -1062,12 +1068,16 @@ priv fn LandingApp.relight(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt:
 
     let brand = slot(a.view, "brand")
     a.brand.set_hot(ui.is_hovered(brand) || ui.focus_visible(brand))
-    if a.brand.step(dt) { moving = true }
-    if a.flower.step(dt) { moving = true }
     let r = ui.layout_rect(a.brand.id)
-    if near(seen, r) { a.brand.relight(mut ui, screen.facing(r), 30.0) }
+    if near(seen, r) {
+        if a.brand.step(dt) { moving = true }
+        a.brand.relight(mut ui, screen.facing(r), 30.0)
+    }
     let r = ui.layout_rect(a.flower.id)
-    if near(seen, r) || a.flower.painted is .None { a.flower.relight(mut ui, screen.facing(r), 17.0) }
+    if near(seen, r) || a.flower.painted is .None {
+        if a.flower.step(dt) { moving = true }
+        a.flower.relight(mut ui, screen.facing(r), 17.0)
+    }
 
     let key = screen.key()
     let wall = ui.layout_rect(a.wall.id)
@@ -1101,13 +1111,11 @@ priv fn LandingApp.relight(mut a: LandingApp, mut ui: mosaic_widgets.UiTree, dt:
 
 priv fn LandingApp.place_lens(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) {
     let l = a.lens
-    let f = a.lamp.facing(mosaic_core.Rect.new(l.at.x, l.at.y, l.size, l.size))
     let y = l.at.y + l.size + 12.0
     // The way back goes above the glass where the page or the viewport ends below it.
     let above = y + 48.0 > std.f32.min(a.page_rect.height, a.size.height - a.page_rect.y)
     let screen = a.screen_lamp()
     let glass = a.lab.optics.lens(l.size)
-    let look = (f, screen.at, l.at, glass)
     if a.placed_lens != .Some((l.at, l.size, above, a.page_rect.width)) {
         a.placed_lens = .Some((l.at, l.size, above, a.page_rect.width))
         ui.set_style(l.id, mosaic_layout.Style { z_index: 20, ..placed(l.at, l.size, l.size) })
@@ -1116,9 +1124,12 @@ priv fn LandingApp.place_lens(mut a: LandingApp, mut ui: mosaic_widgets.UiTree) 
             if above { l.at.y - 48.0 } else { y },
         )))
     }
+    let seen = mosaic_core.Rect.new(l.at.x + a.page_rect.x, l.at.y + a.page_rect.y, l.size, l.size)
+    if !near(a.seen(), seen) && a.lens_lit is .Some(old) && old.3 == glass { return }
+    let f = a.lamp.facing(mosaic_core.Rect.new(l.at.x, l.at.y, l.size, l.size))
+    let look = (f, screen.at, l.at, glass)
     if a.lens_lit is .Some(old) && old == look { return }
     a.lens_lit = .Some(look)
-    let seen = mosaic_core.Rect.new(l.at.x + a.page_rect.x, l.at.y + a.page_rect.y, l.size, l.size)
     ui.set_visual(l.id, lens_visual(l.size, glass, f, screen.over(seen, 0.6 * f.amount)))
 }
 
