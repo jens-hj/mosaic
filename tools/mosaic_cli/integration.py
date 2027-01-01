@@ -1,4 +1,4 @@
-"""Install a local release, then exercise the CLI as a downstream Linux app."""
+"""Install a local release, then exercise the CLI as a downstream desktop app."""
 import hashlib
 import json
 import os
@@ -22,13 +22,25 @@ def run(*args, cwd=ROOT, env=None, ok=True):
     return result.stdout + result.stderr
 
 
+def release_target():
+    machine = os.uname().machine if hasattr(os, "uname") else "unknown"
+    targets = {
+        ("linux", "x86_64"): "linux-x86_64",
+        ("linux", "aarch64"): "linux-aarch64",
+        ("linux", "arm64"): "linux-aarch64",
+        ("darwin", "arm64"): "macos-arm64",
+    }
+    if (sys.platform, machine) not in targets:
+        raise SystemExit(f"unsupported installer host: {sys.platform} {machine}")
+    return targets[sys.platform, machine]
+
+
 def install(tmp):
+    target = release_target()
     stage = tmp / "stage"
     run("sh", "tools/install/stage.sh", stage)
     assert {p.name for p in (stage / "share/mosaic/web").iterdir()} == set(HOST)
-    if os.uname().machine != "x86_64":
-        return stage / "bin/mosaic"
-    archive = tmp / "mosaic-0.1.0-linux-x86_64.tar.gz"
+    archive = tmp / f"mosaic-0.1.0-{target}.tar.gz"
     run("tar", "-czf", archive, "-C", stage, "bin", "share")
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     (tmp / "SHA256SUMS.txt").write_text(f"{digest}  {archive.name}\n")
@@ -107,7 +119,9 @@ def test(tmp):
     assert view.read_text() == original
     assert run(cli, "compile", view, "--namespace", "hello") == generated.read_text()
     env = dict(os.environ, BLOOD_DB=str(tmp / "db"), MOSAIC_HEADLESS="1", MOSAIC_MAX_FRAMES="3",
-               VK_DRIVER_FILES=os.environ["MOSAIC_LVP_ICD"], MOSAIC_DUMP_PPM=str(tmp / "frame.ppm"))
+               MOSAIC_DUMP_PPM=str(tmp / "frame.ppm"))
+    if sys.platform == "linux":
+        env["VK_DRIVER_FILES"] = os.environ["MOSAIC_LVP_ICD"]
     run("blood", "check", cwd=app, env=env)
     view.write_text(original.replace("Hello, hello", "Hello, test"))
     run(cli, "build", "desktop", "-o", "build/hello", cwd=app, env=env)
@@ -123,6 +137,6 @@ def test(tmp):
     print("Mosaic CLI installation, scaffolding, view generation, native rendering and web serving passed")
 
 
-if __name__ == "__main__" and sys.platform == "linux":
+if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         test(Path(directory))

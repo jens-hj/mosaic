@@ -5,6 +5,7 @@ set -eu
 install_mosaic() (
     case "$(uname -s)-$(uname -m)" in
         Linux-x86_64) target=linux-x86_64 ;;
+        Linux-aarch64|Linux-arm64) target=linux-aarch64 ;;
         Darwin-arm64) target=macos-arm64 ;;
         *) echo "No Mosaic binary for $(uname -sm). Use the Nix flake." >&2; exit 1 ;;
     esac
