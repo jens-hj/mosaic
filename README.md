@@ -449,3 +449,7 @@ nix develop -c just preview file.mosaic # reload a view as you edit it
 ```
 
 `just check` also compares the counts, versions, paths and recipes in this README with the source. Contributors and coding agents should start with [`AGENTS.md`](AGENTS.md).
+
+## License
+
+Mosaic is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
