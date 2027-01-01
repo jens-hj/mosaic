@@ -27,7 +27,7 @@ test "file watcher detects initial mtime and handles missing paths cleanly" {
         assert !changed2
 
         // Invalid dylib fails cleanly with OpenFailed.
-        match try HotLibrary.load("/nonexistent/libmissing.so", 1) {
+        match try HotLibrary.load("/nonexistent/libmissing.${plugin_extension()}", 1) {
             .Ok(lib) => {
                 HotLibrary.close(move lib)
                 assert false
@@ -56,11 +56,11 @@ test "R-WIN-04 watcher sees a size change with unchanged mtime and a restored fi
     }
 }
 
-// A real .so for each contract violation, including an undeclared export
+// A real library for each contract violation, including an undeclared export
 // with the right scalar signature.
 priv fn fixture(dir: str, version: u64, hash: u64, entry: str) -> str
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    let path = std.path.join(dir, "libtest-${version}-${hash}-${entry}.so")
+    let path = std.path.join(dir, "libtest-${version}-${hash}-${entry}.${plugin_extension()}")
     let src = std.path.join(dir, "test.c")
     let abi = if version == 0 { "" } else { "uint64_t mosaic_hot_abi_version(void) { return ${version}ULL; }" }
     std.sys.write_text(src, """
@@ -71,7 +71,8 @@ uint64_t $entry(uint64_t state) { return state + 101; }
 uint64_t not_in_table(uint64_t state) { return state; }
 """)?
     let cmd = std.sys.command("clang")
-    cmd.args = ["-shared", "-fPIC", src.clone(), "-o", path.clone()]
+    let link = if std.os.target() is .MacOs { "-dynamiclib" } else { "-shared" }
+    cmd.args = [link, "-fPIC", src.clone(), "-o", path.clone()]
     let _ = std.sys.Process.run(cmd)?
     path
 }
