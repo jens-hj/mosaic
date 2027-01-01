@@ -10,6 +10,10 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).with_name("platform")))
+from driver import Frame  # noqa: E402
+from ios import check_frame  # noqa: E402
+
 
 @contextmanager
 def display_guard(tmp, env):
@@ -47,6 +51,10 @@ def check_probe(tmp, env, read_ppm):
         i = 3 * (y*w+x)
         if any(abs(a-b) > 4 for a, b in zip(pixels[i:i+3], bytes.fromhex(color))):
             raise SystemExit(f"missing safe-area marker at {x},{y}")
+    # Keep the iOS Simulator's content check honest on a machine without one.
+    bgra = bytearray(b"\xff" * (4 * w * h))
+    bgra[0::4], bgra[1::4], bgra[2::4] = pixels[2::3], pixels[1::3], pixels[0::3]
+    print("Probe frame:", check_frame(Frame(w, h, bytes(bgra)), 1.5))
     # Renderer-only checks create no SDL window. Disable implicit display
     # selection here, after the preview has exercised the startup guard.
     if sys.platform == "linux":

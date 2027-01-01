@@ -280,6 +280,7 @@ The mobile recipes package `examples/counter_mosaic` by default. Pass `--app pla
 nix develop -c just build-android         # add --run to install and launch with adb
 nix develop -c just build-ios             # unsigned device IPA
 nix develop -c just build-ios-sim         # add --run to boot, install and launch
+nix develop -c just smoke-ios             # test platform_probe on a new iPhone Simulator
 ```
 
 <details>

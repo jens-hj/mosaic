@@ -206,6 +206,11 @@ build-ios *args:
 build-ios-sim *args:
     python3 scripts/build-mobile.py ios-sim "$@"
 
+# Self-test, screen content and crash reports of the probe on a new iPhone Simulator, deleted afterwards
+smoke-ios out="build/ios-probe":
+    python3 scripts/build-mobile.py ios-sim --app platform_probe
+    python3 scripts/platform/ios.py build/ios-sim/Payload/Mosaic.app "{{out}}"
+
 # Measure an exported commit with the frozen workload inventory
 [positional-arguments]
 perf-trace *args:
