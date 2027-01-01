@@ -17,9 +17,6 @@ from scenarios import check
 PACKAGE = "com.mosaic.platform_probe"
 ACTIVITY = f"{PACKAGE}/org.libsdl.app.SDLActivity"
 SELFTEST = "SELFTEST executed=6 failed=0"
-# lmkd kills without a crash report, which would otherwise surface as a missing probe message.
-FATAL = re.compile(r"FATAL EXCEPTION|Fatal signal|\bANR\b|Mosaic callback trapped"
-                   rf"|lowmemorykiller: Kill '{re.escape(PACKAGE)}'.*")
 
 
 def adb(*args, timeout=30):
@@ -60,16 +57,29 @@ class Android(Driver):
         self.auto = shell("settings", "get", "system", "accelerometer_rotation")
         self.scale = 1
         self.pid = None
+        self.memory("before launch")
         with (self.shots / "logcat.txt").open("wb") as stream:
             self.logger = subprocess.Popen(["adb", "logcat", "-T", "1", "-v", "threadtime"], stdout=stream)
 
     def logs(self):
         check(self.logger.poll() is None, "lost logcat stream")
         logs = (self.shots / "logcat.txt").read_text(errors="replace")
-        failure = FATAL.search(logs)
+        # Preinstalled apps crash on their own, so match only the probe. SDL renames its main
+        # thread, so a native crash names the process SDLActivity: use the pid instead.
+        # A kill by lmkd leaves no crash report, only the last two messages.
+        package = re.escape(PACKAGE)
+        failure = re.search(
+            rf"^\S+ \S+ +{self.pid} .*(?:FATAL EXCEPTION|Fatal signal|Mosaic callback trapped)"
+            rf"|\bANR in {package}\b|lowmemorykiller: Kill '{package}'"
+            rf"|Process {package} \(pid {self.pid}\) has died", logs, re.M)
         if failure:
             raise AssertionError(logs[failure.start():failure.start()+400])
         return logs
+
+    def memory(self, when):
+        info = dict(re.findall(r"^(\w+): +(\d+) kB$", shell("cat", "/proc/meminfo"), re.M))
+        print(f"Memory {when}:", *(f"{key} {int(info[key])//1024} MB"
+                                   for key in ("MemTotal", "MemAvailable", "SwapFree")))
 
     def launch_activity(self):
         result = shell("am", "start", "-W", "-n", ACTIVITY)
@@ -111,6 +121,7 @@ class Android(Driver):
     def close(self):
         failed = sys.exc_info()[0] is not None
         try:
+            self.memory("after failure" if failed else "at exit")
             self.screenshot("last")
             if not failed:
                 self.logs()
@@ -257,6 +268,7 @@ def exercise(app):
     until(lambda: app.screenshot("swiped").crop(listing) != old, "swipe did not scroll the list")
     print("Text and swipe passed")
 
+    app.memory("before HOME")
     offset = len(app.logs())
     app.key("KEYCODE_HOME")
     until(lambda: "PROBE suspended" in app.logs()[offset:], "HOME did not suspend")
