@@ -61,6 +61,20 @@ priv fn flake(app: App) -> str {
     "{\n  inputs.mosaic.url = $quoted;\n  outputs = { self, mosaic }: { devShells = mosaic.lib.appDevShells [ $targets ]; };\n}\n"
 }
 
+/// Copies the contents but not the modes. The Nix store is read-only and the project owns its copy.
+priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? {
+        let source = "$from/${entry.name}"
+        let target = "$to/${entry.name}"
+        if std.sys.Fs.stat(source)?.kind is .Dir {
+            copy_tree(source, target)?
+        } else {
+            std.sys.Fs.write(target, std.sys.Fs.read(source)?)?
+        }
+    }
+}
+
 /// Blood requires real workspace members for .Path. Fetched Git packages cannot
 /// follow nested .Path deps or use the external C headers in the native shell.
 priv fn materialize(dir: str, app: App) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
@@ -73,9 +87,7 @@ priv fn materialize(dir: str, app: App) needs { std.sys.Fs, std.sys.Process } fa
         execute("git", ["restore", "--source=FETCH_HEAD", "--", "packages"], cache)?
     } else {
         let root = if app.mosaic_path.is_empty() { sdk_root()? } else { app.mosaic_path.clone() }
-        execute("cp", ["-R", "$root/packages", cache.clone()], ".")?
-        // The Nix store has read-only directories. The project owns this copy.
-        execute("chmod", ["-R", "u+w", "$cache/packages"], ".")?
+        copy_tree("$root/packages", "$cache/packages")?
     }
 }
 
@@ -93,7 +105,8 @@ priv fn init(o: InitOptions) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process 
     if !local.is_empty() && !std.sys.Fs.exists("$local/packages/mosaic_runtime/package.blood")? {
         fail problem("$local is not a Mosaic checkout")
     }
-    let leaf = std.path.file_name(dir) ?? (std.path.file_name(std.sys.Fs.resolve(".")?) ?? "hello")
+    let flavor = std.path.host_flavor()
+    let leaf = std.path.file_name_in(flavor, dir) ?? (std.path.file_name_in(flavor, std.sys.Fs.resolve(".")?) ?? "hello")
     let name = std.text.ascii_lower_str(o.name ?? leaf).replace("-", "_").replace(" ", "_")
     let bundle = "com.example.${name.replace("_", "")}"
     let app = App {

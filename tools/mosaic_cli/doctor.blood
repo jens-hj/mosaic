@@ -8,6 +8,11 @@ priv fn probe(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Proce
     .Some(result.stdout.trim())
 }
 
+/// The files that satisfy a link against `lib`. A DLL alone does not, MSVC needs its import library.
+priv fn library_files(lib: str, windows: bool) -> Vec<str> {
+    if windows { ["$lib.lib"] } else { ["lib$lib.so", "lib$lib.dylib", "lib$lib.a"] }
+}
+
 priv fn doctor() needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Problem } {
     let failed = false
     for tool in ["blood", "clang", "wasm-ld"] {
@@ -23,10 +28,14 @@ priv fn doctor() needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio
             std.sys.Stdio.write_out("ok    $prefix${version.lines()[0]}\n")?
         }
     }
-    for key in ["WGPU_NATIVE_DIR", "SDL3_DIR", "CPATH", "LIBRARY_PATH"] {
+    let windows = std.os.target() is .Windows
+    let setup = if windows { "scripts/windows-deps.ps1" } else { "nix develop" }
+    // The MSVC toolchain reads its own pair of search paths.
+    let (headers, libraries) = if windows { ("INCLUDE", "LIB") } else { ("CPATH", "LIBRARY_PATH") }
+    for key in ["WGPU_NATIVE_DIR", "SDL3_DIR", headers, libraries] {
         let value = std.sys.Env.var(key) ?? ""
         let found = false
-        for path in value.split(":") {
+        for path in value.split(if windows { ";" } else { ":" }) {
             if path.is_empty() { continue }
             let lib = match key {
                 "WGPU_NATIVE_DIR" => "wgpu_native"
@@ -36,13 +45,13 @@ priv fn doctor() needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio
             if lib.is_empty() {
                 if std.sys.Fs.exists(path)? { found = true }
             } else {
-                for ext in ["so", "dylib", "a"] {
-                    if std.sys.Fs.exists("$path/lib/lib$lib.$ext")? { found = true }
+                for file in library_files(lib, windows) {
+                    if std.sys.Fs.exists("$path/lib/$file")? { found = true }
                 }
             }
         }
         let status = if found { "ok   " } else { "warn " }
-        std.sys.Stdio.write_out("$status $key${if found { "" } else { " missing or invalid (try nix develop)" }}\n")?
+        std.sys.Stdio.write_out("$status $key${if found { "" } else { " missing or invalid (try $setup)" }}\n")?
     }
     if std.sys.Fs.exists("flake.nix")? {
         if probe("git", ["ls-files", "--error-unmatch", "--", "flake.nix"]).is_some() {
@@ -51,5 +60,5 @@ priv fn doctor() needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio
             std.sys.Stdio.write_out("warn  flake.nix untracked (in a Git project run git add flake.nix)\n")?
         }
     }
-    if failed { fail problem("toolchain incomplete, try nix develop") }
+    if failed { fail problem("toolchain incomplete, try $setup") }
 }

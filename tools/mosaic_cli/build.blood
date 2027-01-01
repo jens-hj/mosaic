@@ -21,7 +21,7 @@ priv fn project(target: str, example: Option<str>) -> Project needs { std.sys.Pr
     let inside = std.sys.Fs.exists("../../scripts/views.txt")? && std.sys.Fs.exists("package.blood")?
     let root = if inside { "../.." } else { "." }
     if !std.sys.Fs.exists("$root/scripts/views.txt")? { fail problem("run from a Mosaic project or use mosaic init") }
-    let current = if inside { std.path.file_name(here) ?? "" } else { "counter_mosaic" }
+    let current = if inside { std.path.file_name_in(std.path.host_flavor(), here) ?? "" } else { "counter_mosaic" }
     let name = example.clone() ?? current
     let dir = "$root/examples/$name"
     if !identifier(name) || !std.sys.Fs.exists("$dir/package.blood")? { fail problem("unknown example $name") }
@@ -51,8 +51,8 @@ priv fn build(args: Vec<str>, release: bool, out: Option<str>, port: Option<u16>
         if port.is_some() {
             execute("blood", ["run", mode, entry], ".")?
         } else {
-            let path = out.clone() ?? "build/${app.name}"
-            std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+            let path = out.clone() ?? "build/${app.name}${std.os.EXE_SUFFIX}"
+            std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path) ?? ".")?
             execute("blood", ["build", mode, entry, "-o", path], ".")?
         }
     } else if target == "web" {
@@ -70,6 +70,7 @@ priv fn build(args: Vec<str>, release: bool, out: Option<str>, port: Option<u16>
             options.push(app.bundle_id)
         }
         options.push(if release { "--release" } else { "--no-release" })
-        execute("python3", options, ".")?
+        // The python.org installer for Windows has no python3.exe.
+        execute(if std.os.target() is .Windows { "python" } else { "python3" }, options, ".")?
     }
 }
