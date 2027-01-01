@@ -37,10 +37,13 @@ priv fn step_chat(
     let tabs_active = tabs.step(dt)
     channel.scroll.content_height = channel.vlist.total_height() + 24.0
     channel.scroll.viewport_height = height
-    // At row 100,000 an f32 spring can stop short of its target. Keep the
-    // drawn position and sleep only when both value and velocity stop changing.
     let before = channel.scroll.motion
-    let scrolling = channel.scroll.step(dt) && channel.scroll.motion != before
+    let scrolling = channel.scroll.step(dt)
+    if scrolling && channel.scroll.motion == before {
+        // Near row 100,000 a short substep can round away in f32. Try the
+        // spring's full 1/240 s substeps before treating the stall as idle.
+        scrolling = channel.scroll.step(1.0 / 60.0) && channel.scroll.motion != before
+    }
     runtime_active || tabs_active || scrolling
 }
 
@@ -579,6 +582,31 @@ test "chat settles within two seconds of a wheel step at row 100000" {
     assert_scroll_settles(mut channel, 652.0)
 }
 
+priv fn assert_jump_settles(dt: f32) {
+    let channel = new_channel()
+    let tabs = mosaic_widgets.Tabs.new(["chat"], 0)
+    channel.scroll.viewport_height = 652.0
+    channel.scroll.jump_to(0.0)
+    channel.scroll.target_y = channel.scroll.max_scroll()
+    let moving = true
+    for _ in 0..4000 {
+        moving = step_chat(mut channel, mut tabs, 652.0, dt, false)
+        if !moving { break }
+    }
+    assert !moving
+    let slower = channel.scroll
+    let _ = slower.step(1.0 / 60.0)
+    assert slower.offset_y == channel.scroll.offset_y
+}
+
+test "a jump to row 100000 at 144 Hz sleeps only when a 60 Hz frame cannot move it" {
+    assert_jump_settles(1.0 / 144.0)
+}
+
+test "a jump to row 100000 at 1000 Hz sleeps only when a 60 Hz frame cannot move it" {
+    assert_jump_settles(1.0 / 1000.0)
+}
+
 test "a resize, a sent message and both jump buttons restart a sleeping scroll" {
     let channel = new_channel()
     assert_scroll_settles(mut channel, 652.0)
@@ -590,6 +618,19 @@ test "a resize, a sent message and both jump buttons restart a sleeping scroll" 
     assert_scroll_settles(mut channel, 710.0)
     channel.scroll.target_y = channel.scroll.max_scroll()
     assert_scroll_settles(mut channel, 710.0)
+}
+
+test "a theme switch wakes idle chat until the cross-fade ends" {
+    let channel = new_channel()
+    let tabs = mosaic_widgets.Tabs.new(["chat"], 0)
+    let themes = mosaic_widgets.ThemeRegistry.default_dual()
+    let dt: f32 = 1.0 / 60.0
+    assert !step_chat(mut channel, mut tabs, 600.0, dt, themes.step(dt))
+    assert themes.set_active("light", 0.26)
+    for _ in 0..15 {
+        assert step_chat(mut channel, mut tabs, 600.0, dt, themes.step(dt))
+    }
+    assert !step_chat(mut channel, mut tabs, 600.0, dt, themes.step(dt))
 }
 
 test "runtime animations and tab motion keep chat awake independently and advance together" {
