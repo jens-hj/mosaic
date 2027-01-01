@@ -1,6 +1,7 @@
 // Mounts the module on a canvas: input, focus, clipboard, history and frames. Drawing is in
 // mosaic_renderer.js, and the layout of the exchanged memory in mosaic_stream.js.
-import { ABI_VERSION, META_WORDS, TEXT_MASK, OPEN_URL, COPY_TEXT, decodeCommands, decodeMeta } from "./mosaic_stream.js";
+import { ABI_VERSION, META_WORDS, TEXT_MASK, OPEN_URL, COPY_TEXT, decodeCommands, decodeMeta, decodeSemantics, elementParts } from "./mosaic_stream.js";
+import { AriaTree } from "./mosaic_aria.js";
 import { createRenderer } from "./mosaic_renderer.js";
 import { fontGate, measureRuns, rasterTextMask } from "./mosaic_text.js";
 
@@ -11,8 +12,6 @@ const encoder = new TextEncoder();
 
 /** Rounds of measuring text before a frame shows with estimates and the next one goes on. */
 const MEASURE_ROUNDS = 3;
-/** Milliseconds between updates of the text for screen readers while something keeps moving. */
-const MIRROR_INTERVAL = 500;
 
 const keys = new Map(Object.entries({
     Tab: 9, Enter: 13, Backspace: 8, Delete: 127, Escape: 27, ArrowLeft: 1073741904,
@@ -29,6 +28,8 @@ export class MosaicModule {
     #buffers = new Map();
     #meta;
     #frame;
+    /** Revision of the semantics that the page shows. Until it is right, the module sends them again. */
+    semantics = 0;
 
     constructor(exports) {
         exports.__wasm_call_ctors?.();
@@ -90,7 +91,7 @@ export class MosaicModule {
     }
     tick(seconds) {
         const ptr = this.#reserve("meta", META_WORDS * 4);
-        if (!this.call("tick_and_encode", seconds, ptr, META_WORDS)) throw new Error("Failed to encode Mosaic frame");
+        if (!this.call("tick_and_encode", seconds, this.semantics, ptr, META_WORDS)) throw new Error("Failed to encode Mosaic frame");
         const memory = this.exports.memory.buffer;
         if (this.#meta?.buffer !== memory || this.#meta.byteOffset !== ptr)
             this.#meta = new Float32Array(memory, ptr, META_WORDS);
@@ -109,16 +110,18 @@ export class MosaicModule {
         return { width, height, scale, origin: [viewBox[0] - gutter / scale, viewBox[1] - gutter / scale],
             rgba: new Uint8Array(this.exports.memory.buffer, ptr, bytes).slice() };
     }
-    /** Views of the current frame, valid until the next call. */
-    frame({ words, pool, pixels }) {
+    /** Views of the current frame, valid until the next call. The semantics follow the words that draw it. */
+    frame({ words, pool, pixels, sceneWords = words }) {
         const w = this.#reserve("words", words * 4), t = this.#reserve("pool", pool), p = this.#reserve("pixels", pixels);
         if (!this.call("copy_frame", w, words, t, pool, p, pixels)) throw new Error("Invalid Mosaic frame lengths");
         const memory = this.exports.memory.buffer, previous = this.#frame;
         // Growth detaches every old view. Reuse only an exact match, including the lengths.
-        if (previous?.words.buffer === memory && previous.words.byteOffset === w && previous.words.length === words &&
+        if (previous?.words.buffer === memory && previous.words.byteOffset === w && previous.words.length === sceneWords &&
+            previous.semantics.length === words - sceneWords &&
             previous.pool.byteOffset === t && previous.pool.length === pool &&
             previous.pixels.byteOffset === p && previous.pixels.length === pixels) return previous;
-        return this.#frame = { words: new Float32Array(memory, w, words), pool: new Uint8Array(memory, t, pool),
+        return this.#frame = { words: new Float32Array(memory, w, sceneWords),
+            semantics: new Float32Array(memory, w + sceneWords * 4, words - sceneWords), pool: new Uint8Array(memory, t, pool),
             pixels: new Uint8Array(memory, p, pixels) };
     }
     requests(name) {
@@ -315,7 +318,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     const renderer = await createRenderer(canvas, {
         initGpu, forceBackend,
         onRestore() {
-            // ABI v6 resets both retained batch and contour revisions.
+            // This resets both retained batch and contour revisions.
             presented.invalidate();
             app.call("reset_quad_batches");
             say();
@@ -344,19 +347,16 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     ime.spellcheck = false;
     ime.tabIndex = -1;
     ime.style.cssText = "position:fixed;opacity:0;pointer-events:none;resize:none;padding:0;border:0;width:2px;height:20px;top:0;left:0;font:16px monospace";
-    // Screen readers cannot look into a canvas, so its text is also here. Nothing in it takes the
-    // focus: the canvas stays the only tab stop, and handles the keys itself.
-    const mirror = document.createElement("div");
-    mirror.setAttribute("role", "region");
-    mirror.setAttribute("aria-label", "Text of the Mosaic view");
-    mirror.style.cssText = "position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%);white-space:pre-line;pointer-events:none";
-    canvas.after(ime, mirror);
+    // Screen readers cannot look into a canvas, so what it shows is also here. The canvas stays the
+    // only tab stop. From there the focus follows the one of the view, and the module gets the keys.
+    const aria = new AriaTree((id, action, value = "") => app.send("semantic_action", value, ...elementParts(id), action));
+    canvas.after(ime, aria.root);
     const oldAttributes = ["tabindex", "role"].map(name => [name, canvas.getAttribute(name)]);
     canvas.tabIndex = 0;
     if (!canvas.getAttribute("role")) canvas.setAttribute("role", "application");
 
     let dpr = 1, raf = 0, timer = 0, last = performance.now(), route = "/", composing = false, mediaDpr;
-    let mirrored = "", mirroredAt = -Infinity;
+    let cursor = "", described = "";
     const routes = new RouteHistory((path, index) => app.send("sync_route", path, index));
     let hidden = document.hidden, away = false;
     const schedule = () => { if (!raf && !hidden && !away && !signal.aborted) raf = requestAnimationFrame(draw); };
@@ -391,7 +391,15 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
 
     const atlas = (upload, scale, padding) => app.contourAtlas(upload, scale, padding);
     const measure = runs => measureRuns(ruler, runs, segmenter);
-    let lines;
+    /** Keeps the focus of the page on what has it in the view, if the view has it at all. */
+    function syncFocus(held, { wantsText }) {
+        if (!held) return;
+        const at = document.activeElement, own = aria.focused;
+        const to = !wantsText ? own ?? canvas : at === own ? own : ime;
+        if (to !== at) to.focus({ preventScroll: true });
+        if (to !== ime || described === aria.focusedLabel) return;
+        ime.setAttribute("aria-description", described = aria.focusedLabel);
+    }
     function draw(now) {
         raf = 0;
         if (hidden || away || signal.aborted) return;
@@ -408,24 +416,28 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
         let frame = app.frame(meta);
         // External drivers and the immediate 2D painter own their own presentation lifecycle.
         const drawFrame = initGpu || renderer.kind === "canvas2d" ||
-            !presented.unchanged(frame, meta.cursor) || renderer.unsettled;
+            !presented.unchanged(frame, meta.sceneText) || renderer.unsettled;
         if (drawFrame) {
             // Working out the distances to a contour can move the memory with the frame.
             if (renderer.prepareContours(frame.words, frame.pool, dpr, atlas)) frame = app.frame(meta);
             const { words, pool, pixels } = frame;
-            lines = renderer.draw(words, pool, pixels, dpr);
+            renderer.draw(words, pool, pixels, dpr);
         }
         const { pool } = frame;
-        canvas.style.cursor = decoder.decode(pool.subarray(meta.cursor, meta.route));
+        const pointer = decoder.decode(pool.subarray(meta.cursor, meta.route));
+        if (pointer !== cursor) canvas.style.cursor = aria.root.style.cursor = cursor = pointer;
         route = decoder.decode(pool.subarray(meta.route));
+        const change = meta.semantics ? decodeSemantics(frame.semantics, pool) : null;
         // Finish reading borrowed views before calling back into the module.
         if (drawFrame) app.call("commit_frame");
-        if (lines && (!meta.redraw || now - mirroredAt >= MIRROR_INTERVAL)) {
-            const text = lines.filter(s => s.trim()).join("\n");
-            if (text !== mirrored) mirror.textContent = mirrored = text;
-            mirroredAt = now;
-            lines = null;
+        // An element that the view takes away loses the focus first.
+        const active = document.activeElement, held = active === canvas || active === ime || aria.owns(active);
+        if (change) {
+            aria.follow(canvas);
+            aria.apply(change);
+            app.semantics = meta.semantics;
         }
+        if (!meta.redraw) aria.settle();
         routes.settle(route, meta.routeIndex);
         if (meta.wantsText) {
             const rect = canvas.getBoundingClientRect(), [x, y, w, h] = meta.caret;
@@ -433,8 +445,8 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
                 left: `${rect.left + x}px`, top: `${rect.top + y}px`,
                 width: `${Math.max(w, 1)}px`, height: `${Math.max(h, 1)}px`,
             });
-            if (document.activeElement === canvas) ime.focus({ preventScroll: true });
-        } else if (document.activeElement === ime) canvas.focus({ preventScroll: true });
+        }
+        syncFocus(held, meta);
         // What moved is drawn once more where it came to rest.
         if (meta.redraw || meta.unmeasured || renderer.unsettled) schedule();
         else if (meta.wake >= 0) timer = setTimeout(schedule, meta.wake);
@@ -455,6 +467,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
         if (canvas.width !== size[0] || canvas.height !== size[1]) presented.invalidate();
         if (canvas.width !== size[0]) canvas.width = size[0];
         if (canvas.height !== size[1]) canvas.height = size[1];
+        aria.cover(canvas);
         app.call("push_resize", width, height, dpr);
         mediaDpr?.removeEventListener("change", resize);
         mediaDpr = matchMedia(`(resolution: ${dpr}dppx)`);
@@ -547,6 +560,8 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     /** What the canvas and the field for text both listen to. `on` adds the listeners. */
     function listenToKeys(target, on) {
         on(target, "keydown", ev => {
+            if (aria.edits(ev.target) && ev.key !== "Tab" && ev.key !== "Escape" &&
+                (ev.key !== "Enter" || ev.target.tagName === "TEXTAREA")) return;
             if (composing || ev.isComposing || ev.keyCode === 229 || isClipboardKey(ev)) return;
             const code = keycode(ev);
             if (!code) return;
@@ -554,7 +569,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
             flushInput();
             const used = app.call("push_key_down", code, mods);
             effects(ev);
-            if (used && (keys.has(ev.key) || mods & 2 || target === canvas)) ev.preventDefault();
+            if (used && (keys.has(ev.key) || mods & 2 || target !== ime)) ev.preventDefault();
             schedule();
         });
         on(target, "keyup", ev => {
@@ -563,6 +578,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
         });
         // The clipboard is only open while these handlers run.
         for (const type of ["copy", "cut"]) on(target, type, ev => {
+            if (aria.edits(ev.target)) return;
             const text = app.receive(`${type}_selection`);
             if (!text) return;
             ev.clipboardData.setData("text/plain", text);
@@ -570,24 +586,22 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
             schedule();
         });
         on(target, "paste", ev => {
+            if (aria.edits(ev.target)) return;
             const text = ev.clipboardData.getData("text/plain");
             ev.preventDefault();
             if (text) app.send("push_text_input", text);
             schedule();
         });
     }
-    /** Listeners of the canvas that is there now. A lost GPU can put another one in its place. */
-    let inputs = null;
-    function listen() {
-        inputs?.abort();
-        inputs = new AbortController();
-        const { signal } = inputs, on = (target, type, fn, options) => target.addEventListener(type, fn, { ...options, signal });
-        on(canvas, "pointerdown", ev => {
+    /** What the canvas and the elements over it both listen to. */
+    function listenToPointer(target, on) {
+        on(target, "pointerdown", ev => {
             if (ev.pointerType === "touch" || ev.isPrimary) press(ev);
         });
-        on(canvas, "pointermove", move);
-        on(canvas, "pointerup", ev => {
+        on(target, "pointermove", move);
+        on(target, "pointerup", ev => {
             flushInput();
+            aria.released(ev.timeStamp);
             const rect = canvas.getBoundingClientRect(), x = ev.clientX - rect.left, y = ev.clientY - rect.top;
             if (ev.pointerType === "touch") {
                 if (held.delete(ev.pointerId)) app.call("push_touch", ev.pointerId, UP, x, y, ev.timeStamp / 1000);
@@ -599,17 +613,18 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
             schedule();
         });
         // Some browsers count the end of a touch as a gesture, but not the pointer that it lifts.
-        on(canvas, "touchend", effects);
-        on(canvas, "pointercancel", lose);
-        on(canvas, "lostpointercapture", lose);
-        on(canvas, "pointerleave", ev => {
+        on(target, "touchend", effects);
+        on(target, "pointercancel", lose);
+        on(target, "lostpointercapture", lose);
+        on(target, "pointerleave", ev => {
+            if (ev.relatedTarget === canvas || aria.root.contains(ev.relatedTarget ?? null)) return;
             if (ev.pointerType === "touch" || !ev.isPrimary || held.has(ev.pointerId)) return;
             flushInput();
             mouse.x = NaN;
             app.call("push_pointer_move", -1, -1);
             schedule();
         });
-        on(canvas, "wheel", ev => {
+        on(target, "wheel", ev => {
             const factor = ev.deltaMode === 1 ? -1 : ev.deltaMode === 2 ? -canvas.clientHeight / 48 : -1 / 48;
             if (!ev.deltaX && !ev.deltaY) return;
             // Embedded views must decide synchronously whether the parent can scroll.
@@ -630,12 +645,33 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
             }
             schedule();
         }, { passive: false });
-        listenToKeys(canvas, on);
+        listenToKeys(target, on);
+    }
+    /** Listeners of the canvas that is there now. A lost GPU can put another one in its place. */
+    let inputs = null;
+    function listen() {
+        inputs?.abort();
+        inputs = new AbortController();
+        const { signal } = inputs;
+        listenToPointer(canvas, (target, type, fn, options) => target.addEventListener(type, fn, { ...options, signal }));
     }
     listen();
+    listenToPointer(aria.root, on);
     listenToKeys(ime, on);
+    // A slider of the browser would follow the finger as well.
+    on(aria.root, "touchstart", ev => { if (ev.target.type === "range") ev.preventDefault(); }, { passive: false });
+    const forward = handle => ev => {
+        if (!aria[handle](ev)) return;
+        effects(ev);
+        schedule();
+    };
+    on(aria.root, "click", forward("click"));
+    on(aria.root, "focusin", forward("focus"));
+    on(aria.root, "input", forward("edit"));
+    on(aria.root, "compositionend", forward("edit"));
     moved = () => {
         presented.invalidate();
+        cursor = "";
         observer.disconnect();
         observer.observe(canvas);
         listen();
@@ -727,7 +763,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
             cancelAnimationFrame(raf);
             clearTimeout(timer);
             ime.remove();
-            mirror.remove();
+            aria.root.remove();
             for (const [name, value] of oldAttributes) {
                 if (value === null) canvas.removeAttribute(name);
                 else canvas.setAttribute(name, value);

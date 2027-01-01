@@ -50,6 +50,38 @@ priv fn carried_state(h: WebAppHost, doc: mosaic_syntax.Document) -> mosaic_synt
     env
 }
 
+/// Child indices from `root` to the focused element, unless the snapshot finds it by its key.
+priv fn focus_path(ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId) -> Vec<u64> {
+    let .Some(focused) = ui.focused_element() else { return [] }
+    let path: Vec<u64> = []
+    if find_child(ui, root, focused, mut path) { move path } else { [] }
+}
+
+priv fn find_child(
+    ui: mosaic_widgets.UiTree, at: mosaic_widgets.ElementId, wanted: mosaic_widgets.ElementId, mut path: Vec<u64>,
+) -> bool {
+    if at == wanted { return true }
+    let children = ui.children_of(at)
+    for i in 0..children.len() {
+        path.push(i)
+        if find_child(ui, children[i], wanted, mut path) { return true }
+        path.truncate(path.len() - 1)
+    }
+    false
+}
+
+/// Focuses what is at the place that had the focus, if nothing has it by its key.
+priv fn focus_at(mut ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId, path: [u64]) {
+    if path.is_empty() || ui.focused_element().is_some() { return }
+    let at = root
+    for i in path {
+        let children = ui.children_of(at)
+        if i >= children.len() { return }
+        at = children[i]
+    }
+    if ui.element_info(at) is .Some(info) && info.focusable && !info.disabled { ui.set_focused(.Some(at)) }
+}
+
 /// Runs `src` in place of the current view, keeping focus, edits, and scroll positions of matching
 /// controls. The empty string restores the demo. A source with errors changes nothing but
 /// `problems`, which then says what is wrong, and returns `false`.
@@ -73,6 +105,7 @@ pub fn WebAppHost.set_source(mut h: WebAppHost, src: str) -> bool {
         let ui = mosaic_widgets.UiTree.new()
         let view = mosaic_syntax.eval_view(mut ui, doc, env)
         ui.restore_state(view.root, h.ui.capture_state(h.root))
+        focus_at(mut ui, view.root, focus_path(h.ui, h.root))
         let made = WebAppHost.from_tree(move ui, view.root, size.width, size.height)
         made.live = .Some(LiveView { doc: move doc, env: move env, view: move view })
         made
@@ -80,6 +113,7 @@ pub fn WebAppHost.set_source(mut h: WebAppHost, src: str) -> bool {
     next.services = std.mem.replace(mut h.services, WebServices.new())
     next.encoder.contours = std.mem.replace(mut h.encoder.contours, Map.new())
     next.encoder.committed = std.mem.replace(mut h.encoder.committed, Map.new())
+    next.semantics = std.mem.replace(mut h.semantics, Semantics {})
     next.dpr = h.dpr
     next.design = h.design.clone()
     next.router = h.router.clone()
@@ -165,10 +199,12 @@ priv fn rebuild(mut h: WebAppHost, mut live: LiveView) {
         }
     }
     let kept = h.ui.capture_state(old)
+    let path = focus_path(h.ui, old)
     let next = mosaic_syntax.eval_view(mut h.ui, live.doc, live.env)
     h.ui.restore_state(next.root, kept)
     h.ui.remove_element(old)
     h.root = next.root
+    focus_at(mut h.ui, h.root, path)
     h.report(describe(next.diagnostics))
     let regrab: Option<mosaic_widgets.ElementId> = match held {
         .Some(i) if i < next.bound.len() && next.bound[i].state == live.view.bound[i].state => .Some(next.bound[i].id),

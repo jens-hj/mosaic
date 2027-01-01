@@ -3,6 +3,11 @@ namespace mosaic_web
 
 pub struct WebFrameOutput {
     pub stream: WebCommandStream
+    /// Words and bytes of text that draw the frame. What follows them is for screen readers.
+    pub scene_words: u64
+    pub scene_text: u64
+    /// Revision that the page shows once it took over the semantics, or zero without any.
+    pub semantics: u32
     pub cursor: str
     pub wants_text_input: bool
     pub ime_caret: mosaic_core.Rect
@@ -41,6 +46,7 @@ pub struct WebAppHost {
     /// Pointer position to restore when rebuilding a live view during a drag.
     priv pointer: mosaic_core.Point = mosaic_core.Point { x: -1.0, y: -1.0 }
     priv touch: TouchState
+    priv semantics: Semantics = Semantics {}
     priv material: Option<mosaic_widgets.MaterialProof> = .None
     priv proof: Option<mosaic_widgets.QuadProof> = .None
     priv demo: Option<DemoControls> = .None
@@ -331,8 +337,12 @@ pub fn WebAppHost.finish_frame(mut h: WebAppHost, active: bool) -> WebFrameOutpu
     }
     let _ = h.ui.take_dirty()
     report_layout(mut h)
+    let stream = encode_frame(h.encoder, h.scene, std.mem.replace(mut h.cache.stream, WebCommandStream {}))
+    let scene_words = stream.words.len()
+    let scene_text = stream.text_pool.len()
+    let semantics = encode_semantics(mut h, active, mut stream)
     WebFrameOutput {
-        stream: encode_frame(h.encoder, h.scene, h.cache.paint.skipped, std.mem.replace(mut h.cache.stream, WebCommandStream {})),
+        stream: move stream, scene_words, scene_text, semantics,
         cursor: css_cursor(h.ui),
         wants_text_input: area.is_some(), ime_caret: caret, route: h.router.current(),
         route_index: h.router.position(), needs_redraw: active, next_wake_ms: h.services.next_wake(h.ui.next_wake_ms()),

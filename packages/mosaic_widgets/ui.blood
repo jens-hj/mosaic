@@ -1695,31 +1695,11 @@ priv fn prepare_ink(mut ui: UiTree, id: ElementId) -> Option<mosaic_core.Rect> {
     bounds
 }
 
-/// A marker skipped by rasterization, in logical reading order. Hosts can
-/// preserve its accessible text without cloning or drawing the original run.
-@derive(Copy)
-pub struct SkippedText {
-    pub before: u64
-    pub key: u64
-}
-
 priv fn is_clear(paint: mosaic_render.Paint) -> bool { paint is .Solid(c) && c.a <= 0.0 }
-
-priv fn skip_text(ui: UiTree, i: u64, before: u64, mut out: Vec<SkippedText>) {
-    if ui.elements[i].text_run is .Some(run) && run.glyphs.len() == 1
-        && !is_clear(displayed_text_paint(ui, ElementId { index: i.to_u32(), gen: ui.elements[i].gen }, run)) {
-        out.push(SkippedText { before, key: run.glyphs[0].key })
-    }
-    for child in ui.ordered_children(i) {
-        let j = child.index.to_u64()
-        if ui.elements[j].visible && !is_promoted(ui, j) { skip_text(ui, j, before, mut out) }
-    }
-}
 
 /// Per-viewport scratch. Retain the single-glyph vectors used for text
 /// markers across frame clears. Arbitrary glyph runs keep their normal ownership.
 pub struct ViewportPaint {
-    pub skipped: Vec<SkippedText> = []
     priv markers: Vec<Vec<mosaic_render.PositionedGlyph>> = []
     priv issued: u64 = 0
 }
@@ -1759,7 +1739,6 @@ pub fn UiTree.paint_in_viewport(
     mut ui: UiTree, root: ElementId, mut scene: mosaic_render.Scene,
     viewport: mosaic_core.Rect, mut scratch: ViewportPaint,
 ) {
-    scratch.skipped.clear()
     if !ui.alive(root) { return }
     for n in ui.elements {
         if n.alive && (n.visual.filter_chain.is_some()
@@ -1796,10 +1775,7 @@ priv fn paint_branch(
         let box = ink
         box.x += rect.x - local.x
         box.y += rect.y - local.y
-        if box.intersect(view).is_none() {
-            skip_text(ui, idx, scene.commands.len(), mut scratch.skipped)
-            return
-        }
+        if box.intersect(view).is_none() { return }
     }
     let vis = ui.elements[idx].visual
     let radii = quad_radii(ui.elements[idx].anim.anim_radii.current)

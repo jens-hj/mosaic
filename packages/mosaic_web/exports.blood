@@ -29,6 +29,7 @@ pub struct StoredHost {
     priv encoder: WebSceneEncoder
     priv pointer: mosaic_core.Point
     priv touch: TouchState
+    priv semantics: Semantics
     priv material: Option<mosaic_widgets.MaterialProof> = .None
     priv proof: Option<mosaic_widgets.QuadProof>
     priv demo: Option<DemoControls>
@@ -38,24 +39,24 @@ pub struct StoredHost {
 pub fn WebAppHost.suspend(move value: WebAppHost) -> StoredHost {
     let WebAppHost {
         scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, cache, encoder, pointer, touch, material, proof, demo, live,
+        problems_changed, cache, encoder, pointer, touch, semantics, material, proof, demo, live,
     } = value
     let ui = mosaic_widgets.UiTree.suspend(move ui)
     StoredHost {
         scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, cache, encoder, pointer, touch, material, proof, demo, live,
+        problems_changed, cache, encoder, pointer, touch, semantics, material, proof, demo, live,
     }
 }
 
 pub fn StoredHost.resume(move value: StoredHost) -> WebAppHost {
     let StoredHost {
         scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, cache, encoder, pointer, touch, material, proof, demo, live,
+        problems_changed, cache, encoder, pointer, touch, semantics, material, proof, demo, live,
     } = value
     let ui = mosaic_widgets.StoredTree.resume(move ui)
     WebAppHost {
         scene, services, ui, root, router, design, viewport, dpr, held_keys, events, measures, calls, problems,
-        problems_changed, cache, encoder, pointer, touch, material, proof, demo, live,
+        problems_changed, cache, encoder, pointer, touch, semantics, material, proof, demo, live,
     }
 }
 
@@ -285,6 +286,17 @@ pub fn mosaic_web_cut_selection(handle: u64, mut out: [u8]) -> u32 {
     n
 }
 
+/// Does what a screen reader asks of the element `index` and `gen`. See
+/// `WebAppHost.push_semantic_action`. Returns whether the view reacted.
+@export("mosaic_web_semantic_action")
+pub fn mosaic_web_semantic_action(handle: u64, bytes: [u8], index: u32, gen: u32, action: u32) -> bool {
+    let .Some(value) = (try std.text.from_utf8_slice(bytes)).ok() else { return false }
+    let b = take_browser(handle)
+    let used = b.host.push_semantic_action(index, gen, action, value)
+    put_browser(handle, move b)
+    used
+}
+
 /// Words of frame metadata. Lengths, offsets, and counts are two 16-bit limbs, low first:
 ///
 /// | word | value |
@@ -299,7 +311,9 @@ pub fn mosaic_web_cut_selection(handle: u64, mut out: [u8]) -> u32 {
 /// | 17 to 20 | caret x, y, width, height |
 /// | 21 | 1 when `mosaic_web_diagnostics` changed |
 /// | 22 | 1 when `mosaic_web_take_calls` has something |
-pub const META_WORDS: u64 = 23
+/// | 23, 25 | words and bytes of text that draw the frame. The semantics follow them |
+/// | 27 | revision of the semantics, or 0 when they did not change |
+pub const META_WORDS: u64 = 28
 
 priv fn put_size(mut meta: [f32], at: u64, n: u64) {
     meta[at] = limb_low(n)
@@ -310,12 +324,14 @@ priv fn flag_word(on: bool) -> f32 {
     if on { 1.0 } else { 0.0 }
 }
 
-/// Advances by `dt` seconds and encodes a frame for `mosaic_web_copy_frame`. Fills `meta` with
-/// `META_WORDS` words, or returns false when it is too short.
+/// Advances by `dt` seconds and encodes a frame for `mosaic_web_copy_frame`. `semantics` is the
+/// revision that the page shows, or zero. Fills `meta` with `META_WORDS` words, or returns false
+/// when it is too short.
 @export("mosaic_web_tick_and_encode")
-pub fn mosaic_web_tick_and_encode(handle: u64, dt: f32, mut meta: [f32]) -> bool {
+pub fn mosaic_web_tick_and_encode(handle: u64, dt: f32, semantics: u32, mut meta: [f32]) -> bool {
     if meta.len() < META_WORDS { return false }
     let b = take_browser(handle)
+    b.host.acknowledge_semantics(semantics)
     b.host.recycle(std.mem.replace(mut b.frame, WebCommandStream {}))
     let frame = b.host.tick_and_encode(dt)
     b.frame = b.host.write_meta(move frame, mut meta)
@@ -342,6 +358,9 @@ pub fn WebAppHost.write_meta(h: WebAppHost, move frame: WebFrameOutput, mut meta
     meta[20] = frame.ime_caret.height
     meta[21] = flag_word(h.problems_changed)
     meta[22] = flag_word(!h.calls.is_empty())
+    put_size(mut meta, 23, frame.scene_words)
+    put_size(mut meta, 25, frame.scene_text)
+    meta[27] = frame.semantics.to_f32()
     move frame.stream
 }
 

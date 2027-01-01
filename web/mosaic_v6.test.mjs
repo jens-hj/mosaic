@@ -20,7 +20,7 @@ const draw = record(DRAW_QUAD_BATCH, ...key, ...key, 1, 2, 30, 40, 4, 5, 6, 7,
 const release = record(RELEASE_QUAD_BATCH, ...key);
 
 test("v6 quad records use exact ids, borrowed 64-byte instances and shared draw fields", () => {
-    assert.equal(ABI_VERSION, 6);
+    assert.equal(ABI_VERSION, 7);
     const words = new Float32Array([...upload, ...draw, ...release]);
     const [u, d, r] = decodeCommands(words, new Uint8Array());
     assert.deepEqual([u.id, u.revision, u.count, u.instances.length], [id, id, 1, QUAD_FLOATS]);

@@ -468,7 +468,7 @@ function maskModule(taken) {
     const pool = new TextEncoder().encode("serifA");
     const words = record(TEXT_MASK, 7, 0, 0, 0, 3, 0, 2, 0, 20, 400, 0, 0, 0, 0, 5, 0, 5, 0, 1, 0);
     return {
-        memory, mosaic_web_version: () => 6, blood_alloc(size) { next += size + 15 & ~15; return next - (size + 15 & ~15); }, blood_free() {},
+        memory, mosaic_web_version: () => 7, blood_alloc(size) { next += size + 15 & ~15; return next - (size + 15 & ~15); }, blood_free() {},
         mosaic_web_measure_requests(_, ptr) { new Float32Array(memory.buffer, ptr, 4).set([words.length, 0, pool.length, 0]); return 1; },
         mosaic_web_copy_frame(_, at, n, text) {
             new Float32Array(memory.buffer, at, n).set(words);
@@ -529,9 +529,8 @@ test("effects wait for a gesture, and only open what is safe to open", async () 
     assert.deepEqual(results.at(-1), [5n, false]);
 });
 
-test("the mounted proof draws on WebGPU, replays after a loss and mirrors its text", { skip }, async t => {
+test("the mounted proof draws on WebGPU, replays after a loss and describes its controls", { skip }, async t => {
     const devices = fakeGpu(t), created = [];
-    let mirror;
     const mount = async (canvas, url, options) => {
         const create = document.createElement;
         document.createElement = tag => {
@@ -540,7 +539,6 @@ test("the mounted proof draws on WebGPU, replays after a loss and mirrors its te
             node.getContext = kind => kind === "webgpu" ? gpuCanvas().getContext(kind) : context(kind);
             return node;
         };
-        canvas.after = (...nodes) => { mirror = nodes.at(-1); };
         return mountMosaicHost(canvas, url, { ...options, proof: true, forceBackend: "webgpu" });
     };
     const page = await openPage(mount, wasm, { width: 800, height: 500 });
@@ -555,9 +553,8 @@ test("the mounted proof draws on WebGPU, replays after a loss and mirrors its te
     page.settle();
     assert.deepEqual(uploads(devices[0]), [64000]);
 
-    assert.equal(mirror.textContent, "Glass over type\nContinue");
-    assert.equal(mirror.getAttribute("role"), "region");
-    assert.equal(mirror.getAttribute("tabindex") ?? mirror.tabIndex ?? null, null);
+    assert.deepEqual(page.semantics.map(([role, name]) => [role, name]), [["div", "Glass over type"], ["button", "Continue"]]);
+    assert.equal(page.find("button", "Continue").getAttribute("tabindex"), "-1");
     assert.deepEqual([page.canvas.tabIndex, page.canvas.getAttribute("role"), page.ime.tabIndex], [0, "application", -1]);
 
     devices[0].fail();

@@ -378,8 +378,9 @@ They started from Rust Mosaic's shaders and 14 share a name with one of them, bu
 `web/index.html` mounts the module with these files:
 
 - **`web/mosaic_host.js`** forwards input, clipboard, history and text measurements.
-- **`web/mosaic_stream.js`** decodes the frames. They are streams of records with variable lengths, and the module and the page must agree on web ABI version 6.
-- **`web/ABI.md`** describes the retained batches, text masks, platform services, GPU interface and shared proof scene.
+- **`web/mosaic_aria.js`** rebuilds the accessibility tree as ARIA elements over the canvas.
+- **`web/mosaic_stream.js`** decodes the frames. They are streams of records with variable lengths, and the module and the page must agree on web ABI version 7.
+- **`web/ABI.md`** describes the accessibility tree, retained batches, text masks, platform services, GPU interface and shared proof scene.
 - **`web/mosaic_renderer.js`** composes frames on the GPU and caches text, outlines and shadows in texture atlases. It uses `web/mosaic_paint.js` for paints and masks and `web/mosaic_text.js` for text.
 - **`web/mosaic_web.js`** draws with WebGPU and **`web/mosaic_webgl.js`** with WebGL2.
 

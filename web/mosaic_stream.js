@@ -5,8 +5,8 @@
 import { QUAD_FLOATS } from "./mosaic_gpu_contract.js";
 
 /** Version of the module's exports, frame metadata and records that these files speak. */
-export const ABI_VERSION = 6;
-export const META_WORDS = 23;
+export const ABI_VERSION = 7;
+export const META_WORDS = 28;
 
 export const CLEAR = 1, SHAPE = 2, TEXT = 3, PUSH_CLIP = 4, POP_CLIP = 5, PUSH_LAYER = 6,
     POP_LAYER = 7, BACKDROP = 8, IMAGE = 9, PUSH_FOREGROUND = 10, POP_FOREGROUND = 11,
@@ -15,6 +15,10 @@ export const CLEAR = 1, SHAPE = 2, TEXT = 3, PUSH_CLIP = 4, POP_CLIP = 5, PUSH_L
     TEXT_MASK = 18, OPEN_URL = 19, COPY_TEXT = 20,
     UPLOAD_CONTOUR = 21, RELEASE_CONTOUR = 22, DRAW_SURFACE = 23,
     PUSH_FOREGROUND_SURFACE = 24, PUSH_CONTOUR_CLIP = 25;
+
+/** Flags of an element in the semantics, see packages/mosaic_web/semantics.blood. */
+export const SEM = { DISABLED: 1, SELECTED: 2, TOGGLED: 4, ON: 8, EXPANDABLE: 16, EXPANDED: 32, NUMBER: 64,
+    FOCUSABLE: 128, PASSWORD: 256, MULTILINE: 512, CHOICE: 1024, TABS: 2048, CLIPS: 4096 };
 
 const HEADER_WORDS = 3;
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -428,6 +432,24 @@ export class FrameDecoder {
     }
 }
 
+/** Index and generation of an element as one number. */
+const GENERATION = 2 ** 32;
+const element = r => r.size() + r.size() * GENERATION;
+export const elementParts = id => [id % GENERATION, Math.floor(id / GENERATION)];
+const semanticNode = r => ({ id: element(r), role: r.tag(15), flags: r.size(), bounds: r.quad(),
+    number: r.word(), min: r.word(), max: r.word(), label: r.string(), value: r.string(), children: r.list(element) });
+
+/**
+ * Reads what changed in the accessibility tree: ids that are `gone`, the outermost ids in `top`, the
+ * `focused` id or null, and the new or different `nodes`, each before its children.
+ */
+export function decodeSemantics(words, pool) {
+    const r = new Reader(words, pool), gone = r.list(element), top = r.list(element);
+    const focus = r.tag(1), id = element(r), nodes = r.list(semanticNode);
+    if (r.i !== r.end) throw new RangeError("Mosaic semantics are longer than their content");
+    return { gone, top, focused: focus ? id : null, nodes };
+}
+
 const noPool = new Uint8Array();
 
 /** Reads the frame metadata of `mosaic_web_tick_and_encode`. */
@@ -438,5 +460,6 @@ export function decodeMeta(words) {
         cursor: reader.size(), route: reader.size(), unmeasured: reader.size(), routeIndex: reader.size(),
         redraw: reader.word() !== 0, wake: reader.word(), wantsText: reader.word() !== 0,
         caret: reader.quad(), diagnosticsChanged: reader.word() !== 0, calls: reader.word(),
+        sceneWords: reader.size(), sceneText: reader.size(), semantics: reader.word(),
     };
 }

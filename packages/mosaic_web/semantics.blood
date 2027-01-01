@@ -1,0 +1,233 @@
+/// The accessibility tree of the view, for the page to rebuild as ARIA elements.
+///
+/// The page names the revision that it shows with every tick. A frame carries what changed since
+/// then, so a frame that is thrown away to measure text loses nothing, and one without a change
+/// carries nothing. See `web/mosaic_aria.js` for the reader.
+namespace mosaic_web
+
+// Bits of `SemanticNode.flags`. `web/mosaic_stream.js` has the same list.
+const SEM_DISABLED: u64 = 1
+const SEM_SELECTED: u64 = 2
+const SEM_TOGGLED: u64 = 4
+const SEM_ON: u64 = 8
+const SEM_EXPANDABLE: u64 = 16
+const SEM_EXPANDED: u64 = 32
+const SEM_NUMBER: u64 = 64
+const SEM_FOCUSABLE: u64 = 128
+const SEM_PASSWORD: u64 = 256
+const SEM_MULTILINE: u64 = 512
+// Both offer labels, which are the value. The number is the index of the chosen one.
+const SEM_CHOICE: u64 = 1024
+const SEM_TABS: u64 = 2048
+/// Hides what reaches out of it.
+const SEM_CLIPS: u64 = 4096
+
+/// Separates the labels of a tab bar or a select.
+const LABEL_SEPARATOR: str = "\u{1f}"
+/// Seconds between updates while something keeps moving.
+const SEMANTICS_INTERVAL: f64 = 0.5
+/// Largest revision that one f32 word can hold exactly.
+const MAX_REVISION: u32 = 16777215
+
+@derive(Eq)
+priv struct SemanticNode {
+    id: mosaic_widgets.ElementId
+    role: u32
+    flags: u64
+    bounds: mosaic_core.Rect
+    number: f32
+    min: f32
+    max: f32
+    label: str
+    value: str
+    children: Vec<mosaic_widgets.ElementId>
+}
+
+@derive(Eq)
+priv struct SemanticTree {
+    /// Nodes in reading order, each before its children.
+    nodes: Vec<SemanticNode> = []
+    top: Vec<mosaic_widgets.ElementId> = []
+    focused: Option<mosaic_widgets.ElementId> = .None
+}
+
+pub struct Semantics {
+    /// What the page shows.
+    priv shown: SemanticTree = SemanticTree {}
+    /// What the last frame with a change brings the page to.
+    priv sent: Option<SemanticTree> = .None
+    priv revision: u32 = 0
+    priv at: Option<f64> = .None
+    /// Focus of the last update, also on an element that the tree leaves out.
+    priv focus: Option<mosaic_widgets.ElementId> = .None
+}
+
+/// The page shows `revision`, or nothing yet when it is zero.
+pub fn WebAppHost.acknowledge_semantics(mut h: WebAppHost, revision: u32) {
+    if revision == 0 {
+        h.semantics.shown = SemanticTree {}
+    } else if revision == h.semantics.revision {
+        if std.mem.take(mut h.semantics.sent) is .Some(tree) { h.semantics.shown = move tree }
+    }
+}
+
+priv fn semantic_node(ui: mosaic_widgets.UiTree, n: mosaic_widgets.AccessibilityNode) -> SemanticNode {
+    let out = SemanticNode {
+        id: n.id, role: n.role.code(), flags: 0, bounds: n.bounds, number: n.value_num ?? 0.0,
+        min: n.min_num ?? 0.0, max: n.max_num ?? 0.0, label: n.label.clone(), value: "", children: [],
+    }
+    if n.disabled { out.flags += SEM_DISABLED }
+    if n.selected { out.flags += SEM_SELECTED }
+    if n.toggled is .Some(on) { out.flags += if on { SEM_TOGGLED + SEM_ON } else { SEM_TOGGLED } }
+    if n.expanded is .Some(open) { out.flags += if open { SEM_EXPANDABLE + SEM_EXPANDED } else { SEM_EXPANDABLE } }
+    if n.value_num.is_some() { out.flags += SEM_NUMBER }
+    let .Some(info) = ui.element_info(n.id) else { return move out }
+    if info.focusable { out.flags += SEM_FOCUSABLE }
+    if info.kind_label == "ScrollView" { out.flags += SEM_CLIPS }
+    if n.role == .TextInput {
+        if ui.text_input_is_multiline(n.id) { out.flags += SEM_MULTILINE }
+        // A password never leaves the module, not even as dots.
+        if ui.text_input_is_password(n.id) {
+            out.flags += SEM_PASSWORD
+        } else {
+            out.value = if info.kind_label == "CodeEditor" { ui.code_editor_text(n.id) } else { ui.text_input_str(n.id) }
+        }
+    } else if info.kind_label == "Select" {
+        out.flags += SEM_CHOICE
+        out.value = std.text.join(ui.choice_labels(n.id), LABEL_SEPARATOR)
+        out.number = ui.select_selected(n.id).to_f32()
+    } else if n.role == .ColorWell {
+        out.value = mosaic_widgets.ColorPickerState.from_color(ui.color_picker_color(n.id)).hex_string()
+    } else if info.kind_label == "Tabs" {
+        out.flags += SEM_TABS
+        out.value = std.text.join(ui.choice_labels(n.id), LABEL_SEPARATOR)
+        out.number = ui.tabs_active(n.id).to_f32()
+    }
+    move out
+}
+
+/// Adds the element at `at` of `source` and everything below it. Groups, texts and
+/// pictures that say nothing are left out, and what is in them goes to `siblings`. Overlays go to `top`, where nothing covers them.
+priv fn collect_semantics(
+    ui: mosaic_widgets.UiTree, source: [mosaic_widgets.AccessibilityNode], mut at: u64,
+    mut siblings: Vec<mosaic_widgets.ElementId>, mut top: Vec<mosaic_widgets.ElementId>, mut out: Vec<SemanticNode>,
+) {
+    let n = source[at]
+    at += 1
+    let node = semantic_node(ui, n)
+    let quiet = !(n.role is .Button | .TextInput | .Checkbox | .RadioButton | .Slider | .Switch | .List | .ListItem | .Tab | .Dialog | .ColorWell)
+        && n.label.is_empty()
+        && (node.flags & (SEM_FOCUSABLE + SEM_CLIPS)) == 0
+    if quiet {
+        for _ in n.children { collect_semantics(ui, source, mut at, mut siblings, mut top, mut out) }
+        return
+    }
+    let overlay = if ui.element_info(n.id) is .Some(info) { info.overlay } else { false }
+    if overlay { top.push(n.id) } else { siblings.push(n.id) }
+    let place = out.len()
+    out.push(move node)
+    let children: Vec<mosaic_widgets.ElementId> = []
+    for _ in n.children { collect_semantics(ui, source, mut at, mut children, mut top, mut out) }
+    out[place].children = move children
+}
+
+priv fn semantic_tree(ui: mosaic_widgets.UiTree, root: mosaic_widgets.ElementId) -> SemanticTree {
+    let source = ui.build_named_accessibility_tree(root)
+    let nodes: Vec<SemanticNode> = []
+    let top: Vec<mosaic_widgets.ElementId> = []
+    let overlays: Vec<mosaic_widgets.ElementId> = []
+    let at: u64 = 0
+    if !source.nodes.is_empty() {
+        collect_semantics(ui, source.nodes, mut at, mut top, mut overlays, mut nodes)
+    }
+    top.append_move(move overlays)
+    SemanticTree { nodes: move nodes, top: move top, focused: source.focused }
+}
+
+priv fn WebCommandStream.element(mut s: WebCommandStream, id: mosaic_widgets.ElementId) {
+    s.size(id.index.to_u64())
+    s.size(id.gen.to_u64())
+}
+
+priv fn WebCommandStream.elements(mut s: WebCommandStream, ids: [mosaic_widgets.ElementId]) {
+    s.size(ids.len())
+    for id in ids { s.element(id) }
+}
+
+priv fn finite(v: f32) -> f32 { if std.f32.is_finite(v) { v } else { 0.0 } }
+
+priv fn WebCommandStream.semantic_node(mut s: WebCommandStream, n: SemanticNode) {
+    s.element(n.id)
+    s.words.push(n.role.to_f32())
+    s.size(n.flags)
+    s.quad(finite(n.bounds.x), finite(n.bounds.y), finite(n.bounds.width), finite(n.bounds.height))
+    s.words.push(finite(n.number))
+    s.words.push(finite(n.min))
+    s.words.push(finite(n.max))
+    s.string_span(n.label)
+    s.string_span(n.value)
+    s.elements(n.children)
+}
+
+/// What turns `old` into `next`: elements that are gone, the outermost ones, the focus, and every
+/// node that is new or different.
+priv fn WebCommandStream.semantic_delta(mut s: WebCommandStream, old: SemanticTree, next: SemanticTree) {
+    let before: Map<u64, u64> = Map.new()
+    let after: Set<u64> = Set.new()
+    for i in 0..old.nodes.len() { before.insert(old.nodes[i].id.raw(), i) }
+    for n in next.nodes { let _ = after.insert(n.id.raw()) }
+    let gone: Vec<mosaic_widgets.ElementId> = []
+    for n in old.nodes { if !after.contains(n.id.raw()) { gone.push(n.id) } }
+    let changed: Vec<u64> = []
+    for i in 0..next.nodes.len() {
+        let same = if before.lookup(next.nodes[i].id.raw()) is .Some(j) { old.nodes[j] == next.nodes[i] } else { false }
+        if !same { changed.push(i) }
+    }
+    s.elements(gone)
+    s.elements(next.top)
+    s.flag(next.focused.is_some())
+    s.element(next.focused ?? mosaic_widgets.ElementId { index: 0, gen: 0 })
+    s.size(changed.len())
+    for i in changed { s.semantic_node(next.nodes[i]) }
+}
+
+/// Appends what the page does not show yet to `s`, and returns the revision that it then shows, or
+/// zero without a change. While the view moves, only a new focus is worth more than two updates a second.
+priv fn encode_semantics(mut h: WebAppHost, active: bool, mut s: WebCommandStream) -> u32 {
+    let now = h.services.time
+    let waits = if h.semantics.at is .Some(at) { active && now >= at && now - at < SEMANTICS_INTERVAL } else { false }
+    if waits && h.ui.focused_element() == h.semantics.focus { return 0 }
+    h.semantics.at = .Some(now)
+    h.semantics.focus = h.ui.focused_element()
+    let next = semantic_tree(h.ui, h.root)
+    if next == h.semantics.shown {
+        h.semantics.sent = .None
+        return 0
+    }
+    s.semantic_delta(h.semantics.shown, next)
+    h.semantics.sent = .Some(move next)
+    h.semantics.revision = if h.semantics.revision == MAX_REVISION { 1 } else { h.semantics.revision + 1 }
+    h.semantics.revision
+}
+
+/// Does what a screen reader asks of an element, as if the user had. `action` is 1 to press, 2 to
+/// focus, 3 to set `value`, 4 and 5 to step up and down, and 6 to scroll it into view.
+pub fn WebAppHost.push_semantic_action(
+    mut h: WebAppHost, index: u32, gen: u32, action: u32, value: str,
+) -> bool {
+    let id = mosaic_widgets.ElementId { index, gen }
+    let request: mosaic_widgets.AccessibilityAction = match action {
+        1 => .Click(id),
+        2 => .Focus(id),
+        3 => .SetValue { id, value: value.clone() },
+        4 => .Increment(id),
+        5 => .Decrement(id),
+        6 => .ScrollIntoView(id),
+        _ => return false,
+    }
+    h.touch.fling = .None
+    let events = h.ui.dispatch_a11y_action(h.root, request)
+    let used = !events.is_empty()
+    apply_events(mut h, move events)
+    used
+}

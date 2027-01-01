@@ -1,0 +1,130 @@
+namespace mosaic_web
+
+/// What the last frame tells the page, or what the page shows already.
+priv fn latest(h: WebAppHost) -> SemanticTree { if h.semantics.sent is .Some(tree) { tree.clone() } else { h.semantics.shown.clone() } }
+
+priv fn labels(h: WebAppHost) -> Vec<str> { [n.label.clone() for n in latest(h).nodes] }
+
+priv fn named(h: WebAppHost, role: mosaic_widgets.AccessibilityRole, label: str) -> SemanticNode {
+    let found = [n.clone() for n in latest(h).nodes if n.role == role.code() && n.label == label]
+    assert found.len() == 1
+    found[0].clone()
+}
+
+/// A frame that the page shows, so that the next one only brings what changed.
+priv fn shown(mut h: WebAppHost) -> WebFrameOutput {
+    let frame = settled(mut h)
+    if frame.semantics != 0 { h.acknowledge_semantics(frame.semantics) }
+    frame
+}
+
+/// The page answers a press by showing the view again with another count.
+priv fn counter(count: i64) -> str {
+    "$$state count = $count\n$$derived doubled = $$count + $$count\ncol {\n  text \"Doubled: $$doubled\"\n  button \"+1\" w: 80px h: 40px @click: inc\n}"
+}
+
+test "a button and the text that it changes reach the page once each" {
+    let h = live_host(counter(0))
+    let first = shown(mut h)
+    assert first.semantics != 0 && first.stream.words.len() > first.scene_words
+    assert labels(h) == ["Doubled: 0", "+1"]
+    let button = named(h, .Button, "+1")
+    assert button.bounds.width == 80.0 && button.bounds.height == 40.0
+
+    // Nothing changed, so nothing follows the drawing.
+    let idle = settled(mut h)
+    assert idle.semantics == 0 && idle.stream.words.len() == idle.scene_words && !idle.needs_redraw
+
+    assert h.push_semantic_action(button.id.index, button.id.gen, 1, "") && h.calls.len() == 1
+    assert h.set_source(counter(1))
+    assert settled(mut h).semantics != 0 && labels(h) == ["Doubled: 2", "+1"]
+    assert !h.push_semantic_action(button.id.index, button.id.gen + 1000, 1, "")
+    assert !h.push_semantic_action(button.id.index, button.id.gen, 99, "")
+}
+
+test "a view that is shown again keeps the focus where it was" {
+    let h = live_host(counter(0))
+    let _ = shown(mut h)
+    assert h.push_key_down(9, 0)
+    let button = named(h, .Button, "+1").id
+    assert h.ui.focused_element() == .Some(button)
+    assert h.set_source(counter(1))
+    let _ = shown(mut h)
+    let again = named(h, .Button, "+1").id
+    assert h.ui.focused_element() == .Some(again) && latest(h).focused == .Some(again)
+    // Another view at that place has nothing to focus.
+    assert h.set_source("col {\n  text \"a\"\n  text \"b\"\n}")
+    assert h.ui.focused_element().is_none()
+}
+
+test "a change is sent until the page says that it shows it" {
+    let h = live_host(counter(0))
+    let one = settled(mut h)
+    let again = settled(mut h)
+    assert one.semantics != 0 && again.semantics == one.semantics + 1
+    assert again.stream.words.len() - again.scene_words == one.stream.words.len() - one.scene_words
+    // An old revision says nothing about the last one.
+    h.acknowledge_semantics(one.semantics)
+    let last = settled(mut h).semantics
+    assert last != 0
+    h.acknowledge_semantics(last)
+    assert settled(mut h).semantics == 0
+    // A page that starts over has nothing.
+    h.acknowledge_semantics(0)
+    assert settled(mut h).semantics == last + 1
+}
+
+test "movement updates the page twice a second, and a new focus does at once" {
+    let ui = mosaic_widgets.UiTree.new()
+    let root = ui.container(mosaic_layout.Style {})
+    let p = mosaic_core.Theme.dark().palette
+    let field = ui.mount_text_input("", "Name", false, p.base, p.border, p.accent, p.text, p.subtext0, mosaic_layout.Style.fixed(200.0, 40.0))
+    let label = ui.mount_label("0", mosaic_layout.Style.fixed(100.0, 20.0), mosaic_widgets.InheritedTextStyle {})
+    ui.set_children(root, [field, label])
+    let h = WebAppHost.from_tree(move ui, root, 320.0, 200.0)
+    let _ = shown(mut h)
+    let sent: u64 = 0
+    for i in 1..61 {
+        h.ui.set_text(label, "$i")
+        h.services.time += 1.0 / 60.0
+        let frame = h.finish_frame(true)
+        if frame.semantics != 0 {
+            sent += 1
+            h.acknowledge_semantics(frame.semantics)
+        }
+    }
+    assert sent >= 1 && sent <= 3
+    h.ui.set_text(label, "moving")
+    h.ui.set_focused(.Some(field))
+    assert h.finish_frame(true).semantics != 0 && latest(h).focused == .Some(field)
+    h.acknowledge_semantics(h.semantics.revision)
+    h.ui.set_text(label, "still")
+    assert h.finish_frame(true).semantics == 0
+    // Coming to rest always tells.
+    assert h.finish_frame(false).semantics != 0
+}
+
+test "values and ranges reach the page, and passwords do not" {
+    let h = live_host("$$state name = \"typed\"\n$$state blur = 4\ncol {\n  input label: $$name w: 200px h: 30px\n  slider min: 0 max: 10 value: $$blur w: 200px h: 30px\n}")
+    let _ = shown(mut h)
+    let all = latest(h).nodes
+    assert all.len() == 2
+    assert all[0].role == mosaic_widgets.AccessibilityRole.TextInput.code() && all[0].value == "typed"
+    assert all[1].number == 4.0 && all[1].min == 0.0 && all[1].max == 10.0 && (all[1].flags & SEM_NUMBER) != 0
+    let slider = all[1].id
+    assert h.push_semantic_action(slider.index, slider.gen, 3, "7")
+    let _ = shown(mut h)
+    assert latest(h).nodes[1].number == 7.0
+    let _ = h.push_semantic_action(latest(h).nodes[0].id.index, latest(h).nodes[0].id.gen, 3, "said")
+    let _ = shown(mut h)
+    assert latest(h).nodes[0].value == "said"
+
+    let ui = mosaic_widgets.UiTree.new()
+    let p = mosaic_core.Theme.dark().palette
+    let secret = ui.mount_text_input("hunter2", "Password", false, p.base, p.border, p.accent, p.text, p.subtext0, mosaic_layout.Style.fixed(200.0, 30.0))
+    ui.set_text_input_password(secret, true)
+    let safe = WebAppHost.from_tree(move ui, secret, 320.0, 200.0)
+    let frame = shown(mut safe)
+    assert latest(safe).nodes.len() == 1 && (latest(safe).nodes[0].flags & SEM_PASSWORD) != 0
+    assert latest(safe).nodes[0].value == "" && !pool(frame).contains("hunter2")
+}

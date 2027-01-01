@@ -5,7 +5,7 @@
 namespace mosaic_web
 
 /// Version of the exports, the frame metadata, and this stream. The page refuses any other.
-pub const WEB_ABI_VERSION: u32 = 6
+pub const WEB_ABI_VERSION: u32 = 7
 
 pub const OP_CLEAR: f32 = 1.0
 pub const OP_SHAPE: f32 = 2.0
@@ -57,7 +57,6 @@ pub struct WebText {
     pub font: WebFont
     pub color: mosaic_core.Color
     pub lines: Vec<WebLine> = []
-    priv mirror: str = ""
     /// Box that gradients of the run cover.
     pub size: mosaic_core.Size = mosaic_core.SIZE_ZERO
 }
@@ -79,12 +78,6 @@ pub fn WebSceneEncoder.text_run(
     mut e: WebSceneEncoder, key: u64, origin: mosaic_core.Point, move label: WebText,
 ) -> mosaic_render.TextRun {
     let color = label.color
-    // Match the reader's baseline joining and whitespace-only run filter.
-    for i in 0..label.lines.len() {
-        if i > 0 && label.lines[i].baseline != label.lines[i - 1].baseline { label.mirror.push(" ") }
-        label.mirror.push(label.lines[i].text)
-    }
-    if label.mirror.trim().is_empty() { label.mirror = "" }
     e.labels.insert(key, move label)
     mosaic_render.TextRun {
         origin, paint: .Solid(color),
@@ -107,12 +100,12 @@ priv fn limb_high(n: u64) -> f32 {
     ((n >> 16) & 65535).to_f32()
 }
 
-priv fn WebCommandStream.size(mut s: WebCommandStream, n: u64) {
+pub fn WebCommandStream.size(mut s: WebCommandStream, n: u64) {
     s.words.push(limb_low(n))
     s.words.push(limb_high(n))
 }
 
-priv fn WebCommandStream.flag(mut s: WebCommandStream, on: bool) {
+pub fn WebCommandStream.flag(mut s: WebCommandStream, on: bool) {
     s.words.push(if on { 1.0 } else { 0.0 })
 }
 
@@ -129,7 +122,7 @@ priv fn WebCommandStream.finish(mut s: WebCommandStream, start: u64) {
     s.words[start + 2] = limb_high(size)
 }
 
-priv fn WebCommandStream.quad(mut s: WebCommandStream, a: f32, b: f32, c: f32, d: f32) {
+pub fn WebCommandStream.quad(mut s: WebCommandStream, a: f32, b: f32, c: f32, d: f32) {
     s.words.push(a)
     s.words.push(b)
     s.words.push(c)
@@ -160,7 +153,7 @@ priv fn WebCommandStream.key(mut s: WebCommandStream, key: u64) {
         ((key >> 32) & 65535).to_f32(), (key >> 48).to_f32())
 }
 
-priv fn WebCommandStream.string_span(mut s: WebCommandStream, value: str) {
+pub fn WebCommandStream.string_span(mut s: WebCommandStream, value: str) {
     s.size(s.text_pool.len())
     s.size(value.len())
     for i in 0..value.len() { s.text_pool.push(value.byte(i)) }
@@ -387,37 +380,6 @@ priv fn WebCommandStream.write_run(mut s: WebCommandStream, run: mosaic_render.T
     }
 }
 
-/// ABI v6 mirrors the strings of painted runs in order. Compact consecutive
-/// skipped labels into one transparent, off-canvas line between visible runs.
-/// Write directly into the retained pool, without joining a page-sized string.
-priv fn WebCommandStream.mirror(mut s: WebCommandStream, e: WebSceneEncoder, skipped: [mosaic_widgets.SkippedText]) {
-    let offset = s.text_pool.len()
-    for entry in skipped {
-        if e.labels.get_view(entry.key) is .Some(label) && !label.mirror.is_empty() {
-            if s.text_pool.len() != offset { s.text_pool.push(10) }
-            for i in 0..label.mirror.len() { s.text_pool.push(label.mirror.byte(i)) }
-        }
-    }
-    let count = s.text_pool.len() - offset
-    if count == 0 { return }
-    let start = s.begin(OP_TEXT)
-    s.words.push(0.0)
-    s.words.push(-10000.0)
-    s.words.push(0.0)
-    s.font(WebFont { size: 1.0 })
-    s.words.push(0.0)
-    s.words.push(0.0)
-    s.paint(.Solid(mosaic_core.COLOR_TRANSPARENT))
-    s.size(1)
-    s.size(offset)
-    s.size(count)
-    s.words.push(0.0)
-    s.words.push(0.0)
-    s.words.push(0.0)
-    s.size(0)
-    s.finish(start)
-}
-
 /// Records for the page to measure, answered by `TextMeasures.supply`.
 pub fn WebCommandStream.measures(runs: [MeasureRun]) -> WebCommandStream {
     let s = WebCommandStream {}
@@ -491,7 +453,7 @@ priv fn WebCommandStream.draw_batch(mut s: WebCommandStream, d: mosaic_render.Qu
 
 /// Opt in for scenes whose batch instances stay inside their declared bounds
 /// plus margin and whose glass only samples the parent canvas. Keep all clip,
-/// layer and foreground boundaries and the full accessibility reading order.
+/// layer and foreground boundaries.
 pub fn WebAppHost.bound_draws(mut h: WebAppHost, margin: f32) {
     h.encoder.bounds = .Some(mosaic_core.Rect.from_origin_size(mosaic_core.POINT_ZERO, h.viewport).expand(margin))
 }
@@ -546,11 +508,11 @@ priv fn has_batch(scene: mosaic_render.Scene, id: u64) -> bool {
 }
 
 pub fn WebSceneEncoder.encode(e: WebSceneEncoder, scene: mosaic_render.Scene) -> WebCommandStream {
-    encode_frame(e, scene, [], WebCommandStream {})
+    encode_frame(e, scene, WebCommandStream {})
 }
 
 priv fn encode_frame(
-    e: WebSceneEncoder, scene: mosaic_render.Scene, skipped: Vec<mosaic_widgets.SkippedText>, move s: WebCommandStream,
+    e: WebSceneEncoder, scene: mosaic_render.Scene, move s: WebCommandStream,
 ) -> WebCommandStream {
     s.words.clear()
     s.text_pool.clear()
@@ -598,16 +560,8 @@ priv fn encode_frame(
     }
     for img in scene.image_uploads { s.upload(OP_IMAGE_UPLOAD, img.key, img.width, img.height, img.rgba) }
     for g in scene.glyph_uploads { s.upload(OP_GLYPH_UPLOAD, g.key, g.width, g.height, g.pixels) }
-    let first: u64 = 0
-    let last: u64 = 0
-    for i in 0..scene.commands.len() {
-        let cmd = scene.commands[i]
+    for cmd in scene.commands {
         if e.bounds is .Some(view) && outside(cmd, view) { continue }
-        if cmd is .Text(_) {
-            while last < skipped.len() && skipped[last].before <= i { last += 1 }
-            if last > first { s.mirror(e, skipped[first..last]) }
-            first = last
-        }
         match cmd {
             .DrawSurface(d) => s.surface(OP_DRAW_SURFACE, d),
             .PushForegroundSurface(d) => s.surface(OP_PUSH_FOREGROUND_SURFACE, d),
@@ -644,7 +598,6 @@ priv fn encode_frame(
             }
         }
     }
-    if first < skipped.len() { s.mirror(e, skipped[first..skipped.len()]) }
     move s
 }
 

@@ -1,4 +1,4 @@
-/// ABI v6 for a compiled application. Blood exports only symbols from the root package.
+/// ABI v7 for a compiled application. Blood exports only symbols from the root package.
 /// Keep the browser protocol in mosaic_web and retain the page beside its suspended tree.
 namespace landing_web
 
@@ -264,10 +264,20 @@ priv fn update_dials(mut host: mosaic_web.WebAppHost, app: landing_ui.LandingApp
     }
 }
 
+@export("mosaic_web_semantic_action")
+pub fn semantic_action(handle: u64, bytes: [u8], index: u32, gen: u32, action: u32) -> bool {
+    let .Some(value) = (try std.text.from_utf8_slice(bytes)).ok() else { return false }
+    let b = take_browser(handle)
+    let used = b.host.push_semantic_action(index, gen, action, value)
+    put_browser(handle, move b)
+    used
+}
+
 @export("mosaic_web_tick_and_encode")
-pub fn tick_and_encode(handle: u64, dt: f32, mut meta: [f32]) -> bool {
+pub fn tick_and_encode(handle: u64, dt: f32, semantics: u32, mut meta: [f32]) -> bool {
     if meta.len() < mosaic_web.META_WORDS { return false }
     let b = take_browser(handle)
+    b.host.acknowledge_semantics(semantics)
     let (step, active) = b.host.begin_frame(dt)
     b.dispatch()
     update_dials(mut b.host, b.app)

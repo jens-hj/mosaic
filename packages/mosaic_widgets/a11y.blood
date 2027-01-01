@@ -31,6 +31,40 @@ pub fn AccessibilityTree.empty() -> AccessibilityTree {
     AccessibilityTree { root: ElementId { index: 0, gen: 0 }, focused: .None, nodes: [] }
 }
 
+/// The snapshot with a name for every element that only shows text. Declarative text and buttons
+/// have no name of their own.
+pub fn UiTree.build_named_accessibility_tree(ui: UiTree, root: ElementId) -> AccessibilityTree {
+    let tree = ui.build_accessibility_tree(root)
+    for node in mut tree.nodes {
+        if !node.label.is_empty() || !(node.role is .Button | .Group | .Text) { continue }
+        let text = element_text(ui, node.id.index.to_u64())
+        if text.is_empty() { continue }
+        node.label = move text
+        if node.role == .Group && node.children.is_empty() { node.role = .Text }
+    }
+    move tree
+}
+
+/// Labels that a tab bar or a select offers, and nothing for any other element.
+pub fn UiTree.choice_labels(ui: UiTree, id: ElementId) -> Vec<str> {
+    if !ui.alive(id) { return [] }
+    match ui.elements[id.index.to_u64()].widget {
+        .Tabs { state, .. } => state.labels.clone(),
+        .Select { state, .. } => state.options.clone(),
+        _ => [],
+    }
+}
+
+/// Whether text in the field can have more than one line.
+pub fn UiTree.text_input_is_multiline(ui: UiTree, id: ElementId) -> bool {
+    if !ui.alive(id) { return false }
+    match ui.elements[id.index.to_u64()].widget {
+        .CodeEditor { .. } => true,
+        .TextInput { multiline, .. } => multiline,
+        _ => false,
+    }
+}
+
 priv fn index_a11y_nodes(tree: AccessibilityTree) -> Map<u32, u64> {
     let by_index: Map<u32, u64> = Map.new()
     for i in 0..tree.nodes.len() {
@@ -66,6 +100,28 @@ pub fn diff_accessibility_trees(prev: AccessibilityTree, next: AccessibilityTree
 // ---------------------------------------------------------------------------
 // JSON export
 // ---------------------------------------------------------------------------
+
+/// Number of `role` in the tables of the platform adapter and the web host.
+pub fn AccessibilityRole.code(role: AccessibilityRole) -> u32 {
+    match role {
+        .None => 0,
+        .Window => 1,
+        .Group => 2,
+        .Button => 3,
+        .Text => 4,
+        .TextInput => 5,
+        .Checkbox => 6,
+        .RadioButton => 7,
+        .Slider => 8,
+        .Switch => 9,
+        .List => 10,
+        .ListItem => 11,
+        .Tab => 12,
+        .Dialog => 13,
+        .Image => 14,
+        .ColorWell => 15,
+    }
+}
 
 priv fn a11y_role_name(role: AccessibilityRole) -> str {
     match role {

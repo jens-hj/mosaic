@@ -209,7 +209,7 @@ test "R-WEB-02 rich text wraps and draws like plain text" {
     // 11 px of "ii " and 36 px of "WWW" fill the first line of 60 px. The chip has its own.
     let at = h.ui.rich_run_origins(label)
     assert at.len() == 3 && at[0].x == 0.0 && at[1].x == 18.0 && at[2].y > at[0].y
-    assert pool(frame).contains("WWW") && opcodes(frame.stream).contains(OP_SHAPE)
+    assert pool(frame).contains("WWW") && drawn(frame).contains(OP_SHAPE)
 }
 
 test "R-WEB-05 a focused field sleeps until its caret blinks" {
@@ -221,9 +221,9 @@ test "R-WEB-05 a focused field sleeps until its caret blinks" {
     assert frame.wants_text_input && !frame.needs_redraw
     assert frame.next_wake_ms > 0 && frame.next_wake_ms < 1000
     // The sleep itself blinks the caret, however long it was.
-    let shapes = [op for op in opcodes(frame.stream) if op == OP_SHAPE].len()
+    let shapes = [op for op in drawn(frame) if op == OP_SHAPE].len()
     let later = h.tick_and_encode(frame.next_wake_ms.to_f32() / 1000.0)
-    assert [op for op in opcodes(later.stream) if op == OP_SHAPE].len() + 1 == shapes
+    assert [op for op in drawn(later) if op == OP_SHAPE].len() + 1 == shapes
     h.blur()
     let _ = h.tick_and_encode(1.0)
     let idle = h.tick_and_encode(1.0)
@@ -411,17 +411,17 @@ test "culled text stays in reading order and retained batches survive remeasurem
     h.ui.set_quad_batch(floor, .Some(mosaic_render.QuadBatchDraw { batch_id: id, revision: 1 }))
     h.scene.upload_quad_batch(mosaic_render.QuadBatch { id, revision: 1, instances: [] })
     let hidden = settled(mut h)
-    assert pool(hidden).contains("first\nsecond")
-    assert opcodes(hidden.stream).contains(OP_UPLOAD_QUAD_BATCH) && !opcodes(hidden.stream).contains(OP_DRAW_QUAD_BATCH)
+    assert !drawn(hidden).contains(OP_TEXT) && pool(hidden).contains("firstsecond")
+    assert drawn(hidden).contains(OP_UPLOAD_QUAD_BATCH) && !drawn(hidden).contains(OP_DRAW_QUAD_BATCH)
     h.commit_frame()
     h.ui.set_text(b, "updated")
     let fresh = settled(mut h)
-    assert pool(fresh).contains("first\nupdated") && !opcodes(fresh.stream).contains(OP_RELEASE_QUAD_BATCH)
+    assert pool(fresh).contains("firstupdated") && !drawn(fresh).contains(OP_RELEASE_QUAD_BATCH)
     h.ui.set_scroll_offset(h.root, 0.0, 450.0)
     let visible = settled(mut h)
-    assert opcodes(visible.stream).contains(OP_DRAW_QUAD_BATCH) && !opcodes(visible.stream).contains(OP_UPLOAD_QUAD_BATCH)
+    assert drawn(visible).contains(OP_DRAW_QUAD_BATCH) && !drawn(visible).contains(OP_UPLOAD_QUAD_BATCH)
     h.reset_quad_batches()
-    assert opcodes(settled(mut h).stream).contains(OP_UPLOAD_QUAD_BATCH)
+    assert drawn(settled(mut h)).contains(OP_UPLOAD_QUAD_BATCH)
 }
 
 test "web centered glyphs, pointer drag and IME use the same measured origin" {

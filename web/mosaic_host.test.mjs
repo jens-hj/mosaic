@@ -6,7 +6,7 @@ import test from "node:test";
 import { MosaicModule, decodeCommands, mountMosaicHost } from "./mosaic_host.js";
 import { ADD, EXCLUDE, INTERSECT, SUBTRACT, brushes, combineMasks, encode, gradientStops, maskAlpha, samplePaint } from "./mosaic_paint.js";
 import { SnapshotRuns, missingEffect, packBox } from "./mosaic_renderer.js";
-import { decodeMeta } from "./mosaic_stream.js";
+import { META_WORDS, decodeMeta } from "./mosaic_stream.js";
 import { measureRuns } from "./mosaic_text.js";
 import { BOX_FLOATS, GLASS_FLOATS, blurLevel, packBackdrop } from "./mosaic_web.js";
 import { openPage, textWidth } from "./test_page.mjs";
@@ -71,20 +71,20 @@ test("U-3 lengths and offsets past 2^24 and 2^16 stay exact", () => {
     const n = 40_000, points = Array.from({ length: 2 * n }, (_, i) => i);
     const words = new Float32Array(record(2, ...outline, 2, 0, 0, 4, 0, ...size(1), 1, ...size(n), ...points, 0, ...size(0), ...size(0)));
     assert.equal(Array.from(decodeCommands(words, new Uint8Array()))[0].contours[0].points.length, n);
-    const meta = decodeMeta(new Float32Array([...size(2 ** 24 + 1), ...size(2 ** 25 + 3), ...Array(19).fill(0)]));
+    const meta = decodeMeta(new Float32Array([...size(2 ** 24 + 1), ...size(2 ** 25 + 3), ...Array(META_WORDS - 4).fill(0)]));
     assert.deepEqual([meta.words, meta.pool], [2 ** 24 + 1, 2 ** 25 + 3]);
 });
 
 test("U-3 a module of another version is refused before anything runs", () => {
-    assert.throws(() => new MosaicModule({ mosaic_web_version: () => 5 }), /version 5.*needs 6/);
-    assert.throws(() => new MosaicModule({ mosaic_web_version: () => 7 }), /version 7.*needs 6/);
+    assert.throws(() => new MosaicModule({ mosaic_web_version: () => 6 }), /version 6.*needs 7/);
+    assert.throws(() => new MosaicModule({ mosaic_web_version: () => 8 }), /version 8.*needs 7/);
     assert.throws(() => new MosaicModule({}), /version unknown/);
 });
 
 test("a WASM trap retires the instance, including its cleanup exports", () => {
     const trap = new WebAssembly.RuntimeError("unreachable");
     const app = new MosaicModule({
-        mosaic_web_version: () => 6,
+        mosaic_web_version: () => 7,
         mosaic_web_create: () => 1n,
         memory: new WebAssembly.Memory({ initial: 1 }),
         blood_alloc: () => 16,

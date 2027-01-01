@@ -89,15 +89,54 @@ export async function openPage(mountMosaicHost, wasm, { source, hash = "", width
     };
     const element = tag => {
         const node = Object.assign(new EventTarget(), {
-            tag, style: {}, attributes: {}, value: "", clientWidth: width, clientHeight: height,
+            tag, tagName: tag.toUpperCase(), style: {}, attributes: {}, clientWidth: width, clientHeight: height,
             getAttribute(name) { return this.attributes[name] ?? null; },
             setAttribute(name, value) { this.attributes[name] = value; },
             removeAttribute(name) { delete this.attributes[name]; },
             getBoundingClientRect: () => ({ left: 0, top: 0, width, height }),
-            focus() { document.activeElement = node; },
-            after() {}, remove() {},
+            focus() {
+                if (document.activeElement === node) return;
+                document.activeElement = node;
+                if (node.parentNode) node.dispatchEvent(event("focusin"));
+            },
+            after(...nodes) { page.aria = nodes.at(-1); },
+            childNodes: [], parentNode: null, said: "",
+            insertBefore(child, next) {
+                child.remove();
+                const { childNodes } = this;
+                childNodes.splice(next ? childNodes.indexOf(next) : childNodes.length, 0, child);
+                child.parentNode = this;
+            },
+            replaceChildren(...nodes) {
+                for (const child of [...this.childNodes]) child.remove();
+                for (const child of nodes) this.insertBefore(child, null);
+            },
+            remove() {
+                const siblings = this.parentNode?.childNodes;
+                siblings?.splice(siblings.indexOf(this), 1);
+                this.parentNode = null;
+            },
+            contains(other) {
+                for (let at = other; at; at = at.parentNode) if (at === this) return true;
+                return false;
+            },
+            dispatchEvent(ev) {
+                if (!Object.hasOwn(ev, "target")) Object.defineProperty(ev, "target", { value: this });
+                EventTarget.prototype.dispatchEvent.call(this, ev);
+                if (ev.bubbles) this.parentNode?.dispatchEvent?.(ev);
+                return !ev.defaultPrevented;
+            },
             captured: new Set(),
             setPointerCapture(id) { this.captured.add(id); },
+        });
+        if (/^(input|textarea|select|option)$/.test(tag)) node.value = "";
+        Object.defineProperties(node, {
+            firstChild: { get: () => node.childNodes[0] ?? null },
+            nextSibling: { get: () => node.parentNode?.childNodes[node.parentNode.childNodes.indexOf(node) + 1] ?? null },
+            textContent: {
+                get: () => node.said + node.childNodes.map(child => child.textContent).join(""),
+                set(text) { node.replaceChildren(); node.said = text; },
+            },
         });
         node.calls = [];
         const context = fakeContext(node, node.calls);
@@ -119,6 +158,7 @@ export async function openPage(mountMosaicHost, wasm, { source, hash = "", width
         window: page.window, document, ImageData, DOMMatrix, history: page.history,
         location: { get hash() { return page.history.entries[page.history.at].hash; } },
         matchMedia: () => Object.assign(new EventTarget(), { matches: reducedMotion }),
+        getComputedStyle: () => ({ position: "static", zIndex: "auto", touchAction: "none" }),
         ResizeObserver: class { observe() {} disconnect() {} },
         requestAnimationFrame(fn) { frames.set(nextId, fn); return nextId++; },
         cancelAnimationFrame: id => frames.delete(id),
@@ -169,6 +209,22 @@ export async function openPage(mountMosaicHost, wasm, { source, hash = "", width
             return page.canvas.calls.filter(c => c[0] === "fillText").map(([, text, x, y]) => ({ text, x, y }));
         },
         get texts() { return page.lines.map(l => l.text); },
+        /** Elements for screen readers in reading order, as `[role or tag, name or text, element]`. */
+        get semantics() {
+            const all = [], walk = node => node.childNodes.forEach(child => {
+                const { role, "aria-label": name } = child.attributes;
+                if (child.tag !== "option") all.push([role ?? child.type ?? child.tag, name ?? child.said, child]);
+                walk(child);
+            });
+            walk(page.aria);
+            return all;
+        },
+        /** The element with this role and name. */
+        find(role, name) {
+            const found = page.semantics.filter(([r, n]) => r === role && n === name);
+            if (found.length !== 1) throw new Error(`${found.length} of ${role} ${name} in ${page.semantics.map(s => s.slice(0, 2).join(" "))}`);
+            return found[0][2];
+        },
         /** Sends an event to `target` and returns it. */
         send(target, type, props) {
             const sent = event(type, props);

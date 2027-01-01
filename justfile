@@ -139,7 +139,7 @@ build-site:
     mkdir -p build/site/{fonts,web}
     cp site/{index.html,style.css,boot.js,favicon.svg} tools/install/install.sh build/landing.wasm build/site/
     cp site/fonts/{*.woff2,LICENSES.txt} build/site/fonts/
-    cp web/mosaic_{host,stream,text,paint,renderer,gpu_contract,web,webgl}.js build/site/web/
+    cp web/mosaic_{host,aria,stream,text,paint,renderer,gpu_contract,web,webgl}.js build/site/web/
 
 # Run the host tests against this build and reject skipped tests
 test-web: build-wasm build-site

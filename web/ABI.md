@@ -1,10 +1,64 @@
-# Mosaic web ABI v6
+# Mosaic web ABI v7
 
 The stream uses f32 words, logical pixels, straight linear RGBA, and UTF-8 byte spans.
 The header is the opcode and a two-word length including the header. Each u32 is
 two 16-bit limbs and each u64 is four, least significant first. Decode u64 as
-BigInt. The 23 metadata words retain their positions. Word pair 10 now counts
-both estimated runs and pending masks. The host rejects other ABI versions.
+BigInt. The first 23 metadata words retain their positions, and five follow them.
+Word pair 10 counts both estimated runs and pending masks. The host rejects other
+ABI versions.
+
+## Semantics in version 7
+
+`mosaic_web_tick_and_encode(handle,dt,semantics,ptr,words)` takes the revision of the
+accessibility tree that the page shows, or 0 for none. Metadata has 28 words. Word pairs
+23 and 25 hold the words and text bytes that draw the frame. Decode records only up to
+there. Word 27 is the revision that the page shows once it has applied what follows, or 0
+when nothing follows. Records 1–25 are unchanged. Frames no longer carry the text that is
+scrolled out of view, because the tree has it.
+
+The semantics are one delta against the acknowledged revision. Pass that revision to the
+next tick only after applying the delta. Until then every frame repeats the whole
+difference, so a frame that was discarded for measuring loses nothing. A view in motion
+sends at most two deltas a second. A new focus and a view that comes to rest send theirs
+at once. An idle view sends nothing and causes no frame.
+
+An element is its index u32 and generation u32. A list is a count u32 and its items.
+
+| Part | Content, in order |
+|---|---|
+| gone | list of elements that left the tree |
+| top | list of the outermost elements, overlays last |
+| focus | one f32 flag, then an element, which is zero without a focus |
+| nodes | list of new or different nodes, each before its children |
+
+A node is element, role f32, flags u32, bounds xywh, number, min, max, label span, value
+span, then the list of its children. Bounds are logical pixels of the view after scrolling.
+Roles are 1 window, 2 group, 3 button, 4 text, 5 text input, 6 checkbox, 7 radio button,
+8 slider, 9 switch, 10 list, 11 list item, 12 tab, 13 dialog, 14 image and 15 color well.
+
+| Flag | Meaning |
+|---|---|
+| 1, 2 | disabled, selected |
+| 4, 8 | can be on or off, is on |
+| 16, 32 | can expand, is expanded |
+| 64 | number, min and max count |
+| 128 | takes the focus |
+| 256, 512 | password, more than one line |
+| 1024, 2048 | select, tab bar. The value has the labels, joined by U+001F, and the number is the index of the chosen one |
+| 4096 | clips its children |
+
+A password field has no value. Groups, texts and images without a name are left out, and
+their children take their place.
+
+`mosaic_web_semantic_action(handle,ptr,len,index,generation,action)` does what a screen
+reader asks for. Actions are 1 press, 2 focus, 3 set to the value at `ptr`, 4 step up,
+5 step down and 6 scroll into view. It returns whether the view reacted with an event.
+
+`mosaic_aria.js` builds one transparent element per node over the canvas, with native
+inputs for text, sliders, colors and selects. Pointer events on them go to the view as if
+they had hit the canvas. The click that follows such a press is dropped. A click without a
+press comes from a screen reader or a script and becomes action 1. The canvas is the only
+tab stop. The view moves its own focus, and the page follows it.
 
 ## Records added or extended
 

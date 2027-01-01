@@ -1,16 +1,21 @@
 namespace mosaic_web
 
-priv fn size_at(words: Vec<f32>, at: u64) -> u64 {
+priv fn size_at(words: [f32], at: u64) -> u64 {
     limbs(words[at], words[at + 1]) ?? 0
 }
 
-priv fn opcodes(stream: WebCommandStream) -> Vec<f32> {
+priv fn opcodes(stream: WebCommandStream) -> Vec<f32> { opcodes_in(stream.words) }
+
+/// Opcodes of the drawing, which comes before the accessibility tree.
+priv fn drawn(frame: WebFrameOutput) -> Vec<f32> { opcodes_in(frame.stream.words[..frame.scene_words]) }
+
+priv fn opcodes_in(words: [f32]) -> Vec<f32> {
     let ops: Vec<f32> = []
     let i: u64 = 0
-    while i < stream.words.len() {
-        let n = size_at(stream.words, i + 1)
-        if n < HEADER_WORDS || n > stream.words.len() - i { return [] }
-        ops.push(stream.words[i])
+    while i < words.len() {
+        let n = size_at(words, i + 1)
+        if n < HEADER_WORDS || n > words.len() - i { return [] }
+        ops.push(words[i])
         i += n
     }
     ops
@@ -172,7 +177,7 @@ test "web app routes input through retained widgets, emits cursor, IME and typed
     let h = WebAppHost.from_tree(move ui, root, 320.0, 200.0)
     let first = h.tick_and_encode(0.0)
     assert !first.wants_text_input
-    assert opcodes(first.stream).contains(OP_TEXT)
+    assert drawn(first).contains(OP_TEXT)
     assert h.push_pointer_move(24.0, 22.0)
     assert h.push_pointer_down(24.0, 22.0, 1)
     assert h.push_pointer_up(24.0, 22.0, 1)
@@ -200,7 +205,7 @@ test "web app routes input through retained widgets, emits cursor, IME and typed
 }
 
 test "v6 upload deltas wait for commit, replace revisions, replay and release" {
-    assert WEB_ABI_VERSION == 6
+    assert WEB_ABI_VERSION == 7
     let e = WebSceneEncoder.new()
     let scene = mosaic_render.Scene.overlay()
     let id = mosaic_render.QuadBatchId { raw: 0xfedcba9876543210 }
