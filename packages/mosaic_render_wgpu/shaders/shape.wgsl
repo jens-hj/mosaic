@@ -513,20 +513,26 @@ fn liquid_light(fluid: Liquid, normal: vec3f, light: vec3f) -> vec3f {
     return radiance;
 }
 
+// Keep LiquidSection and Liquid as values. For local struct vars Naga emits
+// Offset decorations that Vulkan forbids in Function storage (VUID 10684).
+fn liquid_mask_section(wet: bool, id: u32, p: vec2f, half_size: vec2f,
+                       radii: vec4f, exps: vec4f, aa: f32) -> LiquidSection {
+    if (!wet) { return LiquidSection(); }
+    let bevel = materials[id].profile.y;
+    let radius = min(half_size.x, half_size.y);
+    return liquid_section(liquid_distances(id, p, half_size, radii, exps, aa),
+        max(select(radius, min(radius, bevel), bevel > 0.0), aa));
+}
+
 fn liquid_mask(id: u32, p: vec2f, bend: vec2f, half_size: vec2f, radii: vec4f, exps: vec4f, aa: f32,
                rot: vec2f, outward: vec2f, x: f32, path: f32, thickness: f32, index: f32) -> Liquid {
-    var section: LiquidSection;
     let wet = id > 0u && materials[id].liquid.w >= 0.0;
     var offset = vec2f(0.0);
     if (wet) {
         offset = liquid_ray(bend, thickness, materials[id].profile);
-        let bevel = materials[id].profile.y;
-        let radius = min(half_size.x, half_size.y);
-        section = liquid_section(liquid_distances(id, p + offset, half_size, radii, exps, aa),
-            max(select(radius, min(radius, bevel), bevel > 0.0), aa));
     }
+    let section = liquid_mask_section(wet, id, p + offset, half_size, radii, exps, aa);
     let width = max(vec3f(0.75 * aa), fwidthCoarse(section.edge));
-    var fluid: Liquid;
     if (wet) {
         let profile = materials[id].profile;
         let n = normalize(materials[id].plane.xy);
@@ -537,9 +543,9 @@ fn liquid_mask(id: u32, p: vec2f, bend: vec2f, half_size: vec2f, radii: vec4f, e
             height = height_slope(min(x + 0.5 * length(offset) / profile.y, 1.0), profile.x).x;
             aspect = sqrt(max(profile.z / max(thickness, 1e-6), 1.0));
         }
-        fluid = liquid_volume(section, width, up, outward, materials[id].liquid.rgb, path, height, aspect, index);
+        return liquid_volume(section, width, up, outward, materials[id].liquid.rgb, path, height, aspect, index);
     }
-    return fluid;
+    return Liquid();
 }
 
 struct ClipGpu {
