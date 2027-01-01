@@ -140,6 +140,7 @@ priv fn run_preview(path: str, once: bool) -> u8 needs {
     }
 
     let last_poll = rt.monotonic_secs()
+    let first_frame_deadline = last_poll + 5.0
     let active = true
     loop () {
         if !rt.running { break }
@@ -182,8 +183,14 @@ priv fn run_preview(path: str, once: bool) -> u8 needs {
         let scene = mosaic_render.Scene.new(rt.theme().palette.base)
         rt.layout_and_paint(preview.root, mut scene)
         let ok = rt.present(mut scene)
-        if once { return if ok && session.last_error.is_none() { 0 } else { 1 } }
+        if once {
+            // The first drawable may be unavailable while Cocoa constrains
+            // the window to the screen. Use Runtime's normal retry backoff.
+            if session.last_error.is_some() { return 1 }
+            if ok { return 0 }
+            if rt.monotonic_secs() >= first_frame_deadline { return 1 }
+        }
         continue()
     }
-    0
+    if once { 1 } else { 0 }
 }
