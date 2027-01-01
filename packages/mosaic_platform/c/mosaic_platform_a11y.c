@@ -344,7 +344,7 @@ fail:
 
 void mosaic_platform_a11y_set_window_focus(uint64_t handle, int32_t focused) {
     Adapter *a = lookup(handle);
-    if (!a || !a->native) return;
+    if (!a || !a->native || !mosaic_a11y_driver.focus) return;
     mosaic_a11y_driver.focus(a->native, focused != 0);
 }
 
@@ -442,7 +442,7 @@ int SDLCALL mosaic_platform_test_a11y_inject(void *token) {
 }
 
 #else
-/* The desktop adapters do not apply on mobile. */
+/* Targets without an adapter. */
 uint64_t mosaic_platform_a11y_attach(uint64_t win) { return 0; }
 void mosaic_platform_a11y_set_bounds(uint64_t handle) {}
 void mosaic_platform_a11y_set_window_focus(uint64_t handle, int32_t focused) {}

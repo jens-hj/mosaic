@@ -8,7 +8,8 @@ if [[ ${1:-} == --compile ]]; then
     # Zig has no iOS or Android libc. These check our branches against the closest headers.
     case $target in
         aarch64-ios) flags=(-isystem "$MOSAIC_ZIG/lib/zig/libc/include/any-darwin-any") ;;
-        aarch64-android) triple=aarch64-linux-musl flags=(-D__ANDROID__ -D__ANDROID_API__=30) ;;
+        aarch64-android) triple=aarch64-linux-musl flags=(-D__ANDROID__ -D__ANDROID_API__=30
+            -isystem "$MOSAIC_JDK/include" -isystem "$MOSAIC_JDK/include/linux") ;;
     esac
     exec "$MOSAIC_ZIG/bin/zig" cc -target "$triple" "${flags[@]}" -Wall -Werror -I"$(dirname "$source")" \
         -c "$source" -o "$MOSAIC_WORK/$target-$(basename "$source" .c).o"
@@ -22,6 +23,9 @@ for system in aarch64-darwin aarch64-linux; do
 done
 
 MOSAIC_ZIG=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#zig)
+# Substitute the JDK's JNI headers for the NDK's in the musl compile only.
+MOSAIC_JDK=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#jdk_headless)
+export MOSAIC_JDK
 MOSAIC_WORK=$(mktemp -d)
 trap 'rm -rf "$MOSAIC_WORK"' EXIT
 export MOSAIC_ZIG MOSAIC_WORK ZIG_GLOBAL_CACHE_DIR=$MOSAIC_WORK/cache ZIG_LOCAL_CACHE_DIR=$MOSAIC_WORK/cache

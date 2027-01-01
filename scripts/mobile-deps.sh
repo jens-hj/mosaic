@@ -52,6 +52,22 @@ if [[ $platform == android ]]; then
     cp -R aar/prefab/modules/SDL3-Headers/include/SDL3 "$prefix/include/"
     cp aar/prefab/modules/SDL3-shared/libs/android.arm64-v8a/libSDL3.so "$prefix/lib/"
     cp aar/classes.jar "$prefix/SDL3.jar"
+
+    # AccessKit-C 0.24.0 locks accesskit_android 0.10.0. Its injecting adapter
+    # registers natives on Delegate, which must be on the app's class path.
+    kit=$(release AccessKit/accesskit-c/releases/download/0.24.0/accesskit-c-0.24.0.zip \
+        648da01c966ad94aef91d15b3af3ffb1f988c137368608b441e3ca4e949cc186)
+    python3 -m zipfile -e "$kit" kit
+    cp kit/*/include/accesskit.h "$prefix/include/"
+    # The shared arm64 library has 4 KiB LOAD segments. Relink the archive instead.
+    cp kit/*/lib/android/arm64-v8a/static/libaccesskit.a "$prefix/lib/"
+    delegate=$(nix store prefetch-file --json --expected-hash \
+        ad26b08e8e407a76aa8c80f23fcbfba890b83d22596e274989937589149082ec \
+        https://static.crates.io/crates/accesskit_android/accesskit_android-0.10.0.crate |
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["storePath"])')
+    tar -xzf "$delegate" --strip-components=5 -C "$prefix" \
+        accesskit_android-0.10.0/java/dev/accesskit/android/Delegate.java
+    { head -1 "$prefix/Delegate.java"; cat kit/*/LICENSE-MIT; } > "$prefix/AccessKit-LICENSE.txt"
 else
     host=aarch64-apple-darwin
     options=(-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64

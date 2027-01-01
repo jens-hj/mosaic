@@ -74,7 +74,7 @@ def blood_build(project, out, platform, target, prefix, library, release):
     if platform == "android":
         # Blood's cdylib export list cannot expose SDL_main. Put the SDL
         # entrypoint in libmain.so and link it to these four Blood exports.
-        flags = shlex.join([f"-L{prefix}/lib", *response_files(platform)])
+        flags = shlex.join([f"-L{prefix}/lib", *response_files(platform), "-Wl,-z,max-page-size=16384"])
         extra = f'case " $* " in *" -shared "*) set -- "$@" {flags} ;; esac\n'
     driver.write_text(f'#!/bin/sh\n{extra}exec {cc} "$@"\n')
     driver.chmod(0o755)
@@ -87,6 +87,15 @@ def blood_build(project, out, platform, target, prefix, library, release):
             "-Wall", "-Werror", "-include", header, ENTRY, f"-L{prefix}/lib"]
 
 
+def check_android_elf(readelf, library):
+    # zipalign checks file offsets inside the APK, not the ELF segments the
+    # dynamic loader maps. Check prebuilts as well as both libraries we link.
+    headers = output(readelf, "-lW", library)
+    alignments = [int(line.split()[-1], 0) for line in headers.splitlines() if line.lstrip().startswith("LOAD ")]
+    if not alignments or min(alignments) < 16384:
+        sys.exit(f"{library.name} lacks 16 KiB LOAD alignment: {alignments}")
+
+
 def android(app, out, launch, project, bundle_id, release):
     default = "~/Library/Android/sdk" if sys.platform == "darwin" else "~/Android/Sdk"
     sdk = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or default).expanduser().resolve()
@@ -96,7 +105,7 @@ def android(app, out, launch, project, bundle_id, release):
     ndk = Path(override).expanduser().resolve() if override else latest(sdk / "ndk")
     host = "darwin-x86_64" if sys.platform == "darwin" else "linux-x86_64"
     bin_dir = ndk / "toolchains/llvm/prebuilt" / host / "bin"
-    for tool in ("java", "keytool"):
+    for tool in ("java", "javac", "keytool"):
         if not shutil.which(tool):
             sys.exit(f"Install a JDK with {tool} on PATH")
     os.environ.update(ANDROID_NDK_HOME=str(ndk), MOBILE_TARGET="aarch64-linux-android28",
@@ -134,16 +143,26 @@ def android(app, out, launch, project, bundle_id, release):
         unsigned = stage / "unsigned.apk"
         aligned = stage / "aligned.apk"
         run(tools / "aapt2", "link", "-I", jar, "--manifest", manifest, "-o", unsigned)
-        # The matching SDL AAR already contains the compiled SDLActivity.
+        # Include Delegate and its anonymous provider/callback classes alongside SDLActivity.
+        classes = stage / "classes"
+        classes.mkdir()
+        run("javac", "--release", "8", "-classpath", jar, "-d", classes, prefix / "Delegate.java")
         run("bash", tools / "d8", "--release", "--min-api", "28", "--lib", jar,
-            "--output", stage, prefix / "SDL3.jar")
+            "--output", stage, prefix / "SDL3.jar", *sorted(classes.rglob("*.class")))
         with zipfile.ZipFile(unsigned, "a", compression=zipfile.ZIP_DEFLATED) as z:
             z.write(stage / "classes.dex", "classes.dex")
             for lib in sorted(libs.glob("*.so")):
-                z.write(lib, lib.relative_to(stage))
+                check_android_elf(bin_dir / "llvm-readelf", lib)
+                # On the API 35 ps16k x86 image, the translated linker zeros the
+                # tail of a 16 KiB guest page. A 4 KiB host page beyond EOF
+                # (notably in tiny libmain.so) raises SIGBUS even with p_align=16K.
+                with lib.open("r+b") as f:
+                    f.truncate((lib.stat().st_size + 16383) // 16384 * 16384)
+                z.write(lib, lib.relative_to(stage), compress_type=zipfile.ZIP_STORED)
             # Nix store timestamps predate the ZIP epoch.
             z.writestr("assets/" + LICENSE.name, LICENSE.read_bytes())
-        run(tools / "zipalign", "-f", "4", unsigned, aligned)
+            z.writestr("assets/AccessKit-LICENSE.txt", (prefix / "AccessKit-LICENSE.txt").read_bytes())
+        run(tools / "zipalign", "-f", "-P", "16", "4", unsigned, aligned)
         data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
         key = data / "mosaic/debug.keystore"
         if not key.exists():
@@ -155,7 +174,7 @@ def android(app, out, launch, project, bundle_id, release):
         run("bash", signer, "sign", "--ks", key, "--ks-pass", "pass:android", "--ks-key-alias",
             "androiddebugkey", "--key-pass", "pass:android", "--out", apk, aligned)
         run("bash", signer, "verify", "--verbose", apk)
-        run(tools / "zipalign", "-c", "4", apk)
+        run(tools / "zipalign", "-c", "-P", "16", "4", apk)
     print(f"Debug-signed APK at {apk}")
     if launch:
         adb = require(sdk / "platform-tools/adb")

@@ -254,6 +254,10 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
     width = bounds.w;
     height = bounds.h;
     sdl_flags |= SDL_WINDOW_FULLSCREEN;
+#ifdef SDL_PLATFORM_ANDROID
+    /* Fixed SDL windows lock the Activity to its launch orientation. */
+    sdl_flags |= SDL_WINDOW_RESIZABLE;
+#endif
 #else
     if (flags & MOSAIC_WINDOW_RESIZABLE) {
         sdl_flags |= SDL_WINDOW_RESIZABLE;

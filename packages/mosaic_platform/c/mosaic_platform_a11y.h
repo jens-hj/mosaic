@@ -5,7 +5,7 @@
 
 /* Targets linking AccessKit can exercise the shared tree with SDL's dummy
  * driver even before a window-system adapter is available. */
-#if defined(SDL_PLATFORM_LINUX) || defined(SDL_PLATFORM_MACOS) || defined(SDL_PLATFORM_WINDOWS)
+#if defined(SDL_PLATFORM_LINUX) || defined(SDL_PLATFORM_MACOS) || defined(SDL_PLATFORM_WINDOWS) || defined(SDL_PLATFORM_ANDROID)
 #define MOSAIC_ACCESSKIT 1
 #include <accesskit.h>
 
