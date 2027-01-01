@@ -331,6 +331,17 @@ int32_t mosaic_platform_a11y_update(uint64_t handle, const MosaicA11yNode *nodes
     free(staged);
 
     if (a->native) {
+#ifdef SDL_PLATFORM_IOS
+        uint32_t index = (uint32_t)focus;
+        StoredNode *field = index < a->capacity ? a->slots[index] : NULL;
+        if (field && field->node.id == focus && field->node.role == 5) {
+            const char *label = (const char *)(field->children + field->node.child_count);
+            mosaic_a11y_ios_input(a->native, &field->node, label + field->node.label_len,
+                                  (field->node.flags & PASSWORD) != 0);
+        } else {
+            mosaic_a11y_ios_input(a->native, NULL, NULL, false);
+        }
+#endif
         Delta delta = {a, nodes, n};
         mosaic_a11y_driver.update(a->native, make_delta, &delta);
     }

@@ -21,7 +21,8 @@ for simulator in (True, False):
         executable = out / "fixture"
         executable.write_bytes(b"fixture")
         executable.chmod(0o755)
-        bundle = mobile["ios_bundle"]("counter_mosaic", out, executable, simulator)
+        (out / "AccessKit-LICENSE.txt").write_text("AccessKit")
+        bundle = mobile["ios_bundle"]("counter_mosaic", out, executable, simulator, out)
         info = plistlib.loads((bundle / "Info.plist").read_bytes())
         assert info["MinimumOSVersion"] == mobile["IOS_MIN"]
         assert info["CADisableMinimumFrameDurationOnPhone"] is True
@@ -36,3 +37,4 @@ for simulator in (True, False):
                 assert (z.getinfo("Payload/Mosaic.app/Mosaic").external_attr >> 16) & 0o111
                 assert plistlib.loads(z.read("Payload/Mosaic.app/Info.plist")) == info
                 assert z.read("Payload/Mosaic.app/DejaVuSans-LICENSE.txt")
+                assert z.read("Payload/Mosaic.app/AccessKit-LICENSE.txt") == b"AccessKit"

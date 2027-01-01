@@ -199,8 +199,9 @@ def ios(app, out, simulator, launch, project, bundle_id, release):
     archive = out / "libmosaic.a"
     cc = blood_build(project, out, "ios", "ios-sim-arm64" if simulator else "ios-arm64", prefix, archive, release)
     executable = out / "Mosaic"
-    run(*cc, "-isysroot", sdkroot, archive, *response_files("ios"), "-o", executable)
-    bundle = ios_bundle(app, out, executable, simulator, bundle_id)
+    run(*cc, "-isysroot", sdkroot, "-fobjc-arc", ENTRY.with_name("mosaic_platform_a11y_ios.m"),
+        archive, *response_files("ios"), "-o", executable)
+    bundle = ios_bundle(app, out, executable, simulator, prefix, bundle_id)
     if launch:
         simctl = ["/usr/bin/xcrun", "simctl"]
         device = os.environ.get("SIMULATOR_UDID")
@@ -224,11 +225,12 @@ def simulator_id(devices):
     return next((d for d in candidates if d["state"] == "Booted"), candidates[0])["udid"]
 
 
-def ios_bundle(app, out, executable, simulator, bundle_id=None):
+def ios_bundle(app, out, executable, simulator, prefix, bundle_id=None):
     bundle = out / "Payload/Mosaic.app"
     bundle.mkdir(parents=True, exist_ok=True)
     shutil.copy2(executable, bundle / "Mosaic")
     shutil.copyfile(LICENSE, bundle / LICENSE.name)
+    shutil.copyfile(prefix / "AccessKit-LICENSE.txt", bundle / "AccessKit-LICENSE.txt")
     info = dict(CFBundleExecutable="Mosaic", CFBundleIdentifier=bundle_id or BUNDLE, CFBundleName="Mosaic",
                 CFBundlePackageType="APPL", CFBundleVersion="1", CFBundleShortVersionString="1.0",
                 LSRequiresIPhoneOS=True, MinimumOSVersion=IOS_MIN, UIDeviceFamily=[1, 2],
@@ -241,7 +243,7 @@ def ios_bundle(app, out, executable, simulator, bundle_id=None):
     if not simulator:
         ipa = out / f"{app}.ipa"
         with zipfile.ZipFile(ipa, "w", compression=zipfile.ZIP_DEFLATED) as z:
-            for file in (bundle / "Mosaic", bundle / "Info.plist", bundle / LICENSE.name):
+            for file in (bundle / "Mosaic", bundle / "Info.plist", bundle / LICENSE.name, bundle / "AccessKit-LICENSE.txt"):
                 z.write(file, file.relative_to(out))
         print(f"Unsigned device IPA at {ipa}")
     return bundle

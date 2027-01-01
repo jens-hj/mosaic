@@ -38,6 +38,10 @@ cmake_install() {
 export PATH="$(nixpkg cmake)/bin:$(nixpkg ninja)/bin:$PATH"
 mkdir -p "$prefix/include/harfbuzz" "$prefix/lib"
 cd "$work"
+kit=$(release AccessKit/accesskit-c/releases/download/0.24.0/accesskit-c-0.24.0.zip \
+    648da01c966ad94aef91d15b3af3ffb1f988c137368608b441e3ca4e949cc186)
+python3 -m zipfile -e "$kit" kit
+cp kit/*/include/accesskit.h "$prefix/include/"
 if [[ $platform == android ]]; then
     options=(-DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
              -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28)
@@ -55,10 +59,6 @@ if [[ $platform == android ]]; then
 
     # AccessKit-C 0.24.0 locks accesskit_android 0.10.0. Its injecting adapter
     # registers natives on Delegate, which must be on the app's class path.
-    kit=$(release AccessKit/accesskit-c/releases/download/0.24.0/accesskit-c-0.24.0.zip \
-        648da01c966ad94aef91d15b3af3ffb1f988c137368608b441e3ca4e949cc186)
-    python3 -m zipfile -e "$kit" kit
-    cp kit/*/include/accesskit.h "$prefix/include/"
     # The shared arm64 library has 4 KiB LOAD segments. Relink the archive instead.
     cp kit/*/lib/android/arm64-v8a/static/libaccesskit.a "$prefix/lib/"
     delegate=$(nix store prefetch-file --json --expected-hash \
@@ -74,12 +74,19 @@ else
              -DCMAKE_OSX_SYSROOT="$SDKROOT" -DCMAKE_OSX_DEPLOYMENT_TARGET="$IPHONEOS_DEPLOYMENT_TARGET")
     export AR=$(/usr/bin/xcrun --find ar) RANLIB=$(/usr/bin/xcrun --find ranlib)
     if [[ $platform == iphonesimulator ]]; then
+        kit_platform=ios-simulator
         wgpu=ios-aarch64-simulator
         digest=750e706765bef3744313745194774d095c916fc21d2a0e7d4d7b0bc4d0c92789
     else
+        kit_platform=ios
         wgpu=ios-aarch64
         digest=e36c9913b9e5095a530fa9121c50b16a4e3dd020e1eebf601f2f47ce24d56941
     fi
+    # Both Rust static libraries export this personality. Keep AccessKit's
+    # definition local and leave duplicate-symbol checks enabled for the link.
+    "$(nixpkg llvmPackages.llvm)/bin/llvm-objcopy" --localize-symbol _rust_eh_personality \
+        kit/*/lib/"$kit_platform"/arm64/static/libaccesskit.a "$prefix/lib/libaccesskit.a"
+    cat kit/*/LICENSE-MIT kit/*/LICENSE.chromium > "$prefix/AccessKit-LICENSE.txt"
     source_tree sdl3
     cmake_install sdl3 -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST_LIBRARY=OFF
 fi

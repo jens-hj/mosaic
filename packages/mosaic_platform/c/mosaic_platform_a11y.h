@@ -5,7 +5,7 @@
 
 /* Targets linking AccessKit can exercise the shared tree with SDL's dummy
  * driver even before a window-system adapter is available. */
-#if defined(SDL_PLATFORM_LINUX) || defined(SDL_PLATFORM_MACOS) || defined(SDL_PLATFORM_WINDOWS) || defined(SDL_PLATFORM_ANDROID)
+#if defined(SDL_PLATFORM_LINUX) || defined(SDL_PLATFORM_MACOS) || defined(SDL_PLATFORM_WINDOWS) || defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
 #define MOSAIC_ACCESSKIT 1
 #include <accesskit.h>
 
@@ -24,6 +24,10 @@ typedef struct MosaicA11yDriver {
 } MosaicA11yDriver;
 
 extern const MosaicA11yDriver mosaic_a11y_driver;
+#ifdef SDL_PLATFORM_IOS
+struct MosaicA11yNode;
+void mosaic_a11y_ios_input(void *native, const struct MosaicA11yNode *node, const char *value, bool secure);
+#endif
 #else
 #define MOSAIC_ACCESSKIT 0
 #endif
