@@ -178,7 +178,16 @@ Face *mosaic_text_system_fallback(MosaicTextCtx *ctx, Face *primary, const uint3
     Face *f = font ? apple_face(ctx, font, primary->family, primary->weight, primary->italic) : NULL;
     if (font) CFRelease(font);
     CFRelease(text);
-    return f && mosaic_text_covers(f->ft, chars, count) ? f : NULL;
+    if (f && mosaic_text_covers(f->ft, chars, count)) return f;
+
+    // On macOS 26 CoreText can select a reserved PingFang UI collection
+    // that FreeType cannot open. Try a public CJK family through the same
+    // face cache and verify coverage of the entire grapheme.
+    if (count && chars[0] >= 0x3000 && chars[0] <= 0x9fff) {
+        uint32_t id = mosaic_text_resolve_font_ex((uintptr_t)ctx, "Hiragino Sans", primary->weight, primary->italic);
+        if (id && mosaic_text_covers(ctx->faces[id - 1]->ft, chars, count)) return ctx->faces[id - 1];
+    }
+    return NULL;
 }
 
 #elif defined(__ANDROID__) || defined(_WIN32)
