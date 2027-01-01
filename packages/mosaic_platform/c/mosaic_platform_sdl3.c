@@ -9,6 +9,11 @@
 #include <locale.h>
 #endif
 
+#ifdef SDL_PLATFORM_WINDOWS
+#include <windows.h>
+#include <delayimp.h>
+#endif
+
 #ifdef __APPLE__
 #include <SDL3/SDL_metal.h>
 #endif
@@ -252,6 +257,10 @@ static void destroy_cached_cursors(void) {
 }
 
 uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, uint32_t flags) {
+#ifdef SDL_PLATFORM_WINDOWS
+    /* LLD before version 21 loses leading float arguments in the first call of a delay-loaded function. */
+    if (FAILED(__HrLoadAllImportsForDll("SDL3.dll"))) return 0;
+#endif
     if (mosaic_platform_is_headless()) {
         MosaicWindowSlot *slot = calloc(1, sizeof(*slot));
         if (!slot || !mosaic_headless_open(&slot->virtual_window, title, width, height, !g_virtual_count)) {
