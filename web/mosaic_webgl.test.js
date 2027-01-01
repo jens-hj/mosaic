@@ -474,3 +474,14 @@ test("transparent page light reaches a glass capture and presentation, then clea
     gpu.dispose();
     assert.equal(live.size, 0);
 });
+
+test("transparent page composites light only over the emitting region, with canvas Y flipped", async () => {
+    const { canvas, log } = scratch();
+    const gpu = (await openWebGl(scratch().canvas)).resident(canvas);
+    const frame = layerFrame({ layer: true }, [5, 10, 24, 40]);
+    frame.passes[1].clear = [0, 0, 0, 0];
+    gpu.render(frame);
+    assert.equal(log("blitFramebuffer").length, 1);
+    assert.deepEqual(log("scissor").at(-1), [5, 24, 19, 30]);
+    gpu.dispose();
+});

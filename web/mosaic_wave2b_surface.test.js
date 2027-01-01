@@ -608,7 +608,7 @@ test("clips to contours cut everything in them, and keep what is outside if inve
 test("engines tell what they can, and the rest is drawn as before with a word about it", async t => {
     const gpu = fakeGpu(t), visible = browser(t, gpu), found = await openWebGpu(document.createElement("canvas"));
     const engine = found.resident(visible);
-    assert.deepEqual(engine.capabilities, { quadBatches: true, easedRim: true, ...ALL, resident: true });
+    assert.deepEqual(engine.capabilities, { quadBatches: true, easedRim: true, ...ALL, resident: true, packedCrops: true });
     for (const name of ["uploadContour", "releaseContour", "drawSurface", "pushContourClip", "popClip"])
         assert.equal(typeof engine[name], "function", name);
     // The driver for a 2D canvas leaves surfaces out, and promises none of these.
@@ -825,5 +825,50 @@ test("the proof of materials builds its drop once, whatever moves over it", { sk
     app.call("reset_quad_batches");
     draw();
     assert.deepEqual([builds, renderer.stats.contours], [1, 1]);
+    renderer.destroy();
+});
+
+test("six distant dials share a single pass without shading the gaps between them", async t => {
+    const gpu = fakeGpu(t), renderer = await createRenderer(browser(t, gpu)), [device] = gpu.devices;
+    const frame = new Frame().clear();
+    for (const x of [100, 550]) for (const y of [100, 250, 400])
+        frame.surface({ rect: [x, y, 24, 24], material: mat(4, 10, 12), glass: { thickness: 12 } });
+    renderer.draw(frame.done(), NOTHING, NOTHING, 1);
+    assert.equal(device.entries.flat().filter(entry => entry === "fs_crop").length, 1);
+    const uniforms = device.calls.findLast(c => c.op === "writeBuffer" && (c.buffer.usage & GPUBufferUsage.UNIFORM));
+    const places = device.calls.filter(c => c.op === "face").map(c => uniforms.data[c.offset + 24]);
+    assert.equal(places.length, 6);
+    assert.equal(places[0], 0);
+    for (let i = 1; i < places.length; i++) assert.ok(places[i] > places[i - 1] && places[i] - places[i - 1] <= 48);
+    renderer.destroy();
+});
+
+test("glass relighting skips the copy, both blur passes and the break in the page pass", async t => {
+    const gpu = fakeGpu(t), renderer = await createRenderer(browser(t, gpu)), [device] = gpu.devices;
+    const draw = (x, light, sigma = 6, alpha = 1) => {
+        const frame = new Frame().clear([0, 0, 0, alpha]).shape({ rect: [x, 20, 200, 200], fill: WHITE })
+            .surface(lens(100, 100, { glass: { sigma }, lights: [LIGHT.with(0, light)] }));
+        const first = device.entries.length;
+        renderer.draw(frame.done(), NOTHING, NOTHING, 1);
+        return device.entries.slice(first);
+    };
+    assert.deepEqual(draw(10, 10).flat().filter(e => e === "fs_soften" || e === "fs_shrink"),
+        ["fs_shrink", "fs_soften", "fs_soften"]);
+    assert.deepEqual(draw(10, 20), [["fs_main", "fs_face"], ["fs_copy"]]);
+    // The decoder edits the box in place, preserving its identity.
+    assert.ok(draw(11, 20).flat().includes("fs_shrink"));
+    assert.ok(draw(11, 20, 4).flat().includes("fs_shrink"));
+    renderer.fontsChanged();
+    assert.ok(draw(11, 20, 4).flat().includes("fs_shrink"));
+    for (let i = 0; i < 2; i++) assert.ok(draw(11, 20, 4, .5).flat().includes("fs_shrink"));
+    renderer.destroy();
+});
+
+test("zero-energy and zero-range spills do not allocate a glow pass", async t => {
+    const gpu = fakeGpu(t), renderer = await createRenderer(browser(t, gpu)), [device] = gpu.devices;
+    const frame = new Frame().clear([0, 0, 0, 0]).surface({ rect: [10, 20, 60, 60], fill: WHITE,
+        spills: [spill(60, 0), spill(0, 1)] });
+    renderer.draw(frame.done(), NOTHING, NOTHING, 1);
+    assert.deepEqual(device.entries, [["fs_main"], ["fs_copy"]]);
     renderer.destroy();
 });

@@ -82,8 +82,8 @@ class Frame {
         return this.rec(12, key(id), width, height, key(at), key(bytes.length));
     }
     batch(id, revision, quads) { return this.rec(15, key(id), key(revision), num(quads.length), quads); }
-    quads(id, revision, bounds) {
-        return this.rec(16, key(id), key(revision), bounds, [0, 0], [50, 50], [1, 1, 1, 1], [0.1, 0.1, 0.1, 1],
+    quads(id, revision, bounds, light = [50, 50]) {
+        return this.rec(16, key(id), key(revision), bounds, [0, 0], light, [1, 1, 1, 1], [0.1, 0.1, 0.1, 1],
             160, 0.35, 0, 1, 1.5, 0.5, [1, 2], 0.2);
     }
     done() { return [new Float32Array(this.words), new Uint8Array(this.pool), new Uint8Array(this.pixels)]; }
@@ -1216,4 +1216,21 @@ test("a blur keeps all of the light", () => {
         // The middle counts once, every other tap on both sides.
         assert.ok(Math.abs(out[0] * (1 + 2 * out.slice(1, radius + 1).reduce((a, b) => a + b, 0)) - 1) < 1e-5);
     }
+});
+
+test("WebGL2 reuses a blur outside a relit tile batch and refreshes the one over it", async t => {
+    const { visible } = browser(t), renderer = await createRenderer(visible), gl = visible.context;
+    renderer.draw(...new Frame().clear().batch(7, 1, [Array(16).fill(.5)]).done(), 1);
+    const draw = x => {
+        const first = gl.calls.length, snapshots = renderer.stats.snaps;
+        const frame = new Frame().clear().quads(7, 1, [0, 0, 200, 200], [x, 50])
+            .glass({ rect: [50, 50, 100, 100], sigma: 4 }).glass({ rect: [500, 50, 100, 100], sigma: 4 });
+        renderer.draw(...frame.done(), 1);
+        const filters = gl.calls.slice(first).filter(([op, , , count]) => op === "drawArrays" && count === 3);
+        return [renderer.stats.snaps - snapshots, filters.length];
+    };
+    assert.deepEqual(draw(10), [2, 6]);
+    assert.deepEqual(draw(20), [1, 3]);
+    assert.deepEqual(draw(20), [0, 0]);
+    renderer.destroy();
 });

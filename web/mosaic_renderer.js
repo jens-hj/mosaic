@@ -11,7 +11,7 @@ import { css, encode, isNative, maskAlpha, opaqueSolid, packPaint, paintWith, pl
 import { drawText, fontCss, inkBox, inkRun, lineBounds, setFont } from "./mosaic_text.js";
 import {
     BOX_FLOATS, COVER, GLASS, ITEMS, ITEM_WORDS, LIGHT_WORDS, MAX_BOXES, PAGE_SLOTS, PAINT, PAINTED, QUADS,
-    SCRATCH_HEIGHT, SCRATCH_WIDTH, SPILL_WORDS, SURFACE, SURFACE_WORDS, checkBackend, packSurface, pageSize,
+    SCRATCH_HEIGHT, SCRATCH_WIDTH, SPILL_WORDS, SURFACE, SURFACE_WORDS, checkBackend, packCrops, packSurface, pageSize,
 } from "./mosaic_gpu_contract.js";
 import { EMISSION, alignCrop, blurLevel, openWebGpu, packContourClip } from "./mosaic_web.js";
 
@@ -769,6 +769,68 @@ const MOVING_STEPS = 4, STILL_STEPS = 256;
 /** Texels that a blur is drawn with at least. Enough that mixing them shows no steps. */
 const SHADOW_SIGMA = 6;
 
+// The decoder keeps each unchanged record by identity, but edits coordinates and lights in
+// place. Compare the packed words and instances bit for bit too. Glass that takes the short
+// shader path gets those values straight from its record instead of the word buffer.
+function drawKey(pass, previous, dirty) {
+    const key = [pass.clear?.length, ...(pass.clear ?? NONE), pass.draws.length], sources = [];
+    for (const d of pass.draws) {
+        // Tile lighting and a changed snapshot only affect their scissored draws. Propagate
+        // that damage through subsequent glass without invalidating unrelated crops.
+        const tiles = d.kind === QUADS;
+        const source = tiles ? d.record : d.snap?.stamp;
+        if (previous && source !== previous[sources.length]) dirty.push(...d.area);
+        sources.push(source);
+        key.push(d.kind, tiles ? null : d.record, d.first, d.count, d.picture, d.pages.length, ...d.pages, ...d.area,
+            d.clips, d.clipCount, d.snap?.offset);
+        if (d.kind === GLASS) {
+            key.push(...d.record.rect);
+            for (const light of d.record.lights) key.push(...light);
+        }
+    }
+    return { key, sources };
+}
+
+const equalKey = (a, b) => a?.length === b.length && b.every((v, i) => Object.is(a[i], v));
+
+/** Compare the part that was drawn BEFORE each capture. Only a fresh opaque page without
+ * layers qualifies. Atlas eviction, a font change or resource replacement breaks the chain. */
+class BackdropHistory {
+    #keys = [];
+    #words = new Uint32Array(0);
+    #items = new Uint32Array(0);
+
+    plan(passes, words, items, state) {
+        const old = this.#keys, dirty = [];
+        this.#keys = [state];
+        let same = equalKey(old[0], state), w = 0, k = 0;
+        const bits = new Uint32Array(words.buffer), instances = new Uint32Array(items.buffer);
+        for (let i = 1; i < passes.length; i++) {
+            const pass = passes[i], prev = old[i];
+            const { key, sources } = drawKey(passes[i - 1], same && prev?.sources, dirty);
+            const end = pass.wordEnd, last = pass.itemEnd;
+            same &&= prev?.end === end && prev.last === last && equalKey(prev.key, key);
+            for (; same && w < end; w++) same = this.#words[w] === bits[w];
+            for (; same && k < last; k++) same = this.#items[k] === instances[k];
+            const crops = pass.snaps.map((snap, j) => {
+                const rect = [snap.x, snap.y, snap.width, snap.height, snap.sigma, snap.reduction];
+                if (snap.parts) for (const p of snap.parts) rect.push(p.x, p.y, p.width, p.height);
+                const hit = same && equalKey(prev.crops[j]?.rect, rect) &&
+                    !(snap.parts ?? [snap]).some(p => overlaps(dirty, p.x, p.y, p.x + p.width, p.y + p.height));
+                snap.stamp = hit ? prev.crops[j].stamp : {};
+                if (snap.parts) for (const part of snap.parts) part.stamp = snap.stamp;
+                return { rect, stamp: snap.stamp };
+            });
+            this.#keys.push({ end, last, key, sources, crops });
+        }
+        const { wordEnd, itemEnd } = passes.at(-1);
+        if (this.#words.length < wordEnd) this.#words = new Uint32Array(wordEnd);
+        if (this.#items.length < itemEnd) this.#items = new Uint32Array(itemEnd);
+        this.#words.set(bits.subarray(0, wordEnd));
+        this.#items.set(instances.subarray(0, itemEnd));
+    }
+}
+
 /**
  * Turns decoded frames into lists of quads for a resident engine: nothing is drawn on a canvas but
  * sprites, once each. A shape that stands still has the outline that the browser draws. While it
@@ -780,6 +842,7 @@ export class Compositor {
     #atlas = null;
     #reduce;
     #decoder = new FrameDecoder();
+    #history = null;
     #media;
     #frame = 0;
     #width = 0;
@@ -827,6 +890,7 @@ export class Compositor {
     get engine() { return this.#engine; }
     /** Goes on with another engine, or with the same one after it lost everything. */
     set engine(engine) {
+        this.#history = null;
         this.#engine = engine;
         this.#atlas = engine && new Atlas(engine, this.stats);
         this.#batches.clear();
@@ -834,7 +898,7 @@ export class Compositor {
         for (const image of this.#media.images.values()) image.picture = null;
     }
     /** What sprites look like has changed. */
-    refresh() { this.#atlas?.clear(); }
+    refresh() { this.#history = null; this.#atlas?.clear(); }
 
     // ---- frames ----
 
@@ -883,6 +947,7 @@ export class Compositor {
             case CLEAR: this.#clear(s.color); break;
             case DRAW_QUAD_BATCH: this.#quads(s); break;
             case UPLOAD_QUAD_BATCH:
+                this.#history = null;
                 this.#engine.uploadQuadBatch(s.id, s.revision, s.instances, s.count);
                 this.#batches.set(s.id, { revision: s.revision, count: s.count });
                 break;
@@ -934,6 +999,12 @@ export class Compositor {
         if (layers.length) throw new RangeError("Unbalanced Mosaic layers");
         this.#close();
         this.#atlas.flush();
+        if (this.#engine.capabilities?.packedCrops && this.#passes.length > 1 && this.#passes[0].clear?.[3] === 1 &&
+            this.#passes.every(p => !p.target && (!p.clear || p.clear[3] === 1) && p.draws.every(d => !d.contourClips))) {
+            for (const { snaps } of this.#passes) packCrops(snaps);
+            this.#history ??= new BackdropHistory();
+            this.#history.plan(this.#passes, this.#words, this.#items, [width, height, dpr, this.stats.evictions, this.stats.contours]);
+        } else this.#history = null;
         this.#engine.render({
             width, height, dpr, words: this.#words, wordCount: this.#wordCount,
             items: this.#items, itemCount: this.#itemCount, passes: this.#passes,
@@ -941,6 +1012,7 @@ export class Compositor {
         this.#atlas.end();
         this.#calm = !this.#moved;
         this.stats.frames++;
+        for (const pass of this.#passes) for (const snap of pass.snaps) if (!snap.cached) this.stats.snaps++;
         this.stats.passes += this.#passes.length;
         this.stats.items += this.#itemCount;
         return texts;
@@ -979,7 +1051,8 @@ export class Compositor {
     #next() {
         const surface = this.#surface;
         this.#passes.push(surface.pass);
-        surface.pass = { target: surface.target, clear: null, snaps: [], draws: [] };
+        surface.pass = { target: surface.target, clear: null, snaps: [], draws: [],
+            wordEnd: 4 * this.#wordCount, itemEnd: 4 * ITEM_WORDS * this.#itemCount };
         surface.drawn.length = 0;
         surface.lit = null;
         this.#batch = null;
@@ -1520,7 +1593,6 @@ export class Compositor {
         }
         const snap = { source: from, x, y, width, height, reduction, sigma };
         pass.snaps.push(snap);
-        this.stats.snaps++;
         return snap;
     }
     /** Whether something in this pass was drawn where the glass `s` looks. Past the page it sees the edge. */
@@ -1566,7 +1638,8 @@ export class Compositor {
         const snap = glass && seen ? this.#look(lens, source, pass, true) : null;
         if (glass && seen) this.#reduce(missingEffect(lens, true));
 
-        if (s.spills.length) this.#light(s, around(s, lightReach(s) + 1));
+        if (s.spills.some(({ slots }) => slots[11] > 0 && (slots[8] || slots[9] || slots[10])))
+            this.#light(s, around(s, lightReach(s) + 1));
         // Below a face that lets something through, a shadow is only there around it.
         const solid = glass ? this.#surface.solid : s.fill && solidOf(s.fill)?.[3] >= 1, marked = contour || (geometry === 1 && !solid);
         if (shadows.length && !marked && this.#shows(around(s, reach))) {

@@ -3,7 +3,7 @@
 // synchronously. Colors use premultiplied, encoded sRGB. Light blends separately in linear space.
 import {
     BOX_FLOATS, CLIP_WORDS, COVER, GLASS, ITEMS, ITEM_WORDS, PAGE_HEIGHT, PAGE_SLOTS, PAGE_WIDTH, PAINT, PAINTED,
-    QUAD_FLOATS, SCRATCH_HEIGHT, SCRATCH_WIDTH, SurfacePool, pageSize,
+    QUAD_FLOATS, SCRATCH_HEIGHT, SCRATCH_WIDTH, SurfacePool, CROP_SLOTS, cropRects, includeLight, pageSize,
     SURFACE, SURFACE_SLOT, SURFACE_WORDS, LIGHT_WORDS, SPILL_WORDS, packSurface,
 } from "./mosaic_gpu_contract.js";
 import { encode, packPaint } from "./mosaic_paint.js";
@@ -329,6 +329,7 @@ vec3 easedBend(float d, float bz, float dx, float delta) {
     float slope = slopeAt(clamp(length(vec2(d, easePx)) / bz, dx, 1.), dx) * reliefDepth / bz;
     ${material ? "slope = clamp(slope, -256., 256.);" : ""}
     float t = abs(slope), a = t * inversesqrt(1. + t * t), ior = refraction.z;
+    if (delta <= 0.) return vec3(refraction.y * sign(slope) * deflection(t, a, ior));
     return refraction.y * sign(slope) * vec3(deflection(t, a, ior - delta),
         deflection(t, a, ior), deflection(t, a, ior + delta));
 }
@@ -419,9 +420,17 @@ uniform float time, progress, bloom;
 out vec2 local;
 flat out vec4 top, bottom, pose, pigment;
 flat out float inner;
+flat out vec4 normals01, normals23;
+vec2 sideNormal(vec2 side, float winding) {
+    float len = length(side);
+    if (len < 1e-4) return vec2(0);
+    return vec2(side.y, -side.x) * (winding / len);
+}
 void main() {
     float phase = clamp(material.z, 0., 1.);
     float t = clamp((progress - .66 * phase) / .34, 0., 1.);
+    gl_Position = vec4(0, 0, 0, 1);
+    if (t <= 0. || color.a <= 0.) return;
     float z = 1. - smoothstep(0., 1., t), lift = z * 46.;
     vec2 center = (p01.xy + p01.zw + p23.xy + p23.zw) * .25;
     vec2 to = center - vec2(0, .4 * lift);
@@ -434,7 +443,7 @@ void main() {
     } else if (pass == HALO) {
         vec3 L = light - vec3(to, 0);
         pigment.a *= shine(normalize(vec3(.62 * pose.xy, 1.)), L, pose.z) * reach(L) * clamp(bloom, 0., 1.);
-        if (pigment.a < .002) pigment.a = 0.;
+        if (pigment.a < .002) return;
         pad = haloRadius;
     }
     float angle = (material.x + .15 * sin(6. * time + phase * 6.2831853)) * z;
@@ -446,8 +455,13 @@ void main() {
     bottom = vec4(e, f);
     inner = .25 * min(distance(a + f, b + e), distance(a + b, e + f));
     vec2 lo = min(min(a, b), min(e, f)), hi = max(max(a, b), max(e, f));
+    if (any(lessThanEqual(hi + pad + origin, vec2(0))) || any(greaterThanEqual(lo - pad + origin, viewport))) return;
+    vec2 u = e - a, v = f - b;
+    float winding = u.x * v.y - u.y * v.x >= 0. ? 1. : -1.;
+    normals01 = vec4(sideNormal(b - a, winding), sideNormal(e - b, winding));
+    normals23 = vec4(sideNormal(f - e, winding), sideNormal(a - f, winding));
     local = mix(lo - pad, hi + pad, corner());
-    gl_Position = pigment.a > 0. ? clip(local + origin, viewport) : vec4(0, 0, 0, 1);
+    gl_Position = clip(local + origin, viewport);
 }
 `;
 
@@ -457,6 +471,7 @@ function tiles() { return `
 in vec2 local;
 flat in vec4 top, bottom, pose, pigment;
 flat in float inner;
+flat in vec4 normals01, normals23;
 uniform vec4 bounds, lightColor;
 uniform float ambient, bevel;
 float hash(vec2 p) {
@@ -473,15 +488,12 @@ float noise(vec2 p) {
 // the diagonal even for skewed tiles.
 vec3 facet(float width) {
     vec2 p[4] = vec2[4](top.xy, top.zw, bottom.xy, bottom.zw);
-    vec2 u = p[2] - p[0], v = p[3] - p[1];
-    float winding = u.x * v.y - u.y * v.x >= 0. ? 1. : -1.;
+    vec2 normals[4] = vec2[4](normals01.xy, normals01.zw, normals23.xy, normals23.zw);
     vec2 lean = vec2(0);
     float inside = 1e4;
     for (int i = 0; i < 4; ++i) {
-        vec2 side = p[(i + 1) & 3] - p[i];
-        float len = length(side);
-        if (len < 1e-4) continue;
-        vec2 n = vec2(side.y, -side.x) * (winding / len);
+        vec2 n = normals[i];
+        if (n == vec2(0)) continue;
         float d = dot(p[i] - local, n);
         inside = min(inside, d);
         if (width > 0.) lean += n * clamp(1. - d / width, 0., 1.);
@@ -865,6 +877,23 @@ vec4 capture(ivec2 p) {
     return color;
 }
 `;
+const ROW_VERTEX = VERTEX + `
+uniform vec4 rects[${CROP_SLOTS}];
+uniform vec2 size;
+flat out ivec2 shift;
+void main() {
+    vec4 rect = rects[gl_InstanceID];
+    vec2 origin = vec2(0);
+    for (int i = 0; i < gl_InstanceID; ++i) origin.x += rects[i].z;
+    shift = ivec2(rect.xy - origin);
+    gl_Position = vec4((origin + corner() * rect.zw) / size * 2. - 1., 0, 1);
+}
+`;
+const ROW_FRAGMENT = FRAGMENT + DECODE + LINEAR_COLOR + `
+uniform sampler2D source;
+flat in ivec2 shift;
+void main() { result = linearColor(texelFetch(source, ivec2(gl_FragCoord.xy) + shift, 0)); }
+`;
 const LOOK_FRAGMENT = CAPTURE + `
 void main() { result = capture(ivec2(gl_FragCoord.xy)); }
 `;
@@ -915,10 +944,11 @@ float clipping() { return contourCoverage() * clippedBy(clips.x, clips.y); }
 const LENS_VERTEX = GLASS_VERTEX.replace(VERTEX, DOWN);
 const BACKDROP = `
 uniform sampler2D source;
+uniform float cropOffset;
 uniform vec4 region; // first texel and size, of what the texture holds
 vec4 backdrop(vec2 logical) {
     vec2 texel = clamp(logical * rotation.w / rotation.z - region.xy, vec2(.5), region.zw - .5);
-    return textureLod(source, texel / vec2(textureSize(source, 0)), 0.);
+    return textureLod(source, (texel + vec2(cropOffset, 0)) / vec2(textureSize(source, 0)), 0.);
 }
 `;
 const LENS_FRAGMENT = FRAGMENT + COVERED + CLIPPED + GLASS_PARAMS + BACKDROP + optics();
@@ -1172,6 +1202,8 @@ void main() {
                * (clip * clamp(.5 - band / aa, 0., 1.));
         return;
     }
+    // Only liquid needs derivatives of the neighboring uncovered fragments.
+    if ((flags & 4) == 0 && clip * face <= 0.) discard;
     bool glass = (flags & 2) != 0;
     vec4 mat = header(S_material), gains = header(S_material + 1), aux = header(S_material + 2);
     vec4 g = header(S_glass), ray = header(S_glass + 1), disp = header(S_glass + 2);
@@ -1183,8 +1215,8 @@ void main() {
     float bz = max(bezel, 1e-5), dx = min(.5 * aa / bz, 1.);
     float x = clamp(-d / bz, 0., 1.);
     if (glass) x = clamp((easePx > 0. ? length(vec2(d, easePx)) : -d) / bz, dx, 1.);
-    vec2 hs = profile(x, int(mat.x));
-    float z = bezel > 0. ? reliefDepth * (hs.x - profile(0., int(mat.x)).x) : 0.;
+    vec2 hs = glass ? vec2(0) : profile(x, int(mat.x));
+    float z = !glass && bezel > 0. ? reliefDepth * (hs.x - profile(0., int(mat.x)).x) : 0.;
     bool rim = bezel > 0. && d > -bezel && reliefDepth > 0.;
     refraction = vec4(bezel, ray.yz, mat.x);
     float slope = rim ? clamp((glass ? slopeAt(x, dx) : hs.y) * reliefDepth / bz, -256., 256.) : 0.;
@@ -1192,10 +1224,10 @@ void main() {
     float r = max(-d, 0.), recess = max(-z, 0.);
     float ao = 1. - aux.x * recess / (r + recess + 1e-6);
     float caustic = 0.;
-    if (glass && (mat.x == 1. || mat.x == 4. || mat.x == 7.) && mat.y > 0. && mat.z > 0. && ray.y > 0.)
+    if (glass && aux.z > 0. && (mat.x == 1. || mat.x == 4. || mat.x == 7.) && mat.y > 0. && mat.z > 0. && ray.y > 0.)
         caustic = aux.z * clamp(2. * (ray.z - 1.), 0., 1.);
     vec3 focus = vec3(0), through = vec3(1);
-    vec4 pigment = painted(paint.x, paint.y, world), color = pigment;
+    vec4 pigment = paint.y > 0 ? painted(paint.x, paint.y, world) : vec4(0), color = pigment;
     vec2 bend = vec2(0);
     float path = max(mat.z, 1.);
     if (glass) {
@@ -1204,6 +1236,7 @@ void main() {
         vec2 base = center + (world - center - transform.yz) / transform.x;
         if (disp.x > 0. && disp.w > .5)
             base += (disp.w < 1.5 ? -o : o) * disp.x * pow(clamp(1. + d / max(disp.y, 1e-4), 0., 1.), max(disp.z, .01));
+        bool splitKernel = kernel.x == 1. && (rim || mat.x == 0.);
         if (rim && ray.y > 0. && mat.x != 0.) {
             float t = abs(slope), a = t * inversesqrt(1. + t*t);
             float fade = smoothstep(0., aa, d + bezel);
@@ -1212,18 +1245,20 @@ void main() {
             float delta = (ray.z - 1.) * clamp(ray.w, 0., 1.) * .25;
             float travel = ray.y * sign(slope) * fade;
             bend = -o * travel * deflection(t, a, ray.z);
-            if (easePx > 0.) color = easedRim(base, o, d, bz, dx, fade, delta);
+            if (splitKernel) color = vec4(0);
+            else if (easePx > 0.) color = easedRim(base, o, d, bz, dx, fade, delta);
             else if (delta > 0.) color = rimSample(base, o, travel * vec3(deflection(t, a, ray.z - delta),
                 deflection(t, a, ray.z), deflection(t, a, ray.z + delta)), delta);
             else color = backdrop(base + bend);
-        } else color = backdrop(base);
-        if (kernel.x == 1. && (rim || mat.x == 0.)) {
+        } else if (!splitKernel) color = backdrop(base);
+        if (splitKernel) {
             vec2 shift = vec2(-o.y, o.x) * kernel.y;
             vec4 red = backdrop(base + bend + shift), green = backdrop(base + bend), blue = backdrop(base + bend - shift);
             color = vec4(red.r, green.g, blue.b, max(red.a, max(green.a, blue.a)));
         }
         path = length(vec3(bend, ray.y));
-        through = transmission(vec4(kernel.w, absorption.xyz), path);
+        if (kernel.w < 1. || absorption.x < 1. || absorption.y < 1.)
+            through = transmission(vec4(kernel.w, absorption.xyz), path);
         color.rgb *= through;
     }
     Liquid fluid;
@@ -1282,7 +1317,7 @@ void main() {
             focus += energy.rgb * (sourceRay.w * lobe);
         }
         vec3 E = energy.rgb * att;
-        diffuse += E * max(dot(N, L), 0.);
+        if (!glass) diffuse += E * max(dot(N, L), 0.);
         shine += E * highlight(L, o, slope, glass ? smoothstep(.8, 1., x) : 0., glass ? energy.w : -1., shape, mat.w);
         if ((flags & 4) != 0) internal += E * liquid_light(fluid, N, L);
     }
@@ -1457,6 +1492,7 @@ function createDevice(gl, canvas) {
     }
     function filter(dest, input) {
         bind(dest);
+        gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT0]);
         gl.bindTexture(gl.TEXTURE_2D, input);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
@@ -1836,7 +1872,7 @@ function createEngine(gl, blitting = false) {
     // Retain only GPU data and small owned metadata. The bytes may be a
     // borrowed view of the WASM heap and expire immediately after upload.
     const contours = new Map(), clipStack = [];
-    let material, mask, presentLight;
+    let material, mask, presentLight, row;
     function releaseContour(id) {
         const old = contours.get(id);
         if (!old) return;
@@ -1944,6 +1980,7 @@ function createEngine(gl, blitting = false) {
         gl.uniform4fv(u.localFit, fit(rect, outer));
         gl.uniform4fv(u.innerUV, inner?.uv ?? zero);
         gl.uniform4fv(u.region, snap?.region ?? zero);
+        gl.uniform1f(u.cropOffset, snap?.offset ?? 0);
         gl.uniform1f(u.reduction, snap?.reduction ?? 1);
 
         bind("outerAtlas", outer?.texture ?? nothing);
@@ -2085,8 +2122,17 @@ function createEngine(gl, blitting = false) {
             onto(target, width, height, true);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
         };
-        snap.surface = first;
-        snap.region = [x / reduction, y / reduction, width, height];
+        pool.attach(snap, first);
+        if (snap.parts) {
+            row ??= finish(start(ROW_VERTEX, ROW_FRAGMENT));
+            const u = row();
+            gl.uniform4fv(u.rects, cropRects(snap));
+            gl.uniform2f(u.size, width, height);
+            bind("source", input.texture);
+            onto(first, width, height, true);
+            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, snap.parts.length);
+            return;
+        }
         if (!blurs) {
             pass(first, look(), input, snap.input ? 0 : x, snap.input ? 0 : y, snap.width, snap.height);
             return;
@@ -2109,7 +2155,7 @@ function createEngine(gl, blitting = false) {
         if (draw.kind === EMISSION) return Boolean(draw.picture.surface.glow);
         if (draw.kind !== SURFACE) return false;
         const lights = 4 * (draw.first + SURFACE_SLOT.lights);
-        return draw.record?.glass || frame.words[lights + 3] > 0;
+        return (draw.snap && draw.record?.glass) || frame.words[lights + 3] > 0;
     }
 
     const params = new Float32Array(100);
@@ -2148,6 +2194,7 @@ function createEngine(gl, blitting = false) {
             gl.uniform1i(u.masked, +masked);
             gl.uniform4fv(u.params, packBackdrop(draw.record, width / dpr, height / dpr, dpr, params));
             gl.uniform4fv(u.region, draw.snap.region);
+            gl.uniform1f(u.cropOffset, draw.snap.offset ?? 0);
             gl.uniform1f(u.easePx, draw.record.easePx ?? 0);
             gl.uniform2i(u.clips, draw.clips, draw.clipCount);
             bind("source", draw.snap.surface.texture);
@@ -2167,6 +2214,7 @@ function createEngine(gl, blitting = false) {
 
     function render(frame) {
         const { width, height, passes } = frame;
+        pool.captures(passes);
         frameNumber++;
         if (main?.width !== width || main.height !== height) {
             if (main) {
@@ -2184,7 +2232,7 @@ function createEngine(gl, blitting = false) {
         for (const { target, clear, snaps, draws } of passes) {
             if (target) target.surface ??= pool.borrow("RGBA8", width, height);
             gl.disable(gl.BLEND);
-            for (const snap of snaps) take(snap);
+            for (const snap of snaps) if (!snap.surface) take(snap);
             if (clear || draws.length) {
                 const shown = on(target);
                 onto(shown, width, height, Boolean(clear));
@@ -2192,13 +2240,32 @@ function createEngine(gl, blitting = false) {
                     shown.solid = blitting || clear[3] >= 1;
                     pool.give(shown.glow);
                     shown.glow = null;
+                    shown.lightBounds = null;
                     gl.clearColor(...clear);
                     gl.clear(gl.COLOR_BUFFER_BIT);
                 }
                 gl.enable(gl.BLEND);
-                for (const draw of draws) {
-                    const stack = draw.contourClips ?? clipStack;
+                // Replay coverage in one pass on the light attachment. A new contour mask
+                // overwrites the old one, so finish the pending range before changing masks.
+                let start = shown.glow ? 0 : -1, fresh = false;
+                const shade = end => {
+                    if (start < 0 || start === end) return;
+                    onto(shown.glow, width, height, fresh);
+                    if (fresh) {
+                        gl.clearColor(0, 0, 0, 0);
+                        gl.clear(gl.COLOR_BUFFER_BIT);
+                        fresh = false;
+                    }
+                    for (; start < end; start++) {
+                        const draw = draws[start];
+                        drawOne(draw, frame, base, shown, (draw.contourClips ?? clipStack).length > 0, true);
+                    }
+                    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+                };
+                for (let i = 0; i < draws.length; i++) {
+                    const draw = draws[i], stack = draw.contourClips ?? clipStack;
                     if (stack.length && activeStack !== stack) {
+                        shade(i);
                         activeStack = stack;
                         clipSurface ??= pool.borrow("R8", width, height);
                         onto(clipSurface, width, height, true);
@@ -2210,32 +2277,32 @@ function createEngine(gl, blitting = false) {
                     }
                     // On a transparent layer even light below alpha must survive separately.
                     // Prefer half floats to avoid quantizing at every mask and nested layer.
-                    if (!shown.solid && !shown.glow && emits(draw, frame)) {
-                        shown.glow = pool.borrow(linearFormat, width, height);
-                        onto(shown.glow, width, height, true);
-                        gl.clearColor(0, 0, 0, 0);
-                        gl.clear(gl.COLOR_BUFFER_BIT);
-                        onto(shown, width, height, false);
+                    if (!shown.solid && emits(draw, frame)) {
+                        if (shown === main) includeLight(main, draw.area);
+                        if (!shown.glow) {
+                            start = i;
+                            fresh = true;
+                            shown.glow = pool.borrow(linearFormat, width, height);
+                            onto(shown, width, height, false);
+                        }
                     }
                     drawOne(draw, frame, base, shown, stack.length > 0);
-                    if (shown.glow) {
-                        onto(shown.glow, width, height, false);
-                        drawOne(draw, frame, base, shown, stack.length > 0, true);
-                        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-                        onto(shown, width, height, false);
-                    }
                 }
+                shade(draws.length);
             }
             // A layer is only looked at once, by what puts it on the one below.
             for (const { source } of snaps) if (source && source !== target) release(source);
             for (const { picture } of draws) if (picture?.layer) release(picture);
         }
-        for (const { snaps } of passes) for (const snap of snaps) {
-            pool.give(snap.surface);
-            snap.surface = null;
-        }
+        for (const { snaps } of passes) for (const snap of snaps) pool.releaseCapture(snap);
         pool.give(clipSurface);
         // Rows of the canvas count from the bottom.
+        const [l, t, r, b] = main.lightBounds ?? zero;
+        if (!main.glow || l || t || r < width || b < height) {
+            gl.bindFramebuffer(gl.READ_FRAMEBUFFER, main.fbo);
+            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+            gl.blitFramebuffer(0, 0, width, height, 0, height, width, 0, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        }
         if (main.glow) {
             presentLight ??= finish(start(FULLSCREEN, PRESENT_LIGHT));
             presentLight();
@@ -2245,11 +2312,10 @@ function createEngine(gl, blitting = false) {
             gl.bindVertexArray(plain);
             bind("source", main.texture);
             bind("glow", main.glow.texture);
+            gl.enable(gl.SCISSOR_TEST);
+            gl.scissor(l, height - b, r - l, b - t);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
-        } else {
-            gl.bindFramebuffer(gl.READ_FRAMEBUFFER, main.fbo);
-            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-            gl.blitFramebuffer(0, 0, width, height, 0, height, width, 0, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+            gl.disable(gl.SCISSOR_TEST);
         }
         pool.tidy();
     }
@@ -2287,7 +2353,7 @@ export async function openWebGl(canvas, { onLost = () => {}, onRestored = () => 
             leave();
             let inner = createEngine(gl), lost = false;
             const engine = {
-                kind: "webgl2", canvas: target, capabilities: { ...capabilities, resident: true, emission: true },
+                kind: "webgl2", canvas: target, capabilities: { ...capabilities, resident: true, emission: true, packedCrops: true },
                 get stats() { return inner.stats; },
                 isLost: () => lost || gl.isContextLost(),
                 dispose() {

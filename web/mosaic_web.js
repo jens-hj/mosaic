@@ -6,7 +6,7 @@
 import {
     BOX_FLOATS, CLIP_WORDS, COVER, GLASS, ITEMS, ITEM_WORDS, LIGHT_WORDS, MAX_BOXES, PAGE_HEIGHT, PAGE_SLOTS,
     PAGE_WIDTH, PAINT, PAINTED, QUADS, QUAD_FLOATS, SCRATCH_HEIGHT, SCRATCH_WIDTH, SPILL_WORDS, SURFACE,
-    SURFACE_SLOT, SURFACE_WORDS, SurfacePool, packSurface, pageSize,
+    SURFACE_SLOT, SURFACE_WORDS, SurfacePool, CROP_SLOTS, cropRects, includeLight, packSurface, pageSize,
 } from "./mosaic_gpu_contract.js";
 import { MAX_GROUPS, packPaint } from "./mosaic_paint.js";
 export { BOX_FLOATS, MAX_BOXES };
@@ -244,7 +244,7 @@ struct Params {
     refraction: vec4f,   // bezel, thickness, index, profile
     displacement: vec4f, // amplitude, width, power, kind
     lighting: vec4f,     // lights, gloss, dispersion, kernel
-    viewport: vec4f,     // size, softening of the rim
+    viewport: vec4f,     // size, softening of the rim, horizontal offset in a packed picture
     lights: array<vec4f, 16>,
 };
 `;
@@ -268,7 +268,7 @@ fn field_grad(p: vec2f, half: vec2f) -> vec3f { return box_field(p, half, params
 
 fn sample_backdrop(logical: vec2f) -> vec4f {
     let texel = clamp(logical * params.rotation.w / params.rotation.z - region.xy, vec2f(0.5), region.zw - vec2f(0.5));
-    return textureSampleLevel(source, linear_clamp, texel / vec2f(textureDimensions(source)), 0.0);
+    return textureSampleLevel(source, linear_clamp, (texel + vec2f(params.viewport.w, 0.0)) / vec2f(textureDimensions(source)), 0.0);
 }
 
 fn profile_slope(x: f32, preset: f32) -> f32 {
@@ -312,6 +312,7 @@ fn eased_bend(d: f32, bezel: f32, delta: f32) -> vec3f {
     let slope = slope_at(clamp(length(vec2f(d, params.viewport.z)) / bezel, dx, 1.0), dx) * thickness / bezel;
     let t = abs(slope);
     let s = t * inverseSqrt(1.0 + t * t);
+    if (delta <= 0.0) { return vec3f(thickness * sign(slope) * snell_deflection_tan(t, s, index)); }
     return thickness * sign(slope) * vec3f(snell_deflection_tan(t, s, max(index - delta, 1.0001)),
         snell_deflection_tan(t, s, index), snell_deflection_tan(t, s, index + delta));
 }
@@ -480,6 +481,8 @@ struct VsOut {
     @location(3) @interpolate(flat) pose: vec4f,  // tilt, metal, height in the air
     @location(4) @interpolate(flat) color: vec4f,
     @location(5) @interpolate(flat) inner: f32,   // half of the shorter side
+    @location(6) @interpolate(flat) normals01: vec4f,
+    @location(7) @interpolate(flat) normals23: vec4f,
 };
 
 fn hash(v: vec2f) -> f32 {
@@ -519,10 +522,24 @@ fn highlight(n: vec3f, to_light: vec3f, metal: f32) -> f32 {
     return pow(max(dot(n, h), 0.0), mix(110.0, 70.0, metal) * exp2(4.0 * clamp(draw.surface.y, 0.0, 1.0) - 2.0));
 }
 
+// Shared by every pixel of a tile. A zero normal marks a collapsed side.
+fn side_normal(side: vec2f, winding: f32) -> vec2f {
+    let len = length(side);
+    if (len < 1e-4) { return vec2f(0.0); }
+    return vec2f(side.y, -side.x) * (winding / len);
+}
+
+fn hidden_tile() -> VsOut {
+    var out: VsOut;
+    out.pos.w = 1.0;
+    return out;
+}
+
 // Lays quad \`q\` where it is at this progress, with room for \`pad\` pixels of softness around it.
 fn lay(vi: u32, q: Quad, pad: f32, shadow: bool) -> VsOut {
     let phase = clamp(q.pose.z, 0.0, 1.0);
     let t = clamp((draw.timing.w - phase * (1.0 - FLIGHT)) / FLIGHT, 0.0, 1.0);
+    if (t <= 0.0 || q.color.a <= 0.0) { return hidden_tile(); }
     let z = 1.0 - t * t * (3.0 - 2.0 * t);
     let m = (q.top.xy + q.top.zw + q.bottom.xy + q.bottom.zw) * 0.25;
     let lift = 46.0 * z;
@@ -539,26 +556,27 @@ fn lay(vi: u32, q: Quad, pad: f32, shadow: bool) -> VsOut {
     let f = to + rot * (q.bottom.zw - m);
     let lo = min(min(a, b), min(e, f)) - vec2f(pad);
     let hi = max(max(a, b), max(e, f)) + vec2f(pad);
+    if (any(hi + draw.place.xy <= vec2f(0.0)) || any(lo + draw.place.xy >= draw.view.zw)) { return hidden_tile(); }
     let at = mix(lo, hi, quad_corner(vi));
     let color = vec4f(q.color.rgb, q.color.a * min(3.0 * t, 1.0));
     let inner = 0.25 * min(distance(a + f, b + e), distance(a + b, e + f));
-    let pos = select(vec4f(0.0, 0.0, 0.0, 1.0), clip_pos(at), color.a > 0.0);
-    return VsOut(pos, at, vec4f(a, b), vec4f(e, f), vec4f(q.pose.xy, q.pose.w, z), color, inner);
+    let u = e - a;
+    let v = f - b;
+    let winding = select(-1.0, 1.0, u.x * v.y - u.y * v.x >= 0.0);
+    return VsOut(clip_pos(at), at, vec4f(a, b), vec4f(e, f), vec4f(q.pose.xy, q.pose.w, z), color, inner,
+        vec4f(side_normal(b - a, winding), side_normal(e - b, winding)),
+        vec4f(side_normal(f - e, winding), side_normal(a - f, winding)));
 }
 
 // Outward lean of the bevels at \`at\`, and the distance to the nearest side, positive inside.
 fn facet(in: VsOut, bevel: f32) -> vec3f {
     let p = array<vec2f, 4>(in.top.xy, in.top.zw, in.bottom.xy, in.bottom.zw);
-    let u = p[2] - p[0];
-    let v = p[3] - p[1];
-    let winding = select(-1.0, 1.0, u.x * v.y - u.y * v.x >= 0.0);
+    let normals = array<vec2f, 4>(in.normals01.xy, in.normals01.zw, in.normals23.xy, in.normals23.zw);
     var inside = 1e4;
     var lean = vec2f(0.0);
     for (var i = 0u; i < 4u; i++) {
-        let side = p[(i + 1u) & 3u] - p[i];
-        let len = length(side);
-        if (len < 1e-4) { continue; }
-        let n = vec2f(side.y, -side.x) * (winding / len);
+        let n = normals[i];
+        if (all(n == vec2f(0.0))) { continue; }
         let d = dot(p[i] - in.at, n);
         inside = min(inside, d);
         if (bevel > 0.0) { lean += n * clamp(1.0 - d / bevel, 0.0, 1.0); }
@@ -570,7 +588,7 @@ fn facet(in: VsOut, bevel: f32) -> vec3f {
 fn vs_ground(@builtin(vertex_index) vi: u32) -> VsOut {
     let pad = vec2f(1.0 / draw.view.y);
     let at = draw.bounds.xy - draw.place.xy - pad + quad_corner(vi) * (draw.bounds.zw + 2.0 * pad);
-    return VsOut(clip_pos(at), at, vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), 0.0);
+    return VsOut(clip_pos(at), at, vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), 0.0, vec4f(0.0), vec4f(0.0));
 }
 @fragment
 fn fs_ground(in: VsOut) -> @location(0) vec4f {
@@ -623,6 +641,7 @@ fn fs_quad(in: VsOut) -> @location(0) vec4f {
 @vertex
 fn vs_halo(@builtin(vertex_index) vi: u32, q: Quad) -> VsOut {
     var out = lay(vi, q, HALO, false);
+    if (out.color.a <= 0.0) { return out; }
     let m = (out.top.xy + out.top.zw + out.bottom.xy + out.bottom.zw) * 0.25;
     let to_light = lamp(m);
     let n = normalize(vec3f(0.62 * q.pose.xy, 1.0));
@@ -1275,14 +1294,33 @@ fn fs_emit(in: Item) -> @location(0) vec4f {
 `;
 
 // Copies of a part of a surface, as if nothing were past its last texel.
-const FILTER_WGSL = /* wgsl */ `${FULLSCREEN_WGSL}${ENCODE_WGSL}${DECODE_WGSL}${GLOW_WGSL}
+const FILTER_SLOTS = Math.max(CROP_SLOTS, Math.ceil((BLUR_TAPS + 1) / 4));
+const FILTER_WGSL = /* wgsl */ `${QUAD_WGSL}${FULLSCREEN_WGSL}${ENCODE_WGSL}${DECODE_WGSL}${GLOW_WGSL}
 struct Filter {
     part: vec4f, // its first texel, and the last one from there
     axis: vec4f, // direction of a blur, then its taps to each side or the size of a block
-    weights: array<vec4f, ${Math.ceil((BLUR_TAPS + 1) / 4)}>,
+    weights: array<vec4f, ${FILTER_SLOTS}>, // or source rectangles for a packed row
 };
 @group(0) @binding(0) var<uniform> params: Filter;
 @group(0) @binding(1) var source: texture_2d<f32>;
+
+struct Crop {
+    @builtin(position) pos: vec4f,
+    @location(0) @interpolate(flat) shift: vec2i,
+};
+@vertex
+fn vs_crop(@builtin(vertex_index) vi: u32, @builtin(instance_index) index: u32) -> Crop {
+    let source_rect = params.weights[index];
+    var left = 0.0;
+    for (var i = 0u; i < index; i++) { left += params.weights[i].z; }
+    let origin = vec2f(left, 0.0);
+    let at = (origin + quad_corner(vi) * source_rect.zw) / params.part.xy * 2.0 - 1.0;
+    return Crop(vec4f(at.x, -at.y, 0.0, 1.0), vec2i(source_rect.xy - origin));
+}
+@fragment
+fn fs_crop(in: Crop) -> @location(0) vec4f {
+    return linear(textureLoad(source, vec2i(in.pos.xy) + in.shift, 0));
+}
 
 fn fetch(at: vec2i) -> vec4f {
     return textureLoad(source, vec2i(params.part.xy) + clamp(at, vec2i(0), vec2i(params.part.zw)), 0);
@@ -1384,7 +1422,7 @@ struct Place {
     middle: vec4f, // texel at the middle of the outline, and how far to move the whole mark
     hollow: vec4f, // texel at the origin of the view box in the inner distances, texels per unit, face flags
     view: vec4f,   // the middle in units of the view box, units and outer texels per logical pixel
-    detail: vec4f, // of a shadow: offset, blur, spread. Of a stroke: width, offset, edges
+    detail: vec4f, // of a face: packed picture offset. Of a shadow: offset, blur, spread. Of a stroke: width, offset, edges
     ink: vec4f,    // color of a shadow, or paint of a stroke
     draw: vec4f,   // first word, room around the outline, reduction of the picture, 1 if the target has holes
 };
@@ -1774,7 +1812,7 @@ fn opaque_face(it: Spot, albedo: vec4f) -> vec4f {
 
 fn picture_at(logical: vec2f) -> vec4f {
     let texel = clamp(logical * globals.dpr / place.draw.z - place.region.xy, vec2f(0.5), place.region.zw - vec2f(0.5));
-    return textureSampleLevel(source, linear_clamp, texel / vec2f(textureDimensions(source)), 0.0);
+    return textureSampleLevel(source, linear_clamp, (texel + vec2f(place.detail.x, 0.0)) / vec2f(textureDimensions(source)), 0.0);
 }
 struct Lens { profile: i32, bezel: f32, gain: f32, ease: f32, thickness: f32, index: f32, delta: f32, dx: f32 };
 fn lens_depth(lens: Lens, d: f32) -> f32 {
@@ -1835,7 +1873,8 @@ fn glass_face(it: Spot) -> vec4f {
     lens.index = max(second.z, 1.0001);
     lens.delta = (lens.index - 1.0) * clamp(second.w, 0.0, 1.0) * DISPERSION_SPREAD;
     lens.dx = min(0.5 * aa / rim, 1.0);
-    let x = lens_depth(lens, it.d);
+    var x = 1.0;
+    if (round || has_liquid()) { x = lens_depth(lens, it.d); }
     var slope = 0.0;
     if (round) { slope = lens_slope(lens, x); }
 
@@ -1850,6 +1889,7 @@ fn glass_face(it: Spot) -> vec4f {
     let inward = -it.normal;
     var bend = vec3f(0.0);
     var color: vec4f;
+    let split_kernel = third.x == 1.0 && (round || lens.profile == 0);
     if (round) {
         // Let coverage fade liquid at the lip. Fading the ray too would sweep
         // the entire inset wall through the last pixel.
@@ -1857,14 +1897,16 @@ fn glass_face(it: Spot) -> vec4f {
         let fade = smoothstep(0.0, aa, it.d + rim) * outer;
         bend = lens_bend(lens, slope) * fade;
         var taps = 1;
-        if (lens.ease > 0.0) {
+        if (lens.ease > 0.0 && !split_kernel) {
             let near = lens_bend(lens, lens_slope(lens, lens_depth(lens, it.d + 0.5 * aa)));
             let far = lens_bend(lens, lens_slope(lens, lens_depth(lens, it.d - 0.5 * aa)));
             let travel = abs(near - far) * fade;
             let texels = (max(travel.x, max(travel.y, travel.z)) + aa / scale) * globals.dpr / place.draw.z;
             taps = i32(clamp(ceil(texels), 1.0, RIM_TAPS));
         }
-        if (taps == 1) { color = split(base, inward, bend, lens.delta); }
+        if (taps == 1) {
+            if (!split_kernel) { color = split(base, inward, bend, lens.delta); }
+        }
         else {
             for (var i = 0; i < taps; i++) {
                 let along_ = aa * ((f32(i) + 0.5) / f32(taps) - 0.5);
@@ -1873,8 +1915,8 @@ fn glass_face(it: Spot) -> vec4f {
             }
             color /= f32(taps);
         }
-    } else { color = picture_at(base); }
-    if (third.x == 1.0 && (round || lens.profile == 0)) {
+    } else if (!split_kernel) { color = picture_at(base); }
+    if (split_kernel) {
         let shift = vec2f(-it.normal.y, it.normal.x) * third.y;
         let at = base + inward * bend.y;
         let red = picture_at(at + shift);
@@ -1885,7 +1927,8 @@ fn glass_face(it: Spot) -> vec4f {
 
     // The ray gets longer the more it bends, and loses light all the way.
     let path = length(vec2f(bend.y, lens.thickness));
-    let shell = transmitted(clear, path);
+    var shell = vec3f(1.0);
+    if (any(clear.rgb < vec3f(1.0))) { shell = transmitted(clear, path); }
     var left = shell;
     var fluid: Liquid;
     if (has_liquid()) {
@@ -1897,7 +1940,7 @@ fn glass_face(it: Spot) -> vec4f {
     var through = shell;
     var focus = vec3f(0.0);
     var caustic = 0.0;
-    if ((lens.profile == 1 || lens.profile == 4 || lens.profile == 7) && relief.y > 0.0 && relief.z > 0.0 && lens.thickness > 0.0) {
+    if (slot(S_material + 2).z > 0.0 && (lens.profile == 1 || lens.profile == 4 || lens.profile == 7) && relief.y > 0.0 && relief.z > 0.0 && lens.thickness > 0.0) {
         caustic = slot(S_material + 2).z * clamp(2.0 * (lens.index - 1.0), 0.0, 1.0);
     }
     if (gain.w > 0.0) {
@@ -1935,7 +1978,8 @@ fn glass_face(it: Spot) -> vec4f {
 fn face(it: Spot) -> vec4f {
     let paint = vec2i(slot(S_paint).xy);
     let flags = i32(place.hollow.w);
-    var color = painted(paint.x, paint.y, it.world);
+    var color = vec4f(0.0);
+    if (paint.y > 0) { color = painted(paint.x, paint.y, it.world); }
     if ((flags & 2) != 0) {
         let glass = glass_face(it);
         color = color + glass * (1.0 - color.a);
@@ -1946,6 +1990,9 @@ fn face(it: Spot) -> vec4f {
 fn fs_face(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let it = spot(pos.xy, true);
     let cover = face_cover(it.d) * it.clip;
+    // A liquid uses quad derivatives right across the edge. For dry materials there is
+    // no reason to shade an uncovered pixel. Discard keeps helper invocations alive.
+    if (!has_liquid() && cover <= 0.0) { discard; }
     return stored(face(it)) * cover;
 }
 // The highlights that the alpha of the face has no room for.
@@ -2000,7 +2047,7 @@ function residentParts(device, format) {
         pages: layout(...SLOTS.map(() => texture), texture, filtering),
         lens: layout(moving(both, GLASS_FLOATS * 4), moving(seen, 16), moving(seen, 16), texture, filtering),
         wall: layout(moving(both, QUAD_DRAW_FLOATS * 4), moving(seen, 16)),
-        filter: layout(moving(seen, FILTER_FLOATS * 4), texture),
+        filter: layout(moving(both, FILTER_FLOATS * 4), texture),
         stamp: layout({ visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } }, texture),
     };
     const modules = Object.fromEntries(Object.entries(RESIDENT_WGSL).map(([name, code]) => [name, device.createShaderModule({ code })]));
@@ -2040,6 +2087,7 @@ function residentParts(device, format) {
         spill: additive(DECODED, ...surface("spill")), layerSpill: additive(GLOW, ...surface("spill")),
         emit: additive(DECODED, ...emit), layerEmit: additive(GLOW, ...emit),
         faceLight: additive(DECODED, ...surface("face_light")),
+        row: pipeline("filter", ["filter"], "vs_crop", "fs_crop", DECODED),
         look: copy("fs_look", DECODED), shrink: copy("fs_shrink", "rgba16float"), soften: copy("fs_soften", "rgba16float"),
         lookLight: copy("fs_look_light", DECODED, { blend: ADD }), shrinkLight: copy("fs_shrink_light", "rgba16float", { blend: ADD }),
         present: copy("fs_copy", format),
@@ -2048,7 +2096,7 @@ function residentParts(device, format) {
         covers: pipeline("stamp", ["stamp"], "vs_stamp", "fs_cover", "r8unorm"),
     };
 }
-const FILTER_FLOATS = 8 + 4 * Math.ceil((BLUR_TAPS + 1) / 4);
+const FILTER_FLOATS = 8 + 4 * FILTER_SLOTS;
 
 /** Resident engine that shows its frames on `context`. */
 function createEngine(device, context, parts) {
@@ -2082,7 +2130,8 @@ function createEngine(device, context, parts) {
     }
     // Only the page and transparent layers can be the destination of a shadow.
     const pool = new SurfacePool((format, width, height) => surface(format, width, height,
-        format === "rgba8unorm" ? GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST : 0), discard);
+        format === "rgba8unorm" ? GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST :
+        format === DECODED ? GPUTextureUsage.COPY_DST : 0), discard);
     const pages = new Map(), nothing = texture("rgba8unorm", 1, 1, GPUTextureUsage.COPY_DST);
 
     /** Buffers that every frame fills anew. They grow, and the groups with an older one are made again. */
@@ -2313,8 +2362,23 @@ function createEngine(device, context, parts) {
             step.draw(3);
             step.end();
         }
-        snap.surface = first;
-        snap.region = [x / reduction, y / reduction, width, height];
+        pool.attach(snap, first);
+        if (snap.parts) {
+            const at = room(FILTER_FLOATS), step = begin(first.view, CLEAR);
+            values.set([first.width, first.height], at / 4);
+            values.set(cropRects(snap), at / 4 + 8);
+            step.setPipeline(parts.row);
+            step.setBindGroup(0, filterGroup(main), [at]);
+            step.draw(6, snap.parts.length);
+            step.end();
+            return;
+        }
+        // An opaque page already stores exactly the encoded bytes of the sRGB view.
+        // On transparent targets the shader must decode before premultiplying.
+        if (!blurs && snap.stamp && encoder.copyTextureToTexture) {
+            encoder.copyTextureToTexture({ texture: main.texture, origin: [x, y] }, { texture: first.texture }, [width, height]);
+            return;
+        }
         const part = [x, y, snap.width - 1, snap.height - 1];
         const from = on(snap.source), axis = [0, 0, reduction, 0];
         copy(first, blurs ? parts.shrink : parts.look, from, part, axis);
@@ -2360,12 +2424,14 @@ function createEngine(device, context, parts) {
         out[start + 19] = from[4 * (first + SURFACE_SLOT.outline) + 2];
         out.set([mx, my, units, density], start + 20);
         out.set(detail, start + 24);
+        if (detail === CLEAR && snap?.offset) out[start + 24] = snap.offset;
         out.set(ink, start + 28);
         out.set([first, pad, snap?.reduction ?? 1, +holes], start + 32);
         return at;
     }
-    const emits = ({ kind, first, record }, { words: from }) => kind === EMISSION ||
-        (kind === SURFACE && (from[4 * (first + SURFACE_SLOT.lights) + 3] > 0 || Boolean(record.glass)));
+    // Glass can send a highlight through a hole even without an explicit spill.
+    const emits = ({ kind, first, record, picture, snap }, { words: from }) => kind === EMISSION ? picture.surface.lit :
+        kind === SURFACE && (from[4 * (first + SURFACE_SLOT.lights) + 3] > 0 || (snap && record.glass));
     /**
      * A surface: light around it, shadows, face, strokes. Its picture was taken before any of them.
      * The light goes into the colors of a target that is `solid`, and else to its `glow` when `veil` is on.
@@ -2455,6 +2521,7 @@ function createEngine(device, context, parts) {
         if (kind === GLASS) {
             const at = room(GLASS_FLOATS), region = room(4), { snap } = draw;
             packBackdrop(record, width / dpr, height / dpr, dpr, values.subarray(at / 4, at / 4 + GLASS_FLOATS));
+            values[at / 4 + 35] = snap.offset ?? 0;
             values.set(snap.region, region / 4);
             use("lens");
             pass.setBindGroup(1, lensGroup(snap.surface), [at, region, clips]);
@@ -2481,7 +2548,10 @@ function createEngine(device, context, parts) {
         target.glow ??= surface(GLOW, target.width, target.height);
         pass = begin(target.glow.view, target.lit ? null : CLEAR);
         pass.setBindGroup(0, frameGroup);
-        for (let i = start; i < draws.length; i++) drawOne(target, draws[i], frame, true);
+        for (let i = start; i < draws.length; i++) {
+            if (target === main && emits(draws[i], frame)) includeLight(target, draws[i].area);
+            drawOne(target, draws[i], frame, true);
+        }
         pass.end();
         pass = null;
         target.lit = true;
@@ -2517,6 +2587,7 @@ function createEngine(device, context, parts) {
 
     function render(frame) {
         const { width, height, passes } = frame;
+        pool.captures(passes);
         if (main?.width !== width || main.height !== height) {
             if (main) discard(main);
             main = surface("rgba8unorm", width, height, GPUTextureUsage.COPY_SRC, [DECODED]);
@@ -2526,13 +2597,14 @@ function createEngine(device, context, parts) {
         encoder = device.createCommandEncoder();
         for (const { target, clear, snaps, draws } of passes) {
             if (target) target.surface ??= pool.borrow("rgba8unorm", width, height, true);
-            for (const snap of snaps) take(snap);
+            for (const snap of snaps) if (!snap.surface) take(snap);
             if (clear || draws.length) {
                 const shown = on(target);
                 if (clear) {
                     // Only what covers every pixel to begin with has no holes later.
                     shown.solid = clear[3] >= 1;
                     shown.lit = false;
+                    shown.lightBounds = null;
                     enter(shown, false, clear);
                 }
                 for (const draw of draws) drawOne(shown, draw, frame);
@@ -2544,15 +2616,20 @@ function createEngine(device, context, parts) {
             for (const { source } of snaps) if (source && source !== target) release(source);
             for (const { picture } of draws) if (picture?.layer) release(picture);
         }
-        for (const { snaps } of passes) for (const snap of snaps) {
-            pool.give(snap.surface);
-            snap.surface = null;
-        }
+        for (const { snaps } of passes) for (const snap of snaps) pool.releaseCapture(snap);
         const last = begin(context.getCurrentTexture().createView(), CLEAR);
-        last.setPipeline(main.lit ? parts.presentLight : parts.present);
+        const [l, t, r, b] = main.lightBounds ?? CLEAR;
         last.setBindGroup(0, filterGroup(main), [room(FILTER_FLOATS)]);
-        if (main.lit) last.setBindGroup(1, lightGroup(main.glow));
-        last.draw(3);
+        if (!main.lit || l || t || r < width || b < height) {
+            last.setPipeline(parts.present);
+            last.draw(3);
+        }
+        if (main.lit) {
+            last.setPipeline(parts.presentLight);
+            last.setBindGroup(1, lightGroup(main.glow));
+            last.setScissorRect(l, t, r - l, b - t);
+            last.draw(3);
+        }
         last.end();
         // Everything that the passes read goes ahead of them.
         if (frame.wordCount) queue.writeBuffer(words.buffer, 0, frame.words, 0, 4 * frame.wordCount);
@@ -2610,7 +2687,7 @@ function createEngine(device, context, parts) {
     }
 
     return {
-        capabilities: { quadBatches: true, easedRim: true, surfaces: true, contours: true, lightSpill: true, resident: true, emission: true },
+        capabilities: { quadBatches: true, easedRim: true, surfaces: true, contours: true, lightSpill: true, resident: true, emission: true, packedCrops: true },
         stats, render, stamp, createPicture, createPage, dropPage: discard, dropPicture: drop, uploadQuadBatch, releaseQuadBatch,
         uploadContour, releaseContour, drawSurface,
         pushContourClip(record) { clipStack.push(record); },

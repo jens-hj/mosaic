@@ -121,6 +121,53 @@ export const ITEMS = 0, PAINTED = 1, QUADS = 2, GLASS = 3;
  * @property {()=>boolean} isLost @property {()=>void} dispose
  */
 
+/** Union of the device pixels that may contain light in addition to the page color. */
+export function includeLight(target, [left, top, right, bottom]) {
+    const box = target.lightBounds ??= [target.width, target.height, 0, 0];
+    box[0] = Math.min(box[0], Math.floor(left));
+    box[1] = Math.min(box[1], Math.floor(top));
+    box[2] = Math.max(box[2], Math.ceil(right));
+    box[3] = Math.max(box[3], Math.ceil(bottom));
+}
+
+/** Small clear crops of one opaque source can share a row in one render target. Each lens still
+ * clamps to its own texels. Keep the row within the minimum texture limit and bound unused space. */
+export const CROP_SLOTS = 12;
+export function packCrops(snaps) {
+    if (snaps.length < 2) return;
+    let row, slot, pixels, count = 0;
+    for (const part of snaps) {
+        const { width, height } = part;
+        if (part.source || part.sigma || width > 192 || height > 192) {
+            snaps[count++] = part;
+            continue;
+        }
+        const area = width * height;
+        if (!row || row.parts.length === CROP_SLOTS || row.width + width > 2048 ||
+            (row.width + width) * Math.max(row.height, height) > 1.5 * (pixels + area)) {
+            row = { x: 0, y: 0, width, height, sigma: 0, reduction: 1, source: null, parts: [part] };
+            slot = count;
+            snaps[count++] = part;
+            pixels = area;
+            continue;
+        }
+        snaps[slot] = row;
+        part.offset = row.width;
+        row.parts.push(part);
+        row.width += width;
+        row.height = Math.max(row.height, height);
+        pixels += area;
+    }
+    snaps.length = count;
+}
+
+/** Source origin and size of each instance in a row of captures. */
+export function cropRects(row) {
+    const rects = new Float32Array(row.parts.length * 4);
+    row.parts.forEach(({ x, y, width, height }, i) => rects.set([x, y, width, height], 4 * i));
+    return rects;
+}
+
 /** Frames that a surface waits to be of use again before it goes. */
 export const PATIENCE = 30;
 
@@ -145,8 +192,41 @@ export class SurfacePool {
         const at = this.#idle.findIndex(s => s.format === format && s.width === w && s.height === h);
         return at < 0 ? this.#make(format, w, h) : this.#idle.splice(at, 1)[0];
     }
-    give(surface) {
+    /** Reclaim matching crops before any scratch allocations can overwrite them. A hit removes
+     * the pass boundary too, when there is nothing else to capture at that point. */
+    captures(passes) {
+        let previous;
+        for (const pass of passes) {
+            let ready = true;
+            for (const snap of pass.snaps) {
+                const i = snap.stamp ? this.#idle.findIndex(s => s.stamp === snap.stamp) : -1;
+                if (i < 0) { ready = false; continue; }
+                snap.cached = true;
+                this.attach(snap, this.#idle.splice(i, 1)[0]);
+            }
+            if (previous && ready && pass.snaps.length && pass.snaps[0].stamp && !pass.clear) {
+                for (const draw of pass.draws) previous.draws.push(draw);
+                pass.draws = [];
+            } else previous = pass;
+        }
+    }
+    attach(snap, surface) {
+        snap.surface = surface;
+        if (snap.parts) for (const part of snap.parts) {
+            part.surface = surface;
+            part.region = [part.x, part.y, part.width, part.height];
+        }
+        const r = snap.reduction;
+        snap.region = [snap.x / r, snap.y / r, Math.ceil(snap.width / r), Math.ceil(snap.height / r)];
+    }
+    releaseCapture(snap) {
+        this.give(snap.surface, snap.stamp);
+        snap.surface = null;
+        if (snap.parts) for (const part of snap.parts) part.surface = null;
+    }
+    give(surface, stamp = null) {
         if (!surface) return;
+        surface.stamp = stamp;
         surface.used = this.#frame;
         this.#idle.push(surface);
     }
