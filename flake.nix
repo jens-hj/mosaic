@@ -95,12 +95,32 @@
             };
           };
 
+          # Both upstream archives use @rpath IDs. Blood links without LC_RPATH,
+          # so set each dylib's ID to its store path before signing it again.
+          nativeArchiveTools = [
+            pkgs.unzip
+          ]
+          ++ (
+            if isLinux then
+              [ pkgs.autoPatchelfHook ]
+            else
+              [
+                pkgs.cctools
+                pkgs.fixDarwinDylibNames
+                pkgs.darwin.autoSignDarwinBinariesHook
+              ]
+          );
+          wgpuLicense = pkgs.fetchurl {
+            url = "https://raw.githubusercontent.com/gfx-rs/wgpu-native/v${wgpuVersion}/LICENSE.MIT";
+            hash = "sha256-x/6ljRz+SWNM2S5U/BCp2HH0snUyGkzYwJ5EkSLKrrQ=";
+          };
+
           wgpuNative = pkgs.stdenvNoCC.mkDerivation {
             pname = "wgpu-native";
             version = wgpuVersion;
             src = pkgs.fetchurl wgpuSources.${system};
             sourceRoot = ".";
-            nativeBuildInputs = [ pkgs.unzip ] ++ pkgs.lib.optionals isLinux [ pkgs.autoPatchelfHook ];
+            nativeBuildInputs = nativeArchiveTools;
             buildInputs = pkgs.lib.optionals isLinux [
               pkgs.stdenv.cc.cc.lib
               pkgs.vulkan-loader
@@ -112,6 +132,9 @@
               mkdir -p $out/include $out/lib $out/share/wgpu-native
               cp -r include/* $out/include/
               cp -r lib/* $out/lib/
+              ${pkgs.lib.optionalString (!isLinux) ''
+                install -Dm644 ${wgpuLicense} $out/share/licenses/wgpu-native/LICENSE.MIT
+              ''}
               if [ -d wgpu-native-meta ]; then
                 cp -r wgpu-native-meta/* $out/share/wgpu-native/
               fi
@@ -153,13 +176,17 @@
                   url = "https://github.com/AccessKit/accesskit-c/releases/download/${accesskitVersion}/accesskit-c-${accesskitVersion}.zip";
                   hash = "sha256-ZI2gHJZq2UrvkdFbOvP/sfmIwTc2hgi0QePKTpScwYY=";
                 };
-                nativeBuildInputs = [ pkgs.unzip ] ++ pkgs.lib.optionals isLinux [ pkgs.autoPatchelfHook ];
+                nativeBuildInputs = nativeArchiveTools;
                 buildInputs = pkgs.lib.optionals isLinux [ pkgs.stdenv.cc.cc.lib ];
                 dontConfigure = true;
                 dontBuild = true;
                 installPhase = ''
                   runHook preInstall
                   install -Dm644 include/accesskit.h $out/include/accesskit.h
+                  ${pkgs.lib.optionalString (!isLinux) ''
+                    mkdir -p $out/share/licenses/accesskit-c
+                    cp LICENSE* $out/share/licenses/accesskit-c/
+                  ''}
                   mkdir -p $out/lib
                   cp lib/${if isLinux then "linux/x86_64" else "macos/arm64"}/shared/libaccesskit.* $out/lib/
                   runHook postInstall
