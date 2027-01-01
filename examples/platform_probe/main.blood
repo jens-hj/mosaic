@@ -12,6 +12,7 @@ priv struct Probe {
     count: u64 = 0
     lifecycle: u64 = 0
     magnification: f32 = 1.0
+    pinch_start: f32 = 1.0
 }
 
 priv fn color(rgb: u32) -> mosaic_core.Color { mosaic_core.Color.from_hex(rgb) }
@@ -47,7 +48,7 @@ priv fn panel(mut ui: mosaic_widgets.UiTree) -> (mosaic_widgets.ElementId, mosai
         ui.set_fill(stripe, .Some(.Solid(color(rgb))))
         // Horizontal bands cross the refracting rim, so changes in depth are visible.
         for place in [mosaic_layout.Place.TopCenter, .BottomCenter] {
-            let band = ui.container(mosaic_layout.Style { height: .Px(12.0), place: .Some(place) })
+            let band = ui.container(mosaic_layout.Style { height: .Px(22.0), place: .Some(place) })
             ui.set_fill(band, .Some(.Solid(mosaic_core.COLOR_WHITE.with_alpha(0.35))))
             ui.append_child(stripe, band)
         }
@@ -110,8 +111,13 @@ priv fn dispatch(mut p: Probe, mut rt: mosaic_runtime.Runtime, ev: mosaic_platfo
                 let _ = mosaic_platform.open_url("https://example.org/")
             }
         }
-        if action is .Pinch { id, scale, phase: .Update, .. } && id == p.glass {
-            p.magnification = std.f32.clamp(p.magnification * scale, 0.5, 2.5)
+        if action is .Pinch { id, scale, phase, .. } && id == p.glass {
+            match phase {
+                .Begin => { p.pinch_start = p.magnification }
+                .Update => { p.magnification = std.f32.clamp(p.magnification * scale, 0.5, 2.5) }
+                .Cancel => { p.magnification = p.pinch_start }
+                .End => {}
+            }
         }
     }
 }
@@ -124,7 +130,7 @@ priv fn paint(p: Probe, mut rt: mosaic_runtime.Runtime) needs {
     let size = "${m.logical_width}×${m.logical_height}  scale ${m.scale}"
     let safe = "safe ${m.safe_top},${m.safe_right},${m.safe_bottom},${m.safe_left}"
     update_label(mut rt.ui, p.status, "$size  $safe  lifecycle ${p.lifecycle}\n${p.adapter}")
-    let depth = (22.0 + 8.0 * std.f32.sin(rt.clock.elapsed_s * 2.0)) * p.magnification
+    let depth = (15.0 + 9.0 * std.f32.sin(rt.clock.elapsed_s * 2.0)) * p.magnification
     rt.ui.set_visual(p.glass, mosaic_widgets.Visual {
         radii: mosaic_render.CornerRadii.all(22.0),
         backdrop: .Some(mosaic_render.BackdropFilter {
