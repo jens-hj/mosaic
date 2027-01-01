@@ -61,6 +61,6 @@ if [[ -n $wayland ]]; then
 elif [[ -z $gpu ]]; then
     export SDL_VIDEODRIVER=x11 SDL_VIDEO_DRIVER=x11
     unset WAYLAND_DISPLAY
-    run=(xvfb-run -a -s "-screen 0 1400x1000x24" "${run[@]}")
+    run=(xvfb-run -a -s "-screen 0 1400x1000x24 -noreset" "${run[@]}")
 fi
 printf '%s\n' "$@" | "${run[@]}"

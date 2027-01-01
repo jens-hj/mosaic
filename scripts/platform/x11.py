@@ -148,7 +148,8 @@ def run_in_xvfb():
         env.pop("WAYLAND_DISPLAY", None)
         env["VK_DRIVER_FILES"] = os.environ["MOSAIC_LVP_ICD"]
         env[PIXELS] = pixels
-        screen = f"-screen 0 1400x1000x24 -fbdir {pixels}"
+        # Xvfb resets when its last client leaves, and refuses an app that starts meanwhile.
+        screen = f"-screen 0 1400x1000x24 -noreset -fbdir {pixels}"
         return subprocess.run(["xvfb-run", "-a", "-s", screen, sys.executable, *sys.argv], env=env).returncode
 
 
