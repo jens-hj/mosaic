@@ -1,5 +1,5 @@
 #include "mosaic_platform.h"
-#include <SDL3/SDL.h>
+#include "mosaic_platform_a11y.h"
 
 /* Regression fixtures. Exercise SDL's actual queue and the dummy driver's
  * unsupported hit tests without relying on a display or synthetic input APIs. */
@@ -74,7 +74,7 @@ int32_t mosaic_platform_test_take_error(void) {
     return failed;
 }
 
-#if defined(SDL_PLATFORM_LINUX) || defined(SDL_PLATFORM_MACOS)
+#if MOSAIC_ACCESSKIT
 #include <stdlib.h>
 
 int32_t mosaic_platform_test_a11y_snapshot(uint64_t handle, uint64_t id, const char *label);

@@ -1,0 +1,30 @@
+#ifndef MOSAIC_PLATFORM_A11Y_H
+#define MOSAIC_PLATFORM_A11Y_H
+
+#include <SDL3/SDL.h>
+
+/* Targets linking AccessKit can exercise the shared tree with SDL's dummy
+ * driver even before a window-system adapter is available. */
+#if defined(SDL_PLATFORM_LINUX) || defined(SDL_PLATFORM_MACOS) || defined(SDL_PLATFORM_WINDOWS)
+#define MOSAIC_ACCESSKIT 1
+#include <accesskit.h>
+
+/* Only the UI thread owns native handles. Drivers pass the opaque token,
+ * never an SDL window or adapter pointer, to the callbacks below. */
+struct accesskit_tree_update *mosaic_a11y_activate(void *token);
+void mosaic_a11y_deactivate(void *token);
+void mosaic_a11y_action(accesskit_action_request *request, void *token);
+
+typedef struct MosaicA11yDriver {
+    void *(*attach)(SDL_Window *window, void *token);
+    void (*update)(void *native, accesskit_tree_update_factory factory, void *delta);
+    void (*focus)(void *native, bool focused);
+    void (*bounds)(void *native, SDL_Window *window, int width, int height);
+    void (*detach)(void *native);
+} MosaicA11yDriver;
+
+extern const MosaicA11yDriver mosaic_a11y_driver;
+#else
+#define MOSAIC_ACCESSKIT 0
+#endif
+#endif

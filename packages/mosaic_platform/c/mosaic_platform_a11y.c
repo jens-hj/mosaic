@@ -1,12 +1,20 @@
 #include "mosaic_platform.h"
 
-#include <SDL3/SDL.h>
+#include "mosaic_platform_a11y.h"
 #include <stdlib.h>
 #include <string.h>
 
 static Uint32 wake_event;
+#if MOSAIC_ACCESSKIT
+/* Late callbacks may outlive SDL_Quit, so the registry mutex has process
+ * lifetime. SDL video initialization is serialized on the UI thread. */
+static SDL_Mutex *lock;
+#endif
 
 void mosaic_platform_a11y_init(void) {
+#if MOSAIC_ACCESSKIT
+    if (!lock) lock = SDL_CreateMutex();
+#endif
     wake_event = SDL_RegisterEvents(1);
 }
 
@@ -14,13 +22,12 @@ uint32_t mosaic_platform_a11y_event_type(void) {
     return wake_event;
 }
 
-#if defined(SDL_PLATFORM_LINUX) || defined(SDL_PLATFORM_MACOS)
-#include <accesskit.h>
-#include <pthread.h>
+#if MOSAIC_ACCESSKIT
 #include <stdio.h>
-#if defined(SDL_PLATFORM_LINUX)
-#include <sys/stat.h>
-#include <unistd.h>
+
+#ifdef SDL_PLATFORM_WINDOWS
+/* Dummy-driver tests only until the UI Automation driver is installed. */
+const MosaicA11yDriver mosaic_a11y_driver = {0};
 #endif
 
 /* See A11yNode in accessibility.blood. Slot zero is a valid widget index, but
@@ -59,18 +66,13 @@ typedef struct Adapter {
     uint64_t root, focus;
     Request *head, *tail;
     struct Adapter *next;
-#if defined(ACCESSKIT_MACOS)
-    struct accesskit_macos_subclassing_adapter *native;
-#else
-    struct accesskit_unix_adapter *native;
-#endif
+    void *native;
 } Adapter;
 
 /* Unix adapter destruction posts an asynchronous RemoveAdapter. Never pass a
  * pointer to window storage as userdata. Retire the token under this lock
  * before freeing the adapter or shutting down SDL. The UI thread alone calls
  * native adapter methods, always OUTSIDE the lock (AccessKit has its own lock). */
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static Adapter *adapters;
 static uintptr_t next_token;
 
@@ -137,10 +139,10 @@ static bool wake_ui(const Adapter *a, int code) {
 
 /* Activation always returns a complete tree, even before the first present. */
 static struct accesskit_tree_update *snapshot(void *userdata, bool wake) {
-    pthread_mutex_lock(&lock);
+    SDL_LockMutex(lock);
     Adapter *a = lookup((uintptr_t)userdata);
     if (!a) {
-        pthread_mutex_unlock(&lock);
+        SDL_UnlockMutex(lock);
         return NULL;
     }
     struct accesskit_tree_update *update = accesskit_tree_update_with_focus(a->focus);
@@ -153,22 +155,20 @@ static struct accesskit_tree_update *snapshot(void *userdata, bool wake) {
         if (stored) accesskit_tree_update_push_node(update, stored->node.id, make_node(stored));
     }
     if (wake) wake_ui(a, 0);
-    pthread_mutex_unlock(&lock);
+    SDL_UnlockMutex(lock);
     return update;
 }
 
-static struct accesskit_tree_update *activate(void *userdata) {
+struct accesskit_tree_update *mosaic_a11y_activate(void *userdata) {
     return snapshot(userdata, true);
 }
 
-#if !defined(ACCESSKIT_MACOS)
-static void deactivate(void *userdata) {
-    pthread_mutex_lock(&lock);
+void mosaic_a11y_deactivate(void *userdata) {
+    SDL_LockMutex(lock);
     Adapter *a = lookup((uintptr_t)userdata);
     if (a) wake_ui(a, 0);
-    pthread_mutex_unlock(&lock);
+    SDL_UnlockMutex(lock);
 }
-#endif
 
 static void enqueue_action(uintptr_t token, const accesskit_action_request *request) {
     MosaicA11yAction action = { .target = request->target_node };
@@ -195,7 +195,7 @@ static void enqueue_action(uintptr_t token, const accesskit_action_request *requ
         case ACCESSKIT_ACTION_SCROLL_INTO_VIEW: action.kind = 6; break;
         default: return;
     }
-    pthread_mutex_lock(&lock);
+    SDL_LockMutex(lock);
     Adapter *a = lookup(token);
     Request *item = a ? malloc(sizeof(*item)) : NULL;
     if (item) {
@@ -205,22 +205,22 @@ static void enqueue_action(uintptr_t token, const accesskit_action_request *requ
             if (a->tail) a->tail->next = item;
             else a->head = item;
             a->tail = item;
-            pthread_mutex_unlock(&lock);
+            SDL_UnlockMutex(lock);
             return;
         }
         SDL_free(action.value);
         free(item);
     }
-    pthread_mutex_unlock(&lock);
+    SDL_UnlockMutex(lock);
 }
 
-static void on_action(accesskit_action_request *request, void *userdata) {
+void mosaic_a11y_action(accesskit_action_request *request, void *userdata) {
     enqueue_action((uintptr_t)userdata, request);
     accesskit_action_request_free(request);
 }
 
 int32_t mosaic_platform_a11y_next_action(uint64_t handle, MosaicA11yAction *out) {
-    pthread_mutex_lock(&lock);
+    SDL_LockMutex(lock);
     Adapter *a = lookup(handle);
     Request *item = a ? a->head : NULL;
     if (item) {
@@ -228,7 +228,7 @@ int32_t mosaic_platform_a11y_next_action(uint64_t handle, MosaicA11yAction *out)
         if (!a->head) a->tail = NULL;
         *out = item->action;
     }
-    pthread_mutex_unlock(&lock);
+    SDL_UnlockMutex(lock);
     if (!item) return 0;
     free(item);
     return 1;
@@ -304,11 +304,11 @@ int32_t mosaic_platform_a11y_update(uint64_t handle, const MosaicA11yNode *nodes
         if (index >= capacity) capacity = index + 1;
     }
     if (text_len || child_count) goto fail;
-    pthread_mutex_lock(&lock);
+    SDL_LockMutex(lock);
     if (capacity > a->capacity) {
         StoredNode **slots = calloc(capacity, sizeof(*slots));
         if (!slots) {
-            pthread_mutex_unlock(&lock);
+            SDL_UnlockMutex(lock);
             goto fail;
         }
         if (a->capacity) memcpy(slots, a->slots, a->capacity * sizeof(*slots));
@@ -327,18 +327,12 @@ int32_t mosaic_platform_a11y_update(uint64_t handle, const MosaicA11yNode *nodes
     }
     a->root = root;
     a->focus = focus;
-    pthread_mutex_unlock(&lock);
+    SDL_UnlockMutex(lock);
     free(staged);
 
     if (a->native) {
         Delta delta = {a, nodes, n};
-#if defined(ACCESSKIT_MACOS)
-        struct accesskit_macos_queued_events *events =
-            accesskit_macos_subclassing_adapter_update_if_active(a->native, make_delta, &delta);
-        if (events) accesskit_macos_queued_events_raise(events);
-#else
-        accesskit_unix_adapter_update_if_active(a->native, make_delta, &delta);
-#endif
+        mosaic_a11y_driver.update(a->native, make_delta, &delta);
     }
     return 1;
 
@@ -351,13 +345,7 @@ fail:
 void mosaic_platform_a11y_set_window_focus(uint64_t handle, int32_t focused) {
     Adapter *a = lookup(handle);
     if (!a || !a->native) return;
-#if defined(ACCESSKIT_MACOS)
-    struct accesskit_macos_queued_events *events =
-        accesskit_macos_subclassing_adapter_update_view_focus_state(a->native, focused != 0);
-    if (events) accesskit_macos_queued_events_raise(events);
-#else
-    accesskit_unix_adapter_update_window_focus_state(a->native, focused != 0);
-#endif
+    mosaic_a11y_driver.focus(a->native, focused != 0);
 }
 
 void mosaic_platform_a11y_set_bounds(uint64_t handle) {
@@ -366,88 +354,31 @@ void mosaic_platform_a11y_set_bounds(uint64_t handle) {
     SDL_Window *window = SDL_GetWindowFromID(a->window_id);
     int w, h;
     if (!window || !SDL_GetWindowSizeInPixels(window, &w, &h)) return;
-    pthread_mutex_lock(&lock);
+    SDL_LockMutex(lock);
     a->width = w;
     a->height = h;
-    pthread_mutex_unlock(&lock);
-#if !defined(ACCESSKIT_MACOS)
-    if (a->native) {
-        int x = 0, y = 0, top = 0, left = 0, bottom = 0, right = 0;
-        /* Wayland doesn't expose a global window origin. */
-        if (strcmp(SDL_GetCurrentVideoDriver(), "x11") == 0) {
-            SDL_GetWindowPosition(window, &x, &y);
-            SDL_GetWindowBordersSize(window, &top, &left, &bottom, &right);
-        }
-        double scale = SDL_GetWindowPixelDensity(window);
-        double px = x * scale, py = y * scale;
-        accesskit_rect inner = {px, py, px + w, py + h};
-        accesskit_rect outer = {px - left * scale, py - top * scale,
-                                px + w + right * scale, py + h + bottom * scale};
-        accesskit_unix_adapter_set_root_window_bounds(a->native, outer, inner);
-    }
-#endif
+    SDL_UnlockMutex(lock);
+    if (a->native && mosaic_a11y_driver.bounds)
+        mosaic_a11y_driver.bounds(a->native, window, w, h);
 }
-
-#if !defined(ACCESSKIT_MACOS)
-/* AccessKit's background thread silently exits on a missing session bus.
- * Probe only an existing address, without autolaunching a desktop session. */
-static bool session_available(void) {
-    const char *address = getenv("DBUS_SESSION_BUS_ADDRESS");
-    char fallback[1024];
-    if (!address || !*address) {
-        const char *dir = getenv("XDG_RUNTIME_DIR");
-        if (dir) snprintf(fallback, sizeof(fallback), "unix:path=%s/bus", dir);
-        else snprintf(fallback, sizeof(fallback), "unix:path=/run/user/%u/bus", (unsigned)getuid());
-        address = fallback;
-    }
-    /* Let AccessKit resolve escaped paths, multiple addresses and non-file
-     * transports. The common Unix path needs no synchronous IPC at startup. */
-    const char prefix[] = "unix:path=";
-    if (strncmp(address, prefix, sizeof(prefix) - 1) != 0 || strpbrk(address, "%;,"))
-        return strchr(address, ':') != NULL;
-    struct stat status;
-    return stat(address + sizeof(prefix) - 1, &status) == 0 && S_ISSOCK(status.st_mode);
-}
-#endif
 
 uint64_t mosaic_platform_a11y_attach(uint64_t win) {
     if (mosaic_platform_is_headless()) return 0;
     SDL_Window *window = SDL_GetWindowFromID(mosaic_window_id(win));
-    if (!window || !wake_event) return 0;
+    if (!window || !wake_event || !lock) return 0;
     bool dummy = strcmp(SDL_GetCurrentVideoDriver(), "dummy") == 0;
-#if !defined(ACCESSKIT_MACOS)
-    if (!dummy && !session_available()) {
-        static bool warned;
-        if (!warned) SDL_Log("Mosaic: session D-Bus unavailable, AT-SPI disabled");
-        warned = true;
-        return 0;
-    }
-#endif
+    if (!dummy && !mosaic_a11y_driver.attach) return 0;
     Adapter *a = calloc(1, sizeof(*a));
     if (!a) return 0;
     a->window_id = SDL_GetWindowID(window);
     a->title = SDL_strdup(SDL_GetWindowTitle(window));
     a->token = ++next_token;
-    pthread_mutex_lock(&lock);
+    SDL_LockMutex(lock);
     a->next = adapters;
     adapters = a;
-    pthread_mutex_unlock(&lock);
+    SDL_UnlockMutex(lock);
     if (!dummy) {
-        void *token = (void *)a->token;
-#if defined(ACCESSKIT_MACOS)
-        /* Subclass the SDL NSWindow's content NSView. */
-        void *nswindow = SDL_GetPointerProperty(SDL_GetWindowProperties(window),
-                                                SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
-        if (nswindow) {
-            static bool forwarded;
-            if (!forwarded) accesskit_macos_add_focus_forwarder_to_window_class("SDL3Window");
-            forwarded = true;
-            a->native = accesskit_macos_subclassing_adapter_for_window(
-                nswindow, activate, token, on_action, token);
-        }
-#else
-        a->native = accesskit_unix_adapter_new(activate, token, on_action, token, deactivate, token);
-#endif
+        a->native = mosaic_a11y_driver.attach(window, (void *)a->token);
         if (!a->native) {
             mosaic_platform_a11y_detach(a->token);
             return 0;
@@ -460,20 +391,14 @@ uint64_t mosaic_platform_a11y_attach(uint64_t win) {
 
 void mosaic_platform_a11y_detach(uint64_t handle) {
     if (!handle) return;
-    pthread_mutex_lock(&lock);
+    SDL_LockMutex(lock);
     Adapter **link = &adapters;
     while (*link && (*link)->token != handle) link = &(*link)->next;
     Adapter *a = *link;
     if (a) *link = a->next;
-    pthread_mutex_unlock(&lock);
+    SDL_UnlockMutex(lock);
     if (!a) return;
-    if (a->native) {
-#if defined(ACCESSKIT_MACOS)
-        accesskit_macos_subclassing_adapter_free(a->native);
-#else
-        accesskit_unix_adapter_free(a->native);
-#endif
-    }
+    if (a->native) mosaic_a11y_driver.detach(a->native);
     while (a->head) {
         Request *item = a->head;
         a->head = item->next;
@@ -517,7 +442,7 @@ int SDLCALL mosaic_platform_test_a11y_inject(void *token) {
 }
 
 #else
-/* The desktop adapters do not apply on mobile or Windows. */
+/* The desktop adapters do not apply on mobile. */
 uint64_t mosaic_platform_a11y_attach(uint64_t win) { return 0; }
 void mosaic_platform_a11y_set_bounds(uint64_t handle) {}
 void mosaic_platform_a11y_set_window_focus(uint64_t handle, int32_t focused) {}
