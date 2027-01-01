@@ -4,6 +4,7 @@ namespace platform_probe
 priv linear struct MobileProbe {
     runtime: mosaic_runtime.StoredRuntime
     probe: Probe
+    awaiting_surface: bool = false
 }
 
 @export("mosaic_mobile_init")
@@ -18,7 +19,7 @@ pub fn mobile_init() -> u64 {
         match std.hot.try_box_new(MobileProbe { runtime, probe }) {
             .Ok(handle) => handle,
             .Err(app) => {
-                let MobileProbe { runtime, probe: _ } = app
+                let MobileProbe { runtime, probe: _, awaiting_surface: _ } = app
                 mosaic_runtime.Runtime.close(mosaic_runtime.StoredRuntime.resume(move runtime))
                 0
             }
@@ -30,16 +31,22 @@ pub fn mobile_init() -> u64 {
 pub fn mobile_event(handle: u64, event: std.ffi.Ptr<u8>) -> bool {
     provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
         let .Some(input) = mosaic_platform.host_event(event) else { return true }
-        let MobileProbe { runtime, probe } = std.hot.box_take<MobileProbe>(handle)
+        let MobileProbe { runtime, probe, awaiting_surface } = std.hot.box_take<MobileProbe>(handle)
         let rt = mosaic_runtime.StoredRuntime.resume(move runtime)
         if input.window_id == 0 || input.window_id == rt.window_id {
             if rt.handle_host_event(input.event) is .Some(ev) {
                 dispatch(mut probe, mut rt, ev)
+                if ev is .AppSuspended {
+                    awaiting_surface = true
+                    mosaic_platform.log_message("PROBE suspended")
+                }
+                if ev is .AppResumed { mosaic_platform.log_message("PROBE resumed") }
+                if ev is .LowMemory { mosaic_platform.log_message("PROBE low memory") }
             }
         }
         let running = rt.running
         let runtime = mosaic_runtime.Runtime.store(move rt)
-        std.hot.box_put(handle, MobileProbe { runtime, probe })
+        std.hot.box_put(handle, MobileProbe { runtime, probe, awaiting_surface })
         running
     }
 }
@@ -47,14 +54,20 @@ pub fn mobile_event(handle: u64, event: std.ffi.Ptr<u8>) -> bool {
 @export("mosaic_mobile_iterate")
 pub fn mobile_iterate(handle: u64) -> bool {
     provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
-        let MobileProbe { runtime, probe } = std.hot.box_take<MobileProbe>(handle)
+        let MobileProbe { runtime, probe, awaiting_surface } = std.hot.box_take<MobileProbe>(handle)
         let rt = mosaic_runtime.StoredRuntime.resume(move runtime)
         if rt.running && !rt.is_suspended() {
+            let before = rt.clock.frame_count
             paint(probe, mut rt)
+            // After detach, present cannot advance the clock until recreate_surface succeeds.
+            if awaiting_surface && rt.clock.frame_count > before {
+                awaiting_surface = false
+                mosaic_platform.log_message("PROBE surface restored")
+            }
         }
         let running = rt.running
         let runtime = mosaic_runtime.Runtime.store(move rt)
-        std.hot.box_put(handle, MobileProbe { runtime, probe })
+        std.hot.box_put(handle, MobileProbe { runtime, probe, awaiting_surface })
         running
     }
 }
@@ -62,7 +75,7 @@ pub fn mobile_iterate(handle: u64) -> bool {
 @export("mosaic_mobile_quit")
 pub fn mobile_quit(handle: u64) {
     provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
-        let MobileProbe { runtime, probe: _ } = std.hot.box_into_inner<MobileProbe>(handle)
+        let MobileProbe { runtime, probe: _, awaiting_surface: _ } = std.hot.box_into_inner<MobileProbe>(handle)
         mosaic_runtime.Runtime.close(mosaic_runtime.StoredRuntime.resume(move runtime))
     }
 }
