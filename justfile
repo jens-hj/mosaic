@@ -1,5 +1,8 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+# Python on Windows otherwise reads and prints the legacy code page.
+export PYTHONUTF8 := "1"
+
 c_packages := "packages/mosaic_text packages/mosaic_render_wgpu packages/mosaic_platform packages/mosaic_hot"
 
 # Full deterministic gate. Keep the timing-sensitive Xvfb scenarios separate.
@@ -8,7 +11,10 @@ gate: check check-generated test test-asan test-ubsan build test-cli test-headle
 # Native Darwin gate. The SDL mobile callback harness uses Linux shared libraries.
 gate-macos: check check-generated test test-asan test-ubsan build test-headless test-cli
 
-# Run uncached workspace tests, using llvmpipe on Linux
+# Native Windows gate on the software adapter of Direct3D, in Git Bash after scripts/windows-deps.ps1
+gate-windows: check check-generated test build test-headless test-cli
+
+# Run uncached workspace tests, using llvmpipe on Linux and WARP on Windows
 test:
     scripts/test-blood.sh
 
@@ -188,6 +194,12 @@ smoke-window: _examples
     "$BLOOD_CC" -Wall -Werror -UNDEBUG -Ipackages/mosaic_text/c scripts/platform/coretext.c packages/mosaic_text/c/{font_lookup,mosaic_text,paragraph}.c -framework CoreText -framework CoreFoundation -lharfbuzz -lfreetype -lfribidi -lunibreak -o build/coretext
     build/coretext
     python3 -u scripts/platform/scenarios.py macos build --shots build/macos-shots
+
+# Drive Win32 windows with SendInput, desktop captures and UI Automation. Takes over the desktop and its scale.
+[windows]
+smoke-window: _examples
+    blood build mosaic_preview.main -o build/mosaic_preview
+    python3 -u scripts/platform/scenarios.py windows-desktop build --shots build/windows-shots
 
 # Frames, keys, resizes and Vulkan validation on a private headless Sway with llvmpipe
 smoke-wayland: _examples
