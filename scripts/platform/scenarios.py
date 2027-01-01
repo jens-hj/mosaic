@@ -164,6 +164,52 @@ def native_dump(driver, bins, work):
     subprocess.run([sys.executable, Path(__file__).parents[1] / "assert-ppm.py", frame], check=True)
 
 
+def counter_keys(driver, bins, shots):
+    """Keys, resizes and Escape reach the counter through a compositor without a pointer."""
+    count, doubled = (250, 175, 140, 110), (250, 285, 140, 55)
+    with driver.launch(bins / "counter_mosaic", "Counter", shots) as app:
+        before = app.settled("keys-0-start")
+        counter_frame(before, 1)
+        app.key("equal")
+        check(wait_for(lambda: app.screenshot().crop(count) != before.crop(count), TIMEOUT_SECONDS), "= did not count")
+        after = app.settled("keys-1-counted")
+        counter_frame(after, 1)
+        check(after.crop(doubled) != before.crop(doubled), "= did not update the doubled value")
+
+        def resized(width, height):
+            app.resize(width, height)
+
+            def ready():
+                frame = app.screenshot()
+                return (frame.width, frame.height) == (width, height)
+
+            check(wait_for(ready, TIMEOUT_SECONDS), f"no resize to {width}x{height}")
+
+        resized(900, 700)
+        large = app.settled("keys-2-resized")
+        # The app must paint the area that the window gained.
+        corner = large.colors((840, 640, 50, 50))
+        check(all(abs(c - t) <= 6 for rgb in corner for c, t in zip(rgb, (30, 30, 46))), "the larger window is not painted")
+        resized(640, 520)
+        check(wait_for(lambda: app.screenshot().pixels == after.pixels, TIMEOUT_SECONDS), "resize lost counter state")
+        app.key("Escape")
+        check(app.wait(TIMEOUT_SECONDS) == 0, "counter did not close cleanly")
+
+
+def wayland(bins, shots, work):
+    """Launch, frame content, keys, resize and validation of every native example on Sway."""
+    from wayland import Wayland, session
+    scripts = Path(__file__).parents[1]
+    with session():
+        frame = work / "counter.ppm"
+        subprocess.run([bins / "counter_mosaic", "--frames", "30"], check=True, timeout=60,
+                       env=dict(os.environ, MOSAIC_DUMP_PPM=str(frame)))
+        subprocess.run([sys.executable, scripts / "assert-ppm.py", frame], check=True)
+        counter_keys(Wayland, bins, shots)
+        print("ok counter_keys", flush=True)
+        subprocess.run([scripts / "validate-examples.sh", "--wayland"], check=True)
+
+
 def accessibility(driver, binary):
     with driver.launch(binary, "Counter") as app:
         tree = app.accessibility()
@@ -293,7 +339,7 @@ col bg: #0000ff {
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("suite", choices=["dump", "windows", "preview", "accessibility"])
+    parser.add_argument("suite", choices=["dump", "windows", "preview", "accessibility", "wayland"])
     parser.add_argument("path", nargs="?", default="build", type=Path)
     parser.add_argument("--shots", type=Path)
     parser.add_argument("--probe", type=Path)
@@ -302,6 +348,11 @@ def main():
         raise SystemExit(f"no window driver for {sys.platform}")
     if not __debug__:
         raise SystemExit("window checks require Python assertions")
+    if options.shots:
+        options.shots.mkdir(parents=True, exist_ok=True)
+    if options.suite == "wayland":
+        with tempfile.TemporaryDirectory() as work:
+            return wayland(options.path, options.shots, Path(work))
     from x11 import X11, PIXELS, run_in_xvfb, isolated_accessibility
     if options.suite == "accessibility" and "MOSAIC_PRIVATE_ATSPI" not in os.environ:
         return isolated_accessibility()
@@ -313,8 +364,6 @@ def main():
         if options.probe:
             probe_accessibility(X11, options.probe, "llvmpipe")
         return
-    if options.shots:
-        options.shots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as work:
         if options.suite == "dump":
             return native_dump(X11, options.path, Path(work))

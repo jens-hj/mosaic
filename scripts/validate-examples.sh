@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Runs built examples for a few frames under the Vulkan validation layer. Fails on any message.
 #
-# usage: scripts/validate-examples.sh [--gpu] [EXAMPLE...]
+# usage: scripts/validate-examples.sh [--gpu | --wayland] [EXAMPLE...]
 #
-# Uses llvmpipe on a private X server. With --gpu it uses the default adapter on the current display.
+# Uses llvmpipe on a private X server, or with --wayland on the compositor of WAYLAND_DISPLAY, which
+# just smoke-wayland starts. With --gpu it uses the default adapter on the current display.
 # Check first that the GPU is free. Without examples it runs all of them. MOSAIC_FRAMES sets the
 # number of frames (default 5).
 set -euo pipefail
@@ -38,8 +39,11 @@ if [[ ${1:-} == --run-one ]]; then
     exit
 fi
 
-gpu=
-if [[ ${1:-} == --gpu ]]; then gpu=1; shift; fi
+gpu= wayland=
+case ${1:-} in
+    --gpu) gpu=1; shift ;;
+    --wayland) wayland=${WAYLAND_DISPLAY:?run just smoke-wayland}; shift ;;
+esac
 if [[ $# == 0 ]]; then
     for path in examples/*/main.blood; do set -- "$@" "$(basename "$(dirname "$path")")"; done
 fi
@@ -50,6 +54,11 @@ export VK_LAYER_PATH="${MOSAIC_VVL_DIR:?run in nix develop}"
 run=(xargs -P 4 -n 1 bash "$0" --run-one)
 if [[ -z $gpu ]]; then
     export VK_DRIVER_FILES="${MOSAIC_LVP_ICD:?run in nix develop}"
+fi
+if [[ -n $wayland ]]; then
+    export SDL_VIDEODRIVER=wayland SDL_VIDEO_DRIVER=wayland
+    unset DISPLAY
+elif [[ -z $gpu ]]; then
     export SDL_VIDEODRIVER=x11 SDL_VIDEO_DRIVER=x11
     unset WAYLAND_DISPLAY
     run=(xvfb-run -a -s "-screen 0 1400x1000x24" "${run[@]}")

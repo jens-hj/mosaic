@@ -253,7 +253,7 @@ Mosaic draws with `wgpu-native` `v29.0.1.1`, opens windows with SDL3 and is writ
 
 | Target | Level | Evidence |
 | --- | --- | --- |
-| Linux&nbsp;x86_64 | Tested | `just gate` and `just smoke-window` on llvmpipe. The five larger apps also ran on a Radeon RX 9070 XT without Vulkan validation messages. |
+| Linux&nbsp;x86_64 | Tested | `just gate`, `just smoke-window` on X11 and `just smoke-wayland` on headless Sway, all on llvmpipe. Pointer input on Wayland has no automated test. The five larger apps also ran on a Radeon RX 9070 XT without Vulkan validation messages. |
 | Linux&nbsp;aarch64 | Compiles&nbsp;only | The development shell evaluates too. |
 | macOS&nbsp;arm64 | Builds | [CI built all desktop programs with native CoreText lookup](https://github.com/jens-hj/mosaic/actions/runs/52651192872). No runtime test yet. |
 | Windows&nbsp;x86_64 | Compiles&nbsp;only | This includes the hot-reload shim. There is no development shell, and no accessibility adapter. |
@@ -447,6 +447,7 @@ And separately:
 
 ```sh
 nix develop -c just smoke-window        # windows, preview, AT-SPI and Vulkan validation under Xvfb
+nix develop -c just smoke-wayland       # frames, keys, resizes and Vulkan validation on headless Sway
 nix develop .#browser -c just test-browser # clicks and pixels in Chromium, Firefox and WebKit
 nix develop -c just check-portability   # what Linux can show about other targets
 nix develop -c just build-wasm          # the browser module on its own

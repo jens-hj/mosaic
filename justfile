@@ -162,16 +162,22 @@ test-browser *args: build-wasm build-site
 test-headless: build
     python3 scripts/test-headless.py
 
-# Native X11 and AT-SPI smoke tests on llvmpipe. They depend on timing, so run them one at a time.
-smoke-window:
+_examples:
     mkdir -p build
     for path in examples/*/main.blood; do app=$(basename "$(dirname "$path")"); blood build "$app.main" -o "build/$app"; done
+
+# Native X11 and AT-SPI smoke tests on llvmpipe. They depend on timing, so run them one at a time.
+smoke-window: _examples
     blood build mosaic_preview.main -o build/mosaic_preview
     scripts/window-smoke.sh
     python3 tools/mosaic_compile/window_smoke.py build
     python3 tools/mosaic_preview/smoke.py build/mosaic_preview
     python3 packages/mosaic_runtime/test_atspi.py build/counter_mosaic --probe build/platform_probe
     scripts/validate-examples.sh
+
+# Frames, keys, resizes and Vulkan validation on a private headless Sway with llvmpipe
+smoke-wayland: _examples
+    python3 scripts/platform/scenarios.py wayland build
 
 # Show what Linux can about the other targets. Compiling proves neither linking nor running.
 check-portability:

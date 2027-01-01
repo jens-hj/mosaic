@@ -119,6 +119,10 @@ let
           xdotool
           at-spi2-core
           vulkan-validation-layers
+          # just smoke-wayland
+          sway-unwrapped
+          grim
+          wtype
         ]
       );
     shellHook =
