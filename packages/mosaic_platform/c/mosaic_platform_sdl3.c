@@ -266,7 +266,8 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
     }
 #endif
 #ifdef __APPLE__
-    sdl_flags |= SDL_WINDOW_METAL;
+    // SDL's dummy driver supports the event queue but has no Metal surface.
+    if (strcmp(SDL_GetCurrentVideoDriver(), "dummy") != 0) sdl_flags |= SDL_WINDOW_METAL;
 #endif
 
     SDL_Window *win = SDL_CreateWindow(title ? title : "Mosaic", width, height, sdl_flags);
@@ -291,7 +292,7 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
     set_legacy_x11_title(win, title);
 #endif
 #ifdef __APPLE__
-    slot->metal_view = SDL_Metal_CreateView(win);
+    if (sdl_flags & SDL_WINDOW_METAL) slot->metal_view = SDL_Metal_CreateView(win);
 #endif
 
     g_sdl_refcount++;
