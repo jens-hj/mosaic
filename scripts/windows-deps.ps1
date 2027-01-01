@@ -16,7 +16,7 @@ $ProgressPreference = 'SilentlyContinue'
 $Prefix = [IO.Path]::GetFullPath($Prefix)
 if (Test-Path (Join-Path $Prefix 'env.ps1')) { throw "$Prefix is already installed. Remove it to install again." }
 $Work = Join-Path $Prefix 'work'
-foreach ($dir in 'bin', 'lib', 'include\harfbuzz', 'include\fribidi', 'work') {
+foreach ($dir in 'bin', 'lib', 'include\harfbuzz', 'include\fribidi', 'share\licenses', 'work') {
     New-Item -ItemType Directory -Force (Join-Path $Prefix $dir) | Out-Null
 }
 
@@ -25,12 +25,16 @@ function Invoke-Native([string]$Program) {
     if ($LASTEXITCODE -ne 0) { throw "$Program exited with status $LASTEXITCODE" }
 }
 
+function Get-Pinned([string]$File, [string]$Url, [string]$Sha256) {
+    Invoke-Native curl.exe -fsSL --retry 5 --retry-all-errors -o $File $Url
+    $actual = (Get-FileHash -Algorithm SHA256 $File).Hash.ToLowerInvariant()
+    if ($actual -ne $Sha256) { throw "$Url has SHA-256 $actual instead of $Sha256" }
+}
+
 # Downloads, verifies and unpacks an archive. Returns its directory.
 function Expand-Pinned([string]$Name, [string]$Url, [string]$Sha256) {
     $archive = Join-Path $Work "$Name.archive"
-    Invoke-Native curl.exe -fsSL --retry 5 --retry-all-errors -o $archive $Url
-    $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
-    if ($actual -ne $Sha256) { throw "$Url has SHA-256 $actual instead of $Sha256" }
+    Get-Pinned $archive $Url $Sha256
     $target = Join-Path $Work $Name
     New-Item -ItemType Directory $target | Out-Null
     # The tar of Windows reads zip as well. Git Bash puts a GNU tar without zip support first on PATH.
@@ -40,6 +44,13 @@ function Expand-Pinned([string]$Name, [string]$Url, [string]$Sha256) {
 
 function Install-Files([string]$Directory, [string[]]$Sources) {
     Copy-Item -Recurse -Force $Sources (Join-Path $Prefix $Directory)
+}
+
+# Release archives ship these texts beside the libraries.
+function Install-Licenses([string]$Name, [string[]]$Sources) {
+    $target = Join-Path $Prefix "share\licenses\$Name"
+    New-Item -ItemType Directory $target | Out-Null
+    Copy-Item $Sources $target
 }
 
 # Blood may otherwise pick a MinGW Clang from PATH (anomalyco/blood#13756).
@@ -87,33 +98,48 @@ $fribidi = Expand-Pinned fribidi "$github/fribidi/fribidi/releases/download/v1.0
     1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f
 $unibreak = Expand-Pinned unibreak "$github/adah1972/libunibreak/releases/download/libunibreak_7_0/libunibreak-7.0.tar.gz" `
     8c9a6e121736cd0d5c890ae3ae96f3f4010a19aa040f1dbded833a62a87717d3
+# The UI Automation client of scripts/platform/windows.py
+$comtypes = Expand-Pinned comtypes https://files.pythonhosted.org/packages/2b/ea/5f07655b0001329174cb335eb57b6dc6b408c4a82c394f41539bdb618bb6/comtypes-1.5.1-py3-none-any.whl `
+    364728c248bab2e5306739b008cebd203fc4d8293c5e3fc70d418e72a6c51be7
+Get-Pinned "$Work\LICENSE.MIT" https://raw.githubusercontent.com/gfx-rs/wgpu-native/v29.0.1.1/LICENSE.MIT `
+    c7fea58d1cfe49634cd92e54fc10a9d871f4b275321a4cd8c09e449122caaeb4
 
 Move-Item $blood "$Prefix\blood"
+Move-Item $comtypes "$Prefix\python"
 Install-Files bin "$just\just.exe"
 
 $sdl = "$sdl\SDL3-3.4.22"
 Install-Files include "$sdl\include\SDL3"
 Install-Files lib "$sdl\lib\x64\SDL3.lib"
 Install-Files bin "$sdl\lib\x64\SDL3.dll"
+Install-Licenses SDL3 "$sdl\LICENSE.txt"
 
 # The archive's own wgpu_native.lib is a 54 MB static library without the system libraries it needs.
 Install-Files include "$wgpu\include\webgpu"
 Copy-Item "$wgpu\lib\wgpu_native.dll.lib" "$Prefix\lib\wgpu_native.lib"
 Install-Files bin "$wgpu\lib\wgpu_native.dll"
+Install-Licenses wgpu-native "$Work\LICENSE.MIT"
 
 $accesskit = "$accesskit\accesskit-c-0.24.0"
 Install-Files include "$accesskit\include\accesskit.h"
 Install-Files lib "$accesskit\lib\windows\x86_64\msvc\shared\accesskit.lib"
 Install-Files bin "$accesskit\lib\windows\x86_64\msvc\shared\accesskit.dll"
+Install-Licenses accesskit-c "$accesskit\LICENSE-*", "$accesskit\LICENSE.chromium"
 
 # wgpu-native finds this shader compiler on PATH. Its fallback, the FXC of Windows, is many times slower.
 Install-Files bin "$dxc\bin\x64\dxcompiler.dll", "$dxc\bin\x64\dxil.dll"
+Install-Licenses DirectXShaderCompiler "$dxc\LICEN?E-*.txt"
 
-# D3D12 takes this software adapter from the directory of the executable, else from System32.
+# Blood, wgpu-native and AccessKit need this runtime, which a clean Windows lacks.
+$runtime = Get-Item "$($msvc['VCToolsRedistDir'])x64\Microsoft.VC*.CRT\vcruntime140.dll"
+Install-Files bin $runtime.FullName
+
+# The software adapter that MOSAIC_WARP_DLL puts in place of the one in System32.
 New-Item -ItemType Directory "$Prefix\warp" | Out-Null
 Install-Files warp "$warp\build\native\bin\x64\d3d10warp.dll"
 
-# The text stack is static, with the DLL runtime that Blood links.
+# The text stack uses the DLL runtime that Blood links. It is static apart from FriBidi, whose
+# LGPL lets users replace the library.
 $clangCl = Join-Path $llvm 'clang-cl.exe'
 $freetype = "$freetype\freetype-2.15.0"
 Invoke-Native cmake -S $freetype -B "$Work\freetype-build" -G Ninja `
@@ -122,17 +148,24 @@ Invoke-Native cmake -S $freetype -B "$Work\freetype-build" -G Ninja `
     "-DCMAKE_INSTALL_PREFIX=$($Prefix -replace '\\', '/')" -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=OFF `
     -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_PNG=ON -DFT_DISABLE_BROTLI=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_ZLIB=ON
 Invoke-Native cmake --build "$Work\freetype-build" --target install
+Install-Licenses freetype "$freetype\LICENSE.TXT", "$freetype\docs\FTL.TXT"
 
-function Build-Library([string]$Compiler, [string]$Name, [string]$Directory, [string[]]$Sources, [string[]]$Flags) {
+function Build-Objects([string]$Compiler, [string]$Name, [string]$Directory, [string[]]$Sources, [string[]]$Flags) {
     $objects = Join-Path $Work "$Name-objects"
     New-Item -ItemType Directory $objects | Out-Null
     Push-Location $Directory
     try {
-        Invoke-Native $Compiler /nologo /c /O2 /MD /w @Flags "/Fo$objects\" @Sources
+        # The compiler prints source names, which must stay out of the result.
+        Invoke-Native $Compiler /nologo /c /O2 /MD /w @Flags "/Fo$objects\" @Sources | Out-Host
     } finally {
         Pop-Location
     }
-    Invoke-Native (Join-Path $llvm 'llvm-lib.exe') /nologo "/out:$Prefix\lib\$Name.lib" (Get-ChildItem "$objects\*.obj").FullName
+    (Get-ChildItem "$objects\*.obj").FullName
+}
+
+function Build-Library([string]$Compiler, [string]$Name, [string]$Directory, [string[]]$Sources, [string[]]$Flags) {
+    $objects = @(Build-Objects @PSBoundParameters)
+    Invoke-Native (Join-Path $llvm 'llvm-lib.exe') /nologo "/out:$Prefix\lib\$Name.lib" @objects
 }
 
 $harfbuzz = "$harfbuzz\harfbuzz-14.5.1\src"
@@ -140,6 +173,7 @@ $harfbuzz = "$harfbuzz\harfbuzz-14.5.1\src"
 $cl = Join-Path $msvc['VCToolsInstallDir'] 'bin\Hostx64\x64\cl.exe'
 Build-Library $cl harfbuzz $harfbuzz harfbuzz.cc '/std:c++17', '/GR-', '/bigobj', '/DHAVE_FREETYPE'
 Install-Files include\harfbuzz "$harfbuzz\*.h"
+Install-Licenses harfbuzz "$harfbuzz\..\COPYING"
 
 $fribidi = "$fribidi\fribidi-1.0.18\lib"
 $config = Get-Content -Raw "$fribidi\fribidi-config.h.in"
@@ -152,20 +186,24 @@ $values = @{
 foreach ($key in $values.Keys) { $config = $config.Replace("@$key@", $values[$key]) }
 if ($config -match '@\w+@') { throw "fribidi-config.h keeps $($Matches[0])" }
 Set-Content -Encoding ascii "$fribidi\fribidi-config.h" $config
-Build-Library $clangCl fribidi $fribidi (Get-ChildItem "$fribidi\*.c").Name `
-    '/I.', '/DFRIBIDI_LIB_STATIC', '/DHAVE_STDLIB_H', '/DHAVE_STRING_H', '/DSTDC_HEADERS', '/DHAVE_STRINGIZE'
+$objects = @(Build-Objects $clangCl fribidi $fribidi (Get-ChildItem "$fribidi\*.c").Name `
+    '/I.', '/DFRIBIDI_BUILD', '/DHAVE_STDLIB_H', '/DHAVE_STRING_H', '/DSTDC_HEADERS', '/DHAVE_STRINGIZE')
+Invoke-Native (Join-Path $llvm 'lld-link.exe') /nologo /dll "/out:$Prefix\bin\fribidi.dll" "/implib:$Prefix\lib\fribidi.lib" @objects
+Install-Licenses fribidi "$fribidi\..\COPYING"
 Install-Files include\fribidi "$fribidi\fribidi*.h"
 
 $unibreak = "$unibreak\libunibreak-7.0\src"
 Build-Library $clangCl unibreak $unibreak @('unibreakbase.c', 'unibreakdef.c', 'linebreak.c', 'linebreakdata.c', 'linebreakdef.c',
     'eastasianwidthdef.c', 'emojidef.c', 'graphemebreak.c', 'wordbreak.c') @()
 Install-Files include "$unibreak\*.h"
+Install-Licenses libunibreak "$unibreak\..\LICENCE"
 
 $environment = [ordered]@{
     BLOOD_CC = $clang
     BLOOD_WASM_LD = Join-Path $llvm 'wasm-ld.exe'
     MOSAIC_WASM_CC = $clang
-    MOSAIC_WARP_DIR = "$Prefix\warp"
+    MOSAIC_WARP_DLL = "$Prefix\warp\d3d10warp.dll"
+    PYTHONPATH = "$Prefix\python"
     SDL3_DIR = $Prefix
     WGPU_NATIVE_DIR = $Prefix
     INCLUDE = $include

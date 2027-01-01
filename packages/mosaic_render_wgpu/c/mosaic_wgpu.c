@@ -2122,6 +2122,20 @@ static int wait_for_callback(WGPUInstance instance, const int *done) {
     return 1;
 }
 
+/* MOSAIC_WARP_DLL selects a build of Direct3D's software adapter instead of the one in System32.
+ * Windows hands out the first loaded module of that name to every later request for it. */
+static WGPUInstance create_instance(const WGPUInstanceDescriptor *desc) {
+#ifdef _WIN32
+    wchar_t path[MAX_PATH];
+    DWORD length = GetEnvironmentVariableW(L"MOSAIC_WARP_DLL", path, MAX_PATH);
+    if (length && (length >= MAX_PATH || !LoadLibraryW(path))) {
+        MOSAIC_LOG("mosaic_wgpu: could not load MOSAIC_WARP_DLL\n");
+        return NULL;
+    }
+#endif
+    return wgpuCreateInstance(desc);
+}
+
 // Takes ownership of instance and (when present) surface, even on failure.
 static MosaicWgpuCtx *open_device(WGPUInstance instance, WGPUSurface surface) {
     MosaicWgpuCtx *ctx = calloc(1, sizeof(*ctx));
@@ -2219,7 +2233,7 @@ uint64_t mosaic_wgpu_create_for_surface(
 ) {
     if (!surface || surface->kind == MOSAIC_SURFACE_NONE) return 0;
     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
-    WGPUInstance instance = wgpuCreateInstance(&idesc);
+    WGPUInstance instance = create_instance(&idesc);
     if (!instance) return 0;
     WGPUSurface target = create_surface(instance, surface, wgpuInstanceCreateSurface);
     if (!target) {
@@ -2339,7 +2353,7 @@ uint64_t mosaic_wgpu_create_headless(
     extras.chain.sType = (WGPUSType)WGPUSType_InstanceExtras;
     extras.backends = WGPUInstanceBackend_Primary;
     idesc.nextInChain = &extras.chain;
-    WGPUInstance instance = wgpuCreateInstance(&idesc);
+    WGPUInstance instance = create_instance(&idesc);
     if (!instance) return 0;
     MosaicWgpuCtx *ctx = open_device(instance, NULL);
     if (!ctx) return 0;
