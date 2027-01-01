@@ -178,6 +178,27 @@ static uint32_t translate_theme(SDL_SystemTheme t) {
     }
 }
 
+/* SDL window coordinates per logical pixel. Windows places windows, pointers and hit tests in
+ * physical pixels and leaves the display scale to the application. Other systems scale for us. */
+static float window_units(SDL_Window *window) {
+#ifdef SDL_PLATFORM_WINDOWS
+    float scale = SDL_GetWindowDisplayScale(window);
+    return scale > 0.0f ? scale : 1.0f;
+#else
+    (void)window;
+    return 1.0f;
+#endif
+}
+
+/* Physical pixels per logical pixel, for a window of lw coordinates and pw physical pixels. */
+static float window_scale(SDL_Window *window, int lw, int pw) {
+    float scale = SDL_GetWindowPixelDensity(window);
+    if (scale <= 0.0f && lw > 0 && pw > 0) scale = (float)pw / (float)lw;
+    if (scale > 0.0f) return scale * window_units(window);
+    scale = SDL_GetWindowDisplayScale(window);
+    return scale > 0.0f ? scale : 1.0f;
+}
+
 static SDL_SystemCursor sdl_cursor_for(uint32_t kind) {
     switch (kind) {
         case MOSAIC_CURSOR_POINTER: return SDL_SYSTEM_CURSOR_POINTER;
@@ -270,6 +291,9 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
     // SDL's dummy driver supports the event queue but has no Metal surface.
     if (strcmp(SDL_GetCurrentVideoDriver(), "dummy") != 0) sdl_flags |= SDL_WINDOW_METAL;
 #endif
+#ifdef SDL_PLATFORM_WINDOWS
+    sdl_flags |= SDL_WINDOW_HIDDEN;
+#endif
 
     SDL_Window *win = SDL_CreateWindow(title ? title : "Mosaic", width, height, sdl_flags);
     if (!win) {
@@ -289,6 +313,10 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
         return 0;
     }
     slot->window = win;
+#ifdef SDL_PLATFORM_WINDOWS
+    float units = window_units(win);
+    if (units != 1.0f) SDL_SetWindowSize(win, (int)SDL_roundf(width * units), (int)SDL_roundf(height * units));
+#endif
 #ifdef SDL_PLATFORM_LINUX
     set_legacy_x11_title(win, title);
 #endif
@@ -298,6 +326,11 @@ uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, 
 
     g_sdl_refcount++;
     return (uint64_t)(uintptr_t)slot;
+}
+
+void mosaic_window_show(uint64_t handle) {
+    MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
+    if (slot && slot->window) SDL_ShowWindow(slot->window);
 }
 
 static bool SDLCALL keep_other_windows(void *window, SDL_Event *event) {
@@ -433,8 +466,9 @@ void mosaic_window_set_text_input_area(uint64_t handle, int32_t x, int32_t y, in
     if (!slot->window) {
         return;
     }
-    SDL_Rect r = {x, y, w > 0 ? w : 1, h > 0 ? h : 1};
-    SDL_SetTextInputArea(slot->window, &r, cursor);
+    float units = window_units(slot->window);
+    SDL_Rect r = {(int)(x * units), (int)(y * units), (int)((w > 0 ? w : 1) * units), (int)((h > 0 ? h : 1) * units)};
+    SDL_SetTextInputArea(slot->window, &r, (int)(cursor * units));
 }
 
 /* SDL's active cursor is global. Ignore queued enters for windows that have
@@ -467,13 +501,15 @@ void mosaic_window_set_cursor(uint64_t handle, uint32_t cursor_kind) {
 static SDL_HitTestResult SDLCALL csd_hit_test(SDL_Window *window, const SDL_Point *point, void *data) {
     const MosaicWindowSlot *slot = data;
     const HitTest *hit = &slot->hit;
+    const float units = window_units(window);
+    const float x = point->x / units, y = point->y / units;
     const int border = hit->border;
     int width, height;
     if (border > 0 && SDL_GetWindowSize(window, &width, &height)) {
-        const bool left = point->x < border;
-        const bool right = point->x >= width - border;
-        const bool top = point->y < border;
-        const bool bottom = point->y >= height - border;
+        const bool left = x < border;
+        const bool right = x >= width / units - border;
+        const bool top = y < border;
+        const bool bottom = y >= height / units - border;
         if (top && left) return SDL_HITTEST_RESIZE_TOPLEFT;
         if (top && right) return SDL_HITTEST_RESIZE_TOPRIGHT;
         if (bottom && left) return SDL_HITTEST_RESIZE_BOTTOMLEFT;
@@ -486,8 +522,7 @@ static SDL_HitTestResult SDLCALL csd_hit_test(SDL_Window *window, const SDL_Poin
     /* Walk exclusions first. A resize edge takes precedence over all regions. */
     for (size_t i = hit->total; i > 0; --i) {
         const MosaicDragRect *r = &hit->rects[i - 1];
-        if (point->x >= r->x && point->x < r->x + r->width &&
-            point->y >= r->y && point->y < r->y + r->height) {
+        if (x >= r->x && x < r->x + r->width && y >= r->y && y < r->y + r->height) {
             return i <= hit->drag_count ? SDL_HITTEST_DRAGGABLE : SDL_HITTEST_NORMAL;
         }
     }
@@ -536,7 +571,8 @@ int32_t mosaic_window_set_drag_regions(uint64_t handle, const MosaicDragRect *dr
 void mosaic_window_set_min_size(uint64_t handle, int32_t min_w, int32_t min_h) {
     MosaicWindowSlot *slot = (MosaicWindowSlot *)(uintptr_t)handle;
     if (slot && slot->window && !MOSAIC_MOBILE) {
-        SDL_SetWindowMinimumSize(slot->window, min_w > 0 ? min_w : 0, min_h > 0 ? min_h : 0);
+        float units = window_units(slot->window);
+        SDL_SetWindowMinimumSize(slot->window, min_w > 0 ? (int)(min_w * units) : 0, min_h > 0 ? (int)(min_h * units) : 0);
     } else if (slot && slot->virtual_window.id) {
         slot->virtual_window.min_w = min_w;
         slot->virtual_window.min_h = min_h;
@@ -731,16 +767,8 @@ void mosaic_window_metrics(uint64_t handle, MosaicWindowMetrics *out) {
     int pw = 0, ph = 0;
     SDL_GetWindowSize(slot->window, &lw, &lh);
     SDL_GetWindowSizeInPixels(slot->window, &pw, &ph);
-    float scale = SDL_GetWindowPixelDensity(slot->window);
-    if (scale <= 0.0f && lw > 0 && pw > 0) {
-        scale = (float)pw / (float)lw;
-    }
-    if (scale <= 0.0f) {
-        scale = SDL_GetWindowDisplayScale(slot->window);
-    }
-    if (scale <= 0.0f) {
-        scale = 1.0f;
-    }
+    const float scale = window_scale(slot->window, lw, pw);
+    const float units = window_units(slot->window);
     if (pw <= 0) pw = lw > 0 ? lw : 1;
     if (ph <= 0) ph = lh > 0 ? lh : 1;
     if (lw <= 0) lw = pw;
@@ -755,10 +783,10 @@ void mosaic_window_metrics(uint64_t handle, MosaicWindowMetrics *out) {
 
     SDL_Rect safe = {0, 0, lw, lh};
     if (SDL_GetWindowSafeArea(slot->window, &safe)) {
-        out->safe_left = (float)safe.x;
-        out->safe_top = (float)safe.y;
-        out->safe_right = (float)(lw - (safe.x + safe.w));
-        out->safe_bottom = (float)(lh - (safe.y + safe.h));
+        out->safe_left = safe.x / units;
+        out->safe_top = safe.y / units;
+        out->safe_right = (lw - (safe.x + safe.w)) / units;
+        out->safe_bottom = (lh - (safe.y + safe.h)) / units;
         if (out->safe_right < 0.0f) out->safe_right = 0.0f;
         if (out->safe_bottom < 0.0f) out->safe_bottom = 0.0f;
     }
@@ -806,6 +834,13 @@ static uint32_t touch_slot(const SDL_TouchFingerEvent *f, SDL_WindowID *owner) {
     }
     g_contacts[vacant] = (Contact){ f->touchID, f->fingerID, f->windowID };
     return (uint32_t)vacant + 1;
+}
+
+static void set_pointer(MosaicEvent *out, float x, float y) {
+    SDL_Window *window = SDL_GetWindowFromID(out->window_id);
+    float units = window ? window_units(window) : 1.0f;
+    out->a = x / units;
+    out->b = y / units;
 }
 
 static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out, char **text_copy) {
@@ -868,15 +903,8 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out, char *
             if (win) {
                 SDL_GetWindowSize(win, &lw, &lh);
                 SDL_GetWindowSizeInPixels(win, &pw, &ph);
-                scale = SDL_GetWindowPixelDensity(win);
-                if (scale <= 0.0f && lw > 0 && pw > 0) {
-                    scale = (float)pw / (float)lw;
-                }
-                if (scale <= 0.0f) {
-                    scale = SDL_GetWindowDisplayScale(win);
-                }
+                scale = window_scale(win, lw, pw);
             }
-            if (scale <= 0.0f) scale = 1.0f;
             uint32_t upw = (uint32_t)(pw > 0 ? pw : (lw > 0 ? lw : 1));
             uint32_t uph = (uint32_t)(ph > 0 ? ph : (lh > 0 ? lh : 1));
             out->kind = MOSAIC_EVENT_RESIZED;
@@ -920,8 +948,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out, char *
             if (ev->motion.which == SDL_TOUCH_MOUSEID) return 0;
             out->kind = MOSAIC_EVENT_POINTER_MOVE;
             out->window_id = (uint32_t)ev->motion.windowID;
-            out->a = ev->motion.x;
-            out->b = ev->motion.y;
+            set_pointer(out, ev->motion.x, ev->motion.y);
             return 1;
 
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -931,8 +958,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out, char *
             }
             out->kind = MOSAIC_EVENT_POINTER_DOWN;
             out->window_id = (uint32_t)ev->button.windowID;
-            out->a = ev->button.x;
-            out->b = ev->button.y;
+            set_pointer(out, ev->button.x, ev->button.y);
             out->u0 = (uint32_t)ev->button.button;
             return 1;
 
@@ -943,8 +969,7 @@ static int32_t translate_sdl_event(const SDL_Event *ev, MosaicEvent *out, char *
             }
             out->kind = MOSAIC_EVENT_POINTER_UP;
             out->window_id = (uint32_t)ev->button.windowID;
-            out->a = ev->button.x;
-            out->b = ev->button.y;
+            set_pointer(out, ev->button.x, ev->button.y);
             out->u0 = (uint32_t)ev->button.button;
             return 1;
 

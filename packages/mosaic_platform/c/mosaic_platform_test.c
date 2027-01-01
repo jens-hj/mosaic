@@ -137,14 +137,23 @@ int32_t mosaic_platform_test_native_surface(void) {
     return value && SDL_strcmp(value, "1") == 0;
 }
 
+/* On Windows, SDL_setenv_unsafe leaves the copy that getenv reads unchanged. */
+static void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    SDL_setenv_unsafe(name, value, 1);
+#endif
+}
+
 void mosaic_platform_test_headless(const char *events) {
-    SDL_setenv_unsafe("WAYLAND_DISPLAY", "", 1);
-    SDL_setenv_unsafe("DISPLAY", "", 1);
-    SDL_setenv_unsafe("MOSAIC_HEADLESS", "1", 1);
-    SDL_setenv_unsafe("MOSAIC_HEADLESS_SIZE", "200x100", 1);
-    SDL_setenv_unsafe("MOSAIC_HEADLESS_SCALE", "1.5", 1);
-    SDL_setenv_unsafe("MOSAIC_MAX_FRAMES", "4", 1);
-    SDL_setenv_unsafe("MOSAIC_HEADLESS_EVENTS", events, 1);
+    set_env("WAYLAND_DISPLAY", "");
+    set_env("DISPLAY", "");
+    set_env("MOSAIC_HEADLESS", "1");
+    set_env("MOSAIC_HEADLESS_SIZE", "200x100");
+    set_env("MOSAIC_HEADLESS_SCALE", "1.5");
+    set_env("MOSAIC_MAX_FRAMES", "4");
+    set_env("MOSAIC_HEADLESS_EVENTS", events);
 }
 
 int32_t mosaic_platform_test_video_initialized(void) {

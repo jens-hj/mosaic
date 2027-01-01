@@ -3,8 +3,7 @@
 
 #include <SDL3/SDL.h>
 
-/* Targets linking AccessKit can exercise the shared tree with SDL's dummy
- * driver even before a window-system adapter is available. */
+/* SDL's dummy driver exercises the shared tree without a window-system adapter. */
 #if defined(SDL_PLATFORM_LINUX) || defined(SDL_PLATFORM_MACOS) || defined(SDL_PLATFORM_WINDOWS) || defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
 #define MOSAIC_ACCESSKIT 1
 #include <accesskit.h>
@@ -15,6 +14,7 @@ struct accesskit_tree_update *mosaic_a11y_activate(void *token);
 void mosaic_a11y_deactivate(void *token);
 void mosaic_a11y_action(accesskit_action_request *request, void *token);
 
+/* focus and bounds are NULL where the adapter follows the window itself. */
 typedef struct MosaicA11yDriver {
     void *(*attach)(SDL_Window *window, void *token);
     void (*update)(void *native, accesskit_tree_update_factory factory, void *delta);

@@ -25,11 +25,6 @@ uint32_t mosaic_platform_a11y_event_type(void) {
 #if MOSAIC_ACCESSKIT
 #include <stdio.h>
 
-#ifdef SDL_PLATFORM_WINDOWS
-/* Dummy-driver tests only until the UI Automation driver is installed. */
-const MosaicA11yDriver mosaic_a11y_driver = {0};
-#endif
-
 /* See A11yNode in accessibility.blood. Slot zero is a valid widget index, but
  * generation zero is reserved. Node ID 0 is the stable native window. */
 enum {

@@ -162,7 +162,10 @@ int32_t mosaic_platform_headless_inspect(void);
 int32_t mosaic_window_headless_event(uint64_t win, const char *directive);
 /* Advance the script after a successful frame. Return -1 to stop, 1 to request a redraw, 0 to idle. */
 int32_t mosaic_window_frame_presented(uint64_t win, uint64_t count);
+/* Windows keeps a new window hidden until mosaic_window_show, because its accessibility adapter
+ * must attach before the window is visible. Elsewhere the window is visible at once. */
 uint64_t mosaic_window_create(const char *title, int32_t width, int32_t height, uint32_t flags);
+void mosaic_window_show(uint64_t win);
 /* Both close and destroy consume the handle. Call exactly one of them. */
 void mosaic_window_close(uint64_t win);
 void mosaic_window_destroy(uint64_t win);
