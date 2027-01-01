@@ -17,7 +17,9 @@ from scenarios import check
 PACKAGE = "com.mosaic.platform_probe"
 ACTIVITY = f"{PACKAGE}/org.libsdl.app.SDLActivity"
 SELFTEST = "SELFTEST executed=6 failed=0"
-FATAL = re.compile(r"FATAL EXCEPTION|Fatal signal|\bANR\b|Mosaic callback trapped")
+# lmkd kills without a crash report, which would otherwise surface as a missing probe message.
+FATAL = re.compile(r"FATAL EXCEPTION|Fatal signal|\bANR\b|Mosaic callback trapped"
+                   rf"|lowmemorykiller: Kill '{re.escape(PACKAGE)}'.*")
 
 
 def adb(*args, timeout=30):
