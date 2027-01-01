@@ -3,15 +3,19 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
-import select
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
+WINDOWS = sys.platform == "win32"
+EXE = ".exe" if WINDOWS else ""
 HOST = sorted(p.name for p in (ROOT / "web").glob("*.js") if not p.name.endswith(".test.js"))
 
 
@@ -23,12 +27,13 @@ def run(*args, cwd=ROOT, env=None, ok=True):
 
 
 def release_target():
-    machine = os.uname().machine if hasattr(os, "uname") else "unknown"
+    machine = platform.machine()
     targets = {
         ("linux", "x86_64"): "linux-x86_64",
         ("linux", "aarch64"): "linux-aarch64",
         ("linux", "arm64"): "linux-aarch64",
         ("darwin", "arm64"): "macos-arm64",
+        ("win32", "AMD64"): "windows-x86_64",
     }
     if (sys.platform, machine) not in targets:
         raise SystemExit(f"unsupported installer host: {sys.platform} {machine}")
@@ -40,16 +45,23 @@ def install(tmp):
     stage = tmp / "stage"
     run("sh", "tools/install/stage.sh", stage)
     assert {p.name for p in (stage / "share/mosaic/web").iterdir()} == set(HOST)
-    archive = tmp / f"mosaic-0.1.0-{target}.tar.gz"
-    run("tar", "-czf", archive, "-C", stage, "bin", "share")
+    name = f"mosaic-0.1.0-{target}"
+    archive = Path(shutil.make_archive(tmp / name, "zip" if WINDOWS else "gztar", stage))
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (tmp / "SHA256SUMS.txt").write_text(f"{digest}  {archive.name}\n")
-    env = dict(os.environ, HOME=str(tmp), MOSAIC_RELEASE_URL=tmp.as_uri())
-    run("sh", "tools/install/install.sh", env=env)
-    cli = tmp / ".mosaic/bin/mosaic"
+    (tmp / "SHA256SUMS.txt").write_text(f"{digest}  {archive.name}\n", newline="\n")
+    env = dict(os.environ, HOME=str(tmp), USERPROFILE=str(tmp), MOSAIC_RELEASE_URL=tmp.as_uri())
+    if WINDOWS:
+        installer = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tools/install/install.ps1"]
+        cli = tmp / ".mosaic/current/bin/mosaic.exe"
+        # The second installation has to replace the first one.
+        run(*installer, env=env)
+    else:
+        installer = ["sh", "tools/install/install.sh"]
+        cli = tmp / ".mosaic/bin/mosaic"
+    run(*installer, env=env)
     installed = cli.resolve(strict=True)
     archive.write_bytes(b"corrupt")
-    run("sh", "tools/install/install.sh", env=env, ok=False)
+    run(*installer, env=env, ok=False)
     assert cli.resolve(strict=True) == installed
     return cli
 
@@ -57,13 +69,16 @@ def install(tmp):
 def test_server(cli, project, env):
     with subprocess.Popen([cli, "run", "web", "--port", "0"], cwd=project, env=env,
                           stdout=subprocess.PIPE, text=True) as server:
+        # Pipes have no select on Windows. Killing the server ends a readline that waits too long.
+        deadline = threading.Timer(180, server.kill)
+        deadline.start()
         try:
             while True:
-                assert select.select([server.stdout], [], [], 180)[0], "no server address"
                 line = server.stdout.readline()
                 assert line, "web server exited"
                 address = re.search(r"http://127\.0\.0\.1:[0-9]+/", line)
                 if address:
+                    deadline.cancel()
                     break
             url = address.group()
             for item in ("", "app.mosaic", "app.js", *HOST, "mosaic_web.wasm?v=1"):
@@ -84,6 +99,7 @@ def test_server(cli, project, env):
             else:
                 raise AssertionError("served a file outside the bundle")
         finally:
+            deadline.cancel()
             server.terminate()
 
 
@@ -112,7 +128,7 @@ def test(tmp):
     generated = app / "view_gen.blood"
     run(cli, "fmt", "--check", cwd=app)
     original = view.read_text()
-    view.write_text(original + "\n\n")
+    view.write_text(original + "\n\n", newline="\n")
     run(cli, "fmt", "--check", cwd=app, ok=False)
     assert view.read_text() == original + "\n\n"
     run(cli, "fmt", view)
@@ -123,10 +139,10 @@ def test(tmp):
     if sys.platform == "linux":
         env["VK_DRIVER_FILES"] = os.environ["MOSAIC_LVP_ICD"]
     run("blood", "check", cwd=app, env=env)
-    view.write_text(original.replace("Hello, hello", "Hello, test"))
+    view.write_text(original.replace("Hello, hello", "Hello, test"), newline="\n")
     run(cli, "build", "desktop", "-o", "build/hello", cwd=app, env=env)
     assert "Hello, test" in generated.read_text()
-    run(app / "build/hello", cwd=app, env=env)
+    run(app / f"build/hello{EXE}", cwd=app, env=env)
     print(run(sys.executable, "scripts/assert-ppm.py", tmp / "frame.ppm").strip())
     (tmp / "frame.ppm").unlink()
     stamp = generated.stat().st_mtime_ns

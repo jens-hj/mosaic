@@ -1,10 +1,12 @@
 """Check the headless runtime even when a Wayland display looks available."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import os
 from pathlib import Path
 import runpy
 import select
+import shutil
 import socket
 import subprocess
 import sys
@@ -14,10 +16,18 @@ sys.path.insert(0, str(Path(__file__).with_name("platform")))
 from driver import Frame  # noqa: E402
 from ios import check_frame  # noqa: E402
 
+EXE = ".exe" if sys.platform == "win32" else ""
+WARP = "adapter=Microsoft Basic Render Driver"
+
 
 @contextmanager
 def display_guard(tmp, env):
-    if sys.platform in ("darwin", "win32"):
+    if sys.platform == "darwin":
+        yield
+        return
+    if sys.platform == "win32":
+        # A driver that does not exist fails any attempt to open SDL's video subsystem.
+        env.update(SDL_VIDEO_DRIVER="invalid", MOSAIC_WGPU_LOG="1")
         yield
         return
     if sys.platform != "linux":
@@ -37,12 +47,54 @@ def display_guard(tmp, env):
                 raise SystemExit("headless renderer connected to Wayland")
 
 
+def run_app(name, env, directory="build", timeout=60):
+    """Windows has no list of drivers to restrict, so look at the adapter that the app reports there."""
+    log = subprocess.PIPE if sys.platform == "win32" else None
+    result = subprocess.run([f"{directory}/{name}{EXE}"], env=env, timeout=timeout, stderr=log, text=True)
+    if result.returncode or (log and WARP not in result.stderr):
+        raise SystemExit(f"{name} exited with {result.returncode}: {result.stderr}")
+
+
+def check_fxc(tmp, env, read_ppm):
+    """Without DXC, wgpu-native falls back to the compiler that is part of Windows. It rejects more shaders."""
+    alone = Path(tmp) / "fxc"
+    alone.mkdir()
+    for lib in ("SDL3", "wgpu_native", "accesskit", "fribidi"):
+        shutil.copy(Path(os.environ["SDL3_DIR"]) / f"bin/{lib}.dll", alone)
+    system = Path(os.environ["SystemRoot"])
+
+    def draw(name, compiler):
+        directory, path, timeout = "build", os.environ["PATH"], 60
+        if compiler == "fxc":
+            # FXC takes over a minute for the shaders of one app on a CI runner.
+            directory, path, timeout = alone, f"{system / 'System32'};{system}", 300
+            shutil.copy(f"build/{name}.exe", alone)
+        frame = Path(tmp) / f"{name}-{compiler}.ppm"
+        run_app(name, dict(env, PATH=path, MOSAIC_INSPECT="0", MOSAIC_MAX_FRAMES="2", MOSAIC_HEADLESS_EVENTS="",
+                           MOSAIC_DUMP_PPM=str(frame)), directory, timeout)
+        return read_ppm(frame)
+
+    names = "glass_mosaic", "components_demo"
+    with ThreadPoolExecutor() as pool:
+        frames = {(name, compiler): pool.submit(draw, name, compiler) for name in names for compiler in ("dxc", "fxc")}
+    for name in names:
+        width, height, dxc = frames[name, "dxc"].result()
+        *size, fxc = frames[name, "fxc"].result()
+        if size != [width, height] or dxc == dxc[:3] * (width * height):
+            raise SystemExit(f"{name}: unexpected frame {width}x{height} with DXC, {size} with FXC")
+        # Animations advance with real time, so compare the frames as a whole.
+        different = sum(abs(a - b) > 24 for a, b in zip(dxc, fxc)) / len(dxc)
+        if different > 0.05:
+            raise SystemExit(f"{name}: FXC changes {different:.1%} of the frame")
+        print(f"{name} with FXC differs from DXC in {different:.2%} of the frame")
+
+
 def check_probe(tmp, env, read_ppm):
     probe = Path(tmp) / "probe.ppm"
     env = dict(env, MOSAIC_INSPECT="0", MOSAIC_DUMP_PPM=str(probe), MOSAIC_HEADLESS_SCALE="1.5",
                MOSAIC_HEADLESS_SIZE="400x600", MOSAIC_HEADLESS_EVENTS="down:50,80;up:50,80")
     env.pop("MOSAIC_DUMP_INSPECTOR_PPM", None)
-    subprocess.run(["build/platform_probe"], env=env, timeout=60, check=True)
+    run_app("platform_probe", env)
     w, h, pixels = read_ppm(probe)
     if (w, h) != (600, 900):
         raise SystemExit(f"unexpected 1.5× probe size {w}x{h}")
@@ -59,7 +111,7 @@ def check_probe(tmp, env, read_ppm):
     # selection here, after the preview has exercised the startup guard.
     if sys.platform == "linux":
         env["NODEVICE_SELECT"] = "1"
-    result = subprocess.run(["build/platform_probe", "--selftest"], env=env,
+    result = subprocess.run([f"build/platform_probe{EXE}", "--selftest"], env=env,
                             timeout=60, check=True, stdout=subprocess.PIPE, text=True)
     if result.stdout.splitlines() != ["SELFTEST executed=6 failed=0"]:
         raise SystemExit(f"unexpected probe self-test summary {result.stdout!r}")
@@ -77,8 +129,10 @@ def main():
                    MOSAIC_DUMP_PPM=str(app), MOSAIC_DUMP_INSPECTOR_PPM=str(inspector))
         env.pop("MOSAIC_HEADLESS_SIZE", None)
         with display_guard(tmp, env):
-            subprocess.run(["build/mosaic_preview"], env=env, timeout=60, check=True)
+            run_app("mosaic_preview", env)
             check_probe(tmp, env, read_ppm)
+            if sys.platform == "win32":
+                check_fxc(tmp, env, read_ppm)
         for frame, expected in ((app, (723, 536)), (inspector, (420, 720))):
             w, h, pixels = read_ppm(frame)
             if (w, h) != expected or pixels == pixels[:3] * (w * h):
