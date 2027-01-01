@@ -270,7 +270,8 @@ Mosaic draws with `wgpu-native` `v29.0.1.1`, opens windows with SDL3 and is writ
 - **Linux x86_64:** tested live over AT-SPI. `packages/mosaic_runtime/test_atspi.py` finds a button by name, presses it and reads the changed text. It runs in `just smoke-window`.
 - **macOS arm64:** the adapter compiles, but has never run.
 - **Web:** the page rebuilds the tree as ARIA elements. In Chromium, Firefox and WebKit, `just test-browser` finds a button by role and name, clicks it and reads the changed text. No screen reader has been tried.
-- **Windows, iOS and Android:** there is no adapter.
+- **Android arm64:** the adapter needs API 29. `scripts/platform/android.py` finds a button through UI Automator, taps it and reads the changed text on an emulator. TalkBack has not been tried.
+- **Windows and iOS:** there is no adapter.
 
 ### Mobile builds
 
