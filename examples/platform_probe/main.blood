@@ -1,0 +1,170 @@
+/// One retained tree and event path for both desktop and SDL callback hosts.
+namespace platform_probe
+
+priv struct Probe {
+    root: mosaic_widgets.ElementId
+    increment: mosaic_widgets.ElementId
+    doubled: mosaic_widgets.ElementId
+    link: mosaic_widgets.ElementId
+    glass: mosaic_widgets.ElementId
+    status: mosaic_widgets.ElementId
+    adapter: str
+    count: u64 = 0
+    lifecycle: u64 = 0
+    magnification: f32 = 1.0
+}
+
+priv fn color(rgb: u32) -> mosaic_core.Color { mosaic_core.Color.from_hex(rgb) }
+
+priv fn font(size: f32, ink: u32) -> mosaic_widgets.InheritedTextStyle {
+    mosaic_widgets.InheritedTextStyle { font_size: .Some(size), font_weight: .Some(600), font_color: .Some(color(ink)) }
+}
+
+priv fn label(mut ui: mosaic_widgets.UiTree, text: str, size: f32) -> mosaic_widgets.ElementId {
+    let id = ui.mount_label(text, mosaic_layout.Style { height: .Auto, shrink: 0.0 }, font(size, 0xe7eefb))
+    ui.set_text_options(id, mosaic_widgets.TextOptions { wrap: true })
+    id
+}
+
+priv fn update_label(mut ui: mosaic_widgets.UiTree, id: mosaic_widgets.ElementId, text: str) {
+    ui.set_text(id, text)
+    ui.set_accessibility(id, .Text, text)
+}
+
+priv fn button(mut ui: mosaic_widgets.UiTree, text: str, width: f32) -> mosaic_widgets.ElementId {
+    ui.mount_button(text, mosaic_layout.Style { width: .Px(width), height: .Px(44.0) },
+        mosaic_widgets.Visual {
+            radii: mosaic_render.CornerRadii.all(12.0),
+            fill: .Some(.Solid(color(0x89b4fa))), hover_fill: .Some(.Solid(color(0xb4dcff))),
+        }, font(16.0, 0x101929))
+}
+
+priv fn panel(mut ui: mosaic_widgets.UiTree) -> (mosaic_widgets.ElementId, mosaic_widgets.ElementId) {
+    let stack = ui.container(mosaic_layout.Style { direction: .Stack, height: .Px(86.0) })
+    let stripes = ui.container(mosaic_layout.Style.row())
+    for rgb in [0x166675u32, 0x235594, 0x503798, 0x912a68, 0xa53d45, 0x8e532b] {
+        let stripe = ui.container(mosaic_layout.Style { direction: .Stack })
+        ui.set_fill(stripe, .Some(.Solid(color(rgb))))
+        // Horizontal bands cross the refracting rim, so changes in depth are visible.
+        for place in [mosaic_layout.Place.TopCenter, .BottomCenter] {
+            let band = ui.container(mosaic_layout.Style { height: .Px(12.0), place: .Some(place) })
+            ui.set_fill(band, .Some(.Solid(mosaic_core.COLOR_WHITE.with_alpha(0.35))))
+            ui.append_child(stripe, band)
+        }
+        ui.append_child(stripes, stripe)
+    }
+    let glass = ui.container(mosaic_layout.Style {
+        margin: mosaic_core.Edges.all(8.0), align: .Center, justify: .Center,
+    })
+    ui.set_pinchable(glass, true)
+    let hint = ui.mount_label("Pinch to refract", mosaic_layout.Style { width: .Auto, height: .Auto }, font(16.0, 0xffffff))
+    ui.set_children(glass, [hint])
+    ui.set_children(stack, [stripes, glass])
+    (stack, glass)
+}
+
+priv fn mount(mut rt: mosaic_runtime.Runtime) -> Probe needs { mosaic_render_wgpu.WgpuSys } {
+    let root = rt.ui.container(mosaic_layout.Style { direction: .Stack, safe_area: mosaic_layout.SAFE_ALL })
+    let body = rt.ui.container(mosaic_layout.Style { padding: mosaic_core.Edges.all(20.0), gap: 12.0 })
+    let title = label(mut rt.ui, "Platform probe", 22.0)
+    let row = rt.ui.container(mosaic_layout.Style { direction: .Row, height: .Px(44.0), gap: 12.0, align: .Center })
+    let increment = button(mut rt.ui, "+1", 68.0)
+    let doubled = label(mut rt.ui, "Doubled: 0", 16.0)
+    let link = button(mut rt.ui, "Open link", 98.0)
+    rt.ui.set_children(row, [increment, doubled, link])
+    let input = rt.ui.mount_text_input("", "Type, select and paste", false,
+        color(0x202c42), color(0x526684), color(0x89b4fa), color(0xffffff), color(0xb4c6df),
+        mosaic_layout.Style { height: .Px(44.0) })
+    let sample = label(mut rt.ui, "Latin   •   العربية   •   日本語   •   🌍", 18.0)
+    let (stack, glass) = panel(mut rt.ui)
+    let list = rt.ui.mount_scroll_view(color(0x89b4fa), mosaic_layout.Style { gap: 10.0 })
+    rt.ui.set_accessibility(list, .List, "Scroll samples")
+    for i in 1..=30 {
+        let item = label(mut rt.ui, "Scroll item $i", 15.0)
+        rt.ui.append_child(list, item)
+    }
+    let status = label(mut rt.ui, "", 13.0)
+    rt.ui.set_children(body, [title, row, input, sample, stack, list, status])
+    rt.ui.set_children(root, [body])
+    for (place, rgb) in [(mosaic_layout.Place.TopLeft, 0x40e9b0u32), (.TopRight, 0x65afff),
+                        (.BottomLeft, 0xff8c79), (.BottomRight, 0xffd469)] {
+        let mark = rt.ui.container(mosaic_layout.Style { width: .Px(12.0), height: .Px(12.0), place: .Some(place) })
+        rt.ui.set_fill(mark, .Some(.Solid(color(rgb))))
+        rt.ui.append_child(root, mark)
+    }
+    Probe { root, increment, doubled, link, glass, status, adapter: rt.renderer.adapter_name() ?? "unavailable" }
+}
+
+priv fn dispatch(mut p: Probe, mut rt: mosaic_runtime.Runtime, ev: mosaic_platform.Event) needs {
+    mosaic_platform.PlatformSys, mosaic_text.TextSys,
+} {
+    if ev is .AppSuspended | .AppResumed | .LowMemory { p.lifecycle += 1 }
+    if ev is .KeyDown { keycode: 27, .. } { rt.running = false }
+    for action in rt.dispatch_ui_event(p.root, ev) {
+        if action is .Click(id) {
+            if id == p.increment {
+                p.count += 1
+                update_label(mut rt.ui, p.doubled, "Doubled: ${p.count * 2}")
+            }
+            if id == p.link {
+                let _ = mosaic_platform.open_url("https://example.org/")
+            }
+        }
+        if action is .Pinch { id, scale, phase: .Update, .. } && id == p.glass {
+            p.magnification = std.f32.clamp(p.magnification * scale, 0.5, 2.5)
+        }
+    }
+}
+
+priv fn paint(p: Probe, mut rt: mosaic_runtime.Runtime) needs {
+    mosaic_platform.PlatformSys, mosaic_text.TextSys, mosaic_render_wgpu.WgpuSys,
+} {
+    let _ = rt.tick_frame()
+    let m = rt.metrics
+    let size = "${m.logical_width}×${m.logical_height}  scale ${m.scale}"
+    let safe = "safe ${m.safe_top},${m.safe_right},${m.safe_bottom},${m.safe_left}"
+    update_label(mut rt.ui, p.status, "$size  $safe  lifecycle ${p.lifecycle}\n${p.adapter}")
+    let depth = (22.0 + 8.0 * std.f32.sin(rt.clock.elapsed_s * 2.0)) * p.magnification
+    rt.ui.set_visual(p.glass, mosaic_widgets.Visual {
+        radii: mosaic_render.CornerRadii.all(22.0),
+        backdrop: .Some(mosaic_render.BackdropFilter {
+            rect: mosaic_core.RECT_ZERO, blur_sigma: 1.0,
+            refraction: .Some(mosaic_render.Refraction { bezel: 18.0, thickness: depth }),
+            border: .Some(mosaic_render.Stroke.inset(mosaic_core.COLOR_WHITE.with_alpha(0.55), 1.0)),
+        }),
+    })
+    let scene = mosaic_render.Scene.new(color(0x101929))
+    rt.layout_and_paint(p.root, mut scene)
+    let _ = rt.present(mut scene)
+}
+
+priv fn config() -> mosaic_runtime.AppConfig {
+    mosaic_runtime.AppConfig.new("Mosaic Platform Probe").size(640, 640)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let args = std.os.args()
+        if args.contains("--selftest") {
+            let (summary, passed) = selftest()
+            if (try std.sys.Stdio.write_out("$summary\n")).is_err() || !passed { return 1 }
+            return 0
+        }
+        let limit: u64 = 0
+        for i in 0..args.len() {
+            if args[i] == "--frames" && i + 1 < args.len() { limit = std.num.parse_u64(args[i + 1]) ?? 0 }
+        }
+        let .Ok(rt) = try config().open() else { return 1 }
+        let probe = mount(mut rt)
+        while rt.running && (limit == 0 || rt.clock.frame_count < limit) {
+            let next = rt.wait_event_if_idle(true)
+            while next is .Some(ev) {
+                dispatch(mut probe, mut rt, ev)
+                next = rt.poll_event()
+            }
+            if rt.running && !rt.is_suspended() { paint(probe, mut rt) }
+        }
+        mosaic_runtime.Runtime.close(move rt)
+        0
+    }
+}

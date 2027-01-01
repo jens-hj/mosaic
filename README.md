@@ -273,7 +273,7 @@ Mosaic draws with `wgpu-native` `v29.0.1.1`, opens windows with SDL3 and is writ
 
 ### Mobile builds
 
-The mobile recipes package `examples/counter_mosaic`. Android needs the SDK and NDK. iOS needs an Apple Silicon Mac with full Xcode.
+The mobile recipes package `examples/counter_mosaic` by default. Pass `--app platform_probe` to run the same 6 conformance checks as the desktop self-test during mobile startup. The host logs the result and fails initialization if a check fails. Android needs the SDK and NDK. iOS needs an Apple Silicon Mac with full Xcode.
 
 ```sh
 nix develop -c just build-android         # add --run to install and launch with adb
@@ -301,7 +301,7 @@ The first build fetches pinned mobile dependencies and compiles the text stack. 
 
 ## Packages
 
-The workspace has 32 members: 13 packages, 3 tools and 16 examples.
+The workspace has 33 members, including 13 packages, 3 tools and 17 examples. The window smoke test runs all 15 native examples under Vulkan validation.
 
 | Package | What it does |
 | --- | --- |
@@ -342,6 +342,7 @@ Run these recipes inside `nix develop`.
 | `examples/chat_demo` | A chat with 100,000 messages in a `VirtualList`. Run `just run-chat`. |
 | `examples/markdown_demo` | A Markdown viewer. Run `just run-markdown`. |
 | `examples/a2ui_demo` | A scripted A2UI stream with working actions. Run `just run-a2ui`. |
+| `examples/platform_probe` | Native input, multilingual text, glass, safe areas and device status. Run `just run-probe` or `just run-probe --selftest`. |
 | `examples/counter_mosaic` | A small app with a view in `.mosaic`. Run `just run-counter`. |
 | `examples/glass_mosaic` | A glass studio with a view in `.mosaic`. Run `just run-glass-mosaic`. |
 | `examples/dashboard_app` | Relay, an operations dashboard. Run `just run-dashboard`. |
@@ -431,7 +432,7 @@ nix develop -c just check               # shader copy, documented facts, types a
 nix develop -c just test                # all Blood tests, uncached, on llvmpipe
 nix develop -c just test-asan           # packages with C code under AddressSanitizer
 nix develop -c just test-ubsan          # the same under UndefinedBehaviorSanitizer
-nix develop -c just build               # all 17 native binaries
+nix develop -c just build               # all 18 native binaries
 nix develop -c just test-cli            # scaffold, build, render and serve a standalone app
 nix develop -c just test-headless       # scripted capture with a fake display socket on Linux
 nix develop -c just test-mobile         # SDL callback lifecycle with the counter shared library

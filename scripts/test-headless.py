@@ -33,6 +33,31 @@ def display_guard(tmp, env):
                 raise SystemExit("headless renderer connected to Wayland")
 
 
+def check_probe(tmp, env, read_ppm):
+    probe = Path(tmp) / "probe.ppm"
+    env = dict(env, MOSAIC_INSPECT="0", MOSAIC_DUMP_PPM=str(probe), MOSAIC_HEADLESS_SCALE="1.5",
+               MOSAIC_HEADLESS_SIZE="400x600", MOSAIC_HEADLESS_EVENTS="down:50,80;up:50,80")
+    env.pop("MOSAIC_DUMP_INSPECTOR_PPM", None)
+    subprocess.run(["build/platform_probe"], env=env, timeout=60, check=True)
+    w, h, pixels = read_ppm(probe)
+    if (w, h) != (600, 900):
+        raise SystemExit(f"unexpected 1.5× probe size {w}x{h}")
+    for x, y, color in [(8, 8, "40e9b0"), (w-8, 8, "65afff"),
+                        (8, h-8, "ff8c79"), (w-8, h-8, "ffd469")]:
+        i = 3 * (y*w+x)
+        if any(abs(a-b) > 4 for a, b in zip(pixels[i:i+3], bytes.fromhex(color))):
+            raise SystemExit(f"missing safe-area marker at {x},{y}")
+    # Renderer-only checks create no SDL window. Disable implicit display
+    # selection here, after the preview has exercised the startup guard.
+    if sys.platform == "linux":
+        env["NODEVICE_SELECT"] = "1"
+    result = subprocess.run(["build/platform_probe", "--selftest"], env=env,
+                            timeout=60, check=True, stdout=subprocess.PIPE, text=True)
+    if result.stdout.splitlines() != ["SELFTEST executed=6 failed=0"]:
+        raise SystemExit(f"unexpected probe self-test summary {result.stdout!r}")
+    print(result.stdout.strip())
+
+
 def main():
     read_ppm = runpy.run_path("scripts/assert-ppm.py")["read_ppm"]
     with tempfile.TemporaryDirectory() as tmp:
@@ -45,6 +70,7 @@ def main():
         env.pop("MOSAIC_HEADLESS_SIZE", None)
         with display_guard(tmp, env):
             subprocess.run(["build/mosaic_preview"], env=env, timeout=60, check=True)
+            check_probe(tmp, env, read_ppm)
         for frame, expected in ((app, (723, 536)), (inspector, (420, 720))):
             w, h, pixels = read_ppm(frame)
             if (w, h) != expected or pixels == pixels[:3] * (w * h):

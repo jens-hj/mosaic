@@ -1,0 +1,68 @@
+/// Nonblocking SDL host for the same probe and actions as main.blood.
+namespace platform_probe
+
+priv linear struct MobileProbe {
+    runtime: mosaic_runtime.StoredRuntime
+    probe: Probe
+}
+
+@export("mosaic_mobile_init")
+pub fn mobile_init() -> u64 {
+    provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let (summary, passed) = selftest()
+        mosaic_platform.log_message(summary)
+        if !passed { return 0 }
+        let .Ok(rt) = try config().open() else { return 0 }
+        let probe = mount(mut rt)
+        let runtime = mosaic_runtime.Runtime.store(move rt)
+        match std.hot.try_box_new(MobileProbe { runtime, probe }) {
+            .Ok(handle) => handle,
+            .Err(app) => {
+                let MobileProbe { runtime, probe: _ } = app
+                mosaic_runtime.Runtime.close(mosaic_runtime.StoredRuntime.resume(move runtime))
+                0
+            }
+        }
+    }
+}
+
+@export("mosaic_mobile_event")
+pub fn mobile_event(handle: u64, event: std.ffi.Ptr<u8>) -> bool {
+    provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let .Some(input) = mosaic_platform.host_event(event) else { return true }
+        let MobileProbe { runtime, probe } = std.hot.box_take<MobileProbe>(handle)
+        let rt = mosaic_runtime.StoredRuntime.resume(move runtime)
+        if input.window_id == 0 || input.window_id == rt.window_id {
+            if rt.handle_host_event(input.event) is .Some(ev) {
+                dispatch(mut probe, mut rt, ev)
+            }
+        }
+        let running = rt.running
+        let runtime = mosaic_runtime.Runtime.store(move rt)
+        std.hot.box_put(handle, MobileProbe { runtime, probe })
+        running
+    }
+}
+
+@export("mosaic_mobile_iterate")
+pub fn mobile_iterate(handle: u64) -> bool {
+    provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let MobileProbe { runtime, probe } = std.hot.box_take<MobileProbe>(handle)
+        let rt = mosaic_runtime.StoredRuntime.resume(move runtime)
+        if rt.running && !rt.is_suspended() {
+            paint(probe, mut rt)
+        }
+        let running = rt.running
+        let runtime = mosaic_runtime.Runtime.store(move rt)
+        std.hot.box_put(handle, MobileProbe { runtime, probe })
+        running
+    }
+}
+
+@export("mosaic_mobile_quit")
+pub fn mobile_quit(handle: u64) {
+    provide { mosaic_platform.PlatformSys, mosaic_render_wgpu.WgpuSys, mosaic_text.TextSys } {
+        let MobileProbe { runtime, probe: _ } = std.hot.box_into_inner<MobileProbe>(handle)
+        mosaic_runtime.Runtime.close(mosaic_runtime.StoredRuntime.resume(move runtime))
+    }
+}

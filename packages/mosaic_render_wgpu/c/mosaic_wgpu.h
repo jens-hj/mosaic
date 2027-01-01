@@ -294,6 +294,7 @@ uint64_t mosaic_wgpu_create_headless(
     const char *quad_wgsl
 );
 
+uint64_t mosaic_wgpu_adapter_name(uint64_t handle, uint8_t *out, uint64_t cap);
 void mosaic_wgpu_headless_size(uint64_t handle, uint32_t *width, uint32_t *height);
 void mosaic_wgpu_headless_dump(uint64_t handle, int32_t inspector);
 // Borrowed texture and view, valid until resize or destruction.

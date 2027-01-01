@@ -2340,6 +2340,17 @@ uint64_t mosaic_wgpu_create_headless(
     return (uint64_t)(uintptr_t)ctx;
 }
 
+uint64_t mosaic_wgpu_adapter_name(uint64_t handle, uint8_t *out, uint64_t cap) {
+    MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
+    WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+    if (!ctx || !ctx->adapter || wgpuAdapterGetInfo(ctx->adapter, &info) != WGPUStatus_Success)
+        return 0;
+    size_t len = info.device.data ? info.device.length : 0;
+    if (len && len <= cap) memcpy(out, info.device.data, len);
+    wgpuAdapterInfoFreeMembers(info);
+    return len;
+}
+
 void mosaic_wgpu_headless_size(uint64_t handle, uint32_t *width, uint32_t *height) {
     MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
     *width = ctx && ctx->headless_tex ? ctx->phys_width : 0;

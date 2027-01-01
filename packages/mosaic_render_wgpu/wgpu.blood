@@ -107,6 +107,7 @@ pub extern service WgpuSys {
         quad_wgsl: std.ffi.CStr,
     ) -> u64 = "mosaic_wgpu_create_headless"
 
+    fn adapter_name(handle: u64, @ptr mut out: [u8], cap: u64) -> u64 = "mosaic_wgpu_adapter_name"
     fn headless_size(handle: u64, mut w: u32, mut h: u32) = "mosaic_wgpu_headless_size"
     fn headless_dump(handle: u64, inspector: i32) = "mosaic_wgpu_headless_dump"
     fn headless_texture(handle: u64) -> u64 = "mosaic_wgpu_headless_texture"
@@ -304,6 +305,16 @@ pub linear struct WgpuRenderer {
     priv draw_keys: FrameNeeds
     priv pending_glyphs: Map<u64, mosaic_render.GlyphUpload>
     priv pending_images: Map<u64, mosaic_render.ImageUpload>
+}
+
+/// The device name reported by the selected adapter, if available.
+pub fn WgpuRenderer.adapter_name(r: WgpuRenderer) -> Option<str> needs { WgpuSys } {
+    let bytes: Vec<u8> = []
+    let len = WgpuSys.adapter_name(r.raw, mut bytes.items.slice_mut(0, 0), 0)
+    if len == 0 { return .None }
+    bytes = Vec.filled(len, 0)
+    if WgpuSys.adapter_name(r.raw, mut bytes.items.slice_mut(0, len), len) != len { return .None }
+    (try std.text.from_utf8_slice(bytes.view_of())).ok()
 }
 
 @derive(Copy)

@@ -47,6 +47,10 @@ static char *g_clipboard;
 static Uint32 g_lifecycle_event;
 static uint32_t g_last_transition;
 
+void mosaic_platform_log_message(const char *message) {
+    SDL_Log("%s", message);
+}
+
 int32_t mosaic_platform_is_mobile(void) {
     return MOSAIC_MOBILE;
 }

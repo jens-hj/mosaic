@@ -66,6 +66,12 @@ web_abi = same(
 FACTS = [
     (r"(\d+) WGSL shaders", len(runpy.run_path(str(ROOT / "scripts/sync-shaders.py"))["SHADER_MAP"])),
     (r"(\d+) native binaries", binaries()),
+    (r"(\d+) native examples", len(list((ROOT / "examples").glob("*/main.blood")))),
+    (r"(\d+) conformance checks", same(
+        "self-test count",
+        ("examples/platform_probe/selftest.blood", r"EXPECTED_CHECKS: u64 = (\d+)"),
+        ("scripts/test-headless.py", r"SELFTEST executed=(\d+) failed=0"),
+    )),
     (r"(\d+) members", len(members)),
     (r"(\d+) packages\b", kinds["packages"]),
     (r"(\d+) tools\b", kinds["tools"]),

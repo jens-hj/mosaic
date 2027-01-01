@@ -96,6 +96,10 @@ check-generated: _generate
     diff -u <(printf '%s\n' examples/*/view_gen.blood | sort) <(awk '{ print "examples/" $1 "/view_gen.blood" }' scripts/views.txt | sort)
     while read -r app _; do diff -u "examples/$app/view_gen.blood" "build/gen/$app.blood"; done < scripts/views.txt
 
+# Run the platform conformance app or its in-app checks
+run-probe *ARGS:
+    blood run platform_probe.main -- {{ARGS}}
+
 # Run the `.mosaic`-authored Reactive Counter example
 run-counter *ARGS:
     blood run counter_mosaic.main -- {{ARGS}}
@@ -107,6 +111,7 @@ run-glass-mosaic *ARGS:
 # Build all native programs, including the three command line tools
 build: check-generated
     blood build landing_app.main -o build/landing_app
+    blood build platform_probe.main -o build/platform_probe
     blood build glass_demo.main -o build/glass_demo
     blood build liquid_glass.main -o build/liquid_glass
     blood build chat_demo.main -o build/chat_demo
