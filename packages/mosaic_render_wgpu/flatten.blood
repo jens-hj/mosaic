@@ -42,15 +42,16 @@ priv fn fnv1a_str(s: str) -> u64 {
     h
 }
 
-/// One 2D polyline vertex in logical pixels relative to its shape center (`path_points` storage buffer).
+/// One 2D polyline vertex in logical pixels relative to its shape center. All lanes are floats because
+/// it shares an `array<vec4f>` storage buffer with the clip records.
 @repr(C)
 @derive(Copy, Eq)
 pub struct PathPointGpu {
     pub x: f32 = 0.0
     pub y: f32 = 0.0
     /// Absolute exclusive end and stroke closure, read at each contour's first point.
-    pub contour_end: u32 = 0
-    pub closed: u32 = 0
+    pub contour_end: f32 = 0.0
+    pub closed: f32 = 0.0
 }
 
 /// Ancestor of an inline clip, stored once for all draws under the same push.
@@ -823,7 +824,7 @@ priv fn FlattenedScene.flatten_with_scale(
     f.end_behind_run()
     f.culled_draws.clear()
 
-    // Ensure at least 1 dummy point so the `path_points` storage buffer is always non-empty.
+    // Ensure at least 1 dummy point so the `geometry` storage buffer is always non-empty.
     f.path_points.push(PathPointGpu {})
 
     if include_uploads {
@@ -1120,11 +1121,11 @@ priv fn FlattenedScene.shape_parts(
             for index in 0..=contours.len() {
                 let end = mosaic_render.path_contour_end(contours, index, first, points.len())
                 if end - first >= 2 {
-                    let contour_end = (f.path_points.len() + (end - first)).to_u32()
+                    let contour_end = (f.path_points.len() + (end - first)).to_f32()
                     let close = contour_closed.get_cloned(index) ?? closed
                     for i in first..end {
                         f.path_points.push(PathPointGpu {
-                            x: points[i].x, y: points[i].y, contour_end, closed: if close { 1 } else { 0 },
+                            x: points[i].x, y: points[i].y, contour_end, closed: if close { 1.0 } else { 0.0 },
                         })
                     }
                 }
@@ -1616,7 +1617,7 @@ priv fn exact_field(c: mosaic_render.Contour) -> ExactField {
                 let eps = 0.000001 * std.f32.max(std.f32.abs(mid.x) + std.f32.abs(mid.y), lo.distance_to(hi))
                 let right = field_inside(c, mid.add(n.scale(eps)))
                 let left = field_inside(c, mid.add(n.scale(-eps)))
-                let side: u32 = if left == right { 0 } else if left { 1 } else { 2 }
+                let side: f32 = if left == right { 0.0 } else if left { 1.0 } else { 2.0 }
                 result.pairs.push(PathPointGpu { x: lo.x - center.x, y: lo.y - center.y, closed: side })
                 result.pairs.push(PathPointGpu { x: hi.x - center.x, y: hi.y - center.y })
             }

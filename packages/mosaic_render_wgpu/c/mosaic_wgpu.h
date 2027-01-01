@@ -27,8 +27,8 @@ typedef struct MosaicSurfaceHandle {
 typedef struct MosaicPathPointGpu {
     float x;
     float y;
-    uint32_t contour_end; /* absolute exclusive index */
-    uint32_t closed;
+    float contour_end; /* absolute exclusive index */
+    float closed;
 } MosaicPathPointGpu;
 
 typedef struct MosaicClipGpu {

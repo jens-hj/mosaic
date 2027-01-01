@@ -447,7 +447,8 @@ struct Uniforms {
     viewport: vec2<f32>,
     // Physical pixels per logical pixel (DPI scale factor).
     scale: f32,
-    _pad: f32,
+    // First clip record in `geometry`.
+    clip_start: u32,
     region: vec4<f32>,
 };
 
@@ -580,7 +581,15 @@ struct PathPoint {
     contour_end: u32,
     closed: u32,
 };
-@group(PAINT_GROUP) @binding(2) var<storage, read> path_points: array<PathPoint>;
+// The frame's path points, one vec4 each, then its clip records, four each.
+// Together they keep every pipeline within the four storage buffers per stage
+// that downlevel devices allow. All values are plain floats, exact as indices.
+@group(PAINT_GROUP) @binding(2) var<storage, read> geometry: array<vec4f>;
+
+fn path_point(i: u32) -> PathPoint {
+    let v = geometry[i];
+    return PathPoint(v.xy, u32(v.z), u32(v.w));
+}
 
 // Whether a corner exponent is the circular n = 2 — `CornerExponents::CIRCULAR`,
 // the default, and so the case worth not paying `pow` for. Both the p-norm and
@@ -708,9 +717,9 @@ fn contour_segments(span: vec4f, p: vec2f) -> vec3f {
     var grad = vec2f(0, 1);
     var winding = 0i;
     for (var i = u32(span.x); i < u32(span.y); i += 2u) {
-        let edge = path_points[i];
+        let edge = path_point(i);
         let a = edge.pos;
-        let b = path_points[i+1u].pos;
+        let b = path_point(i+1u).pos;
         let v = b - a;
         if ((a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y)*v.x/v.y) {
             winding += select(-1i, 1i, v.y > 0.0);
@@ -984,7 +993,11 @@ struct ClipGpu {
     exps: vec4<f32>,
     rot: vec4<f32>,
 };
-@group(PAINT_GROUP) @binding(3) var<storage, read> clips: array<ClipGpu>;
+
+fn clip_node(index: u32) -> ClipGpu {
+    let i = u.clip_start + index * 4u;
+    return ClipGpu(geometry[i], geometry[i + 1u], geometry[i + 2u], geometry[i + 3u]);
+}
 
 fn clip_sample(world: vec2<f32>, bounds: vec4<f32>, radii: vec4<f32>, exps: vec4<f32>,
                rot: vec2<f32>, inverted: bool) -> f32 {
@@ -1002,7 +1015,7 @@ fn clip_coverage(world: vec2<f32>, bounds: vec4<f32>, radii: vec4<f32>, exps: ve
     var coverage = clip_sample(world, bounds, radii, exps, rot.xy, rot.z > 1.5);
     var index = head;
     while (index >= 0 && coverage > 0.0) {
-        let node = clips[u32(index)];
+        let node = clip_node(u32(index));
         coverage *= clip_sample(world, node.bounds, node.radii, node.exps, node.rot.xy, node.rot.z > 0.5);
         index = i32(node.rot.w);
     }
@@ -1079,7 +1092,7 @@ fn sd_path(p: vec2<f32>, a: vec4<f32>, b: vec4<f32>, mode: f32, stroke: vec2<f32
     var winding = 0i;
     var base = u32(a.x);
     while (base < end) {
-        let start = path_points[base];
+        let start = path_point(base);
         if (start.contour_end <= base + 1u || start.contour_end > end) { break; }
         let n = start.contour_end - base;
         let closed = start.closed != 0u || mode == 0.0;
@@ -1087,8 +1100,8 @@ fn sd_path(p: vec2<f32>, a: vec4<f32>, b: vec4<f32>, mode: f32, stroke: vec2<f32
         var d = 1e30;
         var turns = 0i;
         for (var i = 0u; i < segments; i++) {
-            let pa = path_points[base + i].pos;
-            let pb = path_points[base + (i + 1u) % n].pos;
+            let pa = path_point(base + i).pos;
+            let pb = path_point(base + (i + 1u) % n).pos;
             let e = pb - pa;
             let w = p - pa;
             let t = clamp(dot(w, e) / max(dot(e, e), 1e-12), 0.0, 1.0);
@@ -1116,10 +1129,10 @@ fn sd_path(p: vec2<f32>, a: vec4<f32>, b: vec4<f32>, mode: f32, stroke: vec2<f32
             let first = select(1u, 0u, closed);
             let last = select(n - 1u, n, closed);
             for (var k = first; k < last; k = k + 1u) {
-                let v = path_points[base + k].pos;
+                let v = path_point(base + k).pos;
                 let pv = p - v;
-                let into = normalize(v - path_points[base + (k + n - 1u) % n].pos);
-                let out = normalize(path_points[base + (k + 1u) % n].pos - v);
+                let into = normalize(v - path_point(base + (k + n - 1u) % n).pos);
+                let out = normalize(path_point(base + (k + 1u) % n).pos - v);
                 if (dot(pv, into) > 0.0 && dot(pv, out) < 0.0) {
                     // Half the angle between the edges, as its cosine: the miter
                     // reaches 1/cos of a half-width, so this is also the limit
@@ -1140,9 +1153,9 @@ fn sd_path(p: vec2<f32>, a: vec4<f32>, b: vec4<f32>, mode: f32, stroke: vec2<f32
             let half_width = stroke.y * 0.5;
             d = abs(select(d, -d, turns != 0i) - stroke.x) - half_width;
             if (!closed && abs(b.x - CAP_ROUND) > 0.5) {
-                let tail = path_points[base + n - 1u].pos;
-                let head_dir = path_points[base + 1u].pos - start.pos;
-                let tail_dir = tail - path_points[base + n - 2u].pos;
+                let tail = path_point(base + n - 1u).pos;
+                let head_dir = path_point(base + 1u).pos - start.pos;
+                let tail_dir = tail - path_point(base + n - 2u).pos;
                 let extend = select(0.0, half_width, b.x == CAP_SQUARE);
                 let before = -dot(p - start.pos, head_dir) / max(length(head_dir), 1e-6);
                 let after = dot(p - tail, tail_dir) / max(length(tail_dir), 1e-6);
@@ -1379,7 +1392,7 @@ priv const RAW_QUAD_BATCH_WGSL: str = r#"// Retained local geometry. Shadow, rel
 struct Uniforms {
     viewport: vec2f,
     scale: f32,
-    _pad: f32,
+    clip_start: u32,
     region: vec4f,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -1646,7 +1659,7 @@ struct Uniforms {
     viewport: vec2<f32>,
     // Physical pixels per logical pixel (DPI scale factor).
     scale: f32,
-    _pad: f32,
+    clip_start: u32,
     region: vec4<f32>,
 };
 
@@ -1777,7 +1790,7 @@ struct Uniforms {
     viewport: vec2<f32>,
     // Physical pixels per logical pixel (DPI scale factor).
     scale: f32,
-    _pad: f32,
+    clip_start: u32,
     region: vec4<f32>,
 };
 
@@ -2033,7 +2046,7 @@ priv const RAW_BACKDROP_WGSL: str = r#"// This file is not compiled verbatim: `b
 struct Uniforms {
     viewport: vec2<f32>,
     scale: f32,
-    _pad: f32,
+    clip_start: u32,
     region: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;

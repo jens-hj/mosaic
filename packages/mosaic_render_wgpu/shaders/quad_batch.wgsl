@@ -2,7 +2,7 @@
 struct Uniforms {
     viewport: vec2f,
     scale: f32,
-    _pad: f32,
+    clip_start: u32,
     region: vec4f,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;

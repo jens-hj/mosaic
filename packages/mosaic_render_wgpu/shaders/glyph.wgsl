@@ -12,7 +12,7 @@ struct Uniforms {
     viewport: vec2<f32>,
     // Physical pixels per logical pixel (DPI scale factor).
     scale: f32,
-    _pad: f32,
+    clip_start: u32,
     region: vec4<f32>,
 };
 

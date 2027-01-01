@@ -21,7 +21,7 @@
 typedef struct FrameUniformsGpu {
     float viewport[2];
     float scale;
-    float pad;
+    uint32_t clip_start; /* first clip in geometry_buf, in vec4s */
     float region[4];
 } FrameUniformsGpu;
 
@@ -49,9 +49,12 @@ typedef struct GlyphInstanceGpu {
     float quad_rot[4];
 } GlyphInstanceGpu;
 
+/* Path points and clips share one array of vec4. */
+#define GEOMETRY_STRIDE 16u
+
 /* Storage strides and packed vec4 vertex lanes shared with flatten.blood and WGSL. */
-_Static_assert(sizeof(MosaicPathPointGpu) == 16, "PathPoint storage stride");
-_Static_assert(sizeof(MosaicClipGpu) == 64, "ClipGpu storage stride");
+_Static_assert(sizeof(MosaicPathPointGpu) == GEOMETRY_STRIDE, "PathPoint storage stride");
+_Static_assert(sizeof(MosaicClipGpu) == 4 * GEOMETRY_STRIDE, "ClipGpu storage stride");
 _Static_assert(sizeof(MosaicShapeInstanceGpu) == 13 * 16, "shape attributes");
 _Static_assert(sizeof(GlyphInstanceGpu) == 9 * 16, "glyph and image attributes");
 _Static_assert(sizeof(MaskInstGpu) == 4 * 16, "raster mask attributes");
@@ -214,10 +217,8 @@ typedef struct MosaicWgpuCtx {
     /* Grow-only dynamic upload buffers. */
     WGPUBuffer shape_buf;
     size_t shape_cap;
-    WGPUBuffer path_points_buf;
-    size_t path_points_cap;
-    WGPUBuffer clip_buf;
-    size_t clip_cap;
+    WGPUBuffer geometry_buf; /* path points, then clips */
+    size_t geometry_cap;
     WGPUBuffer glyph_buf;
     size_t glyph_cap;
     GlyphInstanceGpu *glyph_cpu_scratch;
@@ -459,11 +460,11 @@ static int ensure_buffer(MosaicWgpuCtx *ctx, WGPUBuffer *buf, size_t *cap,
         wgpuBindGroupRelease(*dependent);
         *dependent = NULL;
     }
-    if ((buf == &ctx->clip_buf || buf == &ctx->material_buf || buf == &ctx->path_points_buf) && ctx->quad_bg) {
+    if ((buf == &ctx->geometry_buf || buf == &ctx->material_buf) && ctx->quad_bg) {
         wgpuBindGroupRelease(ctx->quad_bg);
         ctx->quad_bg = NULL;
     }
-    if ((buf == &ctx->clip_buf || buf == &ctx->material_buf || buf == &ctx->path_points_buf) && ctx->backdrop_params_bg) {
+    if ((buf == &ctx->geometry_buf || buf == &ctx->material_buf) && ctx->backdrop_params_bg) {
         wgpuBindGroupRelease(ctx->backdrop_params_bg);
         ctx->backdrop_params_bg = NULL;
     }
@@ -494,10 +495,8 @@ static int reserve_frame(MosaicWgpuCtx *ctx, const MosaicFrameDesc *f) {
                          WGPUBufferUsage_Vertex, "mosaic_layers", NULL) &&
            ensure_buffer(ctx, &ctx->mask_inst_buf, &ctx->mask_inst_cap, f->mask_op_count, sizeof(MaskInstGpu),
                          WGPUBufferUsage_Vertex, "mosaic_masks", NULL) &&
-           ensure_buffer(ctx, &ctx->path_points_buf, &ctx->path_points_cap, f->path_point_count, sizeof(MosaicPathPointGpu),
-                         WGPUBufferUsage_Storage, "mosaic_path_points", &ctx->paint_bg) &&
-           ensure_buffer(ctx, &ctx->clip_buf, &ctx->clip_cap, f->clip_count, sizeof(MosaicClipGpu),
-                         WGPUBufferUsage_Storage, "mosaic_clips", &ctx->paint_bg) &&
+           ensure_buffer(ctx, &ctx->geometry_buf, &ctx->geometry_cap, (size_t)f->path_point_count + (size_t)f->clip_count * 4,
+                         GEOMETRY_STRIDE, WGPUBufferUsage_Storage, "mosaic_geometry", &ctx->paint_bg) &&
            ensure_buffer(ctx, &ctx->paint_layer_buf, &ctx->paint_layer_cap, f->paint_layer_count, sizeof(MosaicPaintLayerGpu),
                          WGPUBufferUsage_Storage, "mosaic_paint_layers", &ctx->paint_bg) &&
            ensure_buffer(ctx, &ctx->paint_stop_buf, &ctx->paint_stop_cap, f->paint_stop_count, sizeof(MosaicPaintStopGpu),
@@ -1251,10 +1250,11 @@ static int init_pipelines(
     materials.visibility = WGPUShaderStage_Fragment;
     materials.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
 
-    /* Paint Group: paint_layers (0), paint_stops (1), path_points (2), clips (3). */
+    /* Paint group: paint_layers (0), paint_stops (1), geometry (2), contour_map (4), materials (5).
+     * open_device allows four storage buffers per stage. */
     {
-        WGPUBindGroupLayoutEntry entries[6];
-        for (int i = 0; i < 4; i++) {
+        WGPUBindGroupLayoutEntry entries[5];
+        for (int i = 0; i < 3; i++) {
             entries[i] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
             entries[i].binding = (uint32_t)i;
             entries[i].visibility = WGPUShaderStage_Fragment;
@@ -1262,9 +1262,9 @@ static int init_pipelines(
         }
         WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
         d.label = sv("mosaic_paint_bgl");
-        entries[4] = fields;
-        entries[5] = materials;
-        d.entryCount = 6;
+        entries[3] = fields;
+        entries[4] = materials;
+        d.entryCount = 5;
         d.entries = entries;
         ctx->paint_bgl = wgpuDeviceCreateBindGroupLayout(ctx->device, &d);
     }
@@ -1304,24 +1304,22 @@ static int init_pipelines(
         ctx->layer_tex_bgl = wgpuDeviceCreateBindGroupLayout(ctx->device, &d);
     }
 
-    /* Backdrop or quad params (0) and shared field/clip bindings (2..5). */
+    /* Backdrop or quad params (0) and shared geometry and field bindings (2, 4, 5). */
     {
-        WGPUBindGroupLayoutEntry entries[5];
+        WGPUBindGroupLayoutEntry entries[4];
         entries[0] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         entries[0].binding = 0;
         entries[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
         entries[0].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
         entries[1] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-        entries[1].binding = 3;
+        entries[1].binding = 2;
         entries[1].visibility = WGPUShaderStage_Fragment;
         entries[1].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
         WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
         d.label = sv("mosaic_backdrop_params_bgl");
         entries[2] = fields;
         entries[3] = materials;
-        entries[4] = entries[1];
-        entries[4].binding = 2;
-        d.entryCount = 5;
+        d.entryCount = 4;
         d.entries = entries;
         ctx->backdrop_params_bgl = wgpuDeviceCreateBindGroupLayout(ctx->device, &d);
     }
@@ -2153,11 +2151,24 @@ static MosaicWgpuCtx *open_device(WGPUInstance instance, WGPUSurface surface) {
                     (unsigned)info.backendType);
             wgpuAdapterInfoFreeMembers(info);
         }
+        WGPULimits most = WGPU_LIMITS_INIT;
+        if (wgpuAdapterGetLimits(ctx->adapter, &most) == WGPUStatus_Success) {
+            MOSAIC_LOG("mosaic_wgpu: adapter limits storage_buffers=%u inter_stage=%u texture_2d=%u buffer=%llu\n",
+                    (unsigned)most.maxStorageBuffersPerShaderStage, (unsigned)most.maxInterStageShaderVariables,
+                    (unsigned)most.maxTextureDimension2D, (unsigned long long)most.maxBufferSize);
+        }
     }
 
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
     ddesc.label = sv("mosaic_device");
     ddesc.uncapturedErrorCallbackInfo.callback = on_uncaptured_error;
+    /* wgpu-native drops to its downlevel limits when an adapter misses one default. Every iOS GPU
+     * does, with 15 inter-stage variables against 16. Ask for these on all platforms, so a shader
+     * that outgrows an iPhone fails on the desktop too. Undefined fields keep wgpu's choice. */
+    WGPULimits limits = WGPU_LIMITS_INIT;
+    limits.maxStorageBuffersPerShaderStage = 4;
+    limits.maxInterStageShaderVariables = 15;
+    ddesc.requiredLimits = &limits;
     DeviceResult *dres = calloc(1, sizeof(*dres));
     if (!dres) goto fail;
     WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
@@ -2438,8 +2449,7 @@ void mosaic_wgpu_destroy(uint64_t handle) {
     if (ctx->quad_pipeline) wgpuRenderPipelineRelease(ctx->quad_pipeline);
     if (ctx->quad_encoded_pipeline) wgpuRenderPipelineRelease(ctx->quad_encoded_pipeline);
     if (ctx->shape_buf) wgpuBufferRelease(ctx->shape_buf);
-    if (ctx->path_points_buf) wgpuBufferRelease(ctx->path_points_buf);
-    if (ctx->clip_buf) wgpuBufferRelease(ctx->clip_buf);
+    if (ctx->geometry_buf) wgpuBufferRelease(ctx->geometry_buf);
     if (ctx->glyph_buf) wgpuBufferRelease(ctx->glyph_buf);
     if (ctx->image_inst_buf) wgpuBufferRelease(ctx->image_inst_buf);
     if (ctx->layer_inst_buf) wgpuBufferRelease(ctx->layer_inst_buf);
@@ -2703,10 +2713,10 @@ static float clampf(float v, float lo, float hi) {
 }
 
 static int ensure_bindings(MosaicWgpuCtx *ctx, int has_backdrops) {
-    WGPUBindGroupEntry clip = WGPU_BIND_GROUP_ENTRY_INIT;
-    clip.binding = 3;
-    clip.buffer = ctx->clip_buf;
-    clip.size = ctx->clip_cap;
+    WGPUBindGroupEntry geometry = WGPU_BIND_GROUP_ENTRY_INIT;
+    geometry.binding = 2;
+    geometry.buffer = ctx->geometry_buf;
+    geometry.size = ctx->geometry_cap;
     WGPUBindGroupEntry fields = WGPU_BIND_GROUP_ENTRY_INIT;
     fields.binding = 4;
     fields.textureView = ctx->contour_view;
@@ -2714,12 +2724,8 @@ static int ensure_bindings(MosaicWgpuCtx *ctx, int has_backdrops) {
     materials.binding = 5;
     materials.buffer = ctx->material_buf;
     materials.size = ctx->material_cap;
-    WGPUBindGroupEntry paths = WGPU_BIND_GROUP_ENTRY_INIT;
-    paths.binding = 2;
-    paths.buffer = ctx->path_points_buf;
-    paths.size = ctx->path_points_cap;
     if (!ctx->paint_bg) {
-        WGPUBindGroupEntry paint_entries[6];
+        WGPUBindGroupEntry paint_entries[5];
         paint_entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
         paint_entries[0].binding = 0;
         paint_entries[0].buffer = ctx->paint_layer_buf;
@@ -2728,13 +2734,12 @@ static int ensure_bindings(MosaicWgpuCtx *ctx, int has_backdrops) {
         paint_entries[1].binding = 1;
         paint_entries[1].buffer = ctx->paint_stop_buf;
         paint_entries[1].size = ctx->paint_stop_cap;
-        paint_entries[2] = paths;
-        paint_entries[3] = clip;
+        paint_entries[2] = geometry;
+        paint_entries[3] = fields;
+        paint_entries[4] = materials;
         WGPUBindGroupDescriptor pgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
         pgd.layout = ctx->paint_bgl;
-        paint_entries[4] = fields;
-        paint_entries[5] = materials;
-        pgd.entryCount = 6;
+        pgd.entryCount = 5;
         pgd.entries = paint_entries;
         ctx->paint_bg = wgpuDeviceCreateBindGroup(ctx->device, &pgd);
     }
@@ -2747,9 +2752,9 @@ static int ensure_bindings(MosaicWgpuCtx *ctx, int has_backdrops) {
         be.buffer = quad ? ctx->quad_draw_buf : ctx->backdrop_buf;
         be.size = quad ? ctx->quad_draw_cap : ctx->backdrop_cap;
         WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-        WGPUBindGroupEntry entries[5] = { be, clip, fields, materials, paths };
+        WGPUBindGroupEntry entries[4] = { be, geometry, fields, materials };
         bgd.layout = ctx->backdrop_params_bgl;
-        bgd.entryCount = 5;
+        bgd.entryCount = 4;
         bgd.entries = entries;
         *bg = wgpuDeviceCreateBindGroup(ctx->device, &bgd);
         if (!*bg) return 0;
@@ -2956,6 +2961,7 @@ static int32_t encode_frame_impl(
     u.scale = frame->scale > 0.0f ? frame->scale : 1.0f;
     u.viewport[0] = phys_w > 0 ? ((float)phys_w / u.scale) : (frame->logical_width > 0.0f ? frame->logical_width : 1.0f);
     u.viewport[1] = phys_h > 0 ? ((float)phys_h / u.scale) : (frame->logical_height > 0.0f ? frame->logical_height : 1.0f);
+    u.clip_start = frame->path_point_count;
     u.region[0] = 0.0f;
     u.region[1] = 0.0f;
     u.region[2] = u.viewport[0];
@@ -2969,12 +2975,12 @@ static int32_t encode_frame_impl(
         wgpuQueueWriteBuffer(ctx->queue, ctx->shape_buf, 0, frame->shapes, shape_bytes);
     }
 
-    if (frame->clip_count > 0) {
-        wgpuQueueWriteBuffer(ctx->queue, ctx->clip_buf, 0, frame->clips, (size_t)frame->clip_count * sizeof(MosaicClipGpu));
-    }
     size_t pt_bytes = (size_t)frame->path_point_count * sizeof(MosaicPathPointGpu);
     if (frame->path_point_count > 0 && frame->path_points) {
-        wgpuQueueWriteBuffer(ctx->queue, ctx->path_points_buf, 0, frame->path_points, pt_bytes);
+        wgpuQueueWriteBuffer(ctx->queue, ctx->geometry_buf, 0, frame->path_points, pt_bytes);
+    }
+    if (frame->clip_count > 0) {
+        wgpuQueueWriteBuffer(ctx->queue, ctx->geometry_buf, pt_bytes, frame->clips, (size_t)frame->clip_count * sizeof(MosaicClipGpu));
     }
     shapes_ns += monotonic_ns() - t_stage;
     t_stage = monotonic_ns();
