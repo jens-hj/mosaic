@@ -1,0 +1,25 @@
+namespace mosaic_text
+
+pub fn check_embedded_text() -> bool needs { TextSys } {
+    let .Ok(eng) = try TextEngine.new_embedded() else { return false }
+    defer TextEngine.close(move eng)
+    let spec = FontSpec { family: "Unavailable", size: 20.0, weight: 700, italic: true }
+    let shaped = eng.shape("AΩЖ", spec, 1.0, 0.0)
+    if !(shaped.size.width > 20.0) { return false }
+    if !(shaped.ascent > 0.0) { return false }
+    if shaped.glyphs.len() != 3 { return false }
+    for g in shaped.glyphs {
+        if g.key >> 54 != 1 { return false }
+        if (g.key & 0xffffffff) == 0 { return false }
+    }
+    let scene = mosaic_render.Scene.new(mosaic_core.COLOR_BLACK)
+    eng.flush_uploads(mut scene)
+    if scene.glyph_uploads.len() != 3 { return false }
+    for upload in scene.glyph_uploads {
+        if upload.width == 0 || upload.height == 0 { return false }
+        let ink = false
+        for pixel in upload.pixels { if pixel > 0 { ink = true } }
+        if !ink { return false }
+    }
+    true
+}
