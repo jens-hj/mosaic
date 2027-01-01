@@ -148,6 +148,16 @@ test-web: build-wasm build-site
 
     node scripts/perf/ratchet.mjs --check
 
+# Click, type and look at pixels in Chromium, Firefox and WebKit, without a GPU. Run in nix develop .#browser
+[positional-arguments]
+test-browser *args: build-wasm build-site
+    command -v playwright > /dev/null || { echo "Run nix develop .#browser -c just test-browser"; exit 1; }
+    if [[ $(uname -s) == Linux ]]; then \
+        env -u DISPLAY -u WAYLAND_DISPLAY xvfb-run -a playwright test -c web/browser "$@"; \
+    else \
+        playwright test -c web/browser "$@"; \
+    fi
+
 # Catch display probes from implicit Vulkan layers as well as native window creation
 test-headless: build
     python3 scripts/test-headless.py

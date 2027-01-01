@@ -257,7 +257,7 @@ Mosaic draws with `wgpu-native` `v29.0.1.1`, opens windows with SDL3 and is writ
 | Linux&nbsp;aarch64 | Compiles&nbsp;only | The development shell evaluates too. |
 | macOS&nbsp;arm64 | Builds | [CI built all desktop programs with native CoreText lookup](https://github.com/jens-hj/mosaic/actions/runs/52651192872). No runtime test yet. |
 | Windows&nbsp;x86_64 | Compiles&nbsp;only | This includes the hot-reload shim. There is no development shell, and no accessibility adapter. |
-| Web | Tested&nbsp;in&nbsp;Node | See [Web](#web). |
+| Web | Tested | `just test-browser` in headless Chromium on WebGPU and WebGL2 and in Firefox and WebKit on WebGL2, all on Linux x86_64 with software rendering. Safari itself and phones have yet to run it. See [Web](#web). |
 | Android&nbsp;arm64 | APK&nbsp;built | Cross-linked the counter with the Android NDK, verified the APK signature and alignment, and checked the SDLActivity DEX and native exports. No device or emulator run yet. |
 | iOS&nbsp;arm64 | Compiles&nbsp;only | Blood and Clang produced arm64 iOS 17.4 Mach-O objects with substitute Darwin headers. The app layout was tested with a fixture. The Xcode link and Simulator and device runs remain unverified. |
 
@@ -269,7 +269,8 @@ Mosaic draws with `wgpu-native` `v29.0.1.1`, opens windows with SDL3 and is writ
 
 - **Linux x86_64:** tested live over AT-SPI. `packages/mosaic_runtime/test_atspi.py` finds a button by name, presses it and reads the changed text. It runs in `just smoke-window`.
 - **macOS arm64:** the adapter compiles, but has never run.
-- **Windows, iOS, Android and the web:** there is no adapter.
+- **Web:** the page rebuilds the tree as ARIA elements. In Chromium, Firefox and WebKit, `just test-browser` finds a button by role and name, clicks it and reads the changed text. No screen reader has been tried.
+- **Windows, iOS and Android:** there is no adapter.
 
 ### Mobile builds
 
@@ -384,7 +385,9 @@ They started from Rust Mosaic's shaders and 14 share a name with one of them, bu
 - **`web/mosaic_renderer.js`** composes frames on the GPU and caches text, outlines and shadows in texture atlases. It uses `web/mosaic_paint.js` for paints and masks and `web/mosaic_text.js` for text.
 - **`web/mosaic_web.js`** draws with WebGPU and **`web/mosaic_webgl.js`** with WebGL2.
 
-`just test-web` runs the tests in Node with the real module, a fake page and no GPU. It also checks the deterministic counter ceilings in `perf/ratchet.json`. Browser checks run separately. See [the performance harness](scripts/perf/README.md) for `just perf-trace`, `just perf-oracle`, `just perf-compare` and `just perf-ratchet`.
+`just test-web` runs the tests in Node with the real module, a fake page and no GPU. It also checks the deterministic counter ceilings in `perf/ratchet.json`. See [the performance harness](scripts/perf/README.md) for `just perf-trace`, `just perf-oracle`, `just perf-compare` and `just perf-ratchet`.
+
+`just test-browser` opens the counter, a form and the landing page in real browsers with software rendering. It needs the larger shell of `nix develop .#browser`, which brings Playwright and its browsers. Every test asserts that the requested backend draws and fails on any console error. The tests click, type, drag, tap, resize and paste, compare pixels, and read the result by role and name. Pass `--project firefox-webgl2` or another name from `web/browser/playwright.config.js` to run one browser.
 
 Known differences from the native renderer:
 
@@ -444,6 +447,7 @@ And separately:
 
 ```sh
 nix develop -c just smoke-window        # windows, preview, AT-SPI and Vulkan validation under Xvfb
+nix develop .#browser -c just test-browser # clicks and pixels in Chromium, Firefox and WebKit
 nix develop -c just check-portability   # what Linux can show about other targets
 nix develop -c just build-wasm          # the browser module on its own
 nix develop -c just compile-mosaic      # update generated Blood after editing an example's view

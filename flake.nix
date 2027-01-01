@@ -229,6 +229,7 @@
       {
         inherit (env) packages apps;
         devShells.default = env.contributorShell;
+        devShells.browser = env.browserShell;
       }
     )
     // {

@@ -103,30 +103,6 @@ let
     '';
     meta.mainProgram = "mosaic";
   };
-in
-{
-  packages = {
-    inherit blood mosaic;
-    default = mosaic;
-    wgpu-native = wgpuNative;
-    accesskit-c = accesskitC;
-  };
-  apps.default = {
-    type = "app";
-    program = "${mosaic}/bin/mosaic";
-  };
-
-  appShell =
-    targets:
-    pkgs.mkShell {
-      packages =
-        tools
-        ++ nativeLibs
-        ++ [ mosaic ]
-        ++ lib.optional (builtins.elem "ios" targets || builtins.elem "android" targets) pkgs.python3;
-      shellHook = nativeEnv + softwareRendering;
-    };
-
   contributorShell = pkgs.mkShell {
     packages =
       tools
@@ -151,5 +127,46 @@ in
       + lib.optionalString isLinux ''
         export MOSAIC_VVL_DIR="${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d"
       '';
+  };
+in
+{
+  packages = {
+    inherit blood mosaic;
+    default = mosaic;
+    wgpu-native = wgpuNative;
+    accesskit-c = accesskitC;
+  };
+  apps.default = {
+    type = "app";
+    program = "${mosaic}/bin/mosaic";
+  };
+
+  appShell =
+    targets:
+    pkgs.mkShell {
+      packages =
+        tools
+        ++ nativeLibs
+        ++ [ mosaic ]
+        ++ lib.optional (builtins.elem "ios" targets || builtins.elem "android" targets) pkgs.python3;
+      shellHook = nativeEnv + softwareRendering;
+    };
+
+  inherit contributorShell;
+
+  # The browsers are large, so only the shell for `just test-browser` has them.
+  browserShell = pkgs.mkShell {
+    inputsFrom = [ contributorShell ];
+    packages = [ pkgs.playwright-test ];
+    shellHook = lib.optionalString isLinux ''
+      # Firefox needs a GL driver for WebGL2. Only playwright.config.js puts it in its environment.
+      export MOSAIC_MESA="${pkgs.mesa}"
+      export MOSAIC_GL_LIBS="${
+        lib.makeLibraryPath [
+          pkgs.libglvnd
+          pkgs.mesa
+        ]
+      }"
+    '';
   };
 }
