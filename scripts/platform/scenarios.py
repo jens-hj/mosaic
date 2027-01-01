@@ -123,6 +123,37 @@ def counter_click(driver, bins, shots, scale=1):
         check(app.settled("restored").pixels == after.pixels, "resize lost counter state")
 
 
+def probe_input(driver, bins, shots):
+    """Use the OS selection clipboard while the probe's backdrop continues animating."""
+    with driver.launch(bins / "platform_probe", "Platform Probe", shots) as app:
+        def ready():
+            frame = app.screenshot()
+            if (frame.width, frame.height) != (640, 640):
+                return False
+            marker = next(frame.colors((6, 6, 1, 1)))
+            return all(abs(c - t) <= 4 for c, t in zip(marker, (64, 233, 176)))
+
+        check(wait_for(ready, TIMEOUT_SECONDS), "probe did not present its safe-area marker")
+        # Take each sample with focus on the +1 button to exclude the blinking caret.
+        field = (25, 122, 240, 33)
+        app.click(50, 80)
+        initial = app.settled("probe-empty", field).crop(field)
+        app.click(100, 140)
+        app.type("platform")
+        app.click(50, 80)
+        typed = app.settled("probe-typed", field).crop(field)
+        check(typed != initial, "typing did not replace the placeholder")
+        app.click(100, 140)
+        app.key("ctrl+a")
+        app.key("ctrl+x")
+        app.click(50, 80)
+        check(wait_for(lambda: app.screenshot().crop(field) == initial, 5), "selection did not clear the field")
+        app.click(100, 140)
+        app.key("ctrl+v")
+        app.click(50, 80)
+        check(wait_for(lambda: app.screenshot().crop(field) == typed, 5), "paste did not restore the typed text")
+
+
 def native_dump(driver, bins, work):
     # The native PPM hook captures frame five. Keep rendering during key injection.
     frame = work / "counter.ppm"
@@ -149,6 +180,22 @@ def accessibility(driver, binary):
         print("Reactivation restored the changed state and Reset returned Doubled to 0.")
         app.key("Escape")
         check(app.wait(5) == 0, "counter did not close cleanly")
+
+
+def probe_accessibility(driver, binary, adapter):
+    with driver.launch(binary, "Platform Probe") as app:
+        tree = app.accessibility()
+        tree.wait_for("Doubled: 0")
+        button = tree.wait_for("+1")
+        tree.assert_button(button)
+        tree.activate(button)
+        tree.wait_for("Doubled: 2")
+        status = next((name for name in tree.names() if "lifecycle " in name), "")
+        check(all(value in status for value in ("640.0×640.0", "scale 1.0", "safe 0.0,0.0,0.0,0.0",
+                                                "lifecycle 0", adapter)), f"unexpected probe status {status!r}")
+        print("Probe accessible status", status.replace("\n", " "))
+        app.key("Escape")
+        check(app.wait(5) == 0, "probe did not close cleanly")
 
 
 def wait_for(predicate, seconds):
@@ -245,6 +292,7 @@ def main():
     parser.add_argument("suite", choices=["dump", "windows", "preview", "accessibility"])
     parser.add_argument("path", nargs="?", default="build", type=Path)
     parser.add_argument("--shots", type=Path)
+    parser.add_argument("--probe", type=Path)
     options = parser.parse_args()
     if sys.platform != "linux":
         raise SystemExit(f"no window driver for {sys.platform}")
@@ -257,7 +305,10 @@ def main():
         sys.exit(run_in_xvfb())
     if options.suite == "accessibility":
         os.environ["LD_LIBRARY_PATH"] = os.environ.pop("MOSAIC_TEST_LIBS")
-        return accessibility(X11, options.path)
+        accessibility(X11, options.path)
+        if options.probe:
+            probe_accessibility(X11, options.probe, "llvmpipe")
+        return
     if options.shots:
         options.shots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as work:
@@ -266,7 +317,7 @@ def main():
         if options.suite == "preview":
             return preview(X11, options.path, Path(work))
     failures = 0
-    for scenario in (slider_drag, counter_zoom, counter_click, title_bars):
+    for scenario in (slider_drag, counter_zoom, counter_click, probe_input, title_bars):
         try:
             scenario(X11, options.path, options.shots)
             print(f"ok {scenario.__name__}")

@@ -160,7 +160,7 @@ smoke-window:
     scripts/window-smoke.sh
     python3 tools/mosaic_compile/window_smoke.py build
     python3 tools/mosaic_preview/smoke.py build/mosaic_preview
-    python3 packages/mosaic_runtime/test_atspi.py build/counter_mosaic
+    python3 packages/mosaic_runtime/test_atspi.py build/counter_mosaic --probe build/platform_probe
     scripts/validate-examples.sh
 
 # Show what Linux can about the other targets. Compiling proves neither linking nor running.

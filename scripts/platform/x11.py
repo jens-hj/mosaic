@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-from driver import Driver, Frame, TIMEOUT_SECONDS
+from driver import Accessibility, Driver, Frame, TIMEOUT_SECONDS
 
 PIXELS = "MOSAIC_SMOKE_PIXELS"
 
@@ -146,7 +146,7 @@ def bus(address, node, method, *args):
                   node[1], "--method", method, *args)
 
 
-class AtSpi:
+class AtSpi(Accessibility):
     def __init__(self, app):
         if os.environ.get("MOSAIC_PRIVATE_ATSPI") != "1":
             raise RuntimeError("AT-SPI requires an isolated test bus")
@@ -166,18 +166,24 @@ class AtSpi:
         while pending:
             node = pending.pop()
             name = bus(self.atspi, node, self.props + ".Get", self.accessible, "Name")
-            names[name] = node
+            # gdbus prints a one-element tuple containing a string variant.
+            if not name.startswith("(<") or not name.endswith(">,)"):
+                raise ValueError(f"unexpected accessible name: {name}")
+            names[ast.literal_eval(name[2:-3])] = node
             children = bus(self.atspi, node, self.accessible + ".GetChildren")
             if "[]" not in children:
                 pending.extend(ast.literal_eval(children.replace("objectpath ", ""))[0])
         return names
 
+    def names(self):
+        return self.snapshot().keys()
+
     def wait_for(self, name):
         end = time.monotonic() + 10
         while time.monotonic() < end:
-            assert self.app.poll() is None, f"counter exited with {self.app.returncode}"
+            assert self.app.poll() is None, f"application exited with {self.app.returncode}"
             names = self.snapshot()
-            if key := names.get(f"(<'{name}'>,)"):
+            if key := names.get(name):
                 return key
             time.sleep(0.1)
         raise AssertionError(f"missing {name!r} in AT-SPI tree {names}")

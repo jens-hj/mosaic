@@ -9,6 +9,23 @@ from pathlib import Path
 TIMEOUT_SECONDS = 20
 
 
+class Accessibility:
+    def wait_for(self, name):
+        raise NotImplementedError
+
+    def names(self):
+        raise NotImplementedError
+
+    def assert_button(self, node):
+        raise NotImplementedError
+
+    def activate(self, node):
+        raise NotImplementedError
+
+    def reconnect(self):
+        raise NotImplementedError
+
+
 class Driver:
     @classmethod
     @contextmanager
@@ -54,7 +71,7 @@ class Driver:
     def move_requests(self):
         raise NotImplementedError
 
-    def accessibility(self):
+    def accessibility(self) -> Accessibility:
         raise NotImplementedError
 
     def wait(self, seconds):
@@ -63,8 +80,11 @@ class Driver:
     def close(self):
         raise NotImplementedError
 
-    def settled(self, name):
+    def settled(self, name, region=None):
         """Wait for a stable frame without forcing extra redraws."""
+        def sample(frame):
+            return frame.crop(region) if region else frame.pixels
+
         deadline = time.monotonic() + TIMEOUT_SECONDS
         last, since = self.screenshot(), time.monotonic()
         # Mapping a window can precede pipeline creation by several seconds.
@@ -73,7 +93,7 @@ class Driver:
                 raise RuntimeError(f"{name}: the window never came to rest")
             time.sleep(0.05)
             now = self.screenshot()
-            if now.pixels != last.pixels:
+            if sample(now) != sample(last):
                 last, since = now, time.monotonic()
         if self.shots:
             last.save_png(self.shots / f"{name}.png")
@@ -98,20 +118,6 @@ class Frame:
         pixels = self.crop(box)
         return zip(pixels[2::4], pixels[1::4], pixels[0::4])
 
-    def save_png(self, path):
-        rows = bytearray()
-        for y in range(self.height):
-            row = self.pixels[y * self.stride : y * self.stride + 4 * self.width]
-            rgb = bytearray(3 * self.width)
-            rgb[0::3], rgb[1::3], rgb[2::3] = row[2::4], row[1::4], row[0::4]
-            rows += b"\0" + rgb
-
-        def chunk(kind, body):
-            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
-
-        size = struct.pack(">IIBBBBB", self.width, self.height, 8, 2, 0, 0, 0)
-        body = zlib.compress(bytes(rows), 1)
-        Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", size) + chunk(b"IDAT", body) + chunk(b"IEND", b""))
     def save_png(self, path):
         rows = bytearray()
         for y in range(self.height):
