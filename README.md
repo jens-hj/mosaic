@@ -432,7 +432,7 @@ env -u DISPLAY -u WAYLAND_DISPLAY VK_DRIVER_FILES="$MOSAIC_LVP_ICD" \
 Every command runs in the pinned Nix flake. On Linux:
 
 ```sh
-nix develop -c just gate                # everything in this block
+nix develop -c just gate                # Linux, everything in this block
 nix develop -c just check               # shader copy, documented facts, types and lint
 nix develop -c just test                # all Blood tests, uncached, on llvmpipe
 nix develop -c just test-asan           # packages with C code under AddressSanitizer
@@ -447,7 +447,8 @@ nix develop -c just test-web            # the WebAssembly module and its Node te
 And separately:
 
 ```sh
-nix develop -c just smoke-window        # windows, preview, AT-SPI and Vulkan validation under Xvfb
+nix develop -c just gate-macos          # native tests, ASan, UBSan, builds, headless and CLI on Darwin
+nix develop -c just smoke-window        # Xvfb and AT-SPI on Linux, Cocoa and Accessibility on macOS
 nix develop -c just smoke-wayland       # frames, keys, resizes and Vulkan validation on headless Sway
 nix develop .#browser -c just test-browser # clicks and pixels in Chromium, Firefox and WebKit
 nix develop -c just check-portability   # what Linux can show about other targets

@@ -5,6 +5,9 @@ c_packages := "packages/mosaic_text packages/mosaic_render_wgpu packages/mosaic_
 # Full deterministic gate. Keep the timing-sensitive Xvfb scenarios separate.
 gate: check check-generated test test-asan test-ubsan build test-cli test-headless test-mobile test-web
 
+# Native Darwin gate. The SDL mobile callback harness uses Linux shared libraries.
+gate-macos: check check-generated test test-asan test-ubsan build test-headless test-cli
+
 # Run uncached workspace tests, using llvmpipe on Linux
 test:
     scripts/test-blood.sh
@@ -167,6 +170,7 @@ _examples:
     for path in examples/*/main.blood; do app=$(basename "$(dirname "$path")"); blood build "$app.main" -o "build/$app"; done
 
 # Native X11 and AT-SPI smoke tests on llvmpipe. They depend on timing, so run them one at a time.
+[linux]
 smoke-window: _examples
     blood build mosaic_preview.main -o build/mosaic_preview
     scripts/window-smoke.sh
@@ -174,6 +178,16 @@ smoke-window: _examples
     python3 tools/mosaic_preview/smoke.py build/mosaic_preview
     python3 packages/mosaic_runtime/test_atspi.py build/counter_mosaic --probe build/platform_probe
     scripts/validate-examples.sh
+
+# Exercise Cocoa through the system Accessibility and Screen Recording APIs.
+[macos]
+smoke-window: _examples
+    blood build mosaic_preview.main -o build/mosaic_preview
+    # Use Xcode's Swift standard library and matching SDK, outside the Nix compiler environment.
+    env -i HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" PATH=/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/xcrun --sdk macosx swiftc scripts/platform/macos.swift -o build/macos-driver
+    "$BLOOD_CC" -Wall -Werror -UNDEBUG -Ipackages/mosaic_text/c scripts/platform/coretext.c packages/mosaic_text/c/{font_lookup,mosaic_text,paragraph}.c -framework CoreText -framework CoreFoundation -lharfbuzz -lfreetype -lfribidi -lunibreak -o build/coretext
+    build/coretext
+    python3 -u scripts/platform/scenarios.py macos build --shots build/macos-shots
 
 # Frames, keys, resizes and Vulkan validation on a private headless Sway with llvmpipe
 smoke-wayland: _examples

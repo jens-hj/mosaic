@@ -22,18 +22,24 @@ def slider_drag(driver, bins, shots):
     label = (700, 160, 160, 16)
     with driver.launch(bins / "glass_mosaic", "Dynamic refracting glass studio", shots) as app:
         start = app.settled("glass-0-start")
-        app.move(1010, 207)
+        # Cocoa constrains the 1200 px studio to the runner's 1024 px screen.
+        if start.width == 1024:
+            label = (600, 158, 160, 20)
+            right, middle, left, y = 920, 820, 720, 200
+        else:
+            right, middle, left, y = 1010, 915, 820, 207
+        app.move(right, y)
         app.button(True)
         pressed = app.settled("glass-1-pressed")
         check(pressed.crop(label) != start.crop(label), "pressing the slider did not change its value")
-        app.move(915, 207)
+        app.move(middle, y)
         moved = app.settled("glass-2-moved")
         check(moved.crop(label) != pressed.crop(label), "the slider stopped following after its first change")
-        app.move(820, 207)
+        app.move(left, y)
         again = app.settled("glass-3-moved-again")
         check(again.crop(label) != moved.crop(label), "the slider stopped following after its second change")
         app.button(False)
-        app.move(1010, 207)
+        app.move(right, y)
         released = app.settled("glass-4-released")
         check(released.crop(label) == again.crop(label), "the slider followed the pointer after its release")
 
@@ -123,7 +129,7 @@ def counter_click(driver, bins, shots, scale=1):
         check(app.settled("restored").pixels == after.pixels, "resize lost counter state")
 
 
-def probe_input(driver, bins, shots):
+def probe_input(driver, bins, shots, pasteboard=None):
     """Use the OS selection clipboard while the probe's backdrop continues animating."""
     with driver.launch(bins / "platform_probe", "Platform Probe", shots) as app:
         def ready():
@@ -149,6 +155,8 @@ def probe_input(driver, bins, shots):
         app.click(50, 80)
         check(wait_for(lambda: app.screenshot().crop(field) == initial, 5), "selection did not clear the field")
         app.click(100, 140)
+        if pasteboard:
+            pasteboard("platform")
         app.key("ctrl+v")
         app.click(50, 80)
         check(wait_for(lambda: app.screenshot().crop(field) == typed, 5), "paste did not restore the typed text")
@@ -164,7 +172,7 @@ def native_dump(driver, bins, work):
     subprocess.run([sys.executable, Path(__file__).parents[1] / "assert-ppm.py", frame], check=True)
 
 
-def counter_keys(driver, bins, shots):
+def counter_keys(driver, bins, shots, expanded=(900, 700)):
     """Keys, resizes and Escape reach the counter through a compositor without a pointer."""
     count, doubled = (250, 175, 140, 110), (250, 285, 140, 55)
     with driver.launch(bins / "counter_mosaic", "Counter", shots) as app:
@@ -185,10 +193,10 @@ def counter_keys(driver, bins, shots):
 
             check(wait_for(ready, TIMEOUT_SECONDS), f"no resize to {width}x{height}")
 
-        resized(900, 700)
+        resized(*expanded)
         large = app.settled("keys-2-resized")
         # The app must paint the area that the window gained.
-        corner = large.colors((840, 640, 50, 50))
+        corner = large.colors((expanded[0] - 60, expanded[1] - 60, 50, 50))
         check(all(abs(c - t) <= 6 for rgb in corner for c, t in zip(rgb, (30, 30, 46))), "the larger window is not painted")
         resized(640, 520)
         check(wait_for(lambda: app.screenshot().pixels == after.pixels, TIMEOUT_SECONDS), "resize lost counter state")
@@ -328,6 +336,8 @@ col bg: #0000ff {
     ]:
         try:
             result = subprocess.run([binary, "--once", *args], timeout=12, stderr=subprocess.PIPE, text=True)
+            if result.returncode != expected:
+                print(f"--once {name} exited with {result.returncode}, expected {expected}")
             if result.stderr:
                 print(result.stderr.strip())
             check(f"R-HOT-01 --once {name}", result.returncode == expected and diagnostic in result.stderr)
@@ -337,19 +347,45 @@ col bg: #0000ff {
         sys.exit(", ".join(failures))
 
 
+def macos(bins, shots, work):
+    from macos import MacOS, metal_examples, pasteboard
+
+    # Leave space for the menu bar and Dock on the runner's 1024x768 display.
+    slider_drag(MacOS, bins, shots)
+    print("ok slider_drag")
+    counter_click(MacOS, bins, shots)
+    print("ok counter_click and resize")
+    counter_keys(MacOS, bins, shots, (720, 560))
+    print("ok counter_keys")
+    counter_zoom(MacOS, bins, shots)
+    print("ok counter_zoom")
+    accessibility(MacOS, bins / "counter_mosaic")
+    probe_accessibility(MacOS, bins / "platform_probe", "Apple")
+    probe_input(MacOS, bins, shots, pasteboard)
+    print("ok probe_input and pasteboard")
+    preview(MacOS, bins / "mosaic_preview", work)
+    metal_examples(bins, work)
+    with MacOS.launch(bins / "platform_probe", "Platform Probe") as app:
+        app.open_url()
+        print("ok open_url")
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("suite", choices=["dump", "windows", "preview", "accessibility", "wayland"])
+    parser.add_argument("suite", choices=["dump", "windows", "preview", "accessibility", "wayland", "macos"])
     parser.add_argument("path", nargs="?", default="build", type=Path)
     parser.add_argument("--shots", type=Path)
     parser.add_argument("--probe", type=Path)
     options = parser.parse_args()
-    if sys.platform != "linux":
-        raise SystemExit(f"no window driver for {sys.platform}")
     if not __debug__:
         raise SystemExit("window checks require Python assertions")
     if options.shots:
         options.shots.mkdir(parents=True, exist_ok=True)
+    if options.suite == "macos" and sys.platform == "darwin":
+        with tempfile.TemporaryDirectory() as work:
+            return macos(options.path, options.shots, Path(work))
+    if sys.platform != "linux" or options.suite == "macos":
+        raise SystemExit(f"no {options.suite} driver for {sys.platform}")
     if options.suite == "wayland":
         with tempfile.TemporaryDirectory() as work:
             return wayland(options.path, options.shots, Path(work))
