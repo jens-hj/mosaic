@@ -13,6 +13,11 @@ if [[ $(uname -s) == Linux ]]; then
     # worker pool and allow for cold shader compilation on shared runners.
     export LP_NUM_THREADS="${LP_NUM_THREADS:-2}"
     export BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS:-60000}"
+elif [[ ${OS:-} == Windows_NT ]]; then
+    # The same allowance for the software adapter of Direct3D. Its worker pool has no limit to set,
+    # so run fewer cases at once.
+    export BLOOD_JOBS="${BLOOD_JOBS:-2}"
+    export BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS:-60000}"
 fi
 
 if [[ ${1:-} == --asan ]]; then

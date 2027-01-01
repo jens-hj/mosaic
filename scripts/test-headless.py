@@ -17,7 +17,7 @@ from ios import check_frame  # noqa: E402
 
 @contextmanager
 def display_guard(tmp, env):
-    if sys.platform == "darwin":
+    if sys.platform in ("darwin", "win32"):
         yield
         return
     if sys.platform != "linux":
