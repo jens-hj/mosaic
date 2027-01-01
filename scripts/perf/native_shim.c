@@ -12,11 +12,62 @@
 #define REAL(f) ((__typeof__(&f))dlsym(RTLD_NEXT, #f))
 typedef unsigned long long Count;
 typedef struct { Count passes, loads, bytes, draws, copies; } Work;
-static Work total, recording;
+static Work total;
+static int idle;
+// Each encoder owns its work until Finish transfers it to a command buffer.
+// A discarded encoder or unsubmitted command buffer contributes nothing.
+typedef struct {
+    WGPUCommandEncoder encoder;
+    WGPUCommandBuffer buffer;
+    WGPURenderPassEncoder pass;
+    Work work;
+    int screen, readback;
+    FILE *stream;
+    char *sites;
+    size_t length;
+} Batch;
+static Batch batches[128];
+
+static Batch *batch(WGPUCommandEncoder encoder) {
+    for (size_t i = 0; i < 128; i++) {
+        if (encoder ? batches[i].encoder == encoder : !batches[i].encoder && !batches[i].buffer)
+            return &batches[i];
+    }
+    abort();
+}
+static void discard(Batch *b) {
+    if (b->stream) fclose(b->stream);
+    free(b->sites);
+    *b = (Batch){0};
+}
+WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice dev, const WGPUCommandEncoderDescriptor *d) {
+    WGPUCommandEncoder e = REAL(wgpuDeviceCreateCommandEncoder)(dev, d);
+    if (!idle && e) batch(NULL)->encoder = e;
+    return e;
+}
+WGPUCommandBuffer wgpuCommandEncoderFinish(WGPUCommandEncoder e, const WGPUCommandBufferDescriptor *d) {
+    WGPUCommandBuffer buffer = REAL(wgpuCommandEncoderFinish)(e, d);
+    if (!idle && buffer) {
+        Batch *b = batch(e);
+        b->encoder = NULL;
+        b->pass = NULL;
+        b->buffer = buffer;
+    }
+    return buffer;
+}
+void wgpuCommandEncoderRelease(WGPUCommandEncoder e) {
+    if (!idle && e) for (size_t i = 0; i < 128; i++)
+        if (batches[i].encoder == e) discard(&batches[i]);
+    REAL(wgpuCommandEncoderRelease)(e);
+}
+void wgpuCommandBufferRelease(WGPUCommandBuffer buffer) {
+    if (!idle && buffer) for (size_t i = 0; i < 128; i++)
+        if (batches[i].buffer == buffer) discard(&batches[i]);
+    REAL(wgpuCommandBufferRelease)(buffer);
+}
 static Count live, peak, presents, uploads, submits, started;
 static unsigned width, height;
 static FILE *out;
-static int idle;
 static Count clock_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -88,24 +139,35 @@ void wgpuTextureViewRelease(WGPUTextureView v) {
     REAL(wgpuTextureViewRelease)(v);
 }
 WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e, const WGPURenderPassDescriptor *d) {
+    WGPURenderPassEncoder pass = REAL(wgpuCommandEncoderBeginRenderPass)(e,d);
     if (!idle) {
-        recording.passes++;
+        Batch *b = batch(e);
+        b->pass = pass;
+        b->work.passes++;
+        if (!b->stream) b->stream = open_memstream(&b->sites, &b->length);
+        if (!b->stream) abort();
         for (size_t i=0; i<d->colorAttachmentCount; i++) {
             const WGPURenderPassColorAttachment *a = &d->colorAttachments[i];
             Texture *t = lookup(views,a->view,1);
             int load = a->loadOp == WGPULoadOp_Load;
-            recording.loads += load && !t->screen && t->w == width && t->h == height;
-            recording.bytes += t->bytes * (load + (a->storeOp == WGPUStoreOp_Store));
+            b->work.loads += load && !t->screen && t->w == width && t->h == height;
+            b->work.bytes += t->bytes * (load + (a->storeOp == WGPUStoreOp_Store));
             Dl_info info;
             void *pc = __builtin_return_address(0);
             if (!dladdr(pc, &info)) abort();
-            fprintf(out,"pass %zx %u %u %d %d\n",(size_t)pc-(size_t)info.dli_fbase,t->w,t->h,load,t->screen);
+            b->screen |= t->screen;
+            fprintf(b->stream,"pass %zx %u %u %d %d\n",(size_t)pc-(size_t)info.dli_fbase,t->w,t->h,load,t->screen);
         }
     }
-    return REAL(wgpuCommandEncoderBeginRenderPass)(e,d);
+    return pass;
 }
 void wgpuRenderPassEncoderDraw(WGPURenderPassEncoder p,uint32_t a,uint32_t b,uint32_t c,uint32_t d) {
-    recording.draws++;
+    if (!idle) {
+        size_t i = 0;
+        while (i < 128 && batches[i].pass != p) i++;
+        if (i == 128) abort();
+        batches[i].work.draws++;
+    }
     REAL(wgpuRenderPassEncoderDraw)(p,a,b,c,d);
 }
 void wgpuQueueWriteBuffer(WGPUQueue q,WGPUBuffer b,uint64_t at,const void *data,size_t size) {
@@ -119,22 +181,44 @@ void wgpuQueueWriteTexture(WGPUQueue q,const WGPUTexelCopyTextureInfo *to,const 
 }
 void wgpuCommandEncoderCopyTextureToTexture(WGPUCommandEncoder e,const WGPUTexelCopyTextureInfo *from,
                                            const WGPUTexelCopyTextureInfo *to,const WGPUExtent3D *s) {
-    if (!idle) recording.copies += (Count)s->width*s->height*lookup(textures,from->texture,0)->stride;
+    if (!idle) {
+        Batch *b = batch(e);
+        b->work.copies += (Count)s->width*s->height*lookup(textures,from->texture,0)->stride;
+        b->screen |= lookup(textures,to->texture,0)->screen;
+    }
     REAL(wgpuCommandEncoderCopyTextureToTexture)(e,from,to,s);
+}
+void wgpuCommandEncoderCopyTextureToBuffer(WGPUCommandEncoder e, const WGPUTexelCopyTextureInfo *from,
+                                          const WGPUTexelCopyBufferInfo *to, const WGPUExtent3D *s) {
+    if (!idle && getenv("PERF_FRAMES")) batch(e)->readback = lookup(textures,from->texture,0)->screen;
+    REAL(wgpuCommandEncoderCopyTextureToBuffer)(e,from,to,s);
 }
 void wgpuQueueSubmit(WGPUQueue q,size_t n,WGPUCommandBuffer const *cmd) {
     if (idle) {
         fprintf(out,"submit %llu\n",clock_ns()-started);
         fflush(out);
     } else {
-        submits++;
-        presents += recording.passes > 0;
-        total.passes += recording.passes;
-        total.draws += recording.draws;
-        total.bytes += recording.bytes;
-        total.loads += recording.loads;
-        total.copies += recording.copies;
-        recording = (Work){0};
+        int screen = 0, counted = 0;
+        for (size_t j = 0; j < n; j++) {
+            size_t i = 0;
+            while (i < 128 && batches[i].buffer != cmd[j]) i++;
+            if (i == 128) abort();
+            Batch *b = &batches[i];
+            counted |= !b->readback || b->work.passes || b->work.copies;
+            screen |= b->screen;
+            total.passes += b->work.passes;
+            total.draws += b->work.draws;
+            total.bytes += b->work.bytes;
+            total.loads += b->work.loads;
+            total.copies += b->work.copies;
+            if (b->stream) {
+                fflush(b->stream);
+                fwrite(b->sites,1,b->length,out);
+            }
+            discard(b);
+        }
+        submits += counted;
+        presents += screen;
     }
     REAL(wgpuQueueSubmit)(q,n,cmd);
 }
