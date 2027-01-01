@@ -27,6 +27,9 @@ class Accessibility:
 
 
 class Driver:
+    # How long a frame has to stay the same to count as the last one.
+    REST_SECONDS = 0.6
+
     @classmethod
     @contextmanager
     def launch(cls, binary, title, shots=None, *args, env=None):
@@ -92,7 +95,7 @@ class Driver:
         last, since = self.screenshot(), time.monotonic()
         # The Xvfb cursor can be visible on a black screen for several
         # seconds before the first present. Require more than cursor-sized ink.
-        while time.monotonic() - since < 0.6 or not last.has_content():
+        while time.monotonic() - since < self.REST_SECONDS or not last.has_content():
             if time.monotonic() > deadline:
                 raise RuntimeError(f"{name}: the window never came to rest")
             time.sleep(0.05)

@@ -140,25 +140,38 @@ def probe_input(driver, bins, shots, pasteboard=None):
             return all(abs(c - t) <= 4 for c, t in zip(marker, (64, 233, 176)))
 
         check(wait_for(ready, TIMEOUT_SECONDS), "probe did not present its safe-area marker")
-        # Take each sample with focus on the +1 button to exclude the blinking caret.
-        field = (25, 122, 240, 33)
-        app.click(50, 80)
+        field, label = (25, 122, 240, 33), (100, 74, 150, 22)
+
+        def press():
+            """Takes the focus and its blinking caret out of the field. The new count shows that the
+            app has drawn all earlier input, which can take a while on a software adapter."""
+            before = app.screenshot().crop(label)
+            app.click(50, 80)
+            check(wait_for(lambda: app.screenshot().crop(label) != before, TIMEOUT_SECONDS), "+1 did not react")
+
+        def focus():
+            """Waits for the caret. Windows makes no text of keys that arrive before the field has the focus."""
+            before = app.screenshot().crop(field)
+            app.click(100, 140)
+            check(wait_for(lambda: app.screenshot().crop(field) != before, TIMEOUT_SECONDS), "the field did not react")
+
+        press()
         initial = app.settled("probe-empty", field).crop(field)
-        app.click(100, 140)
+        focus()
         app.type("platform")
-        app.click(50, 80)
+        press()
         typed = app.settled("probe-typed", field).crop(field)
         check(typed != initial, "typing did not replace the placeholder")
-        app.click(100, 140)
+        focus()
         app.key("ctrl+a")
         app.key("ctrl+x")
-        app.click(50, 80)
+        press()
         check(wait_for(lambda: app.screenshot().crop(field) == initial, 5), "selection did not clear the field")
-        app.click(100, 140)
+        focus()
         if pasteboard:
             pasteboard("platform")
         app.key("ctrl+v")
-        app.click(50, 80)
+        press()
         check(wait_for(lambda: app.screenshot().crop(field) == typed, 5), "paste did not restore the typed text")
 
 
@@ -370,9 +383,32 @@ def macos(bins, shots, work):
         print("ok open_url")
 
 
+def windows(bins, shots, work):
+    from windows import Windows
+    os.environ["MOSAIC_THEME"] = "dark"
+    failures = 0
+
+    def run(name, scenario, *args):
+        nonlocal failures
+        try:
+            scenario(*args)
+            print(f"ok {name}", flush=True)
+        except (AssertionError, RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            failures += 1
+            print(f"FAILED {name}: {e}", flush=True)
+
+    for scenario in (counter_click, counter_keys, counter_zoom, probe_input, slider_drag):
+        run(scenario.__name__, scenario, Windows, bins, shots)
+    run("accessibility", accessibility, Windows, bins / "counter_mosaic.exe")
+    run("probe_accessibility", probe_accessibility, Windows, bins / "platform_probe.exe", "Microsoft Basic Render Driver")
+    run("preview", preview, Windows, bins / "mosaic_preview.exe", work)
+    sys.exit(failures > 0)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("suite", choices=["dump", "windows", "preview", "accessibility", "wayland", "macos"])
+    parser.add_argument("suite", choices=["dump", "windows", "preview", "accessibility", "wayland", "macos",
+                                          "windows-desktop"])
     parser.add_argument("path", nargs="?", default="build", type=Path)
     parser.add_argument("--shots", type=Path)
     parser.add_argument("--probe", type=Path)
@@ -381,10 +417,11 @@ def main():
         raise SystemExit("window checks require Python assertions")
     if options.shots:
         options.shots.mkdir(parents=True, exist_ok=True)
-    if options.suite == "macos" and sys.platform == "darwin":
-        with tempfile.TemporaryDirectory() as work:
-            return macos(options.path, options.shots, Path(work))
-    if sys.platform != "linux" or options.suite == "macos":
+    for suite, platform, run in (("macos", "darwin", macos), ("windows-desktop", "win32", windows)):
+        if options.suite == suite and sys.platform == platform:
+            with tempfile.TemporaryDirectory() as work:
+                return run(options.path, options.shots, Path(work))
+    if sys.platform != "linux" or options.suite in ("macos", "windows-desktop"):
         raise SystemExit(f"no {options.suite} driver for {sys.platform}")
     if options.suite == "wayland":
         with tempfile.TemporaryDirectory() as work:
