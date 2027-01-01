@@ -71,10 +71,19 @@ static int init_style(Paragraph *p, SpanStyle *s, MosaicTextSpan span) {
     float effective = s->primary->px / 64.f;
     float unit = span.size / effective;
     FT_Face ft = s->primary->ft;
-    float ascent = ft->units_per_EM ? effective * ft->ascender / ft->units_per_EM
+    float ascent, descent;
+#ifdef MOSAIC_IOS_FONTS
+    if (s->primary->sized) {
+        ascent = CTFontGetAscent(s->primary->sized);
+        descent = CTFontGetDescent(s->primary->sized);
+    } else
+#endif
+    {
+        ascent = ft->units_per_EM ? effective * ft->ascender / ft->units_per_EM
                                     : ft->size->metrics.ascender / 64.f;
-    float descent = ft->units_per_EM ? -effective * ft->descender / ft->units_per_EM
+        descent = ft->units_per_EM ? -effective * ft->descender / ft->units_per_EM
                                      : -ft->size->metrics.descender / 64.f;
+    }
     // Snap the requested line box only once. The raster cap must never change it.
     s->step = fmaxf(span.size, roundf(requested * span.line_height) / p->opts.scale);
     s->ascent = (s->step + (ascent - descent) * unit) * .5f;
@@ -335,16 +344,16 @@ static void emit_glyphs(Paragraph *p, Cluster *cl, float x, float y) {
         float whole = floorf(raw);
         uint32_t sub = (uint32_t)roundf((raw - whole) * 4);
         if (sub == 4) { whole += 1; sub = 0; }
-        FT_GlyphSlot slot = mosaic_text_load_glyph(f, g.id, sub);
-        if (slot && slot->bitmap.width && slot->bitmap.rows) {
+        GlyphBounds bounds = mosaic_text_glyph_bounds(f, g.id, sub);
+        if (bounds.width && bounds.height) {
             uint32_t index = p->metrics.glyph_count++;
             if (index < p->glyph_cap) {
                 uint64_t key = ((uint64_t)f->id << 54) | ((uint64_t)sub << 52) |
                                ((uint64_t)f->px << 32) | g.id;
                 p->out[index] = (MosaicShapedGlyph){
-                    .key = key, .x = (whole + slot->bitmap_left) * unit,
-                    .y = y - (roundf(g.y / unit) + slot->bitmap_top) * unit,
-                    .width = slot->bitmap.width * unit, .height = slot->bitmap.rows * unit,
+                    .key = key, .x = (whole + bounds.left) * unit,
+                    .y = y - (roundf(g.y / unit) + bounds.top) * unit,
+                    .width = bounds.width * unit, .height = bounds.height * unit,
                     .font_id = f->id, .glyph_id = g.id, .px_size = (sub << 16) | ((f->px + 32) / 64)
                 };
             }

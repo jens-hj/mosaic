@@ -13,6 +13,10 @@
 #define MOSAIC_USE_CORETEXT 1
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreText/CoreText.h>
+#if TARGET_OS_IOS
+#define MOSAIC_IOS_FONTS 1
+#include <harfbuzz/hb-coretext.h>
+#endif
 #endif
 
 typedef struct Face {
@@ -27,6 +31,9 @@ typedef struct Face {
     FcFontSet *fallbacks;
 #elif defined(MOSAIC_USE_CORETEXT)
     CTFontRef cascade_base;
+#ifdef MOSAIC_IOS_FONTS
+    CTFontRef native, sized;
+#endif
 #endif
 } Face;
 
@@ -59,5 +66,16 @@ int mosaic_text_covers(FT_Face ft, const uint32_t *chars, uint32_t count);
 Face *mosaic_text_cluster_face(MosaicTextCtx *ctx, Face *primary, const uint32_t *chars, uint32_t count);
 int mosaic_text_set_size(Face *face, uint32_t px);
 FT_GlyphSlot mosaic_text_load_glyph(Face *face, uint32_t glyph, uint32_t sub_x);
+
+typedef struct GlyphBounds {
+    int left, top;
+    uint32_t width, height;
+} GlyphBounds;
+
+GlyphBounds mosaic_text_glyph_bounds(Face *face, uint32_t glyph, uint32_t sub_x);
+#ifdef MOSAIC_IOS_FONTS
+int mosaic_text_native_covers(hb_font_t *font, const uint32_t *chars, uint32_t count);
+Face *mosaic_text_native_fallback(MosaicTextCtx *ctx, CTFontRef font, const uint32_t *chars, uint32_t count);
+#endif
 
 #endif

@@ -123,6 +123,7 @@ if [[ $platform != android ]]; then flags+=(-isysroot "$SDKROOT"); fi
 )
 (
     cd harfbuzz/src
+    if [[ $platform != android ]]; then flags+=(-DHAVE_CORETEXT); fi
     "$CXX" "${flags[@]}" -std=c++17 -fno-exceptions -fno-rtti -DHAVE_FREETYPE \
         -I"$prefix/include/freetype2" -c harfbuzz.cc
     "$AR" rcs "$prefix/lib/libharfbuzz.a" harfbuzz.o

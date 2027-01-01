@@ -72,9 +72,13 @@ void mosaic_text_destroy(uint64_t handle) {
         if (f->fallbacks) FcFontSetDestroy(f->fallbacks);
 #elif defined(MOSAIC_USE_CORETEXT)
         if (f->cascade_base) CFRelease(f->cascade_base);
+#ifdef MOSAIC_IOS_FONTS
+        if (f->native) CFRelease(f->native);
+        if (f->sized) CFRelease(f->sized);
+#endif
 #endif
         hb_font_destroy(f->hb);
-        FT_Done_Face(f->ft);
+        if (f->ft) FT_Done_Face(f->ft);
     }
     for (uint32_t i = 0; i < ctx->count; ++i) {
         Face *f = ctx->faces[i];
@@ -114,16 +118,18 @@ static Face *add_face(MosaicTextCtx *ctx, FT_Face ft, const char *family, const 
     }
     f->index = index;
     f->ft = ft;
-    f->hb = hb_ft_font_create_referenced(ft);
-    hb_ft_font_set_load_flags(f->hb, FT_LOAD_TARGET_LIGHT);
     f->weight = weight;
     f->italic = italic;
-    f->variable = set_weight(ctx->ft, ft, f->hb, weight);
+    if (ft) {
+        f->hb = hb_ft_font_create_referenced(ft);
+        hb_ft_font_set_load_flags(f->hb, FT_LOAD_TARGET_LIGHT);
+        f->variable = set_weight(ctx->ft, ft, f->hb, weight);
+    }
     f->id = ctx->count + 1;
     ctx->faces[ctx->count++] = f;
     return f;
 fail:
-    FT_Done_Face(ft);
+    if (ft) FT_Done_Face(ft);
     return NULL;
 }
 
@@ -186,7 +192,7 @@ uint32_t mosaic_text_resolve_font_ex(uint64_t handle, const char *family, uint32
     int distance = INT_MAX;
     for (uint32_t i = 0; i < ctx->count; ++i) {
         Face *f = ctx->faces[i];
-        if (f->path || f == ctx->embedded || strcmp(f->family, family)) continue;
+        if (!f->ft || f->path || f == ctx->embedded || strcmp(f->family, family)) continue;
         int d = abs((int)weight - (int)f->weight) + (italic != f->italic ? 1001 : 0);
         if (!d) return f->id;
         if (d < distance) { closest = f->id; distance = d; }
@@ -228,7 +234,10 @@ uint32_t mosaic_text_resolve_font_ex(uint64_t handle, const char *family, uint32
 }
 
 Face *mosaic_text_cluster_face(MosaicTextCtx *ctx, Face *primary, const uint32_t *chars, uint32_t count) {
-    if (mosaic_text_covers(primary->ft, chars, count)) return primary;
+#ifdef MOSAIC_IOS_FONTS
+    if (primary->native && mosaic_text_native_covers(primary->hb, chars, count)) return primary;
+#endif
+    if (primary->ft && mosaic_text_covers(primary->ft, chars, count)) return primary;
     if (ctx->system_fonts) {
         Face *f = mosaic_text_system_fallback(ctx, primary, chars, count);
         if (f) return f;
@@ -237,9 +246,43 @@ Face *mosaic_text_cluster_face(MosaicTextCtx *ctx, Face *primary, const uint32_t
     return f && mosaic_text_covers(f->ft, chars, count) ? f : primary;
 }
 
+#ifdef MOSAIC_IOS_FONTS
+Face *mosaic_text_native_fallback(MosaicTextCtx *ctx, CTFontRef font, const uint32_t *chars, uint32_t count) {
+    for (uint32_t i = 0; i < ctx->count; i++) {
+        Face *f = ctx->faces[i];
+        if (f->native && CFEqual(f->native, font))
+            return mosaic_text_native_covers(f->hb, chars, count) ? f : NULL;
+    }
+    hb_font_t *hb = hb_coretext_font_create(font);
+    if (!mosaic_text_native_covers(hb, chars, count)) {
+        hb_font_destroy(hb);
+        return NULL;
+    }
+    Face *f = add_face(ctx, NULL, "", NULL, 0, 0, 0);
+    if (!f) {
+        hb_font_destroy(hb);
+        return NULL;
+    }
+    f->native = CFRetain(font);
+    f->hb = hb;
+    return f;
+}
+#endif
+
 // All internal sizes are physical pixels in 26.6 fixed point.
 int mosaic_text_set_size(Face *f, uint32_t px) {
     if (f->px == px) return 1;
+#ifdef MOSAIC_IOS_FONTS
+    if (f->native) {
+        CTFontRef sized = CTFontCreateCopyWithAttributes(f->native, px / 64., NULL, NULL);
+        if (!sized) return 0;
+        if (f->sized) CFRelease(f->sized);
+        f->sized = sized;
+        hb_font_set_scale(f->hb, px, px);
+        f->px = px;
+        return 1;
+    }
+#endif
     if (FT_IS_SCALABLE(f->ft)) {
         if (FT_Set_Char_Size(f->ft, 0, px, 72, 72)) return 0;
     } else {
@@ -264,11 +307,29 @@ int mosaic_text_set_size(Face *f, uint32_t px) {
 }
 
 FT_GlyphSlot mosaic_text_load_glyph(Face *face, uint32_t glyph, uint32_t sub_x) {
+    if (!face->ft) return NULL;
     FT_Vector delta = { (FT_Pos)(sub_x * 16), 0 };
     FT_Set_Transform(face->ft, NULL, &delta);
     int rc = FT_Load_Glyph(face->ft, glyph, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT | FT_LOAD_COLOR);
     FT_Set_Transform(face->ft, NULL, NULL);
     return rc ? NULL : face->ft->glyph;
+}
+
+GlyphBounds mosaic_text_glyph_bounds(Face *face, uint32_t glyph, uint32_t sub_x) {
+#ifdef MOSAIC_IOS_FONTS
+    if (face->sized) {
+        CGGlyph id = glyph;
+        CGRect box = CTFontGetBoundingRectsForGlyphs(face->sized, kCTFontOrientationHorizontal, &id, NULL, 1);
+        if (CGRectIsEmpty(box)) return (GlyphBounds){0};
+        box.origin.x += sub_x * .25;
+        box = CGRectIntegral(box);
+        if (box.size.width > 2048 || box.size.height > 2048) return (GlyphBounds){0};
+        return (GlyphBounds){box.origin.x, CGRectGetMaxY(box), box.size.width, box.size.height};
+    }
+#endif
+    FT_GlyphSlot slot = mosaic_text_load_glyph(face, glyph, sub_x);
+    if (!slot) return (GlyphBounds){0};
+    return (GlyphBounds){slot->bitmap_left, slot->bitmap_top, slot->bitmap.width, slot->bitmap.rows};
 }
 
 uint32_t mosaic_text_unpack_bitmap(uint32_t mode, uint32_t w, uint32_t h, int pitch,
@@ -308,9 +369,32 @@ void mosaic_text_rasterize_key(uint64_t handle, uint64_t key, uint8_t *buf, uint
     if (!ctx || !id || id > ctx->count || !px || px > 256 * 64) return;
     Face *f = ctx->faces[id - 1];
     if (!mosaic_text_set_size(f, px)) return;
-    FT_GlyphSlot slot = mosaic_text_load_glyph(f, (uint32_t)key, (key >> 52) & 3);
-    if (!slot) return;
-    FT_Bitmap *bm = &slot->bitmap;
+    uint32_t sub = (key >> 52) & 3;
+    GlyphBounds box = mosaic_text_glyph_bounds(f, (uint32_t)key, sub);
+    if (!box.width || !box.height) return;
+#ifdef MOSAIC_IOS_FONTS
+    if (f->sized) {
+        *out = (MosaicGlyphBitmapInfo){box.width, box.height, box.width * box.height, 0};
+        if (!buf || cap < out->byte_len) return;
+        CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+        CGContextRef cg = CGBitmapContextCreate(NULL, box.width, box.height, 8, box.width * 4, rgb,
+                                               kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(rgb);
+        if (!cg) return;
+        CGContextSetRGBFillColor(cg, 1, 1, 1, 1);
+        CGPoint origin = {sub * .25 - box.left, (double)box.height - box.top};
+        CGGlyph id = key;
+        CTFontDrawGlyphs(f->sized, &id, &origin, 1, cg);
+        // Keep interior detail from color glyphs in the single-channel tint atlas.
+        const uint8_t *p = CGBitmapContextGetData(cg);
+        for (uint32_t i = 0; i < out->byte_len; ++i, p += 4)
+            buf[i] = (p[0] * 3 + p[1] * 6 + p[2] + p[3] * 2) / 12;
+        CGContextRelease(cg);
+        out->ok = 1;
+        return;
+    }
+#endif
+    FT_Bitmap *bm = &f->ft->glyph->bitmap;
     uint64_t len = bm->rows * (uint64_t)llabs(bm->pitch);
     if (!mosaic_text_unpack_bitmap(bm->pixel_mode, bm->width, bm->rows, bm->pitch, bm->buffer, len, NULL, 0)) return;
     out->width = bm->width;

@@ -85,6 +85,15 @@ Face *mosaic_text_system_fallback(MosaicTextCtx *ctx, Face *primary, const uint3
 #include <limits.h>
 #include <strings.h>
 
+#ifdef MOSAIC_IOS_FONTS
+int mosaic_text_native_covers(hb_font_t *font, const uint32_t *chars, uint32_t count) {
+    hb_codepoint_t glyph;
+    for (uint32_t i = 0; i < count; ++i)
+        if (needs_glyph(chars[i]) && !hb_font_get_nominal_glyph(font, chars[i], &glyph)) return 0;
+    return 1;
+}
+#endif
+
 static CTFontRef apple_font(const char *family, uint32_t weight, uint32_t italic) {
     if (!strcasecmp(family, "sans-serif") || !strcasecmp(family, "sans")) family = "Helvetica Neue";
     else if (!strcasecmp(family, "serif")) family = "Times New Roman";
@@ -175,7 +184,27 @@ Face *mosaic_text_system_fallback(MosaicTextCtx *ctx, Face *primary, const uint3
         primary->cascade_base = apple_font("sans-serif", primary->weight, primary->italic);
     CTFontRef base = primary->cascade_base;
     CTFontRef font = base ? CTFontCreateForString(base, text, CFRangeMake(0, CFStringGetLength(text))) : NULL;
-    Face *f = font ? apple_face(ctx, font, primary->family, primary->weight, primary->italic) : NULL;
+    Face *f = NULL;
+#ifdef MOSAIC_IOS_FONTS
+    // iOS may expose only the CoreText face, without a readable font file.
+    // Its color glyphs also need a native decoder for the sbix strikes.
+    if (font && ((CTFontGetSymbolicTraits(font) & kCTFontTraitColorGlyphs) ||
+                 (count && chars[0] >= 0x3000 && chars[0] <= 0x9fff)))
+        f = mosaic_text_native_fallback(ctx, font, chars, count);
+    if (!f && count && chars[0] >= 0x3000 && chars[0] <= 0x9fff) {
+        CTFontRef jp = CTFontCreateWithName(CFSTR("HiraginoSans-W6"), 12, NULL);
+        if (jp) {
+            f = mosaic_text_native_fallback(ctx, jp, chars, count);
+            CFRelease(jp);
+        }
+    }
+    if (f) {
+        if (font) CFRelease(font);
+        CFRelease(text);
+        return f;
+    }
+#endif
+    if (font) f = apple_face(ctx, font, primary->family, primary->weight, primary->italic);
     if (font) CFRelease(font);
     CFRelease(text);
     if (f && mosaic_text_covers(f->ft, chars, count)) return f;
