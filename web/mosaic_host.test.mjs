@@ -234,6 +234,10 @@ test("R-WEB-04 effects that the browser leaves out are named", () => {
     assert.match(missingEffect({ ...lens, programs: 1 }, {}), /WGSL/);
     const box = { rect, radii: [4, 4, 4, 4], exps: [2, 2, 2, 2], rotation: 0, geometry: 0, fill: { kind: 1, color }, strokes: [], shadows: [] };
     assert.equal(packBox(box).length, BOX_FLOATS);
+    const rim = { ...box, fill: null, strokes: [{ edges: 15, width: 2, offset: -1, paint: box.fill }] };
+    assert.deepEqual(packBox(rim), packBox({ ...rim, fill: { kind: 1, color: [0, 0, 0, 0] } }));
+    assert.equal(packBox({ ...rim, strokes: [] }), null);
+    assert.equal(packBox({ ...rim, strokes: [{ ...rim.strokes[0], offset: 0 }] }), null);
     assert.equal(packBox({ ...box, radii: [4, 4, 4, 0] }), null);
 });
 

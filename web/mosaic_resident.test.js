@@ -474,6 +474,52 @@ test("what moves is worked out by the shader, and gets the outline of the browse
     assert.equal(engine.stamps.length, 2);
 });
 
+test("an unfilled inset stroke takes the same box path as a transparent fill", t => {
+    const { draw, engine, compositor } = compose(t);
+    const rim = { width: 2, offset: -1, paint: solid(1, 0, 0) };
+    const f = new Frame().clear();
+    for (const geometry of [0, 1]) f.shape({ geometry, rect: [12, 12, 200, 80], strokes: [rim] });
+    draw(f);
+    const items = engine.items(engine.frame.passes[0].draws[0]);
+    assert.deepEqual(items.map(i => [i[4], i[14], i[15], i[27], i[31]]),
+        [[COVER.BOX, 0, 2, 0, 1], [COVER.BOX, 1, 2, 0, 1]]);
+    assert.equal(compositor.stats.sprites, 0);
+});
+
+test("resizing and turning ellipses use shaders, small ones settle and large rings stay analytic", t => {
+    const { engine, compositor, draw } = compose(t);
+    const orbit = (r, rotation) => ({ geometry: 1, rect: [400 - r, 300 - r / 2, 2 * r, r], rotation,
+        strokes: [{ width: 1, paint: solid(1, 1, 1) }] });
+    const scene = (zoom, angle) => {
+        const f = new Frame().clear();
+        for (const r of [73, 89, 108, 138, 161, 184]) f.shape(orbit(r * zoom, angle));
+        return f;
+    };
+    draw(scene(1, -.4), 2);
+    const before = compositor.stats.sprites;
+    for (const [zoom, angle] of [[1.1, -.4], [1.1, -.3], [1.2, -.2]]) {
+        draw(scene(zoom, angle), 2);
+        assert.equal(compositor.stats.sprites, before);
+        assert.deepEqual(engine.items(engine.frame.passes[0].draws[0]).map(i => i[4]), Array(6).fill(COVER.ELLIPSE));
+    }
+    const camera = k => {
+        const f = new Frame().clear();
+        for (let i = 0; i < 8; i++) f.shape(orbit(200 + 55 * i + k, .1 * k));
+        for (let i = 0; i < 30; i++) f.shape(orbit(8 + i + k, .1));
+        return f;
+    };
+    draw(camera(1), 2);
+    const warm = compositor.stats.sprites;
+    for (let k = 2; k <= 6; k++) draw(camera(k), 2);
+    assert.equal(compositor.stats.sprites, warm);
+    assert.equal(compositor.unsettled, true);
+    draw(camera(6), 2);
+    const items = engine.frame.passes[0].draws.flatMap(d => engine.items(d));
+    assert.ok(items.slice(0, 8).every(i => i[4] === COVER.ELLIPSE));
+    assert.ok(items.slice(8).every(i => i[4] === COVER.MASK));
+    assert.equal(compositor.unsettled, false);
+});
+
 test("paths that touch are one sprite in color", t => {
     const { engine, compositor, draw } = compose(t), triangle = (x, color) => ({ rect: [x, 10, 40, 40], geometry: 2, fill: color,
         contours: [{ points: [[-20, 20], [0, -20], [20, 20]] }] });

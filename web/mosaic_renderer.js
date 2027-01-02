@@ -231,17 +231,19 @@ export function paintShape(ctx, s, dpr) {
     ctx.restore();
 }
 
+const TRANSPARENT = [0, 0, 0, 0];
 const isBox = s => packBox(s) !== null;
 
 /** Floats of `s` for the GPU box pass, or null if only the canvas can draw it. */
 export function packBox(s) {
     const stroke = s.strokes[0];
-    if (s.geometry === 2 || s.rotation || s.fill?.kind !== 1 || s.shadows.length || s.strokes.length > 1 ||
+    if (s.geometry === 2 || s.rotation || (s.fill ? s.fill.kind !== 1 : !(stroke?.width > 0)) ||
+        s.shadows.length || s.strokes.length > 1 ||
         s.radii.some(r => r !== s.radii[0]) || s.exps.some(n => n !== s.exps[0] || n < 2) ||
         (s.geometry === 1 && s.sweep < 2 * Math.PI)) return null;
     if (stroke && (stroke.edges !== 15 || stroke.paint?.kind !== 1 || stroke.offset !== -stroke.width / 2)) return null;
     const encoded = ([r, g, b, a]) => [encode(r), encode(g), encode(b), a];
-    return [...s.rect, ...encoded(s.fill.color), ...encoded(stroke?.paint.color ?? [0, 0, 0, 0]),
+    return [...s.rect, ...encoded(s.fill?.color ?? TRANSPARENT), ...encoded(stroke?.paint.color ?? TRANSPARENT),
         s.radii[0], s.exps[0], s.geometry, stroke?.width ?? 0];
 }
 
@@ -868,6 +870,7 @@ export class Compositor {
     #batch = null;
     #moved = 0;
     #calm = true;
+    #poses = [];
     #room = floats => {
         const at = 4 * this.#wordCount;
         this.#words = grown(this.#words, at, floats);
@@ -930,13 +933,17 @@ export class Compositor {
         this.#open(null);
         const texts = [], runs = new SnapshotRuns(), layers = [];
         let behind = null;
+        this.#poses.length = records.length;
         for (let i = 0; i < records.length; i++) {
             const s = records[i];
             switch (s.op) {
-            case SHAPE:
-                if (this.#icon(records, i)) i += s.icon.members.length - 1;
-                else this.#shape(s);
+            case SHAPE: {
+                const changing = s.geometry !== 2 && this.#transformChanged(i, s);
+                if (changing) s.icon = undefined;
+                if (!changing && this.#icon(records, i)) i += s.icon.members.length - 1;
+                else this.#shape(s, changing);
                 break;
+            }
             case TEXT:
                 this.#text(s);
                 texts.push(s.said ??= saidBy(s));
@@ -966,8 +973,9 @@ export class Compositor {
                         behind = this.#surface.pass;
                     }
                 }
-                if (surface) this.#material(s, null, back ? behind : null);
-                else this.#glass(s, null, back ? behind : null);
+                const changing = this.#transformChanged(i, s);
+                if (surface) this.#material(s, null, back ? behind : null, null, changing);
+                else this.#glass(s, null, back ? behind : null, changing);
                 break;
             }
             case PUSH_LAYER:
@@ -1300,7 +1308,27 @@ export class Compositor {
         return plan.still;
     }
 
-    #shape(s) {
+    // Rotation replaces the decoded record and size changes replace its plan. Keep just
+    // the previous transform by stream slot. A reordered slot can only affect the choice
+    // of rasterizer for one frame, never supply geometry or pixels to another record.
+    #transformChanged(i, { rect, rotation, op, geometry }) {
+        const pose = this.#poses[i] ??= {};
+        // The decoder edits rect in place on resize. A different rect at the same
+        // angle can be a new icon after an insertion, so let it start at full quality.
+        const resized = pose.rect === rect && (pose.w !== rect[2] || pose.h !== rect[3]);
+        const changed = pose.frame === this.#frame - 1 && pose.op === op && pose.geometry === geometry &&
+            (resized || pose.rotation !== rotation);
+        pose.geometry = geometry;
+        pose.rect = rect;
+        pose.frame = this.#frame;
+        pose.op = op;
+        pose.w = rect[2];
+        pose.h = rect[3];
+        pose.rotation = rotation;
+        return changed;
+    }
+
+    #shape(s, changing = false) {
         const { rect } = s, x = rect[0], y = rect[1], w = rect[2], h = rect[3], dpr = this.#dpr;
         let plan = s.plan ??= planShape(s, isBox(s));
         if (plan.w !== w || plan.h !== h) plan = s.plan = planShape(s, plan.box);
@@ -1311,10 +1339,15 @@ export class Compositor {
             return;
         }
         this.#stands(plan, x, y, w, h);
+        // Unlike a straight box these need the entire bounding rectangle in the atlas.
+        // Keep large ones analytic even at rest, without requesting a settling frame.
+        const large = (s.geometry === 1 || s.rotation) && 2 * Math.max(ex, ey) > ICON_SIZE;
         for (const part of plan.parts) {
             if (part.sigma) this.#shadow(s, plan, part);
-            else if (part.analytic && !plan.still) this.#analytic(s, part, cx, cy);
-            else this.#outline(s, plan, part);
+            else if (part.analytic && (large || changing || !plan.still)) {
+                this.#analytic(s, part, cx, cy);
+                if (!large) this.unsettled = true;
+            } else this.#outline(s, plan, part);
         }
     }
 
@@ -1359,8 +1392,10 @@ export class Compositor {
     }
 
     #box(s, cx, cy) {
-        const { rect, fill: { color }, strokes: [stroke] } = s, dpr = this.#dpr, item = this.#item;
+        const { rect, strokes: [stroke] } = s, color = s.fill?.color ?? TRANSPARENT, dpr = this.#dpr, item = this.#item;
         const hx = rect[2] / 2 * dpr, hy = rect[3] / 2 * dpr, edge = stroke?.paint.color;
+        // Match #ink for an empty stroke. RGB can carry light even at zero alpha.
+        if (!s.fill && !edge.some(v => v > 0)) return;
         item[4] = COVER.BOX;
         item[8] = cx;
         item[9] = cy;
@@ -1383,7 +1418,6 @@ export class Compositor {
     #analytic(s, part, cx, cy) {
         const { rect, radii, exps, rotation, geometry } = s, dpr = this.#dpr, item = this.#item, { offset } = part;
         const hx = Math.max(0, rect[2] / 2 + offset), hy = Math.max(0, rect[3] / 2 + offset);
-        this.unsettled = true;
         cx += part.dx * dpr;
         cy += part.dy * dpr;
         item[4] = geometry ? COVER.ELLIPSE : COVER.ROUND;
@@ -1614,7 +1648,7 @@ export class Compositor {
     }
 
     /** Glass over what `source` shows, or over what is below it. `pass` is the one to look in front of. */
-    #glass(s, source, pass) {
+    #glass(s, source, pass, changing = false) {
         const box = around(s, 1);
         if (!this.#shows(box)) return;
         this.#reduce(missingEffect(s, true));
@@ -1622,7 +1656,7 @@ export class Compositor {
         if (draw) draw.snap = snap;
         s.overlay ??= shapeOf(s, { strokes: s.border ? [s.border] : [], fill: s.tint[3] > 0 ? { kind: 1, color: s.tint } : null });
         s.overlay.plan ??= planShape(s.overlay, false);
-        if (s.overlay.plan.parts.length) this.#shape(s.overlay);
+        if (s.overlay.plan.parts.length) this.#shape(s.overlay, changing);
     }
 
     /**
@@ -1630,7 +1664,7 @@ export class Compositor {
      * sees the shadow and the light of its own that go around it. `glow` tells that `source` has light
      * besides its colors.
      */
-    #material(s, source, pass, glow = null) {
+    #material(s, source, pass, glow = null, changing = false) {
         const { glass, medium, strokes, shadows, geometry, contour } = s, m = s.material, layered = Boolean(this.#surface.target);
         const face = around(s, 1), seen = this.#shows(face), reach = shadowReach(s) + 1;
         const lens = s.lens ??= glass && { ...shapeOf(s), ...glass, op: BACKDROP, lights: s.lights, tint: [0, 0, 0, 0], border: null,
@@ -1645,7 +1679,7 @@ export class Compositor {
         if (shadows.length && !marked && this.#shows(around(s, reach))) {
             s.under ??= shapeOf(s, { shadows });
             if (!solid) this.#pushClip({ ...s.under, inverted: 1 });
-            this.#shape(s.under);
+            this.#shape(s.under, changing);
             if (!solid) this.#surface.clips.pop();
         }
 
@@ -1653,7 +1687,7 @@ export class Compositor {
         const lit = m && (s.lights.length || m[4] !== 1 || m[8] > 0);
         if (!contour && !glass && !medium && !lit && !(marked && shadows.length)) {
             s.over ??= shapeOf(s, { fill: s.fill, strokes });
-            if (seen) this.#shape(s.over);
+            if (seen) this.#shape(s.over, changing);
             return;
         }
         // Clear glass that only bends and shines is that of backdrops, whose shader does less.
@@ -1662,7 +1696,7 @@ export class Compositor {
             const draw = this.#marks(GLASS, lens, face);
             if (draw) draw.snap = snap;
             s.over ??= shapeOf(s, { fill: s.fill, strokes });
-            if (s.fill || strokes.length) this.#shape(s.over);
+            if (s.fill || strokes.length) this.#shape(s.over, changing);
             return;
         }
         const draw = this.#marks(SURFACE, s, marked ? around(s, Math.max(reach, strokeReach(s) + 1)) : face);
@@ -1676,7 +1710,7 @@ export class Compositor {
         }
         if (contour || !strokes.length) return;
         s.over ??= shapeOf(s, { strokes });
-        this.#shape(s.over);
+        this.#shape(s.over, changing);
     }
 
     /** The light that a surface throws around it. All light of a pass that nothing covers in between goes at once. */
