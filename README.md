@@ -192,7 +192,7 @@ For a fork or release, specify `--mosaic-url https://github.com/owner/repository
 <summary><b>Install without Nix</b></summary>
 <br>
 
-Once a tagged release is published, the installer downloads its Linux x86_64, Linux aarch64 or macOS arm64 archive, verifies SHA-256 and installs the tools under `~/.mosaic/bin`. Choose one installer command below.
+Once a tagged release is published, the installer downloads its Linux x86_64, Linux aarch64, macOS arm64 or Windows x86_64 archive, verifies SHA-256 and installs the tools under `~/.mosaic`. Choose one installer command below.
 
 ```sh
 # For private access with an authenticated GitHub CLI
@@ -205,7 +205,13 @@ mosaic doctor
 mosaic init hello --no-nix
 ```
 
-Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang and LLD separately. Native builds and preview need SDL3, wgpu-native, AccessKit C, HarfBuzz, FreeType, FriBidi, libunibreak and (on Linux) Fontconfig and Vulkan. The macOS arm64 previewer bundles AccessKit C, wgpu-native and libunibreak. Install its other dependencies with `brew install sdl3 harfbuzz freetype fribidi`. Make the libraries for native builds available to the system loader. For nonstandard headers or libraries, point `BLOOD_CC` at a Clang wrapper with the appropriate include and link flags. The release workflow is in `.github/workflows/release.yml`.
+In PowerShell on Windows, install with the following command. It prints how to add `%USERPROFILE%\.mosaic\current\bin` to `PATH`.
+
+```powershell
+irm https://raw.githubusercontent.com/jens-hj/mosaic/main/tools/install/install.ps1 | iex
+```
+
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang and LLD separately. Native builds and preview need SDL3, wgpu-native, AccessKit C, HarfBuzz, FreeType, FriBidi, libunibreak and (on Linux) Fontconfig and Vulkan. The macOS arm64 previewer bundles AccessKit C, wgpu-native and libunibreak. Install its other dependencies with `brew install sdl3 harfbuzz freetype fribidi`. The Windows previewer bundles everything it needs, including the DXC shader compiler. Put `dxcompiler.dll` beside your own programs too. Without it they use the compiler that is part of Windows, which needs about a minute at startup. Native builds on Windows also need the Visual Studio C++ tools, and `scripts/windows-deps.ps1` in a checkout installs the pinned libraries. Make the libraries for native builds available to the system loader. For nonstandard headers or libraries, point `BLOOD_CC` at a Clang wrapper with the appropriate include and link flags. The release workflow is in `.github/workflows/release.yml`.
 
 </details>
 
@@ -256,7 +262,7 @@ Mosaic draws with `wgpu-native` `v29.0.1.1`, opens windows with SDL3 and is writ
 | Linux&nbsp;x86_64 | Tested | `just gate`, `just smoke-window` on X11 and `just smoke-wayland` on headless Sway, all on llvmpipe. Pointer input on Wayland has no automated test. The five larger apps also ran on a Radeon RX 9070 XT without Vulkan validation messages. |
 | Linux&nbsp;aarch64 | Compiles&nbsp;only | The development shell evaluates too. |
 | macOS&nbsp;arm64 | Builds | [CI built all desktop programs with native CoreText lookup](https://github.com/jens-hj/mosaic/actions/runs/52651192872). No runtime test yet. |
-| Windows&nbsp;x86_64 | Compiles&nbsp;only | This includes the hot-reload shim. There is no development shell, and no accessibility adapter. |
+| Windows&nbsp;x86_64 | Compiles&nbsp;only | `just gate-windows`, `just smoke-window` and the release archive also [passed on a `windows-2025` runner](https://github.com/jens-hj/mosaic/actions/runs/53221768003) with Direct3D 12 on the WARP software adapter. No real GPU, IME or screen reader yet. |
 | Web | Tested | `just test-browser` in headless Chromium on WebGPU and WebGL2 and in Firefox and WebKit on WebGL2, all on Linux x86_64 with software rendering. Safari itself and phones have yet to run it. See [Web](#web). |
 | Android&nbsp;arm64 | APK&nbsp;built | Cross-linked the counter with the Android NDK, verified the APK signature and alignment, and checked the SDLActivity DEX and native exports. No device or emulator run yet. |
 | iOS&nbsp;arm64 | Compiles&nbsp;only | Blood and Clang produced arm64 iOS 17.4 Mach-O objects with substitute Darwin headers. The app layout was tested with a fixture. The Xcode link and Simulator and device runs remain unverified. |
@@ -271,7 +277,8 @@ Mosaic draws with `wgpu-native` `v29.0.1.1`, opens windows with SDL3 and is writ
 - **macOS arm64:** the adapter compiles, but has never run.
 - **Web:** the page rebuilds the tree as ARIA elements. In Chromium, Firefox and WebKit, `just test-browser` finds a button by role and name, clicks it and reads the changed text. No screen reader has been tried.
 - **Android arm64:** the adapter needs API 29. `scripts/platform/android.py` finds a button through UI Automator, taps it and reads the changed text on an emulator. TalkBack has not been tried.
-- **Windows and iOS:** there is no adapter.
+- **Windows x86_64:** UI Automation. In `just smoke-window`, a client in another process finds a button by name, invokes it and reads the changed text, at 100% and 150% display scale. Narrator has not been tried.
+- **iOS:** there is no adapter.
 
 ### Mobile builds
 
@@ -324,7 +331,7 @@ The workspace has 33 members, including 13 packages, 3 tools and 17 examples. Th
 | `packages/mosaic_hot` | File watching and hot reload. See [Hot reload](#hot-reload). |
 | `packages/mosaic_runtime` | `AppConfig` and `Runtime`, which connect a window, the renderer, text and a `UiTree`. `Ctrl+Shift+I` or `F12` opens the inspector, and `Ctrl+Shift+P` shows frame timings. |
 | **Tools** | Command line programs. |
-| `tools/mosaic_cli` | The `mosaic` command for scaffolding, preview, formatting, diagnostics and builds. The release installer lives in `tools/install/install.sh`. |
+| `tools/mosaic_cli` | The `mosaic` command for scaffolding, preview, formatting, diagnostics and builds. The release installers are `tools/install/install.sh` and `tools/install/install.ps1`. |
 | `tools/mosaic_compile` | Formats `.mosaic` files and generates Blood code from them. |
 | `tools/mosaic_preview` | Shows a `.mosaic` file and reloads it when it changes. A file with errors keeps the last good view and shows the first problem. |
 
@@ -450,6 +457,8 @@ And separately:
 ```sh
 nix develop -c just gate-macos          # native tests, ASan, UBSan, builds, headless and CLI on Darwin
 nix develop -c just smoke-window        # Xvfb and AT-SPI on Linux, Cocoa and Accessibility on macOS
+just gate-windows                       # native tests on WARP, builds, headless and CLI, in Git Bash
+just smoke-window                       # Win32 windows, SendInput and UI Automation on Windows
 nix develop -c just smoke-wayland       # frames, keys, resizes and Vulkan validation on headless Sway
 nix develop .#browser -c just test-browser # clicks and pixels in Chromium, Firefox and WebKit
 nix develop -c just check-portability   # what Linux can show about other targets
