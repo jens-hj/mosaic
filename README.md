@@ -18,6 +18,7 @@ from one codebase for desktop, mobile and WebAssembly.
 [![Live demo: mosaicui.dev](https://img.shields.io/badge/live_demo-mosaicui.dev-dc3344?labelColor=22060a)](https://mosaicui.dev)
 [![Blood v0.0.28](https://img.shields.io/badge/Blood-v0.0.28-7c0f1c?labelColor=22060a)](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
 [![wgpu-native v29.0.1.1](https://img.shields.io/badge/wgpu--native-v29.0.1.1-b57a1e?labelColor=22060a)](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
+[![Listed on blood.so](https://blood.so/badges/jens-hj--mosaic.svg)](https://blood.so/project/jens-hj--mosaic/?utm_source=github&utm_medium=badge)
 
 <a href="https://mosaicui.dev"><img src="docs/assets/hero.webp" width="100%" alt="The Mosaic landing page: the word Mosaic laid in gold, ivory and crimson tiles, with a glass lens refracting the letter o"></a>
 
