@@ -42,7 +42,11 @@ It can run over the whole enclosing quad, including outside the silhouette.
 Guard operations such as square roots at a sphere's limb. `sizePx` is the final
 logical rectangle size before rotation. Include camera scale in that rectangle.
 `sizePx * dpr` gives the physical sampling dimensions. Evaluate in highp GLSL ES
-3.00 or WGSL f32 and return straight linear RGBA. Mosaic applies coverage,
+3.00 or WGSL f32 and return straight linear RGBA. The WebGL2 wrapper declares
+`precision highp float;` and `precision highp int;` before the supplied source.
+Keep integer arithmetic at high precision for 32-bit procedural noise. A
+standalone GLSL function may repeat both declarations. In WGSL use `i32` and
+`u32` for the corresponding integer operations. Mosaic applies coverage,
 premultiplication and sRGB encoding for an 8-bit colour target. The fragment
 wrapper adds no dither. Use explicit parameters for time and animation.
 
