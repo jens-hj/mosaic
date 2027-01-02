@@ -390,6 +390,35 @@ test("glass takes the part of the page that it shows, as late and as seldom as i
     assert.equal(engine.frame.passes[1].draws[1].count >= 2, true);
 });
 
+test("fragment batches and glass history distinguish programs with identical parameters", t => {
+    const { engine, compositor } = compose(t);
+    engine.capabilities = { packedCrops: true };
+    const shape = { rect: [20, 20, 100, 100], fill: solid(0, 1, 0) };
+    const frame = new Frame().clear().shape(shape).shape(shape).glass({ rect: [20, 20, 100, 100], sigma: 4 });
+    const records = Array.from(decodeCommands(...frame.done()));
+    const a = { lanes: 1 }, b = { lanes: 1 };
+    const draw = (first, second) => {
+        records[1].fragment = { program: first, params: [1, 2, 3, 4] };
+        records[2].fragment = { program: second, params: [5, 6, 7, 8] };
+        compositor.drawRecords(records, null, 800, 600, 1);
+        return engine.frame.passes[1].snaps[0].stamp;
+    };
+    const stamp = draw(a, a);
+    assert.equal(draw(a, a), stamp);
+    const batch = engine.frame.passes[0].draws[0];
+    assert.equal(batch.fragment, a);
+    assert.deepEqual(engine.items(batch).map(item => item[28]), [0, 1]);
+    assert.deepEqual(Array.from(engine.frame.words.slice(0, 8)), [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert.notEqual(draw(b, b), stamp);
+    draw(a, b);
+    const draws = engine.frame.passes[0].draws;
+    assert.equal(draws.length, 2);
+    assert.equal(draws[0].fragment, a);
+    assert.equal(draws[1].fragment, b);
+    draw({ lanes: 2 }, null);
+    assert.deepEqual(engine.items(engine.frame.passes[0].draws[0]).map(item => item[4]), [COVER.BOX, COVER.BOX]);
+});
+
 test("glass tracks sampled sprites even when the atlas reuses the same shelf", t => {
     const { engine, compositor, draw } = compose(t);
     engine.capabilities = { packedCrops: true };

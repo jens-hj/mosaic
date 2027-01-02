@@ -792,7 +792,7 @@ function drawKey(pass, previous, dirty, batches) {
         const source = tiles ? d.record : d.snap?.stamp;
         if (previous && source !== previous[sources.length]) dirty.push(...d.area);
         sources.push(source);
-        key.push(d.kind, tiles ? null : d.record, d.first, d.count, d.picture, d.pages.length, ...d.pages, ...d.area,
+        key.push(d.kind, tiles ? null : d.record, d.first, d.count, d.picture, d.fragment, d.pages.length, ...d.pages, ...d.area,
             d.clips, d.clipCount, d.snap?.offset);
         if (d.kind === GLASS) {
             key.push(...d.record.rect);
@@ -944,7 +944,11 @@ export class Compositor {
     // ---- frames ----
 
     draw(words, pool, pixels, width, height, dpr) {
-        const stream = this.#decoder.read(words, pool);
+        return this.drawRecords(this.#decoder.read(words, pool), pixels, width, height, dpr);
+    }
+
+    /** Compose already decoded records. Only device programs belong here, never shader source. */
+    drawRecords(stream, pixels, width, height, dpr) {
         keepContours(this.#media, stream, id => {
             if (this.#tiles.delete(id)) this.#engine?.releaseContour(id);
         });
@@ -980,6 +984,12 @@ export class Compositor {
             switch (s.op) {
             case SHAPE: {
                 const changing = s.geometry !== 2 && this.#transformChanged(i, s);
+                const fragment = s.fragment;
+                if (fragment?.program && s.fill && (s.geometry === 0 || (s.geometry === 1 && Math.abs(s.sweep) >= 2 * Math.PI)) &&
+                    fragment.params?.length === fragment.program.lanes * 4) {
+                    this.#shape(s, changing, fragment);
+                    break;
+                }
                 if (changing) s.icon = undefined;
                 if (!changing && this.#icon(records, i)) i += s.icon.members.length - 1;
                 else this.#shape(s, changing);
@@ -1146,7 +1156,7 @@ export class Compositor {
      * Adds the item that was put together, over the pixels that the clip leaves of `x0`, `y0`, `x1`
      * and `y1`. `page` is the one of its sprite, and `picture` what its paint shows.
      */
-    #emit(kind, page, x0, y0, x1, y1, picture = null) {
+    #emit(kind, page, x0, y0, x1, y1, picture = null, fragment) {
         const clip = this.#clip, item = this.#item;
         x0 = Math.max(x0, clip.x0);
         y0 = Math.max(y0, clip.y0);
@@ -1154,7 +1164,8 @@ export class Compositor {
         y1 = Math.min(y1, clip.y1);
         if (x0 >= x1 || y0 >= y1) return;
         let batch = this.#batch, slot = 0;
-        if (batch && (batch.kind !== kind || batch.picture !== picture || (batch.contourClips ?? NONE) !== clip.contours)) batch = null;
+        if (batch && (batch.kind !== kind || batch.picture !== picture || batch.fragment !== fragment ||
+            (batch.contourClips ?? NONE) !== clip.contours)) batch = null;
         if (batch && page) {
             slot = batch.pages.indexOf(page);
             if (slot < 0 && batch.pages.length < PAGE_SLOTS) slot = batch.pages.push(page) - 1;
@@ -1165,6 +1176,7 @@ export class Compositor {
             batch = this.#batch = this.#draw(kind, x0, y0, x1, y1);
             batch.first = this.#itemCount;
             batch.picture = picture;
+            batch.fragment = fragment;
             if (page) batch.pages.push(page);
         } else this.#surface.drawn.push(x0, y0, x1, y1);
         const clipped = cuts(clip, x0, y0, x1, y1);
@@ -1370,10 +1382,14 @@ export class Compositor {
         return changed;
     }
 
-    #shape(s, changing = false) {
+    #shape(s, changing = false, fragment) {
         const { rect } = s, x = rect[0], y = rect[1], w = rect[2], h = rect[3], dpr = this.#dpr;
-        let plan = s.plan ??= planShape(s, isBox(s));
-        if (plan.w !== w || plan.h !== h) plan = s.plan = planShape(s, plan.box);
+        let plan = fragment ? s.fragmentPlan : s.plan;
+        if (!plan || plan.w !== w || plan.h !== h) {
+            plan = planShape(s, !fragment && (plan?.box ?? isBox(s)));
+            if (fragment) s.fragmentPlan = plan;
+            else s.plan = plan;
+        }
         const cx = (x + w / 2) * dpr, cy = (y + h / 2) * dpr, ex = (plan.hx + plan.reach) * dpr, ey = (plan.hy + plan.reach) * dpr;
         if (this.#hidden(cx - ex, cy - ey, cx + ex, cy + ey)) return;
         if (plan.box) {
@@ -1386,6 +1402,7 @@ export class Compositor {
         const large = (s.geometry === 1 || s.rotation) && 2 * Math.max(ex, ey) > ICON_SIZE;
         for (const part of plan.parts) {
             if (part.sigma) this.#shadow(s, plan, part);
+            else if (fragment && !part.dark && !part.width) this.#analytic(s, part, cx, cy, fragment);
             else if (part.analytic && (large || changing || !plan.still)) {
                 this.#analytic(s, part, cx, cy);
                 if (!large) this.unsettled = true;
@@ -1457,7 +1474,7 @@ export class Compositor {
     }
 
     /** An outline that the shader works out. */
-    #analytic(s, part, cx, cy) {
+    #analytic(s, part, cx, cy, fragment) {
         const { rect, radii, exps, rotation, geometry } = s, dpr = this.#dpr, item = this.#item, { offset } = part;
         const hx = Math.max(0, rect[2] / 2 + offset), hy = Math.max(0, rect[3] / 2 + offset);
         cx += part.dx * dpr;
@@ -1478,9 +1495,18 @@ export class Compositor {
         item[21] = Math.sin(rotation);
         item[22] = part.width / 2 * dpr;
         const [ex, ey] = halfExtent(s), pad = part.reach + Math.max(0, offset);
+        const x0 = Math.floor(cx - (ex + pad) * dpr), y0 = Math.floor(cy - (ey + pad) * dpr);
+        const x1 = Math.ceil(cx + (ex + pad) * dpr), y1 = Math.ceil(cy + (ey + pad) * dpr);
+        if (fragment) {
+            if (hx <= 0 || hy <= 0) return;
+            const { out, at } = this.#room(fragment.params.length);
+            out.set(fragment.params, at);
+            item[28] = at / 4;
+            this.#emit(ITEMS, null, x0, y0, x1, y1, null, fragment.program);
+            return;
+        }
         const hollow = part.width && !geometry && !rotation ? Math.ceil((round + pad + part.width) * dpr) + 1 : 0;
-        this.#ink(part, rect, null, Math.floor(cx - (ex + pad) * dpr), Math.floor(cy - (ey + pad) * dpr),
-            Math.ceil(cx + (ex + pad) * dpr), Math.ceil(cy + (ey + pad) * dpr), hollow);
+        this.#ink(part, rect, null, x0, y0, x1, y1, hollow);
     }
 
     /** An outline as the browser draws it. A box only needs its corners, and one row and column between. */

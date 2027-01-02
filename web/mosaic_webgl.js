@@ -669,6 +669,20 @@ float covered() {
 }
 `;
 
+const fragmentShader = (source, lanes) => ITEM_COVER + `
+uniform float dpr;
+${source}
+void main() {
+    vec2 size = 2. * a.zw;
+    vec2 uv = turned(gl_FragCoord.xy - a.xy, d.xy) / size + .5;
+    vec4 params[${lanes}];
+    for (int i = 0; i < ${lanes}; ++i) params[i] = word(int(more.x) + i);
+    vec4 rgba = mosaic_fill(uv, size / dpr, dpr, params);
+    float alpha = clamp(rgba.a, 0., 1.) * covered() * contourCoverage();
+    result = vec4(encode(rgba.rgb) * alpha, alpha);
+}
+`;
+
 const ITEM_FRAGMENT = ITEM_COVER + `
 float boxDistance() {
     vec2 p = gl_FragCoord.xy - a.xy, size = a.zw;
@@ -2166,7 +2180,8 @@ function createEngine(gl, blitting = false) {
         if (emit && (!draw.picture.surface.glow || (target.glow && !lighting))) return;
         if (lighting) gl.blendFunc(emit ? gl.ONE : gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
         if (kind === ITEMS || kind === PAINTED || emit) {
-            const u = kind === ITEMS ? item() : paint();
+            const u = draw.fragment ? draw.fragment.use() : kind === ITEMS ? item() : paint();
+            if (draw.fragment) gl.uniform1f(u.dpr, dpr);
             gl.uniform1i(u.masked, +masked);
             gl.uniform1i(u.first, base + draw.first * ITEM_WORDS);
             gl.uniform2f(u.extent, width, height);
@@ -2329,6 +2344,15 @@ function createEngine(gl, blitting = false) {
 
     return {
         stats, render, stamp, createPicture, createPage, dispose, dropPage: discard,
+        async compileFragment(source, lanes) {
+            const program = start(ITEM_VERTEX, fragmentShader(source, lanes));
+            try {
+                return { use: finish(program), lanes };
+            } catch (error) {
+                drop(program.p);
+                throw error;
+            }
+        },
         uploadContour, releaseContour, drawSurface, pushContourClip, popClip, clipBlit,
         dropPicture(picture) { drop(picture.texture); },
         uploadQuadBatch: objects.uploadQuadBatch, releaseQuadBatch: objects.releaseQuadBatch,
@@ -2363,7 +2387,7 @@ export async function openWebGl(canvas, { onLost = () => {}, onRestored = () => 
                     lost = true;
                 },
             };
-            for (const name of ["render", "stamp", "createPage", "dropPage", "createPicture", "dropPicture", "uploadQuadBatch", "releaseQuadBatch",
+            for (const name of ["render", "compileFragment", "stamp", "createPage", "dropPage", "createPicture", "dropPicture", "uploadQuadBatch", "releaseQuadBatch",
                 "uploadContour", "releaseContour", "pushContourClip", "popClip", "drawSurface"])
                 engine[name] = (...args) => { if (!lost) return inner[name](...args); };
             function lose(event) {

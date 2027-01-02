@@ -59,7 +59,8 @@ export function checkBackend(backend) {
  * 4  ROUND: exponents. SMOOTH: texels per pixel, and the size in the page
  * 5  ROUND, ELLIPSE: cosine, sine, and half the width of a stroke along the outline, or 0 to fill it
  * 6  color, premultiplied sRGB. BOX: the fill, not premultiplied
- * 7  BOX: the stroke. Painted items: the first word of the paint, its operations, 1 if it can glow
+ * 7  BOX: the stroke. Painted items: the first word of the paint, its operations, 1 if it can glow.
+ *    Fragment fills: the first word of the per-instance parameters
  *
  * A clip takes `CLIP_WORDS`: center and half size, radii, exponents, then cosine, sine and 1 to keep
  * what is outside. A paint is a list of operations, see `packPaint`.
@@ -91,6 +92,7 @@ export const ITEMS = 0, PAINTED = 1, QUADS = 2, GLASS = 3;
  * @property {number} kind
  * @property {number} first @property {number} count items, for ITEMS and PAINTED
  * @property {object[]} pages by slot @property {?object} picture image or layer for PAINT.PICTURE
+ * @property {object} [fragment] device program for an analytic ITEMS draw
  * @property {?object} record decoded DRAW_QUAD_BATCH or BACKDROP
  * @property {number[]} area left, top, right and bottom of the pixels that may change
  * @property {number} clips first word of the clips @property {number} clipCount
@@ -108,6 +110,7 @@ export const ITEMS = 0, PAINTED = 1, QUADS = 2, GLASS = 3;
  * @property {Pass[]} passes
  *
  * @typedef {object} Engine
+ * @property {(source:string,lanes:number)=>Promise<object>} compileFragment prepares a trusted app function for this device
  * @property {"webgpu"|"webgl2"} kind
  * @property {(color:boolean)=>object} createPage texture of coverage, or of colors
  * @property {(page:object)=>void} dropPage

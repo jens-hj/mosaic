@@ -1083,6 +1083,22 @@ fn covered(in: Item) -> f32 {
 }
 `;
 
+// Only the colour function comes from the app. Use the same coordinates, coverage
+// and premultiplied page representation as the built-in analytic items.
+const fragmentShader = (source, lanes) => /* wgsl */ `${ITEM}${ENCODE_WGSL}
+${source}
+@fragment
+fn fs_main(in: Item) -> @location(0) vec4f {
+    let size = 2.0 * in.a.zw;
+    let uv = turned(in.pos.xy - in.a.xy, in.d.xy) / size + 0.5;
+    var params: array<vec4f, ${lanes}>;
+    for (var i = 0; i < ${lanes}; i++) { params[i] = words[i32(in.more.x) + i]; }
+    let rgba = mosaic_fill(uv, size / globals.dpr, globals.dpr, params);
+    let alpha = clamp(rgba.a, 0.0, 1.0) * covered(in);
+    return vec4f(encode(rgba.rgb) * alpha, alpha);
+}
+`;
+
 const PLAIN_WGSL = /* wgsl */ `${ITEM}
 fn box_distance(p: vec2f, size: vec2f, shape: vec4f) -> f32 {
     if (shape.z > 0.5) { return ellipse_distance(p, size); }
@@ -2051,11 +2067,12 @@ function residentParts(device, format) {
         stamp: layout({ visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } }, texture),
     };
     const modules = Object.fromEntries(Object.entries(RESIDENT_WGSL).map(([name, code]) => [name, device.createShaderModule({ code })]));
-    const pipeline = (name, groups, vertexEntry, fragmentEntry, target, blend, buffers = []) => device.createRenderPipeline({
+    const makePipeline = (module, groups, vertexEntry, fragmentEntry, target, blend, buffers = []) => device.createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: groups.map(group => layouts[group]) }),
-        vertex: { module: modules[name], entryPoint: vertexEntry, buffers },
-        fragment: { module: modules[name], entryPoint: fragmentEntry, targets: [{ format: target, ...blend }] },
+        vertex: { module, entryPoint: vertexEntry, buffers },
+        fragment: { module, entryPoint: fragmentEntry, targets: [{ format: target, ...blend }] },
     });
+    const pipeline = (name, ...args) => makePipeline(modules[name], ...args);
     const page = "rgba8unorm", copy = (entry, target, blend) => pipeline("filter", ["filter"], "vs_main", entry, target, blend);
     const tiles = name => ["wall", ["frame", "wall"], `vs_${name}`, `fs_${name}`, [vertices]];
     const surface = name => ["surface", ["frame", "surface"], "vs_surface", `fs_${name}`];
@@ -2070,6 +2087,24 @@ function residentParts(device, format) {
     const emit = ["painted", ["frame", "pages"], "vs_item", "fs_emit"];
     return {
         layouts,
+        async compileFragment(source, lanes) {
+            device.pushErrorScope("validation");
+            let module, plain, veil, checked;
+            try {
+                module = device.createShaderModule({ code: fragmentShader(source, lanes) });
+                const make = (format, options) => makePipeline(module, ["frame", "pages"], "vs_item", "fs_main", format, options);
+                plain = make(page, { blend: OVER });
+                veil = make(GLOW, { blend: HIDE, writeMask: RGB });
+            } finally {
+                checked = device.popErrorScope();
+            }
+            const error = await checked;
+            if (error) {
+                const info = await module.getCompilationInfo?.();
+                throw new Error(info?.messages.map(m => `${m.lineNum}:${m.linePos} ${m.message}`).join("\n") || error.message);
+            }
+            return { plain, veil, lanes };
+        },
         linear: device.createSampler({ magFilter: "linear", minFilter: "linear" }),
         ...Object.fromEntries(Object.entries(marks).map(([name, [module, groups, vertex, fragment, buffers]]) =>
             [name, pipeline(module, groups, vertex, fragment, name === "surfaceShadow" ? DECODED : page, { blend: OVER }, buffers)])),
@@ -2509,7 +2544,8 @@ function createEngine(device, context, parts) {
         }
         if (!veil) enter(target, false);
         if (kind === ITEMS || kind === PAINTED) {
-            use(kind === ITEMS ? "plain" : "painted");
+            if (draw.fragment) pass.setPipeline(veil ? draw.fragment.veil : draw.fragment.plain);
+            else use(kind === ITEMS ? "plain" : "painted");
             pass.setBindGroup(1, pageGroup(draw.pages, draw.picture));
             pass.draw(6, draw.count, 0, draw.first);
             return;
@@ -2688,6 +2724,7 @@ function createEngine(device, context, parts) {
 
     return {
         capabilities: { quadBatches: true, easedRim: true, surfaces: true, contours: true, lightSpill: true, resident: true, emission: true, packedCrops: true },
+        compileFragment: parts.compileFragment,
         stats, render, stamp, createPicture, createPage, dropPage: discard, dropPicture: drop, uploadQuadBatch, releaseQuadBatch,
         uploadContour, releaseContour, drawSurface,
         pushContourClip(record) { clipStack.push(record); },
