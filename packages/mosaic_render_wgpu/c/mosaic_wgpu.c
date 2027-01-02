@@ -3713,6 +3713,12 @@ int32_t mosaic_wgpu_render_surface(
     MosaicWgpuCtx *ctx = (MosaicWgpuCtx *)(uintptr_t)handle;
     if (!ctx->surface) return 0;
 
+#ifdef __ANDROID__
+    /* wgpu-hal gives the fence of an acquired image one second, then loses the device, and
+     * wgpuSurfaceGetCurrentTexture aborts (gfx-rs/wgpu#11000). An Android driver may signal that
+     * fence on the queue behind our last frame, so a slow frame is fatal. Finish it first. */
+    wgpuDevicePoll(ctx->device, 1, NULL);
+#endif
     WGPUSurfaceTexture st = {0};
     wgpuSurfaceGetCurrentTexture(ctx->surface, &st);
     if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
