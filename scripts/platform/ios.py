@@ -21,7 +21,7 @@ from driver import Frame
 DEVICE = "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro"
 SIMCTL = ["/usr/bin/xcrun", "simctl"]
 START_SECONDS = 180
-SETTLE_SECONDS = 300
+SETTLE_SECONDS = 600
 SELFTEST = "SELFTEST executed=6 failed=0"
 # Colors from examples/platform_probe/main.blood.
 BACKGROUND, TITLE, ACCENT = 0x101929, 0xe7eefb, 0x89b4fa
@@ -298,11 +298,21 @@ def settle():
     """Let a new phone finish its first-boot work, which can starve a small runner for minutes.
 
     XCUITest gives up on activating an app after a fixed time that we cannot raise.
+    Name the busiest processes every minute, so that a log shows what kept the host loaded.
     """
-    cores, started = os.cpu_count() or 1, time.monotonic()
-    while (load := os.getloadavg()[0]) > cores and time.monotonic() - started < SETTLE_SECONDS:
+    cores, started, reported = os.cpu_count() or 1, time.monotonic(), None
+    while True:
+        load, now = os.getloadavg()[0], time.monotonic()
+        done = load <= cores or now - started >= SETTLE_SECONDS
+        if done or reported is None or now - reported >= 60:
+            reported = now
+            rows = subprocess.run(["/bin/ps", "-Arco", "pcpu=,comm="], stdout=subprocess.PIPE, text=True,
+                                  check=True, timeout=60).stdout.splitlines()
+            busiest = ", ".join(" ".join(row.split()) for row in rows[:6])
+            print(f"Load {load:.1f} on {cores} cores after {now - started:.0f} s. Busiest (% CPU): {busiest}", flush=True)
+        if done:
+            return
         time.sleep(5)
-    print(f"Load {load:.1f} on {cores} cores after waiting {time.monotonic() - started:.0f} s", flush=True)
 
 
 def xcodebuild(*args, **env):
