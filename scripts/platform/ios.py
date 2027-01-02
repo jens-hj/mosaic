@@ -8,9 +8,11 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 
@@ -18,7 +20,7 @@ from driver import Frame
 
 DEVICE = "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro"
 SIMCTL = ["/usr/bin/xcrun", "simctl"]
-START_SECONDS = 90
+START_SECONDS = 180
 SELFTEST = "SELFTEST executed=6 failed=0"
 # Colors from examples/platform_probe/main.blood.
 BACKGROUND, TITLE, ACCENT = 0x101929, 0xe7eefb, 0x89b4fa
@@ -113,9 +115,13 @@ def check_frame(frame, scale):
     if right - left < 0.8 * frame.width or bottom - top < 0.7 * frame.height:
         raise RuntimeError(f"safe-area markers cover too little of the screen: {boxes}")
     side = boxes[0][2]
-    body = list(frame.colors((left, top, right + side - left, bottom + side - top)))
+    # Sample alternate rows and columns. Full-screen tuples are costly on a
+    # 3x phone, especially when comparing several orientations.
+    width = right + side - left
+    body = [p for y in range(top, bottom + side, 2)
+            for p in list(frame.colors((left, y, width, 1)))[::2]]
     dark = sum(near(p, BACKGROUND) for p in body) / len(body)
-    accent = sum(near(p, ACCENT) for p in body) / scale**2
+    accent = sum(near(p, ACCENT) for p in body) * 4 / scale**2
     if not 0.3 < dark < 0.95:
         raise RuntimeError(f"{dark:.0%} of the safe area is background")
     if accent < 2000:
@@ -141,7 +147,69 @@ def check_frame(frame, scale):
             f"{dark:.0%} background, {accent:.0f}pt² accent, title {solid} solid + {smooth} antialiased px")
 
 
+def check_sample(frame, scale):
+    """Split the probe sample at the spaces around its three bullets."""
+    left, top, *_ = find_marker(frame, CORNERS[0], scale)
+    width = frame.width - 2 * left
+    row = frame.crop((left, top + 170 * scale, width, 30 * scale))
+    # Count visible ink per column, including the globe's tinted midtones.
+    columns = [sum(c > 60 for c in row[x * 4 + 2::width * 4]) for x in range(width)]
+    groups = []
+    for x, ink in enumerate(columns):
+        if not ink:
+            continue
+        if not groups or x - groups[-1][1] > 9 * scale:
+            groups.append([x, x])
+        groups[-1][1] = x
+    if len(groups) != 7:
+        raise RuntimeError(f"expected Latin, Arabic, Japanese, globe and three bullets, got {groups}")
+    (start, end), _, (globe, last) = groups[-3:]
+    # Repeated .notdef boxes are narrow and have hollow centers. Require
+    # three em-wide glyphs with distinct ink profiles and a separate globe.
+    unit = 18 * scale
+    profiles = [columns[start + i * unit:start + (i + 1) * unit] for i in range(3)]
+    if end - start < 2.5 * unit or len(set(map(tuple, profiles))) != 3 or min(map(sum, profiles)) < 45 * scale**2:
+        raise RuntimeError(f"missing Japanese glyphs at {start}..{end}")
+    if last - globe < 13 * scale or sum(columns[globe:last + 1]) < 100 * scale**2:
+        raise RuntimeError(f"missing globe at {globe}..{last}")
+    print(f"CoreText sample passed: 日本語 at x={start}..{end}, 🌍 at x={globe}..{last}")
+
+
+def check_interactions(out):
+    def shot(name):
+        return read_png(out / f"{name}.png")
+
+    before, after = shot("before"), shot("increment")
+    left, top, *_ = find_marker(before, CORNERS[0], 3)
+    # Only the last digit of Doubled changes. Exclude the buttons, glass and clock.
+    box = (left + 165 * 3, top + 73 * 3, 26 * 3, 20 * 3)
+    a, b = before.crop(box), after.crop(box)
+    changed = sum(abs(x - y) > 40 for x, y in zip(a[2::4], b[2::4]))
+    if changed < 80:
+        raise RuntimeError(f"only {changed} pixels changed in counter at {box}")
+    print(f"Counter changed by {changed} pixels at {box}")
+    for name in ("landscape", "portrait", "returned"):
+        frame = shot(name)
+        landscape = name == "landscape"
+        if landscape and frame.width < frame.height:
+            # XCUIScreen PNGs can retain the panel's native portrait storage.
+            # Undo landscapeLeft before checking all four colored corners.
+            pixels = memoryview(frame.pixels).cast("I")
+            rows = (pixels[x::frame.width].tobytes() for x in reversed(range(frame.width)))
+            frame = Frame(frame.height, frame.width, b"".join(rows))
+            frame.save_png(out / "landscape-upright.png")
+        if (frame.width > frame.height) != landscape:
+            raise RuntimeError(f"{name} capture has size {frame.width}x{frame.height}")
+        x, y, *_ = find_marker(frame, CORNERS[0], 3)
+        if (x if landscape else y) < 40 * 3 or (y if landscape else x) > 5 * 3:
+            raise RuntimeError(f"{name} safe area did not follow the notch: {x},{y}")
+        print(f"{name}: {check_frame(frame, 3)}")
+        if not landscape and max(abs(x - y) for x, y in zip(frame.crop(box), b)) > 16:
+            raise RuntimeError(f"counter pixels changed after {name}")
+
+
 def simctl(*args, **kwargs):
+    kwargs.setdefault("timeout", 120)
     return subprocess.run([*SIMCTL, *map(str, args)], check=True, text=True, **kwargs)
 
 
@@ -163,8 +231,10 @@ def new_device():
         simctl("bootstatus", udid, "-b", stdout=subprocess.DEVNULL, timeout=420)
         yield udid
     finally:
-        subprocess.run([*SIMCTL, "shutdown", udid])
-        simctl("delete", udid)
+        try:
+            subprocess.run([*SIMCTL, "shutdown", udid], timeout=120)
+        finally:
+            simctl("delete", udid)
         if udid in json.dumps(query("devices")):
             raise RuntimeError(f"Simulator {udid} still exists")
         print(f"Deleted Simulator {udid}", flush=True)
@@ -219,7 +289,37 @@ def observe(udid, bundle_id, console, log, out):
     alive()
     if pid is None or app_pid(udid, bundle_id) != pid:
         raise RuntimeError(f"the app did not stay alive as pid {pid}")
-    print(f"Still animating as pid {pid}")
+    print(f"Still animating as pid {pid}", flush=True)
+    return pid, first
+
+
+def exercise(udid, bundle_id, out):
+    project = Path(__file__).resolve().parents[2] / "tests/ios/Probe.xcodeproj"
+    pending = {"before", "increment", "typed", "landscape", "portrait", "returned"}
+    with tempfile.TemporaryDirectory() as tmp:
+        result = Path(tmp) / "Probe.xcresult"
+        env = {k: os.environ[k] for k in ("HOME", "USER", "TMPDIR") if k in os.environ}
+        env.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", TEST_RUNNER_PROBE_BUNDLE=bundle_id)
+        print("Starting the out-of-process XCUITest runner", flush=True)
+        run = subprocess.run(["/usr/bin/xcodebuild", "test", "-project", project, "-scheme", "Probe",
+                              "-destination", f"platform=iOS Simulator,id={udid}", "-parallel-testing-enabled", "NO",
+                              "ONLY_ACTIVE_ARCH=YES", "-collect-test-diagnostics", "never", "-derivedDataPath", tmp, "-resultBundlePath", result],
+                             env=env, timeout=720)
+        if result.exists():
+            attachments = Path(tmp) / "attachments"
+            subprocess.run(["/usr/bin/xcrun", "xcresulttool", "export", "attachments",
+                            "--path", result, "--output-path", attachments], check=True, timeout=120)
+            manifest = json.loads((attachments / "manifest.json").read_text())
+            shutil.copyfile(attachments / "manifest.json", out / "manifest.json")
+            for test in manifest:
+                for shot in test["attachments"]:
+                    match = re.search(r"mosaic-([a-z]+)", shot["suggestedHumanReadableName"])
+                    if match and match[1] in pending:
+                        shutil.copyfile(attachments / shot["exportedFileName"], out / f"{match[1]}.png")
+                        pending.remove(match[1])
+        run.check_returncode()
+        if pending:
+            raise RuntimeError(f"XCUITest did not capture {sorted(pending)}")
 
 
 def main(bundle, out):
@@ -231,19 +331,26 @@ def main(bundle, out):
         os.environ.pop(key, None)
     before = crash_reports(name)
     with new_device() as udid:
-        simctl("install", udid, bundle)
+        # A newly booted phone can take several minutes to finish its first install.
+        simctl("install", udid, bundle, timeout=300)
         log = out / "console.log"
         with log.open("wb") as sink:
             console = subprocess.Popen([*SIMCTL, "launch", "--console-pty", udid, bundle_id], stdin=subprocess.DEVNULL,
                                        stdout=sink, stderr=subprocess.STDOUT,
                                        env=dict(os.environ, SIMCTL_CHILD_MOSAIC_WGPU_LOG="1"))
         try:
-            observe(udid, bundle_id, console, log, out)
+            pid, first = observe(udid, bundle_id, console, log, out)
+            check_sample(first, 3)
+            exercise(udid, bundle_id, out)
+            if console.poll() is not None or app_pid(udid, bundle_id) != pid:
+                raise RuntimeError(f"XCUITest did not retain the original app process {pid}")
+            check_interactions(out)
             simctl("terminate", udid, bundle_id)
             console.wait(timeout=20)
         finally:
             if console.poll() is None:
                 console.kill()
+                console.wait(timeout=10)
             text = log.read_text(errors="replace")
             print(text[:8000], flush=True)
     # ReportCrash writes asynchronously.
@@ -252,6 +359,8 @@ def main(bundle, out):
         raise RuntimeError(f"new crash reports: {sorted(map(str, new))}")
     if "uncaptured error" in text or "panicked" in text:
         raise RuntimeError("wgpu reported an error")
+    if not re.search(r"PROBE suspended.*PROBE resumed.*PROBE surface restored", text, re.S):
+        raise RuntimeError("missing suspend, resume or successful surface recreation")
     print("No new crash reports. iOS Simulator probe passed")
 
 
