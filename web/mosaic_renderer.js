@@ -779,12 +779,16 @@ const SHADOW_SIGMA = 6;
 // The decoder keeps each unchanged record by identity, but edits coordinates and lights in
 // place. Compare the packed words and instances bit for bit too. Glass that takes the short
 // shader path gets those values straight from its record instead of the word buffer.
-function drawKey(pass, previous, dirty) {
+function drawKey(pass, previous, dirty, batches) {
     const key = [pass.clear?.length, ...(pass.clear ?? NONE), pass.draws.length], sources = [];
+    // Addresses alone cannot distinguish two masks placed in the same recycled
+    // shelf. Appending or replacing other sprites, even on this page, is harmless.
+    for (const resource of pass.resources ?? NONE) key.push(resource);
     for (const d of pass.draws) {
         // Tile lighting and a changed snapshot only affect their scissored draws. Propagate
         // that damage through subsequent glass without invalidating unrelated crops.
         const tiles = d.kind === QUADS;
+        if (tiles) key.push(batches.get(d.record.id));
         const source = tiles ? d.record : d.snap?.stamp;
         if (previous && source !== previous[sources.length]) dirty.push(...d.area);
         sources.push(source);
@@ -801,20 +805,20 @@ function drawKey(pass, previous, dirty) {
 const equalKey = (a, b) => a?.length === b.length && b.every((v, i) => Object.is(a[i], v));
 
 /** Compare the part that was drawn BEFORE each capture. Only a fresh opaque page without
- * layers qualifies. Atlas eviction, a font change or resource replacement breaks the chain. */
+ * layers qualifies. A font change or replacement of a sampled resource breaks the chain. */
 class BackdropHistory {
     #keys = [];
     #words = new Uint32Array(0);
     #items = new Uint32Array(0);
 
-    plan(passes, words, items, state) {
+    plan(passes, words, items, state, batches) {
         const old = this.#keys, dirty = [];
         this.#keys = [state];
         let same = equalKey(old[0], state), w = 0, k = 0;
         const bits = new Uint32Array(words.buffer), instances = new Uint32Array(items.buffer);
         for (let i = 1; i < passes.length; i++) {
             const pass = passes[i], prev = old[i];
-            const { key, sources } = drawKey(passes[i - 1], same && prev?.sources, dirty);
+            const { key, sources } = drawKey(passes[i - 1], same && prev?.sources, dirty, batches);
             const end = pass.wordEnd, last = pass.itemEnd;
             same &&= prev?.end === end && prev.last === last && equalKey(prev.key, key);
             for (; same && w < end; w++) same = this.#words[w] === bits[w];
@@ -932,6 +936,9 @@ export class Compositor {
         const records = plainMaterials(stream, this.#media, this.#reduce, s => surfaces &&
             (lightSpill || !s.spills?.length) && contoursOf(s).every(it => this.#tile(it)));
         this.#wordCount = this.#itemCount = this.#moved = 0;
+        // Unused item slots participate in bitwise history checks. Do not inherit
+        // any of them from a later pass of the previous frame.
+        this.#item.fill(0);
         this.#passes = [];
         this.#surfaces = [];
         this.#atlas.begin(atlasBudget(width, height));
@@ -959,7 +966,6 @@ export class Compositor {
             case CLEAR: this.#clear(s.color); break;
             case DRAW_QUAD_BATCH: this.#quads(s); break;
             case UPLOAD_QUAD_BATCH:
-                this.#history = null;
                 this.#engine.uploadQuadBatch(s.id, s.revision, s.instances, s.count);
                 this.#batches.set(s.id, { revision: s.revision, count: s.count });
                 break;
@@ -1016,7 +1022,7 @@ export class Compositor {
             this.#passes.every(p => !p.target && (!p.clear || p.clear[3] === 1) && p.draws.every(d => !d.contourClips))) {
             for (const { snaps } of this.#passes) packCrops(snaps);
             this.#history ??= new BackdropHistory();
-            this.#history.plan(this.#passes, this.#words, this.#items, [width, height, dpr, this.stats.evictions, this.stats.contours]);
+            this.#history.plan(this.#passes, this.#words, this.#items, [width, height, dpr], this.#batches);
         } else this.#history = null;
         this.#engine.render({
             width, height, dpr, words: this.#words, wordCount: this.#wordCount,
@@ -1208,7 +1214,7 @@ export class Compositor {
 
     /** Places the sprite in the item, piece by piece, and has `then(page, x0, y0, x1, y1)` finish it. */
     #sprite(sprite, x, y, stretchX, stretchY, cutX, cutY, then) {
-        const item = this.#item;
+        const item = this.#item, before = this.#itemCount;
         for (const piece of sprite.pieces) {
             const left = x + piece.dx, top = y + piece.dy;
             item[4] = sprite.color ? COVER.COLOR : COVER.MASK;
@@ -1222,6 +1228,7 @@ export class Compositor {
             item[15] = cutY;
             then(piece.page, left, top, left + piece.width + stretchX, top + piece.height + stretchY);
         }
+        if (this.#itemCount !== before) (this.#surface.pass.resources ??= []).push(sprite);
     }
 
     // ---- records ----
@@ -1232,6 +1239,7 @@ export class Compositor {
         const flat = [level(color[0]), level(color[1]), level(color[2]), alpha];
         if (clips.length === 1) {
             pass.draws.length = drawn.length = 0;
+            if (pass.resources) pass.resources.length = 0;
             this.#surface.lit = null;
             this.#surface.solid = alpha === 1;
             pass.clear = flat;
@@ -1762,6 +1770,7 @@ export class Compositor {
             out.set([...tints[i], 0, 0], 4 * (spilt + i * SPILL_WORDS + 4));
         });
         const outer = s.contour && this.#tile(s.contour), inner = s.medium?.inner && this.#tile(s.medium.inner), { snap } = draw;
+        if (outer || inner) (this.#surface.pass.resources ??= []).push(outer, inner);
         packSurface(out, first, flags === s.flags ? s : { ...s, flags }, {
             write: draw.area, read: snap && [snap.x, snap.y, snap.x + snap.width, snap.y + snap.height],
             uv: outer?.uv, page: outer ? 0 : -1, innerPage: inner ? 0 : -1, scale: outer?.scale, innerScale: inner?.scale,

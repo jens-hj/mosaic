@@ -390,6 +390,43 @@ test("glass takes the part of the page that it shows, as late and as seldom as i
     assert.equal(engine.frame.passes[1].draws[1].count >= 2, true);
 });
 
+test("glass tracks sampled sprites even when the atlas reuses the same shelf", t => {
+    const { engine, compositor, draw } = compose(t);
+    engine.capabilities = { packedCrops: true };
+    const pane = { rect: [0, 0, 160, 160], sigma: 4 };
+    const mask = i => ({ geometry: 2, rect: [1, 1, 2046, 510], fill: solid(1, 1, 1),
+        contours: [{ points: [[-1023, -255], [-800 + i, -255], [-1023, -100]] }] });
+    const frame = (first, count) => {
+        const f = new Frame().clear().shape(mask(first)).glass(pane);
+        for (let i = 1; i <= count; i++) f.shape(mask(i));
+        draw(f);
+        return engine.frame.passes[1].snaps[0].stamp;
+    };
+    const stamp = frame(0, 12);
+    assert.ok(compositor.stats.evictions > 0);
+    assert.equal(frame(0, 12), stamp);
+    // The first mask is the oldest in the full atlas. Its replacement occupies
+    // identical texels and emits the same item words with different coverage.
+    const prev = engine.frame;
+    assert.notEqual(frame(20, 0), stamp);
+    assert.equal(engine.frame.passes[0].draws[0].pages[0], prev.passes[0].draws[0].pages[0]);
+    assert.deepEqual(engine.frame.items.slice(0, 32), prev.items.slice(0, 32));
+});
+
+test("only drawn quad uploads invalidate a glass capture", t => {
+    const { engine, draw } = compose(t);
+    engine.capabilities = { packedCrops: true };
+    const render = id => {
+        draw(new Frame().clear().batch(id, 1, [Array(16).fill(.5)]).quads(7, 1, [0, 0, 200, 200])
+            .glass({ rect: [50, 50, 100, 100], sigma: 4 }));
+        return engine.frame.passes[1].snaps[0].stamp;
+    };
+    render(7);
+    const stamp = render(8);
+    assert.equal(render(8), stamp);
+    assert.notEqual(render(7), stamp);
+});
+
 test("layers and foregrounds are surfaces of their own, and end before what shows them", t => {
     const { engine, draw } = compose(t), f = new Frame().clear();
     f.layer({ opacity: 0.5 }).shape({ rect: [0, 0, 50, 50], fill: solid(1, 0, 0) }).glass({ rect: [10, 10, 100, 100], sigma: 2 }).popLayer();
