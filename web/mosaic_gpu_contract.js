@@ -170,6 +170,8 @@ export function cropRects(row) {
 
 /** Frames that a surface waits to be of use again before it goes. */
 export const PATIENCE = 30;
+/** Size of a side of a pooled texture, in texels. */
+export const pooledExtent = size => Math.ceil(size / 64) * 64;
 
 /**
  * Textures to draw to that frames take turns with. `make(format, width, height)` returns an object
@@ -188,7 +190,7 @@ export class SurfacePool {
     /** One of at least this size, or of exactly this size. What it shows is left over. */
     borrow(format, width, height, exact = false) {
         // Glass that moves needs a little more or less each frame.
-        const w = exact ? width : Math.ceil(width / 64) * 64, h = exact ? height : Math.ceil(height / 64) * 64;
+        const w = exact ? width : pooledExtent(width), h = exact ? height : pooledExtent(height);
         const at = this.#idle.findIndex(s => s.format === format && s.width === w && s.height === h);
         return at < 0 ? this.#make(format, w, h) : this.#idle.splice(at, 1)[0];
     }

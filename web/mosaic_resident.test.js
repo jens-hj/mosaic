@@ -427,6 +427,33 @@ test("only drawn quad uploads invalidate a glass capture", t => {
     assert.notEqual(render(7), stamp);
 });
 
+test("blurred Behind glass scrolls within bounded aligned captures on either axis", t => {
+    const { engine, draw } = compose(t);
+    engine.capabilities = { packedCrops: true };
+    const pane = (x, y, red = 0, behind = 1, sigma = 8) => {
+        draw(new Frame().clear([red, 0, 0, 1]).glass({ rect: [x, y, 480, 300], sigma, behind }), 2);
+        return engine.frame.passes[1].snaps[0];
+    };
+    const first = pane(120, 100);
+    const next = pane(124, 100);
+    assert.notEqual(first.stamp, next.stamp);
+    assert.ok(next.width > first.width && next.width <= first.width * 1.125);
+    assert.equal(next.width % 8, 0);
+    assert.equal(pane(128, 100).stamp, next.stamp);
+    const changed = pane(128, 100, 1);
+    assert.notEqual(changed.stamp, next.stamp);
+    assert.equal(changed.width, first.width);
+    const up = pane(128, 96, 1);
+    assert.ok(up.y < changed.y - 8 && up.y >= 0);
+    assert.equal(up.y % 8, 0);
+    assert.equal(pane(128, 92, 1).stamp, up.stamp);
+    assert.notEqual(pane(128, 92, 1, 1, 9).stamp, up.stamp);
+    const exact = pane(120, 100, 0, 0);
+    assert.equal(pane(124, 100, 0, 0).width, exact.width);
+    const sharp = pane(120, 100, 0, 1, 0);
+    assert.equal(pane(124, 100, 0, 1, 0).width, sharp.width);
+});
+
 test("layers and foregrounds are surfaces of their own, and end before what shows them", t => {
     const { engine, draw } = compose(t), f = new Frame().clear();
     f.layer({ opacity: 0.5 }).shape({ rect: [0, 0, 50, 50], fill: solid(1, 0, 0) }).glass({ rect: [10, 10, 100, 100], sigma: 2 }).popLayer();

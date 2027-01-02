@@ -11,7 +11,7 @@ import { css, encode, isNative, maskAlpha, opaqueSolid, packPaint, paintWith, pl
 import { drawText, fontCss, inkBox, inkRun, lineBounds, setFont } from "./mosaic_text.js";
 import {
     BOX_FLOATS, COVER, GLASS, ITEMS, ITEM_WORDS, LIGHT_WORDS, MAX_BOXES, PAGE_SLOTS, PAINT, PAINTED, QUADS,
-    SCRATCH_HEIGHT, SCRATCH_WIDTH, SPILL_WORDS, SURFACE, SURFACE_WORDS, checkBackend, packCrops, packSurface, pageSize,
+    SCRATCH_HEIGHT, SCRATCH_WIDTH, SPILL_WORDS, SURFACE, SURFACE_WORDS, checkBackend, packCrops, packSurface, pageSize, pooledExtent,
 } from "./mosaic_gpu_contract.js";
 import { EMISSION, alignCrop, blurLevel, openWebGpu, packContourClip } from "./mosaic_web.js";
 
@@ -804,6 +804,32 @@ function drawKey(pass, previous, dirty, batches) {
 
 const equalKey = (a, b) => a?.length === b.length && b.every((v, i) => Object.is(a[i], v));
 
+// Keep an aligned blur that covers the whole request. When scrolling out of it,
+// look a little farther in that direction, within the texture already paid for.
+// The grid preserves the downsample phase and the original blur padding stays intact.
+function scrollingCrop(snap, previous, width, height) {
+    const [x, y, w, h, sigma, reduction] = previous;
+    if (sigma !== snap.sigma || reduction !== snap.reduction) return;
+    const right = snap.x + snap.width, bottom = snap.y + snap.height;
+    if (x <= snap.x && y <= snap.y && x + w >= right && y + h >= bottom &&
+        w * h <= 1.125 * snap.width * snap.height) {
+        Object.assign(snap, { x, y, width: w, height: h });
+        return;
+    }
+    const horizontal = y === snap.y && h === snap.height;
+    if (!horizontal && (x !== snap.x || w !== snap.width)) return;
+    const start = horizontal ? snap.x : snap.y, size = horizontal ? snap.width : snap.height;
+    const before = horizontal ? x : y, after = before + (horizontal ? w : h);
+    const spare = pooledExtent(size / reduction) * reduction - size;
+    const extra = Math.floor(Math.min(128, size / 8, spare) / 8) * 8;
+    if (!extra) return;
+    const forward = start + size > after;
+    if (forward ? start < before || start + size - after > extra : start >= before || before - start > extra) return;
+    const at = forward ? start : start - extra;
+    const crop = horizontal ? { x: at, y, width: size + extra, height: h } : { x, y: at, width: w, height: size + extra };
+    Object.assign(snap, alignCrop(crop, width, height));
+}
+
 /** Compare the part that was drawn BEFORE each capture. Only a fresh opaque page without
  * layers qualifies. A font change or replacement of a sampled resource breaks the chain. */
 class BackdropHistory {
@@ -824,13 +850,16 @@ class BackdropHistory {
             for (; same && w < end; w++) same = this.#words[w] === bits[w];
             for (; same && k < last; k++) same = this.#items[k] === instances[k];
             const crops = pass.snaps.map((snap, j) => {
+                const prior = prev?.crops[j];
+                if (same && !dirty.length && snap.behind && snap.sigma && prior?.behind)
+                    scrollingCrop(snap, prior.rect, state[0], state[1]);
                 const rect = [snap.x, snap.y, snap.width, snap.height, snap.sigma, snap.reduction];
                 if (snap.parts) for (const p of snap.parts) rect.push(p.x, p.y, p.width, p.height);
-                const hit = same && equalKey(prev.crops[j]?.rect, rect) &&
+                const hit = same && equalKey(prior?.rect, rect) &&
                     !(snap.parts ?? [snap]).some(p => overlaps(dirty, p.x, p.y, p.x + p.width, p.y + p.height));
-                snap.stamp = hit ? prev.crops[j].stamp : {};
+                snap.stamp = hit ? prior.stamp : {};
                 if (snap.parts) for (const part of snap.parts) part.stamp = snap.stamp;
-                return { rect, stamp: snap.stamp };
+                return { rect, stamp: snap.stamp, behind: snap.behind };
             });
             this.#keys.push({ end, last, key, sources, crops });
         }
@@ -1621,6 +1650,7 @@ export class Compositor {
      * nothing that a pass draws shows in its pictures.
      */
     #look(s, source, pass, near = false) {
+        const behind = Boolean(pass && !source);
         const dpr = this.#dpr, { x, y, width, height } = backdropCrop(s, this.#width, this.#height, dpr);
         const { reduction, sigma } = blurLevel(s.sigma * dpr);
         if (!pass) {
@@ -1640,9 +1670,10 @@ export class Compositor {
             snap.y = top;
             snap.width = w;
             snap.height = h;
+            snap.behind &&= behind;
             return snap;
         }
-        const snap = { source: from, x, y, width, height, reduction, sigma };
+        const snap = { source: from, x, y, width, height, reduction, sigma, behind };
         pass.snaps.push(snap);
         return snap;
     }
