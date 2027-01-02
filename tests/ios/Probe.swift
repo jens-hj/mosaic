@@ -46,6 +46,10 @@ final class Probe: XCTestCase {
             XCTAssertTrue(key.waitForExistence(timeout: 5))
             key.tap()
         }
+        // A tap returns once its touch is sent. On a loaded host, a new phone's
+        // keyboard can insert the text many seconds later, so wait for the value.
+        let arrived = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value ==[c] 'mosaic'"), object: field)
+        _ = XCTWaiter.wait(for: [arrived], timeout: 60)
         // iOS reports upper-case key labels even when shift is off.
         capture("typed")
         let typed = field.value as? String
