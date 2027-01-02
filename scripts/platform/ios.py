@@ -21,6 +21,7 @@ from driver import Frame
 DEVICE = "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro"
 SIMCTL = ["/usr/bin/xcrun", "simctl"]
 START_SECONDS = 180
+SETTLE_SECONDS = 300
 SELFTEST = "SELFTEST executed=6 failed=0"
 # Colors from examples/platform_probe/main.blood.
 BACKGROUND, TITLE, ACCENT = 0x101929, 0xe7eefb, 0x89b4fa
@@ -293,18 +294,44 @@ def observe(udid, bundle_id, console, log, out):
     return pid, first
 
 
-def exercise(udid, bundle_id, out):
+def settle():
+    """Let a new phone finish its first-boot work, which can starve a small runner for minutes.
+
+    XCUITest gives up on activating an app after a fixed time that we cannot raise.
+    """
+    cores, started = os.cpu_count() or 1, time.monotonic()
+    while (load := os.getloadavg()[0]) > cores and time.monotonic() - started < SETTLE_SECONDS:
+        time.sleep(5)
+    print(f"Load {load:.1f} on {cores} cores after waiting {time.monotonic() - started:.0f} s", flush=True)
+
+
+def xcodebuild(*args, **env):
+    keep = {k: os.environ[k] for k in ("HOME", "USER", "TMPDIR") if k in os.environ}
+    return subprocess.run(["/usr/bin/xcodebuild", *map(str, args)], timeout=720,
+                          env={**keep, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", **env})
+
+
+def build_tests(products):
+    """Compile the XCUITest runner without a device and return its .xctestrun file."""
     project = Path(__file__).resolve().parents[2] / "tests/ios/Probe.xcodeproj"
+    xcodebuild("build-for-testing", "-project", project, "-scheme", "Probe",
+               "-destination", "generic/platform=iOS Simulator", "-derivedDataPath", products,
+               "ARCHS=arm64").check_returncode()
+    runs = list((products / "Build/Products").glob("*.xctestrun"))
+    if len(runs) != 1:
+        raise RuntimeError(f"expected one .xctestrun file, got {runs}")
+    return runs[0]
+
+
+def exercise(udid, bundle_id, tests, out):
     pending = {"before", "increment", "typed", "landscape", "portrait", "returned"}
     with tempfile.TemporaryDirectory() as tmp:
         result = Path(tmp) / "Probe.xcresult"
-        env = {k: os.environ[k] for k in ("HOME", "USER", "TMPDIR") if k in os.environ}
-        env.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", TEST_RUNNER_PROBE_BUNDLE=bundle_id)
-        print("Starting the out-of-process XCUITest runner", flush=True)
-        run = subprocess.run(["/usr/bin/xcodebuild", "test", "-project", project, "-scheme", "Probe",
-                              "-destination", f"platform=iOS Simulator,id={udid}", "-parallel-testing-enabled", "NO",
-                              "ONLY_ACTIVE_ARCH=YES", "-collect-test-diagnostics", "never", "-derivedDataPath", tmp, "-resultBundlePath", result],
-                             env=env, timeout=720)
+        print(f"Starting the out-of-process XCUITest runner at load {os.getloadavg()[0]:.1f}", flush=True)
+        run = xcodebuild("test-without-building", "-xctestrun", tests,
+                         "-destination", f"platform=iOS Simulator,id={udid}", "-parallel-testing-enabled", "NO",
+                         "-collect-test-diagnostics", "never", "-resultBundlePath", result,
+                         TEST_RUNNER_PROBE_BUNDLE=bundle_id)
         if result.exists():
             attachments = Path(tmp) / "attachments"
             subprocess.run(["/usr/bin/xcrun", "xcresulttool", "export", "attachments",
@@ -330,9 +357,13 @@ def main(bundle, out):
     for key in ("DEVELOPER_DIR", "SDKROOT"):
         os.environ.pop(key, None)
     before = crash_reports(name)
-    with new_device() as udid:
+    # Build the tests first, so that the compiler never competes with the phone or the running app.
+    products = tempfile.TemporaryDirectory()
+    tests = build_tests(Path(products.name))
+    with products, new_device() as udid:
         # A newly booted phone can take several minutes to finish its first install.
         simctl("install", udid, bundle, timeout=300)
+        settle()
         log = out / "console.log"
         with log.open("wb") as sink:
             console = subprocess.Popen([*SIMCTL, "launch", "--console-pty", udid, bundle_id], stdin=subprocess.DEVNULL,
@@ -341,7 +372,7 @@ def main(bundle, out):
         try:
             pid, first = observe(udid, bundle_id, console, log, out)
             check_sample(first, 3)
-            exercise(udid, bundle_id, out)
+            exercise(udid, bundle_id, tests, out)
             if console.poll() is not None or app_pid(udid, bundle_id) != pid:
                 raise RuntimeError(f"XCUITest did not retain the original app process {pid}")
             check_interactions(out)
