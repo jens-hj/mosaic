@@ -45,7 +45,7 @@ def install(tmp):
     stage = tmp / "stage"
     run("sh", "tools/install/stage.sh", stage)
     assert {p.name for p in (stage / "share/mosaic/web").iterdir()} == set(HOST)
-    name = f"mosaic-0.1.0-{target}"
+    name = f"mosaic-0.2.0-{target}"
     archive = Path(shutil.make_archive(tmp / name, "zip" if WINDOWS else "gztar", stage))
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     (tmp / "SHA256SUMS.txt").write_text(f"{digest}  {archive.name}\n", newline="\n")
