@@ -7,6 +7,84 @@ BigInt. The first 23 metadata words retain their positions, and five follow them
 Word pair 10 counts both estimated runs and pending masks. The host rejects other
 ABI versions.
 
+## Optional fragment fills
+
+Set `Shape.fragment` on an ordinary box or full ellipse. Keep `Shape.fill` as its
+fallback paint. For example, given a rectangle and a colour in linear space,
+the following shape passes the colour in lane zero.
+
+```blood
+let shape = mosaic_render.Shape.ellipse(rect, .Solid(color))
+let zero: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+shape.fragment = .Some(mosaic_render.FragmentFill {
+    id: 1, params: [[color.r, color.g, color.b, color.a], zero, zero, zero, zero, zero, zero, zero],
+})
+```
+
+Register trusted, build-time source with the page. IDs are unique u32 values.
+Only the selected backend's function is compiled. Keep both versions together.
+
+```js
+const fragments = [{
+    id: 1, name: "Highlight",
+    wgsl: `fn mosaic_fill(uv: vec2f, sizePx: vec2f, dpr: f32, p: array<vec4f, 8>) -> vec4f {
+        return vec4f(p[0].rgb * (1.0 - 0.5 * uv.y), p[0].a);
+    }`,
+    glsl: `vec4 mosaic_fill(vec2 uv, vec2 sizePx, float dpr, vec4 p[8]) {
+        return vec4(p[0].rgb * (1. - .5 * uv.y), p[0].a);
+    }`,
+}];
+const host = await mountMosaicHost(canvas, wasmUrl, { fragments });
+```
+
+The function receives unrotated local UVs, with (0, 0) at top left and +Y down.
+It can run over the whole enclosing quad, including outside the silhouette.
+Guard operations such as square roots at a sphere's limb. `sizePx` is the final
+logical rectangle size before rotation. Include camera scale in that rectangle.
+`sizePx * dpr` gives the physical sampling dimensions. Evaluate in highp GLSL ES
+3.00 or WGSL f32 and return straight linear RGBA. Mosaic applies coverage,
+premultiplication and sRGB encoding for an 8-bit colour target. The fragment
+wrapper adds no dither. Use explicit parameters for time and animation.
+
+Supply only a colour function and its helpers. Omit the GLSL version directive,
+entry points, bindings, textures and discard. Keep shader source independent of
+user input. The shader receives no backdrop or depth buffer. Ordinary clips,
+strokes, shadows, opacity layers and later glass captures still apply. A
+material surface on the same shape, paths, partial arcs, native renderers and
+Canvas 2D use the ordinary paint. For a display-space radial fallback, set
+`space: .Srgb` and give the gradient centre in scene coordinates, including
+when using `Visual.custom_shapes`. The centre may be outside the shape.
+
+The page prepares programs at mount and after device restoration. Consecutive
+compatible instances can share a draw. Changing parameters needs no new
+program and schedules no animation by itself. A missing or failed program uses
+the fallback paint. The host reports the reason once per program and backend
+through `onReduced(message)` and `host.reduced`. The default callback logs a warning.
+
+### Negotiation and record layout
+
+After creation and before the first tick, the host calls the optional export
+`mosaic_web_enable_fragment_fills_v1(handle)` if present. The standard module
+provides it. A Mode B module can follow its existing handle ownership pattern.
+
+```blood
+@export("mosaic_web_enable_fragment_fills_v1")
+pub fn enable_fragment_fills_v1(handle: u64) {
+    let b = take_browser(handle)
+    b.host.enable_fragment_fills()
+    put_browser(handle, move b)
+}
+```
+
+Only an enabled handle emits opcode 26. After its three-word header come
+the program ID (two u16 limbs), 32 finite f32 values in lane order and the full
+payload of opcode 2, starting with the outline and including a nonempty fill.
+The decoder checks the exact length. No source travels in these records.
+Without negotiation the module emits ordinary opcode 2, so either side can
+upgrade independently on v7. For a static integration check, mount the standard
+module with `proof: "fragment"` and register program 65537 for the first circle.
+The other two circles use ID 2 to exercise fallback and diagnostic deduplication.
+
 ## Semantics in version 7
 
 `mosaic_web_tick_and_encode(handle,dt,semantics,ptr,words)` takes the revision of the

@@ -53,9 +53,11 @@ export class MosaicModule {
         }
     }
     open(width, height, proof = false) {
-        const create = proof === "material" ? "mosaic_web_create_material_proof" :
+        const create = proof === "fragment" ? "mosaic_web_create_fragment_proof" :
+            proof === "material" ? "mosaic_web_create_material_proof" :
             proof ? "mosaic_web_create_proof" : "mosaic_web_create";
         this.handle = this.#invoke(create, width, height);
+        if (this.exports.mosaic_web_enable_fragment_fills_v1) this.call("enable_fragment_fills_v1");
     }
     close() {
         if (!this.exports) return;
@@ -301,11 +303,14 @@ class PresentedFrame {
  * Mounts the module at `wasmUrl` on `canvas`. `onDiagnostics` gets what is wrong with the last
  * source, one problem per line, and an empty string once nothing is. `onEvent` gets
  * `{ event, handler, value, args }` for every handler that a source names. `forceBackend` picks
- * what draws, see `createRenderer`.
+ * what draws, see `createRenderer`. `fragments` lists trusted, build-time { id, name, wgsl, glsl }
+ * functions. Only the numeric ID and per-instance values travel through WASM. `onReduced`
+ * receives renderer fallback diagnostics, also available on the handle as `reduced`.
  */
 export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.wasm", {
     onDiagnostics = text => { if (text) console.warn(text); },
-    onEvent = () => {}, proof = false, initGpu, forceBackend,
+    onReduced = text => console.warn(text),
+    onEvent = () => {}, proof = false, initGpu, forceBackend, fragments,
 } = {}) {
     const response = await fetch(wasmUrl);
     if (!response.ok) throw new Error(`Mosaic WASM request failed (${response.status})`);
@@ -316,7 +321,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
     let moved = () => {};
     const say = () => { if (canvas.dataset) canvas.dataset.renderer = renderer.kind; };
     const renderer = await createRenderer(canvas, {
-        initGpu, forceBackend,
+        initGpu, forceBackend, fragments,
         onRestore() {
             // This resets both retained batch and contour revisions.
             presented.invalidate();
@@ -330,7 +335,7 @@ export async function mountMosaicHost(canvas, wasmUrl = "../build/mosaic_web.was
         },
         onReduced(text) {
             reduced.push(text);
-            console.warn(text);
+            onReduced(text);
         },
     });
     app.open(canvas.clientWidth, canvas.clientHeight, proof);

@@ -14,7 +14,10 @@ export const CLEAR = 1, SHAPE = 2, TEXT = 3, PUSH_CLIP = 4, POP_CLIP = 5, PUSH_L
     UPLOAD_QUAD_BATCH = 15, DRAW_QUAD_BATCH = 16, RELEASE_QUAD_BATCH = 17,
     TEXT_MASK = 18, OPEN_URL = 19, COPY_TEXT = 20,
     UPLOAD_CONTOUR = 21, RELEASE_CONTOUR = 22, DRAW_SURFACE = 23,
-    PUSH_FOREGROUND_SURFACE = 24, PUSH_CONTOUR_CLIP = 25;
+    PUSH_FOREGROUND_SURFACE = 24, PUSH_CONTOUR_CLIP = 25, FRAGMENT_SHAPE = 26;
+
+export const FRAGMENT_LANES = 8;
+export const isMaterial = op => op >= DRAW_SURFACE && op <= PUSH_CONTOUR_CLIP;
 
 /** Flags of an element in the semantics, see packages/mosaic_web/semantics.blood. */
 export const SEM = { DISABLED: 1, SELECTED: 2, TOGGLED: 4, ON: 8, EXPANDABLE: 16, EXPANDED: 32, NUMBER: 64,
@@ -227,6 +230,15 @@ class Reader {
         case PUSH_CONTOUR_CLIP: return { ...this.outline(), contour: this.reference(), inverted: this.tag(1) };
         case CLEAR: return { color: this.quad() };
         case SHAPE: return this.shape();
+        case FRAGMENT_SHAPE: {
+            const id = this.size(), params = new Float32Array(4 * FRAGMENT_LANES);
+            for (let i = 0; i < params.length; i++) params[i] = this.word();
+            const fragment = { id, params: this.movable(params) };
+            const shape = this.shape();
+            if (!shape.fill || !(shape.geometry === 0 || (shape.geometry === 1 && Math.abs(shape.sweep) >= 2 * Math.PI)))
+                throw new RangeError("Invalid Mosaic fragment shape or missing fallback");
+            return { ...shape, fragment };
+        }
         case TEXT: return this.text();
         case PUSH_CLIP: return { ...this.outline(), inverted: this.word() };
         case PUSH_LAYER: {
@@ -304,7 +316,8 @@ function recordSize(reader, at) {
     if (size < HEADER_WORDS || at + size > words.length) throw new RangeError("Invalid Mosaic record size");
     if (words[at] >= UPLOAD_CONTOUR) {
         for (let i = at + HEADER_WORDS; i < at + size; i++)
-            if (!Number.isFinite(words[i])) throw new RangeError("Nonfinite Mosaic material word");
+            if (!Number.isFinite(words[i])) throw new RangeError(words[at] === FRAGMENT_SHAPE ?
+                "Nonfinite Mosaic fragment word" : "Nonfinite Mosaic material word");
     }
     return size;
 }
@@ -315,7 +328,7 @@ function readRecord(reader, at, size) {
     const record = reader.record(op);
     if (reader.i !== reader.end) throw new RangeError("Mosaic record is longer than its content");
     record.op = op;
-    if (op >= DRAW_SURFACE) validateDynamic(record);
+    if (isMaterial(op)) validateDynamic(record);
     return record;
 }
 
@@ -406,7 +419,7 @@ export class FrameDecoder {
                     if (contours === this.#contours) contours = new Map(contours);
                     if (record.op === UPLOAD_CONTOUR) contours.set(record.id, record.revision);
                     else contours.delete(record.id);
-                } else if (record.op >= DRAW_SURFACE) {
+                } else if (isMaterial(record.op)) {
                     validateDynamic(record);
                     for (const ref of [record.contour, record.medium?.inner])
                         if (ref && contours.get(ref.id) !== ref.revision) throw new RangeError("Stale Mosaic contour");

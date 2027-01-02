@@ -21,6 +21,36 @@ priv fn opcodes_in(words: [f32]) -> Vec<f32> {
     ops
 }
 
+test "fragment fills require negotiation, a complete outline and a fallback paint" {
+    let scene = mosaic_render.Scene.overlay()
+    let rect = mosaic_core.Rect.new(5.0, 6.0, 200.0, 90.0)
+    let zero: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let fragment = mosaic_render.FragmentFill {
+        id: 4294967295, params: [[1.0, 2.0, 3.0, 4.0], zero, zero, zero, zero, zero, zero, [5.0, 6.0, 7.0, 8.0]],
+    }
+    let shape = mosaic_render.Shape.rect_solid(rect, mosaic_core.COLOR_WHITE)
+    shape.fragment = .Some(move fragment)
+    scene.push_shape(shape.clone())
+    shape.geometry = .Ellipse { sweep: -6.2831855 }
+    scene.push_shape(shape.clone())
+    shape.geometry = .Ellipse { sweep: 3.14 }
+    scene.push_shape(shape.clone())
+    shape.geometry = .Box
+    shape.fill = .None
+    scene.push_shape(move shape)
+    let e = WebSceneEncoder.new()
+    let old = e.encode(scene)
+    assert opcodes(old) == [OP_SHAPE, OP_SHAPE, OP_SHAPE, OP_SHAPE]
+    e.fragments = true
+    let stream = e.encode(scene)
+    assert opcodes(stream) == [OP_FRAGMENT_SHAPE, OP_FRAGMENT_SHAPE, OP_SHAPE, OP_SHAPE]
+    assert size_at(stream.words, 3) == 4294967295
+    assert stream.words[5] == 1.0 && stream.words[36] == 8.0
+    let n = size_at(old.words, 1)
+    assert size_at(stream.words, 1) == n + 34
+    for i in 3..n { assert stream.words[i + 34] == old.words[i] }
+}
+
 test "web shape preserves asymmetric corners, gradient stops, stroke offset and shadow" {
     let scene = mosaic_render.Scene.overlay()
     scene.push_shape(mosaic_render.Shape {

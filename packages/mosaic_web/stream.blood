@@ -34,6 +34,8 @@ pub const OP_RELEASE_CONTOUR: f32 = 22.0
 pub const OP_DRAW_SURFACE: f32 = 23.0
 pub const OP_PUSH_FOREGROUND_SURFACE: f32 = 24.0
 pub const OP_PUSH_CONTOUR_CLIP: f32 = 25.0
+/// Optional v7 record, only after mosaic_web_enable_fragment_fills_v1.
+pub const OP_FRAGMENT_SHAPE: f32 = 26.0
 
 /// Words of the opcode and record length.
 const HEADER_WORDS: u64 = 3
@@ -64,6 +66,7 @@ pub struct WebText {
 /// TextRun holds glyphs only. Retain the source at shaping time and carry a
 /// single marker through UiTree.paint so clips, layers and scroll offsets survive.
 pub struct WebSceneEncoder {
+    priv fragments: bool = false
     priv labels: Map<u64, WebText>
     priv contours: Map<u64, u64>
     priv committed: Map<u64, u64>
@@ -231,8 +234,22 @@ priv fn WebCommandStream.stroke(mut s: WebCommandStream, st: mosaic_render.Strok
     s.paint(st.paint)
 }
 
-priv fn WebCommandStream.shape(mut s: WebCommandStream, sh: mosaic_render.Shape) {
+priv fn fragment_supported(sh: mosaic_render.Shape) -> bool {
+    if sh.fill.is_none() || sh.rect.width <= 0.0 || sh.rect.height <= 0.0 { return false }
+    match sh.geometry {
+        .Box => true,
+        .Ellipse { sweep, .. } => std.f32.abs(sweep) >= 6.2831855,
+        .Path { .. } => false,
+    }
+}
+
+priv fn WebCommandStream.shape(mut s: WebCommandStream, sh: mosaic_render.Shape, fragments: bool) {
     let start = s.begin(OP_SHAPE)
+    if fragments && sh.fragment is .Some(f) && fragment_supported(sh) {
+        s.words[start] = OP_FRAGMENT_SHAPE
+        s.size(f.id.to_u64())
+        for q in f.params { s.quad(q[0], q[1], q[2], q[3]) }
+    }
     s.outline(sh.rect, sh.radii, sh.exps, sh.rotation)
     match sh.geometry {
         .Box => s.words.push(0.0),
@@ -573,7 +590,7 @@ priv fn encode_frame(
                 s.flag(c.inverted)
                 s.finish(start)
             }
-            .Shape(sh) => s.shape(sh),
+            .Shape(sh) => s.shape(sh, e.fragments),
             .DrawQuadBatch(draw) => s.draw_batch(draw),
             .Text(run) => s.text(e, run),
             .PushClip(c) => {

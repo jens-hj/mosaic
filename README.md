@@ -380,6 +380,8 @@ They started from Rust Mosaic's shaders and 14 share a name with one of them, bu
 
 `just build-wasm` builds `packages/mosaic_web` into a WebAssembly module that imports nothing. WebGPU and WebGL2 draw directly to the visible canvas, including gradient stacks and refracting glass. If neither is available, Canvas 2D draws glass with blur and tint only.
 
+An application can shade a box or full ellipse with a [custom fragment fill](web/ABI.md#optional-fragment-fills). Register matching WGSL and GLSL ES functions at mount and pass eight vec4 values per shape. The ordinary fill remains visible on native, on Canvas 2D and when a program is unavailable.
+
 <details>
 <summary><b>Host files, tests and known differences</b></summary>
 <br>

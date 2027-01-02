@@ -10,7 +10,7 @@ import { COVER, GLASS, ITEMS, ITEM_WORDS, PAINT, PAINTED, PATIENCE, QUADS, SCRAT
 import { mountMosaicHost } from "./mosaic_host.js";
 import { decode, isNative, maskAlpha, maskCoverage, packPaint, samplePaint, solidOf } from "./mosaic_paint.js";
 import { ATLAS_BYTES, Atlas, Compositor, createRenderer } from "./mosaic_renderer.js";
-import { FrameDecoder, decodeCommands } from "./mosaic_stream.js";
+import { FRAGMENT_SHAPE, FrameDecoder, decodeCommands } from "./mosaic_stream.js";
 import { BLUR_TAPS, GLASS_WGSL, RESIDENT_WGSL, blurLevel, blurWeights, openWebGpu } from "./mosaic_web.js";
 import { openPage } from "./test_page.mjs";
 
@@ -54,7 +54,8 @@ class Frame {
         const { geometry = 0, start = 0, sweep = 2 * Math.PI, cap = 0, join = 1, miter = 4, evenOdd = 0 } = s;
         const extra = geometry === 1 ? [start, sweep, cap] : geometry === 2 ? [cap, join, miter, evenOdd,
             this.list(s.contours, c => [c.closed ?? 1, this.list(c.points, p => p)])] : [];
-        return this.rec(2, this.outline(s), geometry, extra, this.paint(s.fill),
+        const prefix = s.fragment ? [FRAGMENT_SHAPE, num(s.fragment.id), s.fragment.params] : [2];
+        return this.rec(...prefix, this.outline(s), geometry, extra, this.paint(s.fill),
             this.list(s.strokes ?? [], x => this.stroke(x)), this.list(s.shadows ?? [], x => [x.props, x.color]));
     }
     text(text, x, y, { size = 16, color = [1, 1, 1, 1], paint = { kind: 1, color }, rotation = 0 } = {}) {
@@ -388,6 +389,48 @@ test("glass takes the part of the page that it shows, as late and as seldom as i
     draw(ground().glass(at(100, 100, { tint: [1, 1, 1, 0.2], border: { width: 2, offset: -1, paint: solid(1, 1, 1) } })).glass(at(500, 100)));
     assert.deepEqual(engine.frame.passes[1].draws.map(d => d.kind), [GLASS, ITEMS, GLASS]);
     assert.equal(engine.frame.passes[1].draws[1].count >= 2, true);
+});
+
+test("Canvas 2D draws ordinary fills for every fragment and reports a program only once", async t => {
+    const { visible } = browser(t), reduced = [];
+    const renderer = await createRenderer(visible, { forceBackend: "canvas", onReduced: message => reduced.push(message) });
+    t.after(() => renderer.destroy());
+    const frame = new Frame().shape({ rect: [5, 5, 120, 120], geometry: 1, fill: solid(0, 1, 0),
+        fragment: { id: 8, params: Array(32).fill(0) } });
+    for (let i = 0; i < 2; i++) renderer.draw(...frame.done(), 1);
+    assert.equal(visible.context.calls.filter(c => c[0] === "fill").length, 2);
+    assert.equal(reduced.filter(message => message.includes("fragment #8 (canvas2d)")).length, 1);
+});
+
+test("registered fragments reuse programs on parameter changes and report failures once per backend", async t => {
+    const { engine, compositor, reduced, draw } = compose(t);
+    const compiled = [];
+    engine.compileFragment = async (source, lanes) => {
+        compiled.push(source);
+        if (source === "broken") throw new Error("compiler log");
+        return { lanes };
+    };
+    const entries = [{ id: 1, name: "ok", glsl: "good", wgsl: "better" },
+        { id: 2, name: "bad", glsl: "broken", wgsl: "broken" }];
+    const shape = (id, phase) => ({ rect: [20, 20, 100, 100], fill: solid(0, 1, 0), fragment: { id, params: Array(32).fill(phase) } });
+    const frame = phase => new Frame().clear().shape(shape(1, phase)).shape(shape(2, phase)).shape(shape(3, phase));
+    for (const kind of ["webgl2", "webgl2", "webgpu"]) {
+        engine.kind = kind;
+        compositor.engine = engine;
+        await compositor.prepareFragments(entries);
+        for (const phase of [0, 1, 2]) {
+            draw(frame(phase));
+            const [custom, fallback] = engine.frame.passes[0].draws;
+            assert.equal(custom.fragment.lanes, 8);
+            assert.equal(engine.frame.words[31], phase);
+            assert.deepEqual(engine.items(fallback).map(item => item[4]), [COVER.BOX, COVER.BOX]);
+        }
+    }
+    assert.deepEqual(compiled, ["good", "broken", "good", "broken", "better", "broken"]);
+    assert.equal(reduced.length, 4);
+    assert.match(reduced[0], /bad #2 .*webgl2.*compiler log/);
+    assert.match(reduced[1], /#3 .*webgl2.*not registered/);
+    assert.match(reduced[2], /bad #2 .*webgpu.*compiler log/);
 });
 
 test("fragment batches and glass history distinguish programs with identical parameters", t => {
@@ -1026,6 +1069,35 @@ test("decoded frames are the same with and without the last one to compare with"
 });
 
 // ---- the GPU goes ----
+
+test("WebGL warms a fresh fragment program before restoring the first frame", async t => {
+    const { visible } = browser(t);
+    const entry = { id: 4, glsl: "vec4 mosaic_fill(vec2 uv, vec2 sizePx, float dpr, vec4 p[8]) { return p[0]; }" };
+    await assert.rejects(createRenderer(visible, { fragments: [entry, entry] }), /duplicate Mosaic fragment/);
+    let done;
+    const restored = new Promise(resolve => { done = resolve; });
+    const renderer = await createRenderer(visible, { fragments: [entry], onRestore: done });
+    t.after(() => renderer.destroy());
+    const gl = visible.context, frame = new Frame().clear().shape({
+        rect: [0, 0, 32, 32], fill: solid(1, 0, 0), fragment: { id: 4, params: Array(32).fill(1) },
+    }).shape({ rect: [50, 0, 32, 32], geometry: 1, fill: { kind: 4, coords: [66, 16, 16, 16], stops: STOPS },
+        fragment: { id: 5, params: Array(32).fill(0) } });
+    const programs = () => gl.programs.filter(p => p.shaders.some(s => s.source.includes(entry.glsl)));
+    assert.equal(programs().length, 1);
+    renderer.draw(...frame.done(), 1);
+    const uploads = renderer.stats.uploads;
+    assert.ok(uploads > 0);
+    gl.lose();
+    gl.restore();
+    await restored;
+    assert.equal(programs().length, 2);
+    const at = gl.calls.length;
+    renderer.draw(...frame.done(), 1);
+    assert.ok(renderer.stats.uploads > uploads, "the fallback mask belongs to the new context");
+    const used = gl.calls.slice(at).filter(c => c[0] === "useProgram").map(c => c[1]);
+    assert.ok(used.includes(programs()[1]));
+    assert.ok(!used.includes(programs()[0]));
+});
 
 test("a WebGL context that comes back gets everything again, and frames in between are harmless", async t => {
     const { visible } = browser(t);

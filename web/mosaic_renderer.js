@@ -3,6 +3,7 @@
 // quads if there is any. Paths are built with the rotation of their shape, but filled without it:
 // paints stay where they are when a shape turns.
 import {
+    FRAGMENT_SHAPE, FRAGMENT_LANES, isMaterial,
     UPLOAD_QUAD_BATCH, DRAW_QUAD_BATCH, RELEASE_QUAD_BATCH, DRAW_SURFACE, PUSH_FOREGROUND_SURFACE, PUSH_CONTOUR_CLIP,
     BACKDROP, CLEAR, GLYPH_UPLOAD, IMAGE, IMAGE_UPLOAD, POP_CLIP, POP_FOREGROUND, POP_LAYER,
     PUSH_CLIP, PUSH_FOREGROUND, PUSH_LAYER, RELEASE_CONTOUR, SHAPE, TEXT, UPLOAD_CONTOUR, FrameDecoder, decodeCommands,
@@ -377,7 +378,7 @@ function maskImage(list, images, { left, top, right, bottom }, dpr) {
 export const CONTOUR_BYTES = 8 << 20;
 /** Texels of the longer side of a contour, and around it. */
 const CONTOUR_TEXELS = [128, 1024], CONTOUR_PADDING = [8, 128];
-const contoursOf = s => s.op < DRAW_SURFACE ? [] : [s.contour, s.medium?.inner].filter(Boolean);
+const contoursOf = s => isMaterial(s.op) ? [s.contour, s.medium?.inner].filter(Boolean) : [];
 
 /** How far from its outline `s` draws, and light and shadows with it. */
 const lightReach = s => s.spills.reduce((far, { slots }) => Math.max(far, slots[11]), 0);
@@ -657,6 +658,10 @@ export class Atlas {
         }
         this.#engine.dropPage(page);
     }
+    /** Decoded shapes and text may survive their device. Never delete its textures on the new one. */
+    abandon() {
+        for (const sprite of this.#sprites.values()) sprite.live = false;
+    }
     /** Forgets everything, when what the sprites look like changed. */
     clear() {
         this.#moves.length = 0;
@@ -883,6 +888,8 @@ export class Compositor {
     #reduce;
     #decoder = new FrameDecoder();
     #history = null;
+    #programs = new Map();
+    #reported = new Set();
     #media;
     #frame = 0;
     #width = 0;
@@ -932,11 +939,35 @@ export class Compositor {
     /** Goes on with another engine, or with the same one after it lost everything. */
     set engine(engine) {
         this.#history = null;
+        this.#programs = new Map();
+        this.#atlas?.abandon();
         this.#engine = engine;
         this.#atlas = engine && new Atlas(engine, this.stats);
         this.#batches.clear();
         this.#tiles.clear();
         for (const image of this.#media.images.values()) image.picture = null;
+    }
+
+    #fragmentError(id, name, reason) {
+        const backend = this.#engine.kind, key = `${backend}/${id}`;
+        if (this.#reported.has(key)) return;
+        this.#reported.add(key);
+        this.#reduce(`Mosaic fragment ${name ? name + " " : ""}#${id} (${backend}) uses its fallback fill. ${reason}`);
+    }
+
+    /** One program per device and ID. A restored WebGL context reuses the engine object. */
+    async prepareFragments(entries) {
+        const engine = this.#engine, programs = this.#programs;
+        await Promise.all(entries.map(async ({ id, name, wgsl, glsl }) => {
+            programs.set(id, null);
+            try {
+                const source = engine.kind === "webgpu" ? wgsl : glsl;
+                if (typeof source !== "string" || !source.trim()) throw new Error("Missing shader source.");
+                programs.set(id, await engine.compileFragment(source, FRAGMENT_LANES));
+            } catch (error) {
+                if (programs === this.#programs && !engine.isLost()) this.#fragmentError(id, name, error.message);
+            }
+        }));
     }
     /** What sprites look like has changed. */
     refresh() { this.#history = null; this.#atlas?.clear(); }
@@ -982,9 +1013,14 @@ export class Compositor {
         for (let i = 0; i < records.length; i++) {
             const s = records[i];
             switch (s.op) {
+            case FRAGMENT_SHAPE:
             case SHAPE: {
                 const changing = s.geometry !== 2 && this.#transformChanged(i, s);
                 const fragment = s.fragment;
+                if (s.op === FRAGMENT_SHAPE) {
+                    if (!this.#programs.has(fragment.id)) this.#fragmentError(fragment.id, "", "Program not registered.");
+                    fragment.program = this.#programs.get(fragment.id);
+                }
                 if (fragment?.program && s.fill && (s.geometry === 0 || (s.geometry === 1 && Math.abs(s.sweep) >= 2 * Math.PI)) &&
                     fragment.params?.length === fragment.program.lanes * 4) {
                     this.#shape(s, changing, fragment);
@@ -2008,10 +2044,17 @@ const RESTORE_TIME = 3000;
  * another kind has to go on.
  */
 export async function createRenderer(canvas, {
-    onReduced = () => {}, initGpu, forceBackend = "auto", onRestore = () => {}, onCanvas = () => {},
+    onReduced = () => {}, initGpu, forceBackend = "auto", onRestore = () => {}, onCanvas = () => {}, fragments = [],
 } = {}) {
     if (!["auto", "canvas", ...Object.keys(openers)].includes(forceBackend))
         throw new TypeError(`Unknown Mosaic backend ${forceBackend}`);
+    const ids = new Set();
+    const entries = fragments.map(({ id, name, wgsl, glsl }) => {
+        if (!Number.isInteger(id) || id < 0 || id > 0xffffffff || ids.has(id))
+            throw new TypeError(`Invalid or duplicate Mosaic fragment ID ${id}`);
+        ids.add(id);
+        return { id, name, wgsl, glsl };
+    });
     const reduced = new Set(), media = { images: new Map(), glyphs: new Map(), contours: new Map(), revision: 0 };
     function reduce(message) {
         if (!message || reduced.has(message)) return;
@@ -2042,11 +2085,12 @@ export async function createRenderer(canvas, {
                 if (engine.kind === "webgpu") void recover();
                 else timer = setTimeout(() => void recover(), RESTORE_TIME);
             },
-            onRestored(engine) {
+            async onRestored(engine) {
                 if (disposed || engine !== compositor.engine) return;
                 clearTimeout(timer);
                 compositor.engine = engine;
-                onRestore();
+                if (entries.length) await compositor.prepareFragments(entries);
+                if (!disposed && engine === compositor.engine && !engine.isLost()) onRestore();
             },
         };
         let drivers = null;
@@ -2058,7 +2102,10 @@ export async function createRenderer(canvas, {
             const engine = found.resident(canvas) ?? (taken && swap() ? found.resident(canvas) : null);
             taken ||= Boolean(engine);
             compositor.engine = engine;
-            if (engine) return;
+            if (engine) {
+                if (entries.length) await compositor.prepareFragments(entries);
+                return;
+            }
             // Someone else has the canvas. A driver can still help the context that it has.
             if (canvas.getContext("2d")) {
                 drivers = blitters(found);
@@ -2285,6 +2332,10 @@ function createPainter(canvas, root, media, reduce, open, onRestore) {
                 ctx.fillStyle = css(s.color);
                 ctx.fillRect(0, 0, w, h);
                 break;
+            case FRAGMENT_SHAPE:
+                reduce(`Mosaic fragment #${s.fragment.id} (canvas2d) uses its fallback fill. A resident GPU is required.`);
+                paintShape(ctx, s, dpr);
+                break;
             case SHAPE: paintShape(ctx, s, dpr); break;
             case TEXT:
                 drawText(ctx, s, glyphs, dpr, () => surface(dpr));
@@ -2408,10 +2459,10 @@ function plainMaterial(s, media, reduce, paths) {
 
 /** `records`, with plain ones in place of the surfaces that `able` says no to. `paths` tells that clips can be paths. */
 function plainMaterials(records, media, reduce, able, paths = false) {
-    if (!records.some(s => s.op >= DRAW_SURFACE && !able(s))) return records;
+    if (!records.some(s => isMaterial(s.op) && !able(s))) return records;
     const out = [];
     for (const s of records) {
-        if (s.op < DRAW_SURFACE || able(s)) {
+        if (!isMaterial(s.op) || able(s)) {
             out.push(s);
             continue;
         }

@@ -1,4 +1,4 @@
-import { expect, expectColor, test } from "./page.js";
+import { Picture, activity, expect, expectColor, test } from "./page.js";
 
 // Feed the compositor decoded shapes directly. No shader code crosses the frame stream.
 async function proof(backend) {
@@ -109,4 +109,39 @@ test("app fragments shade a box and sphere in painter order and invalidate glass
     expectColor(result.green, [0, 255, 0, 255], 1);
     expect(result.day[0]).toBeGreaterThan(result.night[0] + 60);
     expect(result.night[2]).toBeGreaterThan(result.day[2] + 45);
+});
+
+test("the v7 host warms registered fragments, draws sRGB fallbacks and goes idle", async ({ page }) => {
+    // WebKit's Playwright screenshot inserts exactly "body {}". Allow only that empty inline rule.
+    const style = "style-src 'self' 'sha256-YjaKGiklmzC6wjXA513HAMmzus8VE61XCOT+SmwNZWA='";
+    await page.route("**/fills.html", route => route.fulfill({ contentType: "text/html",
+        headers: { "Content-Security-Policy": `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; ${style}` },
+        body: '<!doctype html><canvas width="800" height="600"></canvas>' }));
+    await page.goto("/fills.html");
+    const backend = test.info().project.metadata.backend;
+    await page.evaluate(async forceBackend => {
+        const { mountMosaicHost } = await import("/web/mosaic_host.js");
+        window.reductions = [];
+        Object.assign(document.querySelector("canvas").style, { position: "fixed", inset: "0", width: "100%", height: "100%" });
+        window.fills = await mountMosaicHost(document.querySelector("canvas"), "/mosaic_web.wasm", {
+            proof: "fragment", forceBackend, onReduced: message => window.reductions.push(message),
+            fragments: [{ id: 65537, name: "test",
+                wgsl: "fn mosaic_fill(uv: vec2f, sizePx: vec2f, dpr: f32, p: array<vec4f, 8>) -> vec4f { return p[0] * p[7].w; }",
+                glsl: "vec4 mosaic_fill(vec2 uv, vec2 sizePx, float dpr, vec4 p[8]) { return p[0] * p[7].w; }" }],
+        });
+    }, backend);
+    await expect(page.locator("canvas")).toHaveAttribute("data-renderer", backend);
+    const shot = await Picture.take(page);
+    expectColor(shot.at(80, 80), [0, 255, 0]);
+    // Centre is 1.9 radii to the right. Sample between the black and white inner stops.
+    for (const x of [240, 400]) {
+        expectColor(shot.at(x, 80), [0, 0, 0]);
+        const t = (1.9 * 64 - 60 - .5 / shot.dpr) / 96;
+        const srgb = 255 * (t - .46) / (.82 - .46);
+        expectColor(shot.at(x + 60, 80), [srgb, srgb, srgb]);
+    }
+    expect(await page.evaluate(() => window.reductions)).toEqual([
+        `Mosaic fragment #2 (${backend}) uses its fallback fill. Program not registered.`,
+    ]);
+    expect(await activity(page, 250)).toEqual({ frames: 0, changes: 0 });
 });

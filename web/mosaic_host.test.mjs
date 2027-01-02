@@ -6,7 +6,7 @@ import test from "node:test";
 import { MosaicModule, decodeCommands, mountMosaicHost } from "./mosaic_host.js";
 import { ADD, EXCLUDE, INTERSECT, SUBTRACT, brushes, combineMasks, encode, gradientStops, maskAlpha, samplePaint } from "./mosaic_paint.js";
 import { SnapshotRuns, missingEffect, packBox } from "./mosaic_renderer.js";
-import { META_WORDS, decodeMeta } from "./mosaic_stream.js";
+import { FRAGMENT_SHAPE, FrameDecoder, META_WORDS, SHAPE, decodeMeta } from "./mosaic_stream.js";
 import { measureRuns } from "./mosaic_text.js";
 import { BOX_FLOATS, GLASS_FLOATS, blurLevel, packBackdrop } from "./mosaic_web.js";
 import { openPage, textWidth } from "./test_page.mjs";
@@ -79,6 +79,23 @@ test("U-3 a module of another version is refused before anything runs", () => {
     assert.throws(() => new MosaicModule({ mosaic_web_version: () => 6 }), /version 6.*needs 7/);
     assert.throws(() => new MosaicModule({ mosaic_web_version: () => 8 }), /version 8.*needs 7/);
     assert.throws(() => new MosaicModule({}), /version unknown/);
+});
+
+test("fragment records own their lanes, accept parameter-only updates and reject malformed input", () => {
+    const decoder = new FrameDecoder(), pool = new Uint8Array();
+    const lanes = Array.from({ length: 32 }, (_, i) => i);
+    const make = (values = lanes, geometry = [0], fill = [1, ...color]) => Float32Array.from(record(
+        FRAGMENT_SHAPE, ...size(0xffffffff), ...values, ...outline, ...geometry, ...fill, ...size(0), ...size(0)));
+    const words = make(), [shape] = decoder.read(words, pool);
+    assert.equal(shape.fragment.id, 0xffffffff);
+    words[36] = -1;
+    assert.deepEqual([...shape.fragment.params], lanes);
+    assert.equal(decoder.read(words, pool)[0], shape);
+    assert.equal(shape.fragment.params[31], -1);
+    assert.equal(decoder.decoded, 0);
+    for (const bad of [make(lanes.slice(1)), make([...lanes, 1]), make(lanes.with(16, NaN)),
+        make(lanes, [1, 0, Math.PI, 0]), make(lanes, [0], [0])])
+        assert.throws(() => decoder.read(bad, pool), RangeError);
 });
 
 test("a WASM trap retires the instance, including its cleanup exports", () => {
@@ -282,6 +299,28 @@ const onPage = (name, options, body) => test(name, { skip }, async () => {
 test("the module needs nothing from the page", { skip }, async () => {
     const { readFile } = await import("node:fs/promises");
     assert.deepEqual(WebAssembly.Module.imports(await WebAssembly.compile(await readFile(wasm))), []);
+});
+
+test("the same v7 WASM emits ordinary shapes until a host enables fragment fills on that handle", { skip }, async () => {
+    const { readFile } = await import("node:fs/promises");
+    const { instance } = await WebAssembly.instantiate(await readFile(wasm));
+    const current = new MosaicModule(instance.exports);
+    const legacy = new MosaicModule({ ...instance.exports, mosaic_web_enable_fragment_fills_v1: undefined });
+    current.open(800, 600, "fragment");
+    legacy.open(800, 600, "fragment");
+    const read = app => {
+        const { words, pool } = app.frame(app.tick(0));
+        return [...decodeCommands(words, pool)].filter(s => s.op === SHAPE || s.op === FRAGMENT_SHAPE);
+    };
+    try {
+        const shapes = read(current), old = read(legacy);
+        assert.deepEqual(shapes.map(s => s.fragment.id), [65537, 2, 2]);
+        assert.equal(shapes[0].fragment.params[31], 1);
+        assert.deepEqual(shapes.map(({ fragment, ...s }) => ({ ...s, op: SHAPE })), old);
+    } finally {
+        current.close();
+        legacy.close();
+    }
 });
 
 onPage("the demo keeps focus and text, and gives way to a source", {}, page => {
