@@ -439,8 +439,10 @@ function keepContours({ contours }, records, released = () => {}) {
     }
 }
 
-/** Bytes of atlas that stay. A frame that shows more than fits gets pages that are gone after it. */
+/** Base retention. Allow two bytes per canvas pixel for paired line and area masks,
+ * capped at twice the base. Pages are allocated only as needed and overflow lasts one frame. */
 export const ATLAS_BYTES = 12 << 20;
+const atlasBudget = (width, height) => Math.min(2 * ATLAS_BYTES, Math.max(ATLAS_BYTES, 2 * width * height));
 const pageBytes = color => pageSize(color)[0] * pageSize(color)[1] * (color ? 4 : 1);
 
 /**
@@ -638,7 +640,10 @@ export class Atlas {
         this.#x = this.#y = this.#row = this.#width = 0;
     }
 
-    begin() { this.#frame++; }
+    begin(ceiling = this.#ceiling) {
+        this.#ceiling = ceiling;
+        this.#frame++;
+    }
     /** Gives up the pages over the ceiling. They only had sprites for this frame. */
     end() {
         while (this.#pages.length > 1 && this.bytes > this.#ceiling) this.#drop(this.#pages.pop());
@@ -929,7 +934,7 @@ export class Compositor {
         this.#wordCount = this.#itemCount = this.#moved = 0;
         this.#passes = [];
         this.#surfaces = [];
-        this.#atlas.begin();
+        this.#atlas.begin(atlasBudget(width, height));
         this.#open(null);
         const texts = [], runs = new SnapshotRuns(), layers = [];
         let behind = null;
@@ -1443,10 +1448,14 @@ export class Compositor {
 
     /** An outline as the browser draws it. A box only needs its corners, and one row and column between. */
     #outline(s, plan, part) {
-        const { rect, radii } = s, dpr = this.#dpr, { phase, reach } = part, steps = plan.still ? STILL_STEPS : MOVING_STEPS;
+        const { rect, radii } = s, dpr = this.#dpr, { phase, reach } = part;
+        // A large path occupies its entire bounds. Keep one device-pixel phase while
+        // translating, then draw the unrounded position once when it stops.
+        const largePath = s.geometry === 2 && 4 * plan.hx * plan.hy * dpr * dpr >= ICON_SIZE ** 2;
+        const steps = plan.still ? STILL_STEPS : largePath ? 1 : MOVING_STEPS;
         const left = (rect[0] + part.dx) * dpr, top = (rect[1] + part.dy) * dpr;
         const mx = plan.still ? 0 : Math.round(left * steps) / steps - left, my = plan.still ? 0 : Math.round(top * steps) / steps - top;
-        if (Math.abs(mx) + Math.abs(my) > 1 / STILL_STEPS) this.unsettled = true;
+        if (Math.abs(mx) + Math.abs(my) > (largePath ? 0 : 1 / STILL_STEPS)) this.unsettled = true;
         const right = left + rect[2] * dpr, bottom = top + rect[3] * dpr, pad = (reach + Math.max(0, part.offset)) * dpr;
         const cx = (left + right) / 2 + mx, cy = (top + bottom) / 2 + my;
         const x0 = Math.floor(cx - plan.hx * dpr - pad), y0 = Math.floor(cy - plan.hy * dpr - pad);

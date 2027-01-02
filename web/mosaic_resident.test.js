@@ -571,6 +571,42 @@ test("a gradient that moves within its shape needs no sprites, and one again whe
 
 // ---- the atlas ----
 
+test("large paths share one phase in motion and settle exactly, small masks keep subpixel motion", t => {
+    const { draw, compositor } = compose(t);
+    const path = (x, w) => new Frame().clear().shape({ geometry: 2, rect: [x, 20, w, w],
+        contours: [{ points: [[0, 0], [1, 0], [0, 1]] }], fill: solid(1, 1, 1) });
+    for (const x of [1, 1.25, 1.5, 1.75, 2.125]) draw(path(x, 300));
+    assert.equal(compositor.stats.sprites, 1);
+    assert.ok(compositor.unsettled);
+    draw(path(2.125, 300));
+    assert.equal(compositor.stats.sprites, 2);
+    assert.ok(!compositor.unsettled);
+    draw(path(2.125, 300));
+    assert.equal(compositor.stats.sprites, 2);
+    for (const x of [1, 1.25, 1.5, 1.75]) draw(path(x, 40));
+    assert.equal(compositor.stats.sprites, 6);
+});
+
+test("a HiDPI strip keeps its visible trace masks on scroll and releases spare pages on resize", t => {
+    const { compositor, draw } = compose(t);
+    const strip = scroll => {
+        const f = new Frame().clear();
+        for (let i = 0; i < 20; i++) {
+            const rect = [20 + i * 253 - scroll, 300, 200, 650];
+            const points = [[-100, -325], [i, 0], [-100, 325]];
+            f.shape({ geometry: 2, rect, contours: [{ points }], fill: solid(.2, .4, .8) });
+            f.shape({ geometry: 2, rect, contours: [{ points, closed: 0 }], strokes: [{ width: 1.8, paint: solid(1, 1, 1) }] });
+        }
+        compositor.draw(...f.done(), 5120, 2880, 2);
+        assert.ok(compositor.stats.atlasBytes <= 24 << 20);
+    };
+    for (let i = 0; i < 120; i++) strip(i * 21.37);
+    assert.ok(compositor.stats.atlasBytes > ATLAS_BYTES);
+    assert.ok(compositor.stats.uploadedPixels < 80e6);
+    draw(new Frame().clear());
+    assert.ok(compositor.stats.atlasBytes <= ATLAS_BYTES);
+});
+
 test("the atlas keeps to its bytes, and lets go of what was not seen for longest", t => {
     browser(t);
     const engine = recorder(), stats = { sprites: 0, evictions: 0, uploads: 0, uploadedPixels: 0, atlasBytes: 0 };
