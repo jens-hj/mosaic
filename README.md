@@ -248,37 +248,35 @@ Blood requires local workspace members for path dependencies, and fetched packag
   <img src="docs/assets/architecture-light.svg" width="100%" alt="Mosaic architecture: .mosaic view compiles to Plain Blood alongside your app in Blood, feeding the Pure Blood core (Signals and UiTree, Incremental Layout, Scene IR), which targets the Native runtime (wgpu-native, SDL3, AccessKit, HarfBuzz, FreeType, FriBidi) for Desktop and Mobile and the WebAssembly host (WebGPU, WebGL2, Canvas 2D fallback) for Browsers.">
 </picture>
 
-Mosaic draws with `wgpu-native` `v29.0.1.1`, opens windows with SDL3 and is written in Blood `v0.0.28`. It is a port of Rust Mosaic and is developed and tested on Linux x86_64.
+Mosaic draws with `wgpu-native` `v29.0.1.1`, opens windows with SDL3 and is written in Blood `v0.0.28`. It is a port of Rust Mosaic and is developed on Linux x86_64.
 
 ## Platform support
 
-- **Tested** means that the tests and programs ran there.
-- **Builds** means that all desktop programs build there.
-- **Compiles only** means that the indicated sources produced objects on Linux. The application has yet to link or run.
-- **APK built** covers only the counter example. Device behavior remains untested.
+- **Tested** means that CI runs the tests there and drives the programs in real windows or browsers. All rendering in CI uses software or virtual graphics adapters.
+- **Emulated** means that CI drives `examples/platform_probe` on an emulator or simulator. It has yet to run on a physical device.
 
 | Target | Level | Evidence |
 | --- | --- | --- |
-| Linux&nbsp;x86_64 | Tested | `just gate`, `just smoke-window` on X11 and `just smoke-wayland` on headless Sway, all on llvmpipe. Pointer input on Wayland has no automated test. The five larger apps also ran on a Radeon RX 9070 XT without Vulkan validation messages. |
-| Linux&nbsp;aarch64 | Compiles&nbsp;only | The development shell evaluates too. |
-| macOS&nbsp;arm64 | Builds | [CI built all desktop programs with native CoreText lookup](https://github.com/jens-hj/mosaic/actions/runs/52651192872). No runtime test yet. |
-| Windows&nbsp;x86_64 | Compiles&nbsp;only | `just gate-windows`, `just smoke-window` and the release archive also [passed on a `windows-2025` runner](https://github.com/jens-hj/mosaic/actions/runs/53221768003) with Direct3D 12 on the WARP software adapter. No real GPU, IME or screen reader yet. |
-| Web | Tested | `just test-browser` in headless Chromium on WebGPU and WebGL2 and in Firefox and WebKit on WebGL2, all on Linux x86_64 with software rendering. Safari itself and phones have yet to run it. See [Web](#web). |
-| Android&nbsp;arm64 | APK&nbsp;built | Cross-linked the counter with the Android NDK, verified the APK signature and alignment, and checked the SDLActivity DEX and native exports. No device or emulator run yet. |
-| iOS&nbsp;arm64 | Compiles&nbsp;only | Blood and Clang produced arm64 iOS 17.4 Mach-O objects with substitute Darwin headers. The app layout was tested with a fixture. The Xcode link and Simulator and device runs remain unverified. |
+| Linux&nbsp;x86_64 | Tested | [CI](https://github.com/jens-hj/mosaic/actions/runs/53231353542) runs `just gate`, `just smoke-window` on X11 and `just smoke-wayland` on headless Sway, all on llvmpipe. That Sway has no virtual pointer, so pointer input on Wayland has no automated test. The five larger apps also ran on a Radeon RX 9070 XT without Vulkan validation messages. |
+| Linux&nbsp;aarch64 | Tested | [CI](https://github.com/jens-hj/mosaic/actions/runs/53231353542) runs the same three suites on an arm64 runner, also on llvmpipe. No real GPU yet. |
+| Web | Tested | [CI](https://github.com/jens-hj/mosaic/actions/runs/53231353542) runs `just test-browser` in headless Chromium on WebGPU and WebGL2 and in Firefox and WebKit on WebGL2, all on Linux x86_64 with software rendering. WebKit on Linux is not Safari. Safari itself and phones have yet to run it. See [Web](#web). |
+| macOS&nbsp;arm64 | Tested | [CI](https://github.com/jens-hj/mosaic/actions/runs/53224731225) runs `just gate-macos` and `just smoke-window` with Cocoa windows and CoreText, on Metal through the virtual GPU of the runner. ASan does not look for leaks on macOS. |
+| Windows&nbsp;x86_64 | Tested | [CI](https://github.com/jens-hj/mosaic/actions/runs/53231353542) runs `just gate-windows`, `just smoke-window` and the release archive on `windows-2025` with Direct3D 12 on the WARP software adapter, and compiles shaders with DXC. No real GPU, IME or screen reader yet. |
+| Android&nbsp;arm64 | Emulated | [CI](https://github.com/jens-hj/mosaic/actions/runs/53231353542) runs the arm64-v8a APK on Android 15 emulators with 4 KB and 16 KB pages. These are x86_64 images that translate arm64 code, with software rendering. No physical device yet. |
+| iOS&nbsp;arm64 | Emulated | [CI](https://github.com/jens-hj/mosaic/actions/runs/53231353542) runs `just smoke-ios` on an iPhone Simulator and links the unsigned device IPA. No physical device has run it. |
 
-`just check-portability` repeats the compile and evaluation checks. It uses Zig’s Darwin and musl headers for iOS and Android respectively. It skips CoreText when Apple framework headers are absent. The Android APK build uses the actual NDK separately.
+`just check-portability` evaluates the other development shells and compiles the C sources for other targets on Linux, which proves neither linking nor running. It uses Zig’s Darwin and musl headers for iOS and Android respectively. It skips CoreText when Apple framework headers are absent. The Android APK build uses the actual NDK separately.
 
 ### Accessibility
 
 `mosaic_platform` publishes the widget tree through AccessKit `0.24.0`.
 
-- **Linux x86_64:** tested live over AT-SPI. `packages/mosaic_runtime/test_atspi.py` finds a button by name, presses it and reads the changed text. It runs in `just smoke-window`.
-- **macOS arm64:** the adapter compiles, but has never run.
+- **Linux:** tested live over AT-SPI on x86_64 and aarch64. `packages/mosaic_runtime/test_atspi.py` finds a button by name, presses it and reads the changed text. It runs in `just smoke-window`.
+- **macOS arm64:** Cocoa accessibility. In `just smoke-window`, a client in another process finds a button by name, presses it and reads the changed text. VoiceOver has not been tried.
 - **Web:** the page rebuilds the tree as ARIA elements. In Chromium, Firefox and WebKit, `just test-browser` finds a button by role and name, clicks it and reads the changed text. No screen reader has been tried.
 - **Android arm64:** the adapter needs API 29. `scripts/platform/android.py` finds a button through UI Automator, taps it and reads the changed text on an emulator. TalkBack has not been tried.
 - **Windows x86_64:** UI Automation. In `just smoke-window`, a client in another process finds a button by name, invokes it and reads the changed text, at 100% and 150% display scale. Narrator has not been tried.
-- **iOS:** there is no adapter.
+- **iOS arm64:** `accesskit_ios_subclassing_adapter_for_window` attaches to the UIKit window of SDL. In `just smoke-ios`, XCUITest finds a button by name in the Simulator, taps it and reads the changed text. It also types into a text field and reads its value. VoiceOver has not been tried.
 
 ### Mobile builds
 
