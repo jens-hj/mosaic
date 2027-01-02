@@ -2591,6 +2591,10 @@ void mosaic_wgpu_resize(uint64_t handle, uint32_t phys_width, uint32_t phys_heig
         return;
     }
     if (!ctx->surface) return;
+#ifdef __ANDROID__
+    /* A resize can be queued ahead of the event that detaches a destroyed window. */
+    if (!compatible_surface(ctx, ctx->surface)) return;
+#endif
     ctx->phys_width = phys_width > 0 ? phys_width : 1;
     ctx->phys_height = phys_height > 0 ? phys_height : 1;
     configure_surface(ctx);
@@ -3724,6 +3728,11 @@ int32_t mosaic_wgpu_render_surface(
     if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
         st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
         if (st.texture) wgpuTextureRelease(st.texture);
+#ifdef __ANDROID__
+        /* Android destroyed the window during a frame. Configuring it aborts. The pending
+         * background event detaches it, and resuming brings a new one. */
+        if (st.status == WGPUSurfaceGetCurrentTextureStatus_Lost) return 0;
+#endif
         configure_surface(ctx);
         wgpuSurfaceGetCurrentTexture(ctx->surface, &st);
         if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
